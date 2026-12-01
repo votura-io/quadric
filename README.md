@@ -1,0 +1,28 @@
+# quadric
+
+Rust implementations of multivariate signature schemes, whose public keys are systems of
+quadratic polynomials, quadrics, over a finite field. One crate per scheme:
+
+| Crate | Scheme | Status |
+|---|---|---|
+| [`quadric-uov`](uov) | UOV of round 3 of NIST's call for additional signatures: uov-Ip, uov-III and uov-V in the classic, pkc and pkc-skc formats | 0.1, byte compatible with the reference implementation |
+
+MAYO, QR-UOV, SNOVA and MQOM are planned, as `quadric-mayo`, `quadric-qruov`, `quadric-snova` and
+`quadric-mqom`.
+
+Every crate follows the same rules:
+
+- Known answers from the scheme's reference implementation, with the scripts that generated them.
+- A feature `constant-time` for the measures against timing side channels that cost time, and a
+  check under Valgrind's Memcheck in CI, on x86-64 and arm64 Linux, that no branch and no memory
+  address depends on a secret in that build.
+- A feature `zeroize`, on by default, that wipes secrets on drop and on the stack.
+- [side-channel-toolkit](https://github.com/votura-io/side-channel-toolkit) for Arm's
+  data-independent timing, the wiping of secrets and the hooks of the check.
+
+Not audited. Vulnerabilities are reported as [`SECURITY.md`](SECURITY.md) describes.
+
+## License
+
+Copyright 2026 Votura. Licensed under the [Apache License, Version 2.0](LICENSE). Each crate
+lists the works it is ported from in its `NOTICE`.

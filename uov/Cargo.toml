@@ -1,0 +1,77 @@
+[package]
+name = "quadric-uov"
+version = "0.1.0"
+description = "The UOV signature scheme of the NIST round-3 specification (uov-Ip, uov-III, uov-V in the classic, pkc and pkc-skc formats), byte compatible with the reference implementation"
+documentation = "https://docs.rs/quadric-uov"
+readme = "README.md"
+keywords = ["cryptography", "signatures", "post-quantum", "uov", "multivariate"]
+categories = ["cryptography"]
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+include = [
+    "/src",
+    "/tests",
+    "/benches",
+    "/tools",
+    "/docs/katex-header.html",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
+
+[dependencies]
+# AES-128 in counter mode expands the public blocks P1 and P2 from the public seed, as the
+# reference does with OpenSSL (`utils_prng.c`). ARMv8 AES instructions are detected at run time.
+aes = { version = "0.9", default-features = false }
+# SHAKE256: the hash of message and salt, the vinegar vectors and the expansion of the secret
+# seed. With the feature `zeroize` (below), its own feature `zeroize` wipes the sponge on drop:
+# while signing, it holds the secret seed.
+shake = { version = "0.1", default-features = false }
+# Equality without an early exit, for secret keys and the check of a signature (`ConstantTimeEq`).
+subtle = { version = "2.6", default-features = false }
+# The random number generator traits of rand 0.8.
+rand_core = { version = "0.6", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
+# Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
+# Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
+side-channel-toolkit = { version = "0.1.1", default-features = false, features = ["std"] }
+
+[features]
+default = ["zeroize"]
+# Off by default. The measures against timing side channels that cost time: Arm's DIT around
+# the computations on secrets, the Gaussian elimination's search for a pivot without a branch,
+# the comparison of secret keys without an early exit, and the products without lookup tables of
+# the portable path (inputs shorter than 16 bytes, the scaling of a pivot row, and every product
+# on targets with neither NEON nor SSSE3). Without it these run in variable time, and signing
+# takes 16 to 24 % less time. The measures that cost nothing (the vector products, the barrier on
+# the masks of the products, the constant-time comparison of a signature) stay.
+constant-time = []
+# The hooks of side-channel-toolkit's `ctgrind` as Valgrind's client requests, for the check of
+# `tests/ctgrind.rs`.
+ctgrind = ["side-channel-toolkit/ctgrind"]
+# The wiping of secrets that happens by itself: on drop (the secret key and the temporaries of
+# signing), on the stack after key generation, the expansion of a seed and signing, and in the
+# SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the `Zeroizing` buffers that the API
+# returns wipe either way.
+zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
+
+[dev-dependencies]
+rand = { version = "0.8", features = ["std", "std_rng"] }
+sha2 = "0.10"
+criterion = "0.8"
+
+[[bench]]
+name = "uov"
+harness = false
+
+# The constant-time check under Valgrind's Memcheck, a program of its own (see the file).
+[[test]]
+name = "ctgrind"
+harness = false
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

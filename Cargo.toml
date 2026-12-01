@@ -1,0 +1,15 @@
+[workspace]
+# One crate per signature scheme, published as quadric-<scheme>.
+members = ["uov"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+authors = ["Votura <contact@votura.io>"]
+repository = "https://github.com/votura-io/quadric"
+
+# The known-answer tests generate hundreds of keys: optimized, they take seconds.
+[profile.test]
+opt-level = 3

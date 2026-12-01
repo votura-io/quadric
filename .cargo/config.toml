@@ -1,0 +1,3 @@
+[alias]
+# The API documentation of quadric-uov with KaTeX formulas, as on docs.rs.
+docs-uov = ["rustdoc", "-p", "quadric-uov", "--lib", "--", "--html-in-header", "uov/docs/katex-header.html"]

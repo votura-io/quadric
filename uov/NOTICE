@@ -1,0 +1,12 @@
+quadric-uov
+Copyright 2026 Votura
+
+This crate contains code ported from, or derived from, the following works.
+
+The UOV signature scheme is ported from the reference implementation of the round-3 package of
+the UOV team (UOV-R3, Reference_Implementation), whose files state
+"SPDX-License-Identifier: CC0 OR Apache-2.0". The port follows the algorithms and data layouts of
+ov.c, ov_keypair.c, ov_keypair_computation.c, parallel_matrix_op.c, blas_matrix_ref.c, gf16.h and
+utils_prng.c. The NIST AES-256 CTR DRBG of nistkat/rng.c (NIST public-domain notice) is
+re-implemented in the tests only. tools/kat/kat_digest.c drives the reference code to generate
+the known-answer files and is released under CC0, like the code it drives.
