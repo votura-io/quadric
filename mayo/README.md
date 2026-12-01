@@ -9,7 +9,7 @@ MAYO-C), with the changes of round 3: the linear term $`\Lambda`$ of the verific
 MDS whipping schedules and the new parameters of MAYO_1 and MAYO_2.
 
 Part of [quadric](https://github.com/votura-io/quadric), Rust implementations of multivariate
-signature schemes. Version 0.1, not yet released, not audited.
+signature schemes. Version 0.1, not audited.
 
 | set | secret key | public key | signature | expanded secret key | expanded public key |
 |---|---|---|---|---|---|

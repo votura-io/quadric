@@ -3,9 +3,9 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-01
 
-The first version, to be released as 0.1.0.
+First release.
 
 ### Added
 
@@ -16,6 +16,9 @@ The first version, to be released as 0.1.0.
   specification with their encodings (`ExpandedSecretKey`, `ExpandedPublicKey`), signing with
   the compact key as the reference's NIST API does and with the expanded one, which holds `L`,
   and `sign_with_randomness`, deterministic with a zero randomizer.
+- Branch-free arithmetic on secrets in every build, compiled for each parameter set: a product of
+  a vector by a secret scalar selects the vector's multiples by x, x² and x³ with masks of the
+  scalar's bits instead of multiplying, and the echelon form selects its rows with masks.
 - The features `constant-time` (off by default) and `zeroize` (on by default), with
   side-channel-toolkit 0.1.1 for Arm's DIT, the wiping of secrets and the hooks of the check under
   Valgrind (`tests/ctgrind.rs`, the feature `ctgrind`).
