@@ -500,6 +500,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadric-mayo"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "criterion",
+ "rand",
+ "rand_core",
+ "sha2",
+ "shake",
+ "side-channel-toolkit",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "quadric-uov"
 version = "0.1.0"
 dependencies = [

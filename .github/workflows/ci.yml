@@ -34,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
-        crate: [quadric-uov]
+        crate: [quadric-mayo, quadric-uov]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -53,7 +53,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
         toolchain: ["1.95", stable]
-        crate: [quadric-uov]
+        crate: [quadric-mayo, quadric-uov]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -71,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [quadric-uov]
+        crate: [quadric-mayo, quadric-uov]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -91,7 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        crate: [quadric-uov]
+        crate: [quadric-mayo, quadric-uov]
     runs-on: ${{ matrix.os }}
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
@@ -121,13 +121,14 @@ jobs:
           toolchain: stable
       - run: cargo doc --locked --no-deps --all-features
       # With the KaTeX header, as on docs.rs.
+      - run: cargo docs-mayo
       - run: cargo docs-uov
 
   package:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crate: [quadric-uov]
+        crate: [quadric-mayo, quadric-uov]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master

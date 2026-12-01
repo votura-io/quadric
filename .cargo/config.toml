@@ -1,3 +1,5 @@
 [alias]
+# The API documentation of quadric-mayo with KaTeX formulas, as on docs.rs.
+docs-mayo = ["rustdoc", "-p", "quadric-mayo", "--lib", "--", "--html-in-header", "mayo/docs/katex-header.html"]
 # The API documentation of quadric-uov with KaTeX formulas, as on docs.rs.
 docs-uov = ["rustdoc", "-p", "quadric-uov", "--lib", "--", "--html-in-header", "uov/docs/katex-header.html"]

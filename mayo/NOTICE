@@ -1,0 +1,15 @@
+quadric-mayo
+Copyright 2026 Votura
+
+This crate contains code ported from, or derived from, the following works.
+
+The MAYO signature scheme is ported from the reference implementation of the round-3 submission
+package of the MAYO team (MAYO-C, Reference_Implementation), "Copyright 2023-2025 the MAYO team",
+licensed under the Apache License, Version 2.0, as its files state
+("SPDX-License-Identifier: Apache-2.0"). The port follows the algorithms and data layouts of
+include/mayo_constants.h, src/mayo.c, src/arithmetic.c, src/arithmetic.h, src/simple_arithmetic.h
+and src/generic/ (arithmetic_dynamic.h, echelon_form.h, generic_arithmetic.h). The NIST AES-256
+CTR DRBG of src/common/randombytes_ctrdrbg.c (NIST public-domain notice) is re-implemented in the
+tests only. tests/kat/ holds excerpts and digests of the package's KAT files, which
+tools/kat/gen_kats.sh checks against the reference code. tools/bench/bench_ref.c drives the
+package's code to time it and is released under CC0.

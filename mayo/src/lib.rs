@@ -1,0 +1,963 @@
+//! The MAYO signature scheme of the NIST round-3 submission, for the parameter sets MAYO_1,
+//! MAYO_2, MAYO_3 and MAYO_5, byte compatible with the reference implementation of the submission
+//! package, in the compact key formats of the NIST API and the expanded ones of the
+//! specification:
+//!
+//! | key | compact | expanded |
+//! |---|---|---|
+//! | secret | [`SecretKey`] (`seed_sk`, 24 B for MAYO_1) | [`ExpandedSecretKey`] (`seed_sk ‖ O ‖ P1 ‖ L`, 155,544 B) |
+//! | public | [`PublicKey`] (`seed_pk ‖ P3`, 1456 B) | [`ExpandedPublicKey`] (`P1 ‖ P2 ‖ P3`, 156,640 B) |
+//!
+//! The known-answer tests (`tests/kat.rs`) replay the NIST AES-256 CTR DRBG and compare the keys
+//! and signatures of the 100 vectors of each parameter set with the package's KAT files, which
+//! the reference code, rebuilt from source, reproduces byte for byte (`tools/kat/`).
+//!
+//! ```
+//! use quadric_mayo::{Params, keygen};
+//! use rand::rngs::OsRng;
+//!
+//! let pair = keygen(&Params::MAYO_1, &mut OsRng); // one 24-byte request for the seed
+//! let sig = pair.secret.sign(b"message", &mut OsRng)?; // one 24-byte request for R
+//! assert!(pair.public.verify(b"message", &sig));
+//! # Ok::<(), quadric_mayo::Error>(())
+//! ```
+//!
+//! # The scheme
+//!
+//! The public key is a quadratic map $`P\colon \mathbb{F}_{16}^n \to \mathbb{F}_{16}^m`$,
+//! $`P(x)_e = x^\top P_e x`$, with upper triangular
+//! $`P_e = \begin{pmatrix} P^{(1)}_e & P^{(2)}_e \\ 0 & P^{(3)}_e \end{pmatrix}`$, whose blocks the
+//! encodings call `P1`, `P2` and `P3`. It vanishes on the secret oil space $`\{(Oy, y)\}`$,
+//! $`O \in \mathbb{F}_{16}^{(n-o) \times o}`$:
+//! $`P^{(3)}_e = \mathrm{Upper}(-O^\top P^{(1)}_e O - O^\top P^{(2)}_e)`$. The seed `seed_sk`
+//! gives `seed_pk` and `O` by SHAKE256, `seed_pk` gives `P1` and `P2` by AES-128-CTR, and the
+//! compact public key is `seed_pk ‖ P3`.
+//!
+//! A signature is `k` vectors $`s_i \in \mathbb{F}_{16}^n`$ and a salt. With
+//! `t ‖ seed_Λ = SHAKE256(SHAKE256(msg) ‖ salt)`, where `seed_Λ` keys the AES-128-CTR expansion
+//! of a matrix $`\Lambda \in \mathbb{F}_{16}^{m \times n}`$, it is valid if
+//!
+//! ```math
+//! \sum_{i} E_{ii}\, P(s_i) + \sum_{i < j} E_{ij} \bigl(s_i^\top P s_j + s_j^\top P s_i\bigr) + \sum_i E_{i0}\, \Lambda s_i = t,
+//! ```
+//!
+//! where $`E_{ij}`$ multiplies by the entry $`Z_{ij} = z^l`$ of the whipping schedule in
+//! $`K = \mathbb{F}_{16}[z]/(f(z))`$, `f` irreducible of degree `m`, and
+//! $`s^\top P s'`$ is the vector $`(s^\top P_e s')_e`$. To sign, the signer sets
+//! `salt = SHAKE256(SHAKE256(msg) ‖ R ‖ seed_sk)`, `R` random or zero, and for
+//! `ctr = 0, 1, …, 255` derives vinegar vectors $`v_i \in \mathbb{F}_{16}^{n-o}`$ and a randomizer
+//! `r` from `SHAKE256(SHAKE256(msg) ‖ salt ‖ seed_sk ‖ ctr)`. With $`s_i = (v_i + O x_i, x_i)`$
+//! the equation is linear in the $`x_i \in \mathbb{F}_{16}^o`$, as `P` vanishes on the oil space:
+//! `m` equations in `k·o` unknowns. If the system has rank `m`, `r` picks one of its solutions,
+//! and if not, the next counter is tried.
+//!
+//! Round 3 changed the algorithm in two ways, both here: the linear term
+//! $`\sum_i E_{i0} \Lambda s_i`$, which ties both sides of the equation to the message and the
+//! salt, and MDS whipping schedules `Z5`, `Z10`, `Z11` and `Z12` in place of the order of the
+//! loops of round 2. It also changed the parameters of MAYO_1 and MAYO_2.
+//!
+//! Signing with a [`SecretKey`] expands the seed without `L` each time and folds `L` into the
+//! products, as the reference's NIST API does. A signer of many messages expands once
+//! ([`SecretKey::expand`]) and signs with the [`ExpandedSecretKey`], which holds
+//! $`L_e = (P^{(1)}_e + P^{(1)\top}_e) O + P^{(2)}_e`$. Both give the same signatures, and so do
+//! [`PublicKey::verify`] and [`ExpandedPublicKey::verify`], the latter without the expansion.
+//!
+//! # Side channels
+//!
+//! The arithmetic on secrets is the reference's branch-free code in every build: the products of
+//! m-vectors by a scalar multiply masked bit planes by integers, the echelon form and the back
+//! substitution select with masks, and no memory address depends on a secret. The masks and the
+//! factors pass through optimization barriers, so that the compiler cannot turn a select into a
+//! branch. The products rely on integer multiplication taking a time independent of its operands,
+//! as the reference does, which Arm's DIT guarantees on the AArch64 processors that have it.
+//!
+//! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
+//! the comparison of secret keys run with DIT set where the processor has it
+//! ([`dit`](side_channel_toolkit::dit)), and secret keys compare without an early exit. Without
+//! the feature no guard sets DIT and the comparison stops at the first difference. Signing tries
+//! another counter exactly when a linear system has rank below `m`, which reveals the number of
+//! attempts, as in the reference. Verification takes only public inputs, and it indexes memory
+//! with the signature, as the reference does.
+//!
+//! The secrets of the keys (the seed, `O` and `L`) and the temporaries of key generation,
+//! expansion and signing are wiped on drop, and these operations overwrite the stack below their
+//! frames when they return, with the feature `zeroize`, on by default ([`wipe`]).
+//! `P1` and `P2` are not wiped: the public key determines them. The test `tests/ctgrind.rs` runs
+//! key generation, the expansion of a secret key and signing under Valgrind's Memcheck with every
+//! secret marked undefined ([`ctgrind`], the feature `ctgrind`), which then reports each branch
+//! and each memory address that depends on a secret.
+
+mod gf16;
+// the NIST DRBG of the integration tests, for the unit test of the known answers' retries
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod kat_support;
+mod matrix;
+mod params;
+mod prng;
+mod solve;
+
+use side_channel_toolkit::{ctgrind, wipe};
+
+use rand_core::{CryptoRng, RngCore};
+use shake::{
+    Shake256,
+    digest::{ExtendableOutput, Update, XofReader},
+};
+use subtle::ConstantTimeEq;
+#[cfg(feature = "zeroize")]
+use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::gf16::Mults;
+use crate::params::LAMBDA_SEED_BYTES;
+pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, triangle};
+
+/// The errors of this crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// An encoding, a seed or a randomizer of the wrong length.
+    InvalidLength {
+        /// The length the parameter set requires.
+        expected: usize,
+        /// The length received.
+        actual: usize,
+    },
+    /// All [`MAX_ATTEMPTS`] counters gave a linear system of rank below `m` (the reference
+    /// returns `MAYO_ERR`).
+    SigningFailed,
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidLength { expected, actual } => {
+                write!(f, "input of {actual} bytes, expected {expected}")
+            }
+            Self::SigningFailed => {
+                write!(
+                    f,
+                    "no linear system of full rank in {MAX_ATTEMPTS} attempts"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
+    if bytes.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::InvalidLength {
+            expected,
+            actual: bytes.len(),
+        })
+    }
+}
+
+/// `SHAKE256(parts[0] ‖ parts[1] ‖ …)`, `out.len()` bytes.
+fn shake256(parts: &[&[u8]], out: &mut [u8]) {
+    let mut h = Shake256::default();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize_xof().read(out);
+}
+
+/// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
+/// after they return ([`wipe::wipe_stack`]): about four times what they use in an optimized
+/// build, which was at most 3,984 bytes (signing with a compact key) on AArch64 macOS (rustc
+/// 1.100.1, 2026-12-01, the deepest word changed below the caller's frame, which a probe had
+/// filled with a pattern). x86-64 was not measured, hence the margin. A thread that runs these
+/// needs about this much more stack.
+const STACK_WIPE: usize = 16 * 1024;
+
+/// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
+/// `SHAKE256(seed_sk)`.
+struct SeedParts {
+    pk_seed: [u8; PK_SEED_BYTES],
+    /// The bytes of `O` as SHAKE256 gave them, its last nibble included when `(n − o)·o` is odd
+    /// (MAYO_2), for the encoding of the expanded secret key.
+    o_bytes: wipe::Secret<Vec<u8>>,
+    /// `O`, `(n − o) × o` elements row by row, one a byte.
+    o: wipe::Secret<Vec<u8>>,
+}
+
+fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
+    let mut h = Shake256::default();
+    h.update(seed);
+    let mut reader = h.finalize_xof();
+    let mut pk_seed = [0u8; PK_SEED_BYTES];
+    reader.read(&mut pk_seed);
+    let mut o_bytes = wipe::Secret::new(vec![0u8; p.o_bytes()]);
+    reader.read(&mut o_bytes);
+    let mut o = wipe::Secret::new(vec![0u8; p.v() * p.o()]);
+    gf16::decode(&o_bytes, &mut o);
+    // the public seed is part of the public key, derived from the secret seed (ctgrind)
+    ctgrind::public(&mut pk_seed);
+    SeedParts {
+        pk_seed,
+        o_bytes,
+        o,
+    }
+}
+
+/// `P1` and `P2` as m-vectors: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`.
+fn expand_p1_p2(p: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Vec<u64>, Vec<u64>) {
+    let mvl = p.m_vec_limbs();
+    let mut bytes = vec![0u8; p.p1_bytes() + p.p2_bytes()];
+    prng::aes128_ctr(pk_seed, &[0u8; 16], &mut bytes);
+    let mut p1 = vec![0u64; triangle(p.v()) * mvl];
+    let mut p2 = vec![0u64; p.v() * p.o() * mvl];
+    let (b1, b2) = bytes.split_at(p.p1_bytes());
+    gf16::unpack_m_vecs(b1, &mut p1, p.m_bytes(), mvl);
+    gf16::unpack_m_vecs(b2, &mut p2, p.m_bytes(), mvl);
+    (p1, p2)
+}
+
+/// `t` and the m-vectors $`\lambda_i`$, the columns of Λ, from `SHAKE256(digest ‖ salt)`: `m/2`
+/// bytes of `t`, then the key and the IV of `AES-128-CTR` for the `n·m/2` bytes of Λ (`Decode_Λ`
+/// reads them column by column).
+fn target_and_lambda(p: &Params, digest: &[u8], salt: &[u8]) -> (Vec<u8>, Vec<u64>) {
+    let mut hash = [0u8; 71 + LAMBDA_SEED_BYTES];
+    let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
+    shake256(&[digest, salt], hash);
+    let mut t = vec![0u8; p.m()];
+    gf16::decode(hash, &mut t);
+    let (key, iv) = hash[p.m_bytes()..].split_at(16);
+    let mut bytes = vec![0u8; p.n() * p.m_bytes()];
+    prng::aes128_ctr(
+        key.try_into().expect("16 bytes"),
+        iv.try_into().expect("16 bytes"),
+        &mut bytes,
+    );
+    let mut lambda = vec![0u64; p.n() * p.m_vec_limbs()];
+    gf16::unpack_m_vecs(&bytes, &mut lambda, p.m_bytes(), p.m_vec_limbs());
+    (t, lambda)
+}
+
+/// A key pair: the compact secret key and the compact public key.
+pub struct KeyPair {
+    /// The secret key, the seed.
+    pub secret: SecretKey,
+    /// The public key, compact ([`PublicKey::expand`] gives the expanded one).
+    pub public: PublicKey,
+}
+
+/// Key generation (`MAYO.CompactKeyGen`, `crypto_sign_keypair`): ONE call of `rng.fill_bytes`
+/// for the secret seed of `sk_seed_bytes` bytes, as the reference's `randombytes`, then
+/// [`keygen_from_seed`].
+pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
+    let mut seed = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
+    let len = params.sk_seed_bytes();
+    rng.fill_bytes(&mut seed[..len]);
+    keygen_from_seed(params, &seed[..len]).expect("a seed of the parameter set's length")
+}
+
+/// Key generation from the secret seed.
+///
+/// # Errors
+/// [`Error::InvalidLength`] if the seed does not have `sk_seed_bytes` bytes.
+pub fn keygen_from_seed(params: &Params, seed: &[u8]) -> Result<KeyPair, Error> {
+    let secret = SecretKey::from_bytes(params, seed)?;
+    let public = keygen_inner(params, seed);
+    wipe::wipe_stack_after::<STACK_WIPE>();
+    Ok(KeyPair { secret, public })
+}
+
+#[inline(never)]
+fn keygen_inner(p: &Params, seed: &[u8]) -> PublicKey {
+    #[cfg(feature = "constant-time")]
+    let _dit = side_channel_toolkit::dit::DitGuard::new();
+    let parts = expand_seed(p, seed);
+    let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
+    let om = wipe::Secret::new(matrix::mults(&parts.o));
+    // P2 becomes P1 O + P2, which depends on O
+    let mut p2 = wipe::Secret::new(p2);
+    let p3 = matrix::p3_upper(p, &p1, &mut p2, &om);
+    let mut p3_bytes = vec![0u8; p.p3_bytes()];
+    gf16::pack_m_vecs(&p3, &mut p3_bytes, p.m_bytes(), p.m_vec_limbs());
+    // the public key, derived from the secret seed (ctgrind)
+    ctgrind::public(&mut p3_bytes[..]);
+    PublicKey {
+        params: *p,
+        pk_seed: parts.pk_seed,
+        p3: p3_bytes,
+    }
+}
+
+/// A compact secret key: the secret seed `seed_sk` (`csk`). Wiped on drop ([`wipe`]).
+#[derive(Clone)]
+pub struct SecretKey {
+    params: Params,
+    /// The seed in its first `sk_seed_bytes` bytes, zeros after.
+    seed: [u8; SK_SEED_BYTES_MAX],
+}
+
+impl core::fmt::Debug for SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SecretKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Zeroize for SecretKey {
+    fn zeroize(&mut self) {
+        wipe::wipe(&mut self.seed);
+    }
+}
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            self.zeroize();
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl ZeroizeOnDrop for SecretKey {}
+
+impl PartialEq for SecretKey {
+    /// Compares the seeds, without an early exit with the feature `constant-time`: only the
+    /// parameter sets, which are public, may end the comparison.
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        #[cfg(feature = "constant-time")]
+        let same = bool::from(self.seed.ct_eq(&other.seed));
+        // without the feature `constant-time`, with an early exit
+        #[cfg(not(feature = "constant-time"))]
+        let same = self.seed == other.seed;
+        self.params == other.params && same
+    }
+}
+
+impl Eq for SecretKey {}
+
+impl SecretKey {
+    /// Decodes the compact secret key, the seed of `sk_seed_bytes` bytes. Every byte string of
+    /// that length is a key.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.sk_seed_bytes())?;
+        let mut seed = [0u8; SK_SEED_BYTES_MAX];
+        seed[..bytes.len()].copy_from_slice(bytes);
+        Ok(Self {
+            params: *params,
+            seed,
+        })
+    }
+
+    /// The compact encoding, the seed, in a buffer wiped on drop.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.seed().to_vec())
+    }
+
+    /// The secret seed `seed_sk`.
+    pub fn seed(&self) -> &[u8] {
+        &self.seed[..self.params.sk_seed_bytes()]
+    }
+
+    /// The parameter set.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The compact public key of this secret key, recomputed from the seed.
+    pub fn public_key(&self) -> PublicKey {
+        let public = keygen_inner(&self.params, self.seed());
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        public
+    }
+
+    /// The expanded secret key (`MAYO.ExpandSK`), for signing many messages.
+    pub fn expand(&self) -> ExpandedSecretKey {
+        let key = self.expand_inner();
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        key
+    }
+
+    #[inline(never)]
+    fn expand_inner(&self) -> ExpandedSecretKey {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let p = &self.params;
+        let mut parts = expand_seed(p, self.seed());
+        let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
+        let om = wipe::Secret::new(matrix::mults(&parts.o));
+        // L = (P1 + P1ᵀ) O + P2, secret from here on
+        let mut l = wipe::Secret::new(p2);
+        matrix::add_p1p1t_times_o(p, &p1, &om, &mut l);
+        ExpandedSecretKey {
+            params: *p,
+            seed: self.seed,
+            o_bytes: core::mem::take(&mut *parts.o_bytes),
+            o: core::mem::take(&mut *parts.o),
+            p1,
+            l: core::mem::take(&mut *l),
+        }
+    }
+
+    /// Signs `msg` (`crypto_sign_signature`): ONE call of `rng.fill_bytes` for the randomizer
+    /// `R` of `salt_bytes` bytes, as the reference's `randombytes`, then
+    /// [`Self::sign_with_randomness`].
+    ///
+    /// # Errors
+    /// [`Error::SigningFailed`] if every counter gives a system of rank below `m`.
+    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
+        &self,
+        msg: &[u8],
+        rng: &mut R,
+    ) -> Result<Signature, Error> {
+        let mut r = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
+        let len = self.params.salt_bytes();
+        rng.fill_bytes(&mut r[..len]);
+        self.sign_with_randomness(msg, &r[..len])
+    }
+
+    /// Signs `msg` with the randomizer `R` of `salt_bytes` bytes (`MAYO.ExpandSK` without `L`,
+    /// then `MAYO.Sign`). Deterministic: `R` all zeros gives the deterministic signatures that the
+    /// specification allows.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`] if `R` does not have `salt_bytes` bytes, [`Error::SigningFailed`]
+    /// if every counter gives a system of rank below `m`.
+    pub fn sign_with_randomness(&self, msg: &[u8], r: &[u8]) -> Result<Signature, Error> {
+        check_length(r, self.params.salt_bytes())?;
+        let signature = self.sign_inner(msg, r);
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        signature
+    }
+
+    #[inline(never)]
+    fn sign_inner(&self, msg: &[u8], r: &[u8]) -> Result<Signature, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let p = &self.params;
+        let parts = expand_seed(p, self.seed());
+        let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
+        sign_core(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
+    }
+}
+
+/// An expanded secret key `seed_sk ‖ O ‖ P1 ‖ L` (`esk`, `sk_t`). The seed, `O` and `L` are wiped
+/// on drop ([`wipe`]). `P1` is not: the public key determines it.
+#[derive(Clone)]
+pub struct ExpandedSecretKey {
+    params: Params,
+    seed: [u8; SK_SEED_BYTES_MAX],
+    o_bytes: Vec<u8>,
+    o: Vec<u8>,
+    p1: Vec<u64>,
+    l: Vec<u64>,
+}
+
+impl core::fmt::Debug for ExpandedSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExpandedSecretKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Zeroize for ExpandedSecretKey {
+    fn zeroize(&mut self) {
+        wipe::wipe(&mut self.seed);
+        wipe::wipe_vec(&mut self.o_bytes);
+        wipe::wipe_vec(&mut self.o);
+        wipe::wipe_vec(&mut self.l);
+    }
+}
+
+impl Drop for ExpandedSecretKey {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            self.zeroize();
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl ZeroizeOnDrop for ExpandedSecretKey {}
+
+impl PartialEq for ExpandedSecretKey {
+    /// Compares every component, as a decoded key need not be the expansion of its seed, without
+    /// an early exit in the secret ones with the feature `constant-time`.
+    fn eq(&self, other: &Self) -> bool {
+        if self.params != other.params || self.p1 != other.p1 {
+            return false;
+        }
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        #[cfg(feature = "constant-time")]
+        let same = bool::from(
+            self.seed.ct_eq(&other.seed)
+                & self.o_bytes.ct_eq(&other.o_bytes)
+                & self.l.ct_eq(&other.l),
+        );
+        #[cfg(not(feature = "constant-time"))]
+        let same = self.seed == other.seed && self.o_bytes == other.o_bytes && self.l == other.l;
+        same
+    }
+}
+
+impl Eq for ExpandedSecretKey {}
+
+impl ExpandedSecretKey {
+    /// Decodes `seed_sk ‖ O ‖ P1 ‖ L` (section 2.1.5, `MAYO.ExpandSK`). Every byte string of the
+    /// right length is accepted, as by the reference's `MAYO.Sign`: whether the components belong
+    /// together is not checked (see [`Self::is_consistent`]).
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.esk_bytes())?;
+        let p = params;
+        let (seed_bytes, rest) = bytes.split_at(p.sk_seed_bytes());
+        let (o_bytes, rest) = rest.split_at(p.o_bytes());
+        let (p1_bytes, l_bytes) = rest.split_at(p.p1_bytes());
+        let mvl = p.m_vec_limbs();
+        let mut seed = [0u8; SK_SEED_BYTES_MAX];
+        seed[..seed_bytes.len()].copy_from_slice(seed_bytes);
+        let mut o = vec![0u8; p.v() * p.o()];
+        gf16::decode(o_bytes, &mut o);
+        let mut p1 = vec![0u64; triangle(p.v()) * mvl];
+        gf16::unpack_m_vecs(p1_bytes, &mut p1, p.m_bytes(), mvl);
+        let mut l = vec![0u64; p.v() * p.o() * mvl];
+        gf16::unpack_m_vecs(l_bytes, &mut l, p.m_bytes(), mvl);
+        Ok(Self {
+            params: *p,
+            seed,
+            o_bytes: o_bytes.to_vec(),
+            o,
+            p1,
+            l,
+        })
+    }
+
+    /// The encoding `seed_sk ‖ O ‖ P1 ‖ L`, in a buffer wiped on drop.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let p = &self.params;
+        let mvl = p.m_vec_limbs();
+        let mut out = Zeroizing::new(vec![0u8; p.esk_bytes()]);
+        let (seed, rest) = out.split_at_mut(p.sk_seed_bytes());
+        let (o_bytes, rest) = rest.split_at_mut(p.o_bytes());
+        let (p1, l) = rest.split_at_mut(p.p1_bytes());
+        seed.copy_from_slice(&self.seed[..p.sk_seed_bytes()]);
+        o_bytes.copy_from_slice(&self.o_bytes);
+        gf16::pack_m_vecs(&self.p1, p1, p.m_bytes(), mvl);
+        gf16::pack_m_vecs(&self.l, l, p.m_bytes(), mvl);
+        out
+    }
+
+    /// The secret seed `seed_sk`.
+    pub fn seed(&self) -> &[u8] {
+        &self.seed[..self.params.sk_seed_bytes()]
+    }
+
+    /// The parameter set.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// Whether `O`, `P1` and `L` are those the seed expands to.
+    pub fn is_consistent(&self) -> bool {
+        SecretKey {
+            params: self.params,
+            seed: self.seed,
+        }
+        .expand()
+            == *self
+    }
+
+    /// Signs `msg`: ONE call of `rng.fill_bytes` for the randomizer `R` of `salt_bytes` bytes,
+    /// then [`Self::sign_with_randomness`].
+    ///
+    /// # Errors
+    /// [`Error::SigningFailed`] if every counter gives a system of rank below `m`.
+    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
+        &self,
+        msg: &[u8],
+        rng: &mut R,
+    ) -> Result<Signature, Error> {
+        let mut r = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
+        let len = self.params.salt_bytes();
+        rng.fill_bytes(&mut r[..len]);
+        self.sign_with_randomness(msg, &r[..len])
+    }
+
+    /// Signs `msg` with the randomizer `R` of `salt_bytes` bytes (`MAYO.Sign`,
+    /// `mayo_sign_signature_esk`): the signature of [`SecretKey::sign_with_randomness`] with the
+    /// same seed, `msg` and `R`.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`] if `R` does not have `salt_bytes` bytes, [`Error::SigningFailed`]
+    /// if every counter gives a system of rank below `m`.
+    pub fn sign_with_randomness(&self, msg: &[u8], r: &[u8]) -> Result<Signature, Error> {
+        check_length(r, self.params.salt_bytes())?;
+        let signature = self.sign_inner(msg, r);
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        signature
+    }
+
+    #[inline(never)]
+    fn sign_inner(&self, msg: &[u8], r: &[u8]) -> Result<Signature, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        sign_core(
+            &self.params,
+            self.seed(),
+            &self.o,
+            &self.p1,
+            &self.l,
+            true,
+            msg,
+            r,
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The attempts of the signatures of this thread, for the tests.
+    static ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// `MAYO.Sign` (`sign_signature_internal`) for a key that holds `L` (`use_l`) or `P2`.
+#[allow(clippy::too_many_arguments)]
+fn sign_core(
+    p: &Params,
+    seed: &[u8],
+    o: &[u8],
+    p1: &[u64],
+    p2_or_l: &[u64],
+    use_l: bool,
+    msg: &[u8],
+    r: &[u8],
+) -> Result<Signature, Error> {
+    let (n, k, v, od) = (p.n(), p.k(), p.v(), p.o());
+    let mut digest_buf = [0u8; 64];
+    let digest = &mut digest_buf[..p.digest_bytes()];
+    shake256(&[msg], digest);
+    let mut salt = vec![0u8; p.salt_bytes()];
+    shake256(&[digest, r, seed], &mut salt);
+    // the salt is published with the signature (the reference marks it public, too)
+    ctgrind::public(&mut salt[..]);
+    let (t, lambda) = target_and_lambda(p, digest, &salt);
+
+    // V = SHAKE256(digest ‖ salt ‖ seed_sk ‖ ctr): k vinegar vectors, then r
+    let mut h = Shake256::default();
+    h.update(digest);
+    h.update(&salt);
+    h.update(seed);
+    let om = wipe::Secret::new(matrix::mults(o));
+    let mut vbytes = wipe::Secret::new(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
+    let mut vdec = wipe::Secret::new(vec![0u8; k * v]);
+    let mut vm = wipe::Secret::new(vec![Mults::default(); k * v]);
+    let mut buf = matrix::SignBuffers::new(p, use_l);
+    let cols = k * od + 1;
+    let mut a = wipe::Secret::new(vec![0u8; p.m() * cols]);
+    let mut y = wipe::Secret::new(vec![0u8; p.m()]);
+    let mut rand = wipe::Secret::new(vec![0u8; k * od]);
+    let mut x = wipe::Secret::new(vec![0u8; k * od + 1]);
+    for ctr in 0..MAX_ATTEMPTS {
+        let mut hv = h.clone();
+        // MAX_ATTEMPTS = 256: the counter is one byte
+        hv.update(&[ctr as u8]);
+        hv.finalize_xof().read(&mut vbytes);
+        #[cfg(test)]
+        ATTEMPTS.with(|a| a.set(a.get() + 1));
+        for (i, vi) in vdec.chunks_exact_mut(v).enumerate() {
+            gf16::decode(&vbytes[i * p.v_bytes()..], vi);
+        }
+        for (f, &e) in vm.iter_mut().zip(vdec.iter()) {
+            *f = Mults::new(e);
+        }
+        matrix::m_and_vpv(p, p1, p2_or_l, use_l, &om, &vm, &lambda, &mut buf);
+        matrix::compute_rhs(p, &mut buf.vpv, &t, &mut y);
+        matrix::compute_a(p, &mut buf.m, &mut a);
+        gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
+        if !solve::sample_solution(p, &mut a, &y, &rand, &mut x) {
+            continue;
+        }
+        // s_i = (v_i + O x_i) ‖ x_i
+        let mut s = wipe::Secret::new(vec![0u8; k * n]);
+        for i in 0..k {
+            let xi = &x[i * od..(i + 1) * od];
+            let si = &mut s[i * n..(i + 1) * n];
+            for row in 0..v {
+                let mut acc = vdec[i * v + row];
+                for (&e, &xc) in o[row * od..(row + 1) * od].iter().zip(xi) {
+                    acc ^= gf16::mul(e, xc);
+                }
+                si[row] = acc;
+            }
+            si[v..].copy_from_slice(xi);
+        }
+        let mut packed = vec![0u8; (k * n).div_ceil(2)];
+        gf16::encode(&s, &mut packed);
+        return Ok(Signature { s: packed, salt });
+    }
+    Err(Error::SigningFailed)
+}
+
+/// A compact public key `seed_pk ‖ P3` (`cpk`), the public key of the NIST API.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicKey {
+    params: Params,
+    pk_seed: [u8; PK_SEED_BYTES],
+    /// `P3` as encoded, `o(o+1)/2` m-vectors of `m/2` bytes.
+    p3: Vec<u8>,
+}
+
+impl core::fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PublicKey")
+            .field("params", &self.params.name())
+            .field("pk_seed", &self.pk_seed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PublicKey {
+    /// Decodes `seed_pk ‖ P3`. Every byte string of the right length is a key.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.cpk_bytes())?;
+        let (seed, p3) = bytes.split_at(PK_SEED_BYTES);
+        Ok(Self {
+            params: *params,
+            pk_seed: seed.try_into().expect("16 bytes"),
+            p3: p3.to_vec(),
+        })
+    }
+
+    /// The encoding `seed_pk ‖ P3`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.params.cpk_bytes());
+        out.extend_from_slice(&self.pk_seed);
+        out.extend_from_slice(&self.p3);
+        out
+    }
+
+    /// The parameter set.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The public seed.
+    pub fn pk_seed(&self) -> &[u8; PK_SEED_BYTES] {
+        &self.pk_seed
+    }
+
+    /// The expanded public key (`MAYO.ExpandPK`): `P1 ‖ P2` from the seed, then `P3`.
+    pub fn expand(&self) -> ExpandedPublicKey {
+        let p = &self.params;
+        let (p1, p2) = expand_p1_p2(p, &self.pk_seed);
+        let mut p3 = vec![0u64; triangle(p.o()) * p.m_vec_limbs()];
+        gf16::unpack_m_vecs(&self.p3, &mut p3, p.m_bytes(), p.m_vec_limbs());
+        ExpandedPublicKey {
+            params: *p,
+            p1,
+            p2,
+            p3,
+        }
+    }
+
+    /// Verifies a signature (`crypto_sign_verify`), expanding the key first. A verifier of many
+    /// signatures expands once and keeps the [`ExpandedPublicKey`].
+    pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
+        self.expand().verify(msg, sig)
+    }
+}
+
+/// An expanded public key `P1 ‖ P2 ‖ P3` (`epk`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExpandedPublicKey {
+    params: Params,
+    p1: Vec<u64>,
+    p2: Vec<u64>,
+    p3: Vec<u64>,
+}
+
+impl core::fmt::Debug for ExpandedPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExpandedPublicKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExpandedPublicKey {
+    /// Decodes `P1 ‖ P2 ‖ P3` (section 2.1.5, `MAYO.ExpandPK`). Every byte string of the right
+    /// length is a key.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.epk_bytes())?;
+        let p = params;
+        let mvl = p.m_vec_limbs();
+        let (b1, rest) = bytes.split_at(p.p1_bytes());
+        let (b2, b3) = rest.split_at(p.p2_bytes());
+        let mut p1 = vec![0u64; triangle(p.v()) * mvl];
+        let mut p2 = vec![0u64; p.v() * p.o() * mvl];
+        let mut p3 = vec![0u64; triangle(p.o()) * mvl];
+        gf16::unpack_m_vecs(b1, &mut p1, p.m_bytes(), mvl);
+        gf16::unpack_m_vecs(b2, &mut p2, p.m_bytes(), mvl);
+        gf16::unpack_m_vecs(b3, &mut p3, p.m_bytes(), mvl);
+        Ok(Self {
+            params: *p,
+            p1,
+            p2,
+            p3,
+        })
+    }
+
+    /// The encoding `P1 ‖ P2 ‖ P3`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let p = &self.params;
+        let mvl = p.m_vec_limbs();
+        let mut out = vec![0u8; p.epk_bytes()];
+        let (b1, rest) = out.split_at_mut(p.p1_bytes());
+        let (b2, b3) = rest.split_at_mut(p.p2_bytes());
+        gf16::pack_m_vecs(&self.p1, b1, p.m_bytes(), mvl);
+        gf16::pack_m_vecs(&self.p2, b2, p.m_bytes(), mvl);
+        gf16::pack_m_vecs(&self.p3, b3, p.m_bytes(), mvl);
+        out
+    }
+
+    /// The parameter set.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// Verifies a signature (`MAYO.Verify`, `mayo_verify_epk`).
+    pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
+        let p = &self.params;
+        if sig.s.len() != (p.k() * p.n()).div_ceil(2) || sig.salt.len() != p.salt_bytes() {
+            return false;
+        }
+        let mut digest_buf = [0u8; 64];
+        let digest = &mut digest_buf[..p.digest_bytes()];
+        shake256(&[msg], digest);
+        let (t, lambda) = target_and_lambda(p, digest, &sig.salt);
+        let mut s = vec![0u8; p.k() * p.n()];
+        gf16::decode(&sig.s, &mut s);
+        let mut sps = matrix::sps(p, &self.p1, &self.p2, &self.p3, &s, &lambda);
+        let mut y = vec![0u8; p.m()];
+        matrix::compute_rhs(p, &mut sps, &vec![0u8; p.m()], &mut y);
+        bool::from(y.ct_eq(&t))
+    }
+}
+
+/// A signature `(s, salt)`, $`s = (s_0, \dots, s_{k-1}) \in \mathbb{F}_{16}^{kn}`$, encoded
+/// `Encode_vec(s) ‖ salt`. Public as a signature, but it can be wiped ([`Zeroize`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signature {
+    s: Vec<u8>,
+    salt: Vec<u8>,
+}
+
+impl Zeroize for Signature {
+    fn zeroize(&mut self) {
+        wipe::wipe_vec(&mut self.s);
+        wipe::wipe_vec(&mut self.salt);
+    }
+}
+
+impl Signature {
+    /// Decodes `Encode_vec(s) ‖ salt`. Every byte string of the right length is a signature (`k·n`
+    /// is even in every parameter set, so no padding nibble needs checking).
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.sig_bytes())?;
+        let (s, salt) = bytes.split_at((params.k() * params.n()).div_ceil(2));
+        Ok(Self {
+            s: s.to_vec(),
+            salt: salt.to_vec(),
+        })
+    }
+
+    /// The encoding `Encode_vec(s) ‖ salt`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = self.s.clone();
+        out.extend_from_slice(&self.salt);
+        out
+    }
+
+    /// `Encode_vec(s)`, the `k` vectors of `n` elements, two to a byte.
+    pub fn s(&self) -> &[u8] {
+        &self.s
+    }
+
+    /// The salt.
+    pub fn salt(&self) -> &[u8] {
+        &self.salt
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kat_support as support;
+
+    /// The systems of MAYO_1 are square (`k·o = m = 80`) and singular about one time in fifteen,
+    /// so some of its 100 known-answer vectors need a second counter, and the known answers then
+    /// cover the retry. Replays their signatures and counts them.
+    #[test]
+    fn known_answers_cover_the_retry() {
+        let p = Params::MAYO_1;
+        let mut retried = 0;
+        for (seed, msg) in support::kat_seeds_and_messages() {
+            let mut rng = support::NistDrbg::new(&seed);
+            let pair = keygen(&p, &mut rng);
+            ATTEMPTS.with(|a| a.set(0));
+            let sig = pair.secret.sign(&msg, &mut rng).expect("sign");
+            if ATTEMPTS.with(|a| a.get()) > 1 {
+                retried += 1;
+            }
+            assert!(pair.public.verify(&msg, &sig));
+        }
+        eprintln!("MAYO_1 known answers that took more than one attempt: {retried} of 100");
+        assert!(retried > 0);
+    }
+
+    /// The feature `zeroize` reaches side-channel-toolkit, where it decides what wipes by
+    /// itself, and nothing else in this repository's builds turns it on.
+    #[test]
+    fn zeroize_takes_effect_in_side_channel_toolkit() {
+        assert_eq!(wipe::ENABLED, cfg!(feature = "zeroize"));
+    }
+
+    /// Signing with the compact key (L folded in) and with the expanded key (L held) gives the
+    /// same signature, which verifies under both forms of the public key.
+    #[test]
+    fn compact_and_expanded_signers_agree() {
+        for p in Params::ALL {
+            let seed: Vec<u8> = (0..p.sk_seed_bytes()).map(|i| i as u8).collect();
+            let pair = keygen_from_seed(&p, &seed).expect("seed");
+            let esk = pair.secret.expand();
+            assert!(esk.is_consistent());
+            let epk = pair.public.expand();
+            for (i, msg) in [&b""[..], b"x", &[0x5a; 333]].into_iter().enumerate() {
+                let r = vec![i as u8; p.salt_bytes()];
+                let compact = pair.secret.sign_with_randomness(msg, &r).expect("sign");
+                let expanded = esk.sign_with_randomness(msg, &r).expect("sign");
+                assert_eq!(compact, expanded, "{}", p.name());
+                assert!(pair.public.verify(msg, &compact));
+                assert!(epk.verify(msg, &expanded));
+            }
+        }
+    }
+}
