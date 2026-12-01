@@ -14,17 +14,45 @@ use aes::{
 
 /// Writes the first `out.len()` bytes of `AES-128-CTR(key, iv, ·)` into `out`.
 pub(crate) fn aes128_ctr(key: &[u8; 16], iv: &[u8; 16], out: &mut [u8]) {
-    let cipher = Aes128::new(&Array::from(*key));
-    let (blocks, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
-    // counter blocks, encrypted in place, in a batch that lets the AES backend pipeline blocks
-    for (counter, block) in blocks.iter_mut().enumerate() {
-        *block = counter_block(iv, counter);
+    Ctr::new(key, iv).fill(out);
+}
+
+/// `AES-128-CTR(key, iv, ·)` read in pieces, each [`Ctr::fill`] going on where the last one
+/// stopped, so that a long stream needs no buffer of its whole length. Every piece but the last
+/// is a whole number of blocks.
+pub(crate) struct Ctr {
+    cipher: Aes128,
+    iv: [u8; 16],
+    /// The counter of the next block.
+    next: usize,
+}
+
+impl Ctr {
+    /// The stream of `key` and `iv`, from its first block.
+    pub(crate) fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: Aes128::new(&Array::from(*key)),
+            iv: *iv,
+            next: 0,
+        }
     }
-    cipher.encrypt_blocks(blocks);
-    if !tail.is_empty() {
-        let mut block = counter_block(iv, blocks.len());
-        cipher.encrypt_block(&mut block);
-        tail.copy_from_slice(&block[..tail.len()]);
+
+    /// The next `out.len()` bytes of the stream.
+    pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        let (blocks, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
+        // counter blocks, encrypted in place, in a batch that lets the AES backend pipeline blocks
+        for (i, block) in blocks.iter_mut().enumerate() {
+            *block = counter_block(&self.iv, self.next + i);
+        }
+        self.cipher.encrypt_blocks(blocks);
+        self.next += blocks.len();
+        if !tail.is_empty() {
+            let mut block = counter_block(&self.iv, self.next);
+            self.cipher.encrypt_block(&mut block);
+            tail.copy_from_slice(&block[..tail.len()]);
+            // a partial block ends the stream (the type's contract)
+            self.next += 1;
+        }
     }
 }
 
@@ -69,6 +97,15 @@ mod tests {
             let mut short = vec![0u8; 21];
             aes128_ctr(&key, &iv, &mut short);
             assert_eq!(short, out[..21]);
+            // and the pieces of a stream read in parts are the stream
+            let mut ctr = Ctr::new(&key, &iv);
+            let mut parts = vec![0u8; out.len()];
+            let (first, rest) = parts.split_at_mut(32);
+            let (second, last) = rest.split_at_mut(48);
+            ctr.fill(first);
+            ctr.fill(second);
+            ctr.fill(last);
+            assert_eq!(parts, out);
         }
     }
 

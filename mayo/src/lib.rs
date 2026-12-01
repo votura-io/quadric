@@ -64,12 +64,14 @@
 //!
 //! # Side channels
 //!
-//! The arithmetic on secrets is the reference's branch-free code in every build: the products of
-//! m-vectors by a scalar multiply masked bit planes by integers, the echelon form and the back
-//! substitution select with masks, and no memory address depends on a secret. The masks and the
-//! factors pass through optimization barriers, so that the compiler cannot turn a select into a
-//! branch. The products rely on integer multiplication taking a time independent of its operands,
-//! as the reference does, which Arm's DIT guarantees on the AArch64 processors that have it.
+//! The arithmetic on secrets is branch-free in every build, and no memory address depends on a
+//! secret. The product of a vector (an m-vector, a row of the linear system, a column of `O`) by a
+//! scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks of the scalar's
+//! bits, the scalar products select with masks, and the echelon form and the back substitution
+//! select their rows and columns with masks. The masks pass through optimization barriers, so that
+//! the compiler cannot turn a select into a branch. The source multiplies no secret as an integer,
+//! where the reference's products multiply bit planes by integers and rely on multiplication
+//! taking a time independent of its operands.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
@@ -99,6 +101,9 @@ mod solve;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
+use matrix::{mvecs, mvecs_mut};
+use params::with_shape;
+
 use rand_core::{CryptoRng, RngCore};
 use shake::{
     Shake256,
@@ -109,7 +114,7 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::gf16::Mults;
+use crate::gf16::Masks;
 use crate::params::LAMBDA_SEED_BYTES;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, triangle};
 
@@ -167,11 +172,11 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 }
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
-/// after they return ([`wipe::wipe_stack`]): about four times what they use in an optimized
-/// build, which was at most 3,984 bytes (signing with a compact key) on AArch64 macOS (rustc
-/// 1.100.1, 2026-12-01, the deepest word changed below the caller's frame, which a probe had
-/// filled with a pattern). x86-64 was not measured, hence the margin. A thread that runs these
-/// needs about this much more stack.
+/// after they return ([`wipe::wipe_stack`]): about three and a half times what they use in an
+/// optimized build, which was at most 4,080 bytes on AArch64 macOS (rustc 1.100.1) and 4,688
+/// bytes on x86-64 Linux (rustc 1.100.0), both for signing with a compact key (2026-12-01, the
+/// deepest word changed below the caller's frame, which a probe had filled with a pattern). A
+/// thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 16 * 1024;
 
 /// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
@@ -204,23 +209,39 @@ fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
     }
 }
 
-/// `P1` and `P2` as m-vectors: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`.
-fn expand_p1_p2(p: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Vec<u64>, Vec<u64>) {
-    let mvl = p.m_vec_limbs();
-    let mut bytes = vec![0u8; p.p1_bytes() + p.p2_bytes()];
-    prng::aes128_ctr(pk_seed, &[0u8; 16], &mut bytes);
-    let mut p1 = vec![0u64; triangle(p.v()) * mvl];
-    let mut p2 = vec![0u64; p.v() * p.o() * mvl];
-    let (b1, b2) = bytes.split_at(p.p1_bytes());
-    gf16::unpack_m_vecs(b1, &mut p1, p.m_bytes(), mvl);
-    gf16::unpack_m_vecs(b2, &mut p2, p.m_bytes(), mvl);
-    (p1, p2)
+/// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`, read
+/// sixteen m-vectors of `MB` bytes (`MB` blocks) at a time and unpacked as it comes, so that
+/// neither the stream nor the vectors need a zeroed buffer of their whole length.
+fn expand_p1_p2<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (Vec<u64>, Vec<u64>) {
+    let (n1, n2) = (triangle(p.v()), p.v() * p.o());
+    let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
+    let mut chunk = [[0u8; MB]; 16];
+    let mut p1 = Vec::with_capacity(n1);
+    let mut p2 = Vec::with_capacity(n2);
+    let mut left = n1 + n2;
+    while left > 0 {
+        let count = left.min(16);
+        let bytes = &mut chunk.as_flattened_mut()[..count * MB];
+        ctr.fill(bytes);
+        let (b1, b2) = bytes.split_at(count.min(n1 - p1.len()) * MB);
+        gf16::unpack_m_vecs_into::<L, MB>(b1, &mut p1);
+        gf16::unpack_m_vecs_into::<L, MB>(b2, &mut p2);
+        left -= count;
+    }
+    (p1.into_flattened(), p2.into_flattened())
 }
 
 /// `t` and the m-vectors $`\lambda_i`$, the columns of Λ, from `SHAKE256(digest ‖ salt)`: `m/2`
 /// bytes of `t`, then the key and the IV of `AES-128-CTR` for the `n·m/2` bytes of Λ (`Decode_Λ`
 /// reads them column by column).
-fn target_and_lambda(p: &Params, digest: &[u8], salt: &[u8]) -> (Vec<u8>, Vec<u64>) {
+fn target_and_lambda<const L: usize, const MB: usize>(
+    p: &Params,
+    digest: &[u8],
+    salt: &[u8],
+) -> (Vec<u8>, Vec<[u64; L]>) {
     let mut hash = [0u8; 71 + LAMBDA_SEED_BYTES];
     let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
     shake256(&[digest, salt], hash);
@@ -233,8 +254,8 @@ fn target_and_lambda(p: &Params, digest: &[u8], salt: &[u8]) -> (Vec<u8>, Vec<u6
         iv.try_into().expect("16 bytes"),
         &mut bytes,
     );
-    let mut lambda = vec![0u64; p.n() * p.m_vec_limbs()];
-    gf16::unpack_m_vecs(&bytes, &mut lambda, p.m_bytes(), p.m_vec_limbs());
+    let mut lambda = Vec::with_capacity(p.n());
+    gf16::unpack_m_vecs_into::<L, MB>(&bytes, &mut lambda);
     (t, lambda)
 }
 
@@ -271,14 +292,21 @@ pub fn keygen_from_seed(params: &Params, seed: &[u8]) -> Result<KeyPair, Error> 
 fn keygen_inner(p: &Params, seed: &[u8]) -> PublicKey {
     #[cfg(feature = "constant-time")]
     let _dit = side_channel_toolkit::dit::DitGuard::new();
+    with_shape!(p, [L = m_vec_limbs, MB = m_bytes, O = o] => keygen_core::<L, MB, O>(p, seed))
+}
+
+fn keygen_core<const L: usize, const MB: usize, const O: usize>(
+    p: &Params,
+    seed: &[u8],
+) -> PublicKey {
     let parts = expand_seed(p, seed);
-    let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
-    let om = wipe::Secret::new(matrix::mults(&parts.o));
+    let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
+    let om = wipe::Secret::new(matrix::masks(&parts.o));
     // P2 becomes P1 O + P2, which depends on O
     let mut p2 = wipe::Secret::new(p2);
-    let p3 = matrix::p3_upper(p, &p1, &mut p2, &om);
+    let p3 = matrix::p3_upper::<L, O>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &om);
     let mut p3_bytes = vec![0u8; p.p3_bytes()];
-    gf16::pack_m_vecs(&p3, &mut p3_bytes, p.m_bytes(), p.m_vec_limbs());
+    gf16::pack_m_vecs::<L, MB>(&p3, &mut p3_bytes);
     // the public key, derived from the secret seed (ctgrind)
     ctgrind::public(&mut p3_bytes[..]);
     PublicKey {
@@ -387,13 +415,17 @@ impl SecretKey {
     fn expand_inner(&self) -> ExpandedSecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
+        with_shape!(self.params, [L = m_vec_limbs, MB = m_bytes] => self.expand_core::<L, MB>())
+    }
+
+    fn expand_core<const L: usize, const MB: usize>(&self) -> ExpandedSecretKey {
         let p = &self.params;
         let mut parts = expand_seed(p, self.seed());
-        let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
-        let om = wipe::Secret::new(matrix::mults(&parts.o));
+        let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
+        let om = wipe::Secret::new(matrix::masks(&parts.o));
         // L = (P1 + P1ᵀ) O + P2, secret from here on
         let mut l = wipe::Secret::new(p2);
-        matrix::add_p1p1t_times_o(p, &p1, &om, &mut l);
+        matrix::p1p1t_times_o(p, mvecs::<L>(&p1), &om, mvecs_mut::<L>(&mut l));
         ExpandedSecretKey {
             params: *p,
             seed: self.seed,
@@ -440,9 +472,11 @@ impl SecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let p = &self.params;
-        let parts = expand_seed(p, self.seed());
-        let (p1, p2) = expand_p1_p2(p, &parts.pk_seed);
-        sign_core(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words] => {
+            let parts = expand_seed(p, self.seed());
+            let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
+            sign_core::<L, MB, VL, W>(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
+        })
     }
 }
 
@@ -528,9 +562,11 @@ impl ExpandedSecretKey {
         let mut o = vec![0u8; p.v() * p.o()];
         gf16::decode(o_bytes, &mut o);
         let mut p1 = vec![0u64; triangle(p.v()) * mvl];
-        gf16::unpack_m_vecs(p1_bytes, &mut p1, p.m_bytes(), mvl);
         let mut l = vec![0u64; p.v() * p.o() * mvl];
-        gf16::unpack_m_vecs(l_bytes, &mut l, p.m_bytes(), mvl);
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
+            gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(&mut l));
+        });
         Ok(Self {
             params: *p,
             seed,
@@ -544,15 +580,16 @@ impl ExpandedSecretKey {
     /// The encoding `seed_sk ‖ O ‖ P1 ‖ L`, in a buffer wiped on drop.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let p = &self.params;
-        let mvl = p.m_vec_limbs();
         let mut out = Zeroizing::new(vec![0u8; p.esk_bytes()]);
         let (seed, rest) = out.split_at_mut(p.sk_seed_bytes());
         let (o_bytes, rest) = rest.split_at_mut(p.o_bytes());
         let (p1, l) = rest.split_at_mut(p.p1_bytes());
         seed.copy_from_slice(&self.seed[..p.sk_seed_bytes()]);
         o_bytes.copy_from_slice(&self.o_bytes);
-        gf16::pack_m_vecs(&self.p1, p1, p.m_bytes(), mvl);
-        gf16::pack_m_vecs(&self.l, l, p.m_bytes(), mvl);
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p1), p1);
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.l), l);
+        });
         out
     }
 
@@ -610,16 +647,10 @@ impl ExpandedSecretKey {
     fn sign_inner(&self, msg: &[u8], r: &[u8]) -> Result<Signature, Error> {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
-        sign_core(
-            &self.params,
-            self.seed(),
-            &self.o,
-            &self.p1,
-            &self.l,
-            true,
-            msg,
-            r,
-        )
+        let p = &self.params;
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words] => {
+            sign_core::<L, MB, VL, W>(p, self.seed(), &self.o, &self.p1, &self.l, true, msg, r)
+        })
     }
 }
 
@@ -629,9 +660,11 @@ thread_local! {
     static ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// `MAYO.Sign` (`sign_signature_internal`) for a key that holds `L` (`use_l`) or `P2`.
+/// `MAYO.Sign` (`sign_signature_internal`) for a key that holds `L` (`use_l`) or `P2`, with the
+/// sizes of the parameter set as constants ([`with_shape`]): `L` limbs and `MB` bytes an m-vector,
+/// `VL` limbs a vector of `v` elements, `W` words a row of the linear system.
 #[allow(clippy::too_many_arguments)]
-fn sign_core(
+fn sign_core<const L: usize, const MB: usize, const VL: usize, const W: usize>(
     p: &Params,
     seed: &[u8],
     o: &[u8],
@@ -649,17 +682,18 @@ fn sign_core(
     shake256(&[digest, r, seed], &mut salt);
     // the salt is published with the signature (the reference marks it public, too)
     ctgrind::public(&mut salt[..]);
-    let (t, lambda) = target_and_lambda(p, digest, &salt);
+    let (t, lambda) = target_and_lambda::<L, MB>(p, digest, &salt);
 
     // V = SHAKE256(digest ‖ salt ‖ seed_sk ‖ ctr): k vinegar vectors, then r
     let mut h = Shake256::default();
     h.update(digest);
     h.update(&salt);
     h.update(seed);
-    let om = wipe::Secret::new(matrix::mults(o));
+    let om = wipe::Secret::new(matrix::masks(o));
+    let ocols = matrix::o_columns::<VL>(p, o);
     let mut vbytes = wipe::Secret::new(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
     let mut vdec = wipe::Secret::new(vec![0u8; k * v]);
-    let mut vm = wipe::Secret::new(vec![Mults::default(); k * v]);
+    let mut vm = wipe::Secret::new(vec![Masks::default(); k * v]);
     let mut buf = matrix::SignBuffers::new(p, use_l);
     let cols = k * od + 1;
     let mut a = wipe::Secret::new(vec![0u8; p.m() * cols]);
@@ -677,26 +711,24 @@ fn sign_core(
             gf16::decode(&vbytes[i * p.v_bytes()..], vi);
         }
         for (f, &e) in vm.iter_mut().zip(vdec.iter()) {
-            *f = Mults::new(e);
+            *f = Masks::new(e);
         }
+        let (p1, p2_or_l) = (mvecs::<L>(p1), mvecs::<L>(p2_or_l));
         matrix::m_and_vpv(p, p1, p2_or_l, use_l, &om, &vm, &lambda, &mut buf);
-        matrix::compute_rhs(p, &mut buf.vpv, &t, &mut y);
-        matrix::compute_a(p, &mut buf.m, &mut a);
+        matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
+        matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), &mut a);
         gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
-        if !solve::sample_solution(p, &mut a, &y, &rand, &mut x) {
+        if !solve::sample_solution::<W>(p, &mut a, &y, &rand, &mut x) {
             continue;
         }
         // s_i = (v_i + O x_i) ‖ x_i
         let mut s = wipe::Secret::new(vec![0u8; k * n]);
         for i in 0..k {
             let xi = &x[i * od..(i + 1) * od];
+            let ox = wipe::Secret::new(matrix::o_times_x(&ocols, xi));
             let si = &mut s[i * n..(i + 1) * n];
-            for row in 0..v {
-                let mut acc = vdec[i * v + row];
-                for (&e, &xc) in o[row * od..(row + 1) * od].iter().zip(xi) {
-                    acc ^= gf16::mul(e, xc);
-                }
-                si[row] = acc;
+            for (row, (out, &vi)) in si[..v].iter_mut().zip(&vdec[i * v..][..v]).enumerate() {
+                *out = vi ^ gf16::element(&ox[..], row);
             }
             si[v..].copy_from_slice(xi);
         }
@@ -761,15 +793,17 @@ impl PublicKey {
     /// The expanded public key (`MAYO.ExpandPK`): `P1 ‖ P2` from the seed, then `P3`.
     pub fn expand(&self) -> ExpandedPublicKey {
         let p = &self.params;
-        let (p1, p2) = expand_p1_p2(p, &self.pk_seed);
-        let mut p3 = vec![0u64; triangle(p.o()) * p.m_vec_limbs()];
-        gf16::unpack_m_vecs(&self.p3, &mut p3, p.m_bytes(), p.m_vec_limbs());
-        ExpandedPublicKey {
-            params: *p,
-            p1,
-            p2,
-            p3,
-        }
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
+            let mut p3 = Vec::with_capacity(triangle(p.o()));
+            gf16::unpack_m_vecs_into::<L, MB>(&self.p3, &mut p3);
+            ExpandedPublicKey {
+                params: *p,
+                p1,
+                p2,
+                p3: p3.into_flattened(),
+            }
+        })
     }
 
     /// Verifies a signature (`crypto_sign_verify`), expanding the key first. A verifier of many
@@ -805,33 +839,34 @@ impl ExpandedPublicKey {
     pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
         check_length(bytes, params.epk_bytes())?;
         let p = params;
-        let mvl = p.m_vec_limbs();
         let (b1, rest) = bytes.split_at(p.p1_bytes());
         let (b2, b3) = rest.split_at(p.p2_bytes());
-        let mut p1 = vec![0u64; triangle(p.v()) * mvl];
-        let mut p2 = vec![0u64; p.v() * p.o() * mvl];
-        let mut p3 = vec![0u64; triangle(p.o()) * mvl];
-        gf16::unpack_m_vecs(b1, &mut p1, p.m_bytes(), mvl);
-        gf16::unpack_m_vecs(b2, &mut p2, p.m_bytes(), mvl);
-        gf16::unpack_m_vecs(b3, &mut p3, p.m_bytes(), mvl);
-        Ok(Self {
-            params: *p,
-            p1,
-            p2,
-            p3,
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            let unpack = |bytes: &[u8]| {
+                let mut vecs = Vec::with_capacity(bytes.len() / MB);
+                gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut vecs);
+                vecs.into_flattened()
+            };
+            Ok(Self {
+                params: *p,
+                p1: unpack(b1),
+                p2: unpack(b2),
+                p3: unpack(b3),
+            })
         })
     }
 
     /// The encoding `P1 ‖ P2 ‖ P3`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let p = &self.params;
-        let mvl = p.m_vec_limbs();
         let mut out = vec![0u8; p.epk_bytes()];
         let (b1, rest) = out.split_at_mut(p.p1_bytes());
         let (b2, b3) = rest.split_at_mut(p.p2_bytes());
-        gf16::pack_m_vecs(&self.p1, b1, p.m_bytes(), mvl);
-        gf16::pack_m_vecs(&self.p2, b2, p.m_bytes(), mvl);
-        gf16::pack_m_vecs(&self.p3, b3, p.m_bytes(), mvl);
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p1), b1);
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p2), b2);
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p3), b3);
+        });
         out
     }
 
@@ -846,13 +881,27 @@ impl ExpandedPublicKey {
         if sig.s.len() != (p.k() * p.n()).div_ceil(2) || sig.salt.len() != p.salt_bytes() {
             return false;
         }
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, K = k] => self.verify_core::<L, MB, K>(msg, sig))
+    }
+
+    fn verify_core<const L: usize, const MB: usize, const K: usize>(
+        &self,
+        msg: &[u8],
+        sig: &Signature,
+    ) -> bool {
+        let p = &self.params;
         let mut digest_buf = [0u8; 64];
         let digest = &mut digest_buf[..p.digest_bytes()];
         shake256(&[msg], digest);
-        let (t, lambda) = target_and_lambda(p, digest, &sig.salt);
+        let (t, lambda) = target_and_lambda::<L, MB>(p, digest, &sig.salt);
         let mut s = vec![0u8; p.k() * p.n()];
         gf16::decode(&sig.s, &mut s);
-        let mut sps = matrix::sps(p, &self.p1, &self.p2, &self.p3, &s, &lambda);
+        let (p1, p2, p3) = (
+            mvecs::<L>(&self.p1),
+            mvecs::<L>(&self.p2),
+            mvecs::<L>(&self.p3),
+        );
+        let mut sps = matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda);
         let mut y = vec![0u8; p.m()];
         matrix::compute_rhs(p, &mut sps, &vec![0u8; p.m()], &mut y);
         bool::from(y.ct_eq(&t))

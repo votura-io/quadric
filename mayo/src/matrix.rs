@@ -5,93 +5,299 @@
 //! of the `m` matrices' elements at that position: row by row over the upper triangle for `P1`
 //! and `P3` (`v(v+1)/2` and `o(o+1)/2` entries), row by row for `P2` and `L` (`v·o` entries). The
 //! matrices `O` (`v × o`) and `V` (`k × v`, row `i` the vinegar vector `v_i`) hold one element a
-//! byte, and the products take the factors of their elements ([`Mults`]), computed once.
+//! byte, and the products take the masks of their elements ([`Masks`]), computed once. The
+//! m-vectors are arrays of `L` limbs, `L` a constant of the parameter set
+//! ([`crate::params::with_shape`]), and the buffers of the keys, flat limbs, are viewed as such
+//! ([`mvecs`]).
+//!
+//! The products are split as MAYO-C's vector backends split them (`neon/shuffle_arithmetic.h`):
+//! [`p1_times_o`], [`ot_times_p1o_p2`], [`p1p1t_times_o`], [`p1_times_vt`], [`v_times_pv`],
+//! [`v_times_l`], [`wt_times_o`], [`lambda_times_o`] and [`o_times_x`], so that a vector backend
+//! can take them over one at a time. Here each m-vector that several scalars multiply is first
+//! multiplied by `x`, `x²` and `x³` ([`x_powers`]), and each product by a scalar then selects
+//! with the masks of its bits ([`madd_masked`]): four masks and XORs a limb, where the
+//! reference's `m_vec_mul_add` multiplies four times. The sums are the same.
 
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
 
-use crate::gf16::{self, Mults, add, madd};
-use crate::params::{F_TAIL_LEN, M_VEC_LIMBS_MAX, Params, TRI_K_MAX, triangle};
+use crate::gf16::{self, Masks, add, madd_masked, x_powers};
+use crate::params::{F_TAIL_LEN, Params, TRI_K_MAX, triangle};
 
-/// The m-vector `i` of a buffer of m-vectors of `mvl` limbs.
+/// The m-vectors of a buffer of limbs, `L` limbs each.
 #[inline(always)]
-fn at(buf: &[u64], i: usize, mvl: usize) -> &[u64] {
-    &buf[i * mvl..][..mvl]
+pub(crate) fn mvecs<const L: usize>(buf: &[u64]) -> &[[u64; L]] {
+    let (vecs, rest) = buf.as_chunks::<L>();
+    debug_assert!(rest.is_empty());
+    vecs
 }
 
-/// The m-vector `i` of a buffer of m-vectors of `mvl` limbs, to change it.
+/// The m-vectors of a buffer of limbs, to change them.
 #[inline(always)]
-fn at_mut(buf: &mut [u64], i: usize, mvl: usize) -> &mut [u64] {
-    &mut buf[i * mvl..][..mvl]
+pub(crate) fn mvecs_mut<const L: usize>(buf: &mut [u64]) -> &mut [[u64; L]] {
+    let (vecs, rest) = buf.as_chunks_mut::<L>();
+    debug_assert!(rest.is_empty());
+    vecs
 }
 
-/// The factors of every element of a matrix.
-pub(crate) fn mults(elements: &[u8]) -> Vec<Mults> {
-    elements.iter().map(|&e| Mults::new(e)).collect()
+/// The masks of every element of a matrix ([`Masks`]).
+pub(crate) fn masks(elements: &[u8]) -> Vec<Masks> {
+    elements.iter().map(|&e| Masks::new(e)).collect()
+}
+
+/// The `N` items of `s` from `start`, as an array, so that loops over them run `N` times.
+#[inline(always)]
+fn fixed<const N: usize, T>(s: &[T], start: usize) -> &[T; N] {
+    s[start..][..N].try_into().expect("N items")
+}
+
+/// [`fixed`], to change the items.
+#[inline(always)]
+fn fixed_mut<const N: usize, T>(s: &mut [T], start: usize) -> &mut [T; N] {
+    (&mut s[start..][..N]).try_into().expect("N items")
+}
+
+/// `acc += P1 O`, `v × o`, with `P1` upper triangular (`P1_times_O`).
+pub(crate) fn p1_times_o<const L: usize, const O: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    om: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    let v = p.v();
+    let mut entries = p1.iter();
+    for r in 0..v {
+        let row = fixed_mut::<O, _>(acc, r * O);
+        for c in r..v {
+            let e = x_powers(entries.next().expect("an entry of P1"));
+            for (a, f) in row.iter_mut().zip(fixed::<O, _>(om, c * O)) {
+                madd_masked(a, &e, f);
+            }
+        }
+    }
+}
+
+/// `acc += Oᵀ W` for `W` of `v × o` m-vectors, the `o × o` matrices (`Ot_times_P1O_P2`,
+/// `mul_add_mat_trans_x_m_mat`).
+pub(crate) fn ot_times_p1o_p2<const L: usize, const O: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    om: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    for c in 0..p.v() {
+        let factors = fixed::<O, _>(om, c * O);
+        for (col, e) in fixed::<O, _>(w, c * O).iter().enumerate() {
+            let e = x_powers(e);
+            for (r, f) in factors.iter().enumerate() {
+                madd_masked(&mut acc[r * O + col], &e, f);
+            }
+        }
+    }
+}
+
+/// `Upper(M)` of the `o × o` matrices `M`: the diagonal kept, `M[r][c] + M[c][r]` above it
+/// (`m_upper`).
+fn upper<const L: usize>(o: usize, full: &[[u64; L]]) -> Vec<[u64; L]> {
+    let mut out = Vec::with_capacity(triangle(o));
+    for r in 0..o {
+        out.push(full[r * o + r]);
+        for c in r + 1..o {
+            let mut e = full[r * o + c];
+            add(&mut e, &full[c * o + r]);
+            out.push(e);
+        }
+    }
+    out
 }
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as `o(o+1)/2` m-vectors
 /// (`compute_P3` and `m_upper`, with `−1 = 1` in characteristic 2). `p2` becomes `P1 O + P2`, which
 /// depends on the secret `O`.
-pub(crate) fn p3_upper(p: &Params, p1: &[u64], p2: &mut [u64], om: &[Mults]) -> Vec<u64> {
-    let (v, o, mvl) = (p.v(), p.o(), p.m_vec_limbs());
-    // P2 += P1 · O with P1 upper triangular (P1_times_O)
-    let mut entry = 0;
-    for r in 0..v {
-        for c in r..v {
-            let e = at(p1, entry, mvl);
-            for col in 0..o {
-                madd(at_mut(p2, r * o + col, mvl), e, &om[c * o + col]);
-            }
-            entry += 1;
-        }
-    }
-    // the o × o matrices Oᵀ (P1 O + P2) (mul_add_mat_trans_x_m_mat)
-    let mut full = wipe::Secret::new(vec![0u64; o * o * mvl]);
-    for r in 0..o {
-        for c in 0..v {
-            for col in 0..o {
-                madd(
-                    at_mut(&mut full, r * o + col, mvl),
-                    at(p2, c * o + col, mvl),
-                    &om[c * o + r],
-                );
-            }
-        }
-    }
-    // Upper: the diagonal kept, M[r][c] + M[c][r] above it (m_upper)
-    let mut upper = vec![0u64; triangle(o) * mvl];
-    let mut i = 0;
-    for r in 0..o {
-        for c in r..o {
-            let dst = at_mut(&mut upper, i, mvl);
-            dst.copy_from_slice(at(&full, r * o + c, mvl));
-            if r != c {
-                add(dst, at(&full, c * o + r, mvl));
-            }
-            i += 1;
-        }
-    }
-    upper
+pub(crate) fn p3_upper<const L: usize, const O: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &mut [[u64; L]],
+    om: &[Masks],
+) -> Vec<[u64; L]> {
+    p1_times_o::<L, O>(p, p1, om, p2);
+    let mut full = wipe::Secret::new(vec![[0u64; L]; O * O]);
+    ot_times_p1o_p2::<L, O>(p, p2, om, &mut full);
+    upper(O, &full)
 }
 
 /// `L = (P1 + P1ᵀ) O + P2`, in place of `P2` (`P1P1t_times_O`). The diagonal of `P1 + P1ᵀ`
 /// vanishes in characteristic 2.
-pub(crate) fn add_p1p1t_times_o(p: &Params, p1: &[u64], om: &[Mults], l: &mut [u64]) {
-    let (v, o, mvl) = (p.v(), p.o(), p.m_vec_limbs());
-    let mut entry = 0;
+pub(crate) fn p1p1t_times_o<const L: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    om: &[Masks],
+    l: &mut [[u64; L]],
+) {
+    let (v, o) = (p.v(), p.o());
+    let mut entries = p1.iter();
     for r in 0..v {
         for c in r..v {
+            let e = entries.next().expect("an entry of P1");
             if c != r {
-                let e = at(p1, entry, mvl);
+                let e = x_powers(e);
                 for col in 0..o {
-                    madd(at_mut(l, r * o + col, mvl), e, &om[c * o + col]);
-                    madd(at_mut(l, c * o + col, mvl), e, &om[r * o + col]);
+                    madd_masked(&mut l[r * o + col], &e, &om[c * o + col]);
+                    madd_masked(&mut l[c * o + col], &e, &om[r * o + col]);
                 }
             }
-            entry += 1;
         }
     }
+}
+
+/// `acc += P1 Vᵀ`, `v × k`, with `P1` upper triangular (`P1_times_Vt`).
+pub(crate) fn p1_times_vt<const L: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    vm: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    let mut entries = p1.iter();
+    for r in 0..v {
+        let row = &mut acc[r * k..][..k];
+        for c in r..v {
+            let e = x_powers(entries.next().expect("an entry of P1"));
+            for (j, a) in row.iter_mut().enumerate() {
+                madd_masked(a, &e, &vm[j * v + c]);
+            }
+        }
+    }
+}
+
+/// `pv += P1 Vᵀ` and `pt += P1ᵀ Vᵀ`, both `v × k`, in one pass over the upper triangle of `P1`
+/// (`compute_M_and_VPV_implicit`). MAYO-C's vector backends take two passes (`P1_times_Vt` and
+/// `P1t_times_Vt`).
+pub(crate) fn p1_and_p1t_times_vt<const L: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    vm: &[Masks],
+    pv: &mut [[u64; L]],
+    pt: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    let mut entries = p1.iter();
+    for r in 0..v {
+        for c in r..v {
+            let e = x_powers(entries.next().expect("an entry of P1"));
+            for j in 0..k {
+                madd_masked(&mut pv[r * k + j], &e, &vm[j * v + c]);
+                madd_masked(&mut pt[c * k + j], &e, &vm[j * v + r]);
+            }
+        }
+    }
+}
+
+/// `acc += V W` for `W` of `v × cols` m-vectors: `k × cols` m-vectors. With `W = P1 Vᵀ` and
+/// `cols = k` the `k × k` m-vectors `v_iᵀ P1 v_j` (`Vt_times_Pv`), with `W = L` or `P2` and
+/// `cols = o` the matrices `M_i = v_iᵀ L` (`Vt_times_L`, `mul_add_mat_x_m_mat`).
+fn v_times_w<const L: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    cols: usize,
+    vm: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    for c in 0..v {
+        for (col, e) in w[c * cols..][..cols].iter().enumerate() {
+            let e = x_powers(e);
+            for r in 0..k {
+                madd_masked(&mut acc[r * cols + col], &e, &vm[r * v + c]);
+            }
+        }
+    }
+}
+
+/// `acc += V (P1 Vᵀ)`, the `k × k` m-vectors `v_iᵀ P1 v_j` (`Vt_times_Pv`).
+pub(crate) fn v_times_pv<const L: usize>(
+    p: &Params,
+    pv: &[[u64; L]],
+    vm: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    v_times_w(p, pv, p.k(), vm, acc);
+}
+
+/// `acc += V L`, the `k` matrices `M_i = v_iᵀ L` of `o` m-vectors (`Vt_times_L`), or `V P2`.
+pub(crate) fn v_times_l<const L: usize>(
+    p: &Params,
+    l: &[[u64; L]],
+    vm: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    v_times_w(p, l, p.o(), vm, acc);
+}
+
+/// `acc += Wᵀ O` for `W` of `v × k` m-vectors: the `k` matrices of `o` m-vectors
+/// (`Ut_times_O`, `Wt_times_O`).
+pub(crate) fn wt_times_o<const L: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    om: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    let (v, o, k) = (p.v(), p.o(), p.k());
+    for r in 0..v {
+        let factors = &om[r * o..][..o];
+        for j in 0..k {
+            let e = x_powers(&w[r * k + j]);
+            for (a, f) in acc[j * o..][..o].iter_mut().zip(factors) {
+                madd_masked(a, &e, f);
+            }
+        }
+    }
+}
+
+/// `acc[c] += Σ_r O[r][c] λ_r` over the vinegar columns `λ_r` of Λ, `o` m-vectors
+/// (`m_lambda_times_O`).
+pub(crate) fn lambda_times_o<const L: usize>(
+    p: &Params,
+    lambda: &[[u64; L]],
+    om: &[Masks],
+    acc: &mut [[u64; L]],
+) {
+    let (v, o) = (p.v(), p.o());
+    for (r, lam) in lambda.iter().enumerate().take(v) {
+        let e = x_powers(lam);
+        for (a, f) in acc[..o].iter_mut().zip(&om[r * o..][..o]) {
+            madd_masked(a, &e, f);
+        }
+    }
+}
+
+/// The columns of `O`, `v` elements each, sixteen to a limb, with their multiples by `x`, `x²` and
+/// `x³` ([`x_powers`]), for [`o_times_x`].
+pub(crate) fn o_columns<const VL: usize>(
+    p: &Params,
+    o: &[u8],
+) -> wipe::Secret<Vec<[[u64; VL]; 4]>> {
+    let (v, od) = (p.v(), p.o());
+    let mut cols = wipe::Secret::new(vec![[[0u64; VL]; 4]; od]);
+    for (row, elements) in o.chunks_exact(od).enumerate().take(v) {
+        for (col, &e) in cols.iter_mut().zip(elements) {
+            col[0][row / 16] |= u64::from(e) << (4 * (row % 16));
+        }
+    }
+    for col in cols.iter_mut() {
+        *col = x_powers(&col[0]);
+    }
+    cols
+}
+
+/// `O x` for `x` of `o` elements, `v` elements sixteen to a limb: the sum of `x_c` times column
+/// `c` of `O` (`mayo_Ot_rows_times_x`), with the columns of [`o_columns`].
+pub(crate) fn o_times_x<const VL: usize>(cols: &[[[u64; VL]; 4]], x: &[u8]) -> [u64; VL] {
+    let mut acc = [0u64; VL];
+    for (col, &xc) in cols.iter().zip(x) {
+        madd_masked(&mut acc, col, &Masks::new(xc));
+    }
+    acc
 }
 
 /// The buffers of [`m_and_vpv`], allocated once per signature and wiped on drop.
@@ -125,126 +331,64 @@ impl SignBuffers {
 /// (`compute_M_and_VPV`). Without it the key holds `P2`, and `M` comes from `(P1 + P1ᵀ) Vᵀ`, which
 /// reuses `P1 Vᵀ` (`compute_M_and_VPV_implicit`). Both give the same results.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn m_and_vpv(
+pub(crate) fn m_and_vpv<const L: usize>(
     p: &Params,
-    p1: &[u64],
-    p2_or_l: &[u64],
+    p1: &[[u64; L]],
+    p2_or_l: &[[u64; L]],
     use_l: bool,
-    om: &[Mults],
-    vm: &[Mults],
-    lambda: &[u64],
+    om: &[Masks],
+    vm: &[Masks],
+    lambda: &[[u64; L]],
     buf: &mut SignBuffers,
 ) {
-    let (v, o, k, mvl) = (p.v(), p.o(), p.k(), p.m_vec_limbs());
+    let (v, o, k) = (p.v(), p.o(), p.k());
     let SignBuffers { m, vpv, pv, pt } = buf;
     m.fill(0);
     vpv.fill(0);
     pv.fill(0);
     pt.fill(0);
+    let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
     if use_l {
-        // M = V L (mul_add_mat_x_m_mat)
-        for r in 0..k {
-            for c in 0..v {
-                let f = &vm[r * v + c];
-                for col in 0..o {
-                    madd(
-                        at_mut(m, r * o + col, mvl),
-                        at(p2_or_l, c * o + col, mvl),
-                        f,
-                    );
-                }
-            }
-        }
-        // P1 Vᵀ (P1_times_Vt)
-        let mut entry = 0;
-        for r in 0..v {
-            for c in r..v {
-                let e = at(p1, entry, mvl);
-                for j in 0..k {
-                    madd(at_mut(pv, r * k + j, mvl), e, &vm[j * v + c]);
-                }
-                entry += 1;
-            }
-        }
+        v_times_l(p, p2_or_l, vm, m);
+        p1_times_vt(p, p1, vm, pv);
     } else {
-        // P1 Vᵀ and P1ᵀ Vᵀ in one pass over the upper triangle of P1
-        let mut entry = 0;
-        for r in 0..v {
-            for c in r..v {
-                let e = at(p1, entry, mvl);
-                for j in 0..k {
-                    madd(at_mut(pv, r * k + j, mvl), e, &vm[j * v + c]);
-                    madd(at_mut(pt, c * k + j, mvl), e, &vm[j * v + r]);
-                }
-                entry += 1;
-            }
-        }
+        p1_and_p1t_times_vt(p, p1, vm, pv, mvecs_mut::<L>(pt));
         // Λ_v into column 0 of P1 Vᵀ: V (P1 Vᵀ) then puts Λ_v v_i in entry (i, 0) of VPV, and
         // ((P1 + P1ᵀ) Vᵀ)ᵀ O puts Λ_v O in M_0, without products of their own
         for r in 0..v {
-            add(at_mut(pv, r * k, mvl), at(lambda, r, mvl));
+            add(&mut pv[r * k], &lambda[r]);
         }
     }
-    // VPV = V (P1 Vᵀ) (mul_add_mat_x_m_mat)
-    for r in 0..k {
-        for c in 0..v {
-            let f = &vm[r * v + c];
-            for j in 0..k {
-                madd(at_mut(vpv, r * k + j, mvl), at(pv, c * k + j, mvl), f);
-            }
-        }
-    }
+    v_times_pv(p, pv, vm, vpv);
     if use_l {
         // the linear term, explicitly: Λ_v v_i into VPV[i][0], Λ_v O into M_0
-        for i in 0..k {
-            for r in 0..v {
-                madd(at_mut(vpv, i * k, mvl), at(lambda, r, mvl), &vm[i * v + r]);
+        for (r, lam) in lambda.iter().enumerate().take(v) {
+            let e = x_powers(lam);
+            for i in 0..k {
+                madd_masked(&mut vpv[i * k], &e, &vm[i * v + r]);
             }
         }
-        for col in 0..o {
-            for r in 0..v {
-                madd(at_mut(m, col, mvl), at(lambda, r, mvl), &om[r * o + col]);
-            }
-        }
+        lambda_times_o(p, lambda, om, &mut m[..o]);
     } else {
-        // (P1 + P1ᵀ) Vᵀ, the diagonal cancelling, then M = ((P1 + P1ᵀ) Vᵀ)ᵀ O (Wt_times_O)
-        for (a, &b) in pv.iter_mut().zip(pt.iter()) {
+        // (P1 + P1ᵀ) Vᵀ, the diagonal cancelling, then M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2
+        for (a, &b) in pv.as_flattened_mut().iter_mut().zip(pt.iter()) {
             *a ^= b;
         }
-        for r in 0..v {
-            for j in 0..k {
-                let w = at(pv, r * k + j, mvl);
-                for col in 0..o {
-                    madd(at_mut(m, j * o + col, mvl), w, &om[r * o + col]);
-                }
-            }
-        }
-        // M += V P2
-        for r in 0..k {
-            for c in 0..v {
-                let f = &vm[r * v + c];
-                for col in 0..o {
-                    madd(
-                        at_mut(m, r * o + col, mvl),
-                        at(p2_or_l, c * o + col, mvl),
-                        f,
-                    );
-                }
-            }
-        }
+        wt_times_o(p, pv, om, m);
+        v_times_l(p, p2_or_l, vm, m);
     }
     // Λ_o into M_0 (m_lambda_oil)
     for col in 0..o {
-        add(at_mut(m, col, mvl), at(lambda, v + col, mvl));
+        add(&mut m[col], &lambda[v + col]);
     }
 }
 
 /// Clears the elements past `m` in the last limb of each m-vector.
-fn clear_tails(vecs: &mut [u64], m: usize, mvl: usize) {
+fn clear_tails<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
     if !m.is_multiple_of(16) {
         let mask = (1u64 << ((m % 16) * 4)) - 1;
-        for v in vecs.chunks_exact_mut(mvl) {
-            v[mvl - 1] &= mask;
+        for v in vecs {
+            v[L - 1] &= mask;
         }
     }
 }
@@ -253,18 +397,23 @@ fn clear_tails(vecs: &mut [u64], m: usize, mvl: usize) {
 /// term on the diagonal, the sum taken in $`\mathbb{F}_{16}[z]/(f(z))`$ by Horner's rule from the
 /// highest power down (`compute_rhs`). Signing passes `t`, verification zero, which gives the
 /// image of the signature.
-pub(crate) fn compute_rhs(p: &Params, vpv: &mut [u64], t: &[u8], y: &mut [u8]) {
-    let (m, k, mvl) = (p.m(), p.k(), p.m_vec_limbs());
-    clear_tails(vpv, m, mvl);
+pub(crate) fn compute_rhs<const L: usize>(
+    p: &Params,
+    vpv: &mut [[u64; L]],
+    t: &[u8],
+    y: &mut [u8],
+) {
+    let (m, k) = (p.m(), p.k());
+    clear_tails(vpv, m);
     let top_pos = ((m - 1) % 16) * 4;
     let f = p.f_tail();
-    let mut temp = [0u64; M_VEC_LIMBS_MAX];
+    let mut temp = [0u64; L];
     for (row, col) in p.whip().rev() {
         // times z: every element one place up, the element of degree m − 1 out. The reference
         // leaves the element pushed past m − 1 in the last limb, where nothing reads it.
-        let top = ((temp[mvl - 1] >> top_pos) & 0xf) as u8;
-        temp[mvl - 1] <<= 4;
-        for j in (0..mvl - 1).rev() {
+        let top = ((temp[L - 1] >> top_pos) & 0xf) as u8;
+        temp[L - 1] <<= 4;
+        for j in (0..L - 1).rev() {
             temp[j + 1] ^= temp[j] >> 60;
             temp[j] <<= 4;
         }
@@ -272,9 +421,9 @@ pub(crate) fn compute_rhs(p: &Params, vpv: &mut [u64], t: &[u8], y: &mut [u8]) {
         for (jj, &fj) in f.iter().enumerate() {
             temp[0] ^= u64::from(gf16::mul(top, fj)) << (4 * jj);
         }
-        add(&mut temp[..mvl], at(vpv, row * k + col, mvl));
+        add(&mut temp, &vpv[row * k + col]);
         if row != col {
-            add(&mut temp[..mvl], at(vpv, col * k + row, mvl));
+            add(&mut temp, &vpv[col * k + row]);
         }
     }
     for (i, yi) in y.iter_mut().enumerate().take(m) {
@@ -288,8 +437,8 @@ pub(crate) fn compute_rhs(p: &Params, vpv: &mut [u64], t: &[u8], y: &mut [u8]) {
 /// `l` rows in words that each hold sixteen rows of one column, transposed afterwards into words
 /// that hold sixteen columns of one row, and the `k(k+1)/2` rows above `m` are then reduced
 /// modulo `f` once.
-pub(crate) fn compute_a(p: &Params, mm: &mut [u64], a_out: &mut [u8]) {
-    let (m, o, k, mvl) = (p.m(), p.o(), p.k(), p.m_vec_limbs());
+pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: &mut [u8]) {
+    let (m, o, k) = (p.m(), p.o(), p.k());
     let ko = k * o;
     let cols = ko + 1;
     let width = ko.div_ceil(16) * 16;
@@ -297,28 +446,12 @@ pub(crate) fn compute_a(p: &Params, mm: &mut [u64], a_out: &mut [u8]) {
     let row_blocks = (m + tri).div_ceil(16);
     // one block more: the carry of a shift out of the highest limb of an m-vector
     let mut a = wipe::Secret::new(vec![0u64; width * (row_blocks + 1)]);
-    clear_tails(mm, m, mvl);
+    clear_tails(mm, m);
     for (l, (row, col)) in p.whip().enumerate() {
         let (words, bits) = (l / 16, 4 * (l % 16));
-        add_shifted(
-            &mut a,
-            width,
-            words,
-            o * row,
-            &mm[col * o * mvl..][..o * mvl],
-            mvl,
-            bits,
-        );
+        add_shifted(&mut a, width, words, o * row, &mm[col * o..][..o], bits);
         if row != col {
-            add_shifted(
-                &mut a,
-                width,
-                words,
-                o * col,
-                &mm[row * o * mvl..][..o * mvl],
-                mvl,
-                bits,
-            );
+            add_shifted(&mut a, width, words, o * col, &mm[row * o..][..o], bits);
         }
     }
     // width is a multiple of 16: the blocks of 16 words tile the rows
@@ -326,7 +459,7 @@ pub(crate) fn compute_a(p: &Params, mm: &mut [u64], a_out: &mut [u8]) {
         transpose_16x16_nibbles(block);
     }
     // the rows m + i fold into the rows i + t: z^(m+i) = Σ_t f_t z^(i+t)
-    let f: [Mults; F_TAIL_LEN] = core::array::from_fn(|t| Mults::new(p.f_tail()[t]));
+    let f: [Masks; F_TAIL_LEN] = core::array::from_fn(|t| Masks::new(p.f_tail()[t]));
     let mut src = [0u64; TRI_K_MAX];
     let mut dst = [0u64; TRI_K_MAX + F_TAIL_LEN];
     for c in (0..width).step_by(16) {
@@ -335,9 +468,10 @@ pub(crate) fn compute_a(p: &Params, mm: &mut [u64], a_out: &mut [u8]) {
             *s = a[(r / 16) * width + c + r % 16];
         }
         dst.fill(0);
-        for (t, ft) in f.iter().enumerate() {
-            for i in 0..tri {
-                dst[t + i] ^= gf16::mul_limb(src[i], ft);
+        for (i, &s) in src.iter().enumerate().take(tri) {
+            let powers = gf16::limb_x_powers(s);
+            for (t, ft) in f.iter().enumerate() {
+                dst[t + i] ^= gf16::mul_limb_masked(&powers, ft);
             }
         }
         for (i, &d) in dst.iter().enumerate().take(tri + F_TAIL_LEN - 1) {
@@ -362,16 +496,15 @@ pub(crate) fn compute_a(p: &Params, mm: &mut [u64], a_out: &mut [u8]) {
 
 /// `A[(row0 + l)·width + col + c] ^= M_c[l] << bits` for the limbs `l` of the `o` m-vectors
 /// `M_c`, with the carry into the next block of rows (`m_compute_A_acc`).
-fn add_shifted(
+fn add_shifted<const L: usize>(
     a: &mut [u64],
     width: usize,
     row0: usize,
     col: usize,
-    mcols: &[u64],
-    mvl: usize,
+    mcols: &[[u64; L]],
     bits: usize,
 ) {
-    for (c, mvec) in mcols.chunks_exact(mvl).enumerate() {
+    for (c, mvec) in mcols.iter().enumerate() {
         for (l, &v) in mvec.iter().enumerate() {
             a[(row0 + l) * width + col + c] ^= v << bits;
             if bits > 0 {
@@ -417,81 +550,307 @@ fn transpose_16x16_nibbles(m: &mut [u64; 16]) {
 }
 
 /// The `k × k` m-vectors `s_iᵀ P s_j` of the public map at a signature, with `Λ s_i` added to
-/// entry `(i, 0)` (`m_calculate_PS_SPS` of the generic backend). `P` has the blocks `P1` and `P2` above `P3`, and the
-/// signature `s` hold one element a byte, `k` vectors of `n`. The m-vectors of `P` gather in
-/// sixteen bins by the element of `s` that multiplies them, and each set of bins is then summed
-/// with its weights ([`gf16::multiply_bins`]). The bins index memory with `s`, as in the
-/// reference: the signature is public.
-pub(crate) fn sps(
+/// entry `(i, 0)` (`m_calculate_PS_SPS` of the generic backend). `P` has the blocks `P1` and `P2`
+/// above `P3`, and the signature `s` holds one element a byte, `k` vectors of `n`. The m-vectors
+/// of `P` gather in sixteen bins by the element of `s` that multiplies them, and each set of bins
+/// is then summed with its weights ([`gf16::multiply_bins`]). The bins index memory with `s`, as
+/// in the reference: the signature is public. The bins of one row of `P Sᵀ` at a time, `k` sets
+/// of sixteen m-vectors, stay in the first-level cache where those of the whole product, as the
+/// reference holds them, would not (563 KB for MAYO_1). The sums are the same.
+pub(crate) fn sps<const L: usize, const K: usize>(
     p: &Params,
-    p1: &[u64],
-    p2: &[u64],
-    p3: &[u64],
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
     s: &[u8],
-    lambda: &[u64],
-) -> Vec<u64> {
-    let (n, v, o, k, mvl) = (p.n(), p.v(), p.o(), p.k(), p.m_vec_limbs());
-    // PS = P Sᵀ, n × k
-    let mut bins = vec![0u64; n * k * 16 * mvl];
-    let bin = |row: usize, col: usize, e: u8| ((row * k + col) * 16 + usize::from(e)) * mvl;
-    let mut entry = 0;
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    let (n, v, o) = (p.n(), p.v(), p.o());
+    debug_assert_eq!(p.k(), K);
+    // the elements of the k vectors of s that multiply column j of P, each below 16
+    let columns: Vec<[u8; K]> = (0..n)
+        .map(|j| core::array::from_fn(|col| s[col * n + j] & 0xf))
+        .collect();
+    let mut bins = vec![[[0u64; L]; 16]; K];
+    let bins: &mut [[[u64; L]; 16]; K] = bins.as_mut_slice().try_into().expect("k sets");
+    let gather = |bins: &mut [[[u64; L]; 16]; K], e: &[u64; L], j: usize| {
+        for (set, &b) in bins.iter_mut().zip(&columns[j]) {
+            add(&mut set[usize::from(b)], e);
+        }
+    };
+    // PS = P Sᵀ, n × k, row by row
+    let mut ps = Vec::with_capacity(n * K);
+    let mut p1_entries = p1.iter();
     for row in 0..v {
         for j in row..v {
-            let e = at(p1, entry, mvl);
-            for col in 0..k {
-                let b = bin(row, col, s[col * n + j]);
-                add(&mut bins[b..b + mvl], e);
-            }
-            entry += 1;
+            gather(bins, p1_entries.next().expect("an entry of P1"), j);
         }
-        for j in 0..o {
-            let e = at(p2, row * o + j, mvl);
-            for col in 0..k {
-                let b = bin(row, col, s[col * n + v + j]);
-                add(&mut bins[b..b + mvl], e);
-            }
+        for (j, e) in p2[row * o..][..o].iter().enumerate() {
+            gather(bins, e, v + j);
         }
+        sum_bins(bins, &mut ps);
     }
-    let mut entry = 0;
+    let mut p3_entries = p3.iter();
     for row in v..n {
         for j in row..n {
-            let e = at(p3, entry, mvl);
-            for col in 0..k {
-                let b = bin(row, col, s[col * n + j]);
-                add(&mut bins[b..b + mvl], e);
-            }
-            entry += 1;
+            gather(bins, p3_entries.next().expect("an entry of P3"), j);
         }
-    }
-    let mut ps = vec![0u64; n * k * mvl];
-    for (i, set) in bins.chunks_exact_mut(16 * mvl).enumerate() {
-        gf16::multiply_bins(set, at_mut(&mut ps, i, mvl), mvl);
+        sum_bins(bins, &mut ps);
     }
     // Λ into column 0 of PS: S PS then puts Λ s_i in entry (i, 0) of SPS
-    for r in 0..n {
-        add(at_mut(&mut ps, r * k, mvl), at(lambda, r, mvl));
+    for (r, lam) in lambda.iter().enumerate().take(n) {
+        add(&mut ps[r * K], lam);
     }
-    // SPS = S PS, k × k
-    let mut bins = vec![0u64; k * k * 16 * mvl];
-    for row in 0..k {
+    // SPS = S PS, k × k, row by row
+    let mut sps = Vec::with_capacity(K * K);
+    for row in 0..K {
         for j in 0..n {
-            let e = s[row * n + j];
-            for col in 0..k {
-                let b = ((row * k + col) * 16 + usize::from(e)) * mvl;
-                add(&mut bins[b..b + mvl], at(&ps, j * k + col, mvl));
+            let e = usize::from(s[row * n + j] & 0xf);
+            for (set, x) in bins.iter_mut().zip(&ps[j * K..][..K]) {
+                add(&mut set[e], x);
             }
         }
-    }
-    let mut sps = vec![0u64; k * k * mvl];
-    for (i, set) in bins.chunks_exact_mut(16 * mvl).enumerate() {
-        gf16::multiply_bins(set, at_mut(&mut sps, i, mvl), mvl);
+        sum_bins(bins, &mut sps);
     }
     sps
 }
 
+/// Appends the weighted sum of each set of bins to `out`, which leaves the bins empty but for bin
+/// 0, whose content no sum reads ([`gf16::multiply_bins`]).
+fn sum_bins<const L: usize>(bins: &mut [[[u64; L]; 16]], out: &mut Vec<[u64; L]>) {
+    for set in bins {
+        out.push(gf16::multiply_bins(set));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
     use super::*;
+    use crate::gf16::{Mults, madd};
+    use crate::params::with_shape;
+
+    /// A random m-vector, zero past its `m` elements.
+    fn random_mvec<const L: usize>(rng: &mut StdRng, m: usize) -> [u64; L] {
+        let mut v: [u64; L] = core::array::from_fn(|_| rng.r#gen());
+        if !m.is_multiple_of(16) {
+            v[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
+        }
+        v
+    }
+
+    fn random_mvecs<const L: usize>(rng: &mut StdRng, m: usize, len: usize) -> Vec<[u64; L]> {
+        (0..len).map(|_| random_mvec(rng, m)).collect()
+    }
+
+    fn random_elements(rng: &mut StdRng, len: usize) -> Vec<u8> {
+        (0..len).map(|_| rng.gen_range(0..16)).collect()
+    }
+
+    /// The `dim × dim` matrix of an upper triangle stored row by row, zero below the diagonal.
+    fn full_upper<const L: usize>(upper: &[[u64; L]], dim: usize) -> Vec<[u64; L]> {
+        let mut full = vec![[0u64; L]; dim * dim];
+        let mut entries = upper.iter();
+        for r in 0..dim {
+            for c in r..dim {
+                full[r * dim + c] = *entries.next().expect("an entry");
+            }
+        }
+        full
+    }
+
+    /// `out[i][j] = Σ_t a(i, t) · b(t, j)` for `rows × cols` m-vectors, with `a` the scalars and
+    /// `b` the m-vectors, by [`madd`] (checked element by element in `gf16`).
+    fn product<const L: usize>(
+        rows: usize,
+        cols: usize,
+        inner: usize,
+        a: impl Fn(usize, usize) -> u8,
+        b: impl Fn(usize, usize) -> [u64; L],
+    ) -> Vec<[u64; L]> {
+        let mut out = vec![[0u64; L]; rows * cols];
+        for i in 0..rows {
+            for j in 0..cols {
+                for t in 0..inner {
+                    madd(&mut out[i * cols + j], &b(t, j), &Mults::new(a(i, t)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Each kernel against the product of the matrices it stands for, written out.
+    fn kernels_are_the_matrix_products<
+        const L: usize,
+        const VL: usize,
+        const K: usize,
+        const O: usize,
+    >(
+        p: &Params,
+    ) {
+        let mut rng = StdRng::seed_from_u64(0x6b65_726e);
+        let (n, m, v, o, k) = (p.n(), p.m(), p.v(), p.o(), p.k());
+        let name = p.name();
+        let p1 = random_mvecs::<L>(&mut rng, m, triangle(v));
+        let full = full_upper(&p1, v);
+        let o_el = random_elements(&mut rng, v * o);
+        let om = masks(&o_el);
+        let v_el = random_elements(&mut rng, k * v);
+        let vm = masks(&v_el);
+        let w_vo = random_mvecs::<L>(&mut rng, m, v * o);
+        let w_vk = random_mvecs::<L>(&mut rng, m, v * k);
+        let lambda = random_mvecs::<L>(&mut rng, m, n);
+
+        let mut got = vec![[0u64; L]; v * o];
+        p1_times_o::<L, O>(p, &p1, &om, &mut got);
+        // the scalars on the right of the m-vectors here
+        let mut want = vec![[0u64; L]; v * o];
+        for r in 0..v {
+            for col in 0..o {
+                for c in 0..v {
+                    madd(
+                        &mut want[r * o + col],
+                        &full[r * v + c],
+                        &Mults::new(o_el[c * o + col]),
+                    );
+                }
+            }
+        }
+        assert_eq!(got, want, "P1 O, {name}");
+
+        let mut got = vec![[0u64; L]; o * o];
+        ot_times_p1o_p2::<L, O>(p, &w_vo, &om, &mut got);
+        let want = product(o, o, v, |r, c| o_el[c * o + r], |c, col| w_vo[c * o + col]);
+        assert_eq!(got, want, "Oᵀ W, {name}");
+
+        let mut got = w_vo.clone();
+        p1p1t_times_o(p, &p1, &om, &mut got);
+        let mut want = w_vo.clone();
+        for r in 0..v {
+            for col in 0..o {
+                for c in 0..v {
+                    let mut sym = full[r * v + c];
+                    add(&mut sym, &full[c * v + r]);
+                    madd(&mut want[r * o + col], &sym, &Mults::new(o_el[c * o + col]));
+                }
+            }
+        }
+        assert_eq!(got, want, "(P1 + P1ᵀ) O + W, {name}");
+
+        let mut pv = vec![[0u64; L]; v * k];
+        p1_times_vt(p, &p1, &vm, &mut pv);
+        let mut want_pv = vec![[0u64; L]; v * k];
+        let mut want_pt = vec![[0u64; L]; v * k];
+        for r in 0..v {
+            for j in 0..k {
+                for c in 0..v {
+                    madd(
+                        &mut want_pv[r * k + j],
+                        &full[r * v + c],
+                        &Mults::new(v_el[j * v + c]),
+                    );
+                    madd(
+                        &mut want_pt[r * k + j],
+                        &full[c * v + r],
+                        &Mults::new(v_el[j * v + c]),
+                    );
+                }
+            }
+        }
+        assert_eq!(pv, want_pv, "P1 Vᵀ, {name}");
+        let (mut pv, mut pt) = (vec![[0u64; L]; v * k], vec![[0u64; L]; v * k]);
+        p1_and_p1t_times_vt(p, &p1, &vm, &mut pv, &mut pt);
+        assert_eq!(pv, want_pv, "P1 Vᵀ in one pass with P1ᵀ Vᵀ, {name}");
+        assert_eq!(pt, want_pt, "P1ᵀ Vᵀ, {name}");
+
+        let mut got = vec![[0u64; L]; k * k];
+        v_times_pv(p, &w_vk, &vm, &mut got);
+        let want = product(k, k, v, |i, c| v_el[i * v + c], |c, j| w_vk[c * k + j]);
+        assert_eq!(got, want, "V W (k × k), {name}");
+
+        let mut got = vec![[0u64; L]; k * o];
+        v_times_l(p, &w_vo, &vm, &mut got);
+        let want = product(k, o, v, |i, c| v_el[i * v + c], |c, col| w_vo[c * o + col]);
+        assert_eq!(got, want, "V L, {name}");
+
+        let mut got = vec![[0u64; L]; k * o];
+        wt_times_o(p, &w_vk, &om, &mut got);
+        let mut want = vec![[0u64; L]; k * o];
+        for j in 0..k {
+            for col in 0..o {
+                for r in 0..v {
+                    madd(
+                        &mut want[j * o + col],
+                        &w_vk[r * k + j],
+                        &Mults::new(o_el[r * o + col]),
+                    );
+                }
+            }
+        }
+        assert_eq!(got, want, "Wᵀ O, {name}");
+
+        let mut got = vec![[0u64; L]; o];
+        lambda_times_o(p, &lambda, &om, &mut got);
+        let want = product(o, 1, v, |col, r| o_el[r * o + col], |r, _| lambda[r]);
+        assert_eq!(got, want, "Λ_v O, {name}");
+
+        let x = random_elements(&mut rng, o);
+        let ox = o_times_x(&o_columns::<VL>(p, &o_el), &x);
+        for row in 0..16 * VL {
+            let want = if row < v {
+                (0..o).fold(0, |acc, c| acc ^ gf16::mul(o_el[row * o + c], x[c]))
+            } else {
+                0
+            };
+            assert_eq!(gf16::element(&ox, row), want, "O x row {row}, {name}");
+        }
+
+        // s_iᵀ P s_j + (j = 0) Λ s_i, with P = [[P1, P2], [0, P3]] written out
+        let p2 = random_mvecs::<L>(&mut rng, m, v * o);
+        let p3 = random_mvecs::<L>(&mut rng, m, triangle(o));
+        let full3 = full_upper(&p3, o);
+        let mut pm = vec![[0u64; L]; n * n];
+        for a in 0..n {
+            for b in 0..n {
+                pm[a * n + b] = match (a < v, b < v) {
+                    (true, true) => full[a * v + b],
+                    (true, false) => p2[a * o + (b - v)],
+                    (false, false) => full3[(a - v) * o + (b - v)],
+                    (false, true) => [0; L],
+                };
+            }
+        }
+        let s = random_elements(&mut rng, k * n);
+        let mut ps = vec![[0u64; L]; n * k];
+        for a in 0..n {
+            for j in 0..k {
+                for b in 0..n {
+                    madd(
+                        &mut ps[a * k + j],
+                        &pm[a * n + b],
+                        &Mults::new(s[j * n + b]),
+                    );
+                }
+            }
+            add(&mut ps[a * k], &lambda[a]);
+        }
+        let want = product(k, k, n, |i, a| s[i * n + a], |a, j| ps[a * k + j]);
+        assert_eq!(
+            sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda),
+            want,
+            "S P Sᵀ, {name}"
+        );
+    }
+
+    #[test]
+    fn kernels_agree_with_the_matrix_products() {
+        for p in Params::ALL {
+            with_shape!(p, [L = m_vec_limbs, VL = v_limbs, K = k, O = o] => {
+                kernels_are_the_matrix_products::<L, VL, K, O>(&p)
+            });
+        }
+    }
 
     #[test]
     fn transpose_is_the_nibble_transpose() {

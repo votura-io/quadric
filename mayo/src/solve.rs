@@ -16,11 +16,11 @@ use core::hint::black_box;
 use side_channel_toolkit::{ctgrind, wipe};
 use zeroize::Zeroize;
 
-use crate::gf16::{self, Mults};
+use crate::gf16::{self, Masks, madd_masked, x_powers};
 use crate::params::Params;
 
-/// The most words of a packed row: `⌈(k·o + 1)/16⌉` for MAYO_5, `⌈145/16⌉`.
-const ROW_WORDS_MAX: usize = 10;
+/// The most elements of `r`, `k·o` for MAYO_5.
+const KO_MAX: usize = 144;
 
 /// All ones if `a = b`, else zero (`~ct_compare_64`). The top bit of `x | −x` says whether
 /// `x ≠ 0`. One barrier sits between that and the shift that spreads the bit, so that the compiler
@@ -43,21 +43,22 @@ fn gt_mask(a: usize, b: usize) -> u64 {
 }
 
 /// Puts the `nrows × ncols` matrix `a`, one element a byte, row by row, in echelon form with
-/// leading ones (`EF`). The rows are packed sixteen elements to a word. For each column, the
-/// pivot row accumulates the current row and, while its element in the column is zero, each row
-/// below it in the window, it is scaled to a leading one, written to the current row if non-zero,
-/// and eliminated from the rows below.
-pub(crate) fn echelon_form(a: &mut [u8], nrows: usize, ncols: usize) {
-    let words = ncols.div_ceil(16);
-    debug_assert!(words <= ROW_WORDS_MAX);
-    let mut packed = wipe::Secret::new(vec![0u64; nrows * words]);
-    for (row, out) in a.chunks_exact(ncols).zip(packed.chunks_exact_mut(words)) {
+/// leading ones (`EF`). The rows are packed sixteen elements to a word, `W = ⌈ncols/16⌉` words, a
+/// constant of the parameter set. For each column, the pivot row accumulates the current row and,
+/// while its element in the column is zero, each row below it in the window, it is scaled to a
+/// leading one, written to the current row if non-zero, and eliminated from the rows below.
+pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
+    debug_assert_eq!(ncols.div_ceil(16), W);
+    let mut packed = wipe::Secret::new(vec![[0u64; W]; nrows]);
+    for (row, out) in a.chunks_exact(ncols).zip(packed.iter_mut()) {
         for (j, &e) in row.iter().enumerate() {
             out[j / 16] |= u64::from(e) << (4 * (j % 16));
         }
     }
-    let mut pivot_row = [0u64; ROW_WORDS_MAX];
-    let mut scaled = [0u64; ROW_WORDS_MAX];
+    let mut pivot_row = [0u64; W];
+    let mut scaled = [0u64; W];
+    // the scaled pivot row times x, x² and x³, for the products of the elimination
+    let mut powers = [[0u64; W]; 4];
     // the number of pivots found so far, secret
     let mut current = 0usize;
     for pivot_col in 0..ncols {
@@ -69,71 +70,112 @@ pub(crate) fn echelon_form(a: &mut [u8], nrows: usize, ncols: usize) {
         let mut pivot_is_zero = u64::MAX;
         for row in lower..=(nrows - 1).min(upper + 32) {
             let take = eq_mask(row, current) | (gt_mask(row, current) & pivot_is_zero);
-            for (p, &x) in pivot_row[..words]
-                .iter_mut()
-                .zip(&packed[row * words..][..words])
-            {
+            for (p, &x) in pivot_row.iter_mut().zip(&packed[row]) {
                 *p ^= take & x;
             }
             pivot = gf16::element(&pivot_row, pivot_col);
             pivot_is_zero = eq_mask(usize::from(pivot), 0);
         }
-        let inverse = Mults::new(gf16::inv(pivot));
-        for (s, &p) in scaled[..words].iter_mut().zip(&pivot_row[..words]) {
-            *s = gf16::mul_limb(p, &inverse);
-        }
+        scaled.fill(0);
+        madd_masked(
+            &mut scaled,
+            &x_powers(&pivot_row),
+            &Masks::new(gf16::inv(pivot)),
+        );
+        powers = x_powers(&scaled);
         // the scaled pivot row into the current row, if the pivot is not zero
         for row in lower..=upper {
             let copy = eq_mask(row, current) & !pivot_is_zero;
-            for (x, &s) in packed[row * words..][..words]
-                .iter_mut()
-                .zip(&scaled[..words])
-            {
+            for (x, &s) in packed[row].iter_mut().zip(&scaled) {
                 *x = (!copy & *x) | (copy & s);
             }
         }
         // the rows below the current one lose their element in the pivot column
         for row in lower..nrows {
             let below = gt_mask(row, current) as u8;
-            let e = gf16::element(&packed[row * words..][..words], pivot_col);
-            let factor = Mults::new(below & e);
-            for (x, &s) in packed[row * words..][..words]
-                .iter_mut()
-                .zip(&scaled[..words])
-            {
-                *x ^= gf16::mul_limb(s, &factor);
-            }
+            let e = gf16::element(&packed[row], pivot_col);
+            madd_masked(&mut packed[row], &powers, &Masks::new(below & e));
         }
         current += (!pivot_is_zero & 1) as usize;
     }
-    for (row, words_of_row) in a.chunks_exact_mut(ncols).zip(packed.chunks_exact(words)) {
+    for (row, words_of_row) in a.chunks_exact_mut(ncols).zip(packed.iter()) {
         for (j, e) in row.iter_mut().enumerate() {
             *e = gf16::element(words_of_row, j);
         }
     }
     pivot_row.zeroize();
     scaled.zeroize();
+    powers.as_flattened_mut().zeroize();
+}
+
+/// The bytes `bytes[8i..8i + 8]` as a word, zero past the end of `bytes`.
+#[inline(always)]
+fn word_of_bytes(bytes: &[u8], i: usize) -> u64 {
+    match bytes.get(8 * i..8 * i + 8) {
+        Some(full) => u64::from_le_bytes(full.try_into().expect("8 bytes")),
+        None => bytes[8 * i..]
+            .iter()
+            .enumerate()
+            .fold(0, |w, (j, &b)| w | u64::from(b) << (8 * j)),
+    }
+}
+
+/// `y − A r` into the last column of the `m` rows of `a` (`k·o + 1` elements one a byte, the last
+/// zero), eight elements at a time: the bytes of a word of a row times those of `r` below them by
+/// the bit planes of `r`, spread to masks, the carry-less products (at most seven bits a byte)
+/// summed unreduced along the row, the eight sums folded into one and reduced once
+/// (`EF_mat_vec_mul` of MAYO-C's NEON backend does it with vector multiplications).
+fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    let words = ko.div_ceil(8);
+    // bit b of each element of r spread over its byte, eight elements a word, zero past k·o
+    let mut masks = [[0u64; 4]; KO_MAX.div_ceil(8)];
+    for (w, mask) in masks.iter_mut().enumerate().take(words) {
+        let rw = word_of_bytes(r, w);
+        for (b, m) in mask.iter_mut().enumerate() {
+            // 0 or 1 a byte, times 255 without a multiplication: no carry crosses a byte
+            let bits = (rw >> b) & LOW_BITS;
+            *m = (bits << 8).wrapping_sub(bits);
+        }
+    }
+    for (row, &yi) in a.chunks_exact_mut(ko + 1).zip(y) {
+        let mut sum = 0u64;
+        for (w, mask) in masks.iter().enumerate().take(words) {
+            let aw = word_of_bytes(&row[..ko], w);
+            sum ^= (aw & mask[0])
+                ^ ((aw << 1) & mask[1])
+                ^ ((aw << 2) & mask[2])
+                ^ ((aw << 3) & mask[3]);
+        }
+        sum ^= sum >> 32;
+        sum ^= sum >> 16;
+        sum ^= sum >> 8;
+        // the sum has degree at most 6: x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2
+        let top = sum & 0x70;
+        row[ko] = yi ^ ((sum ^ (top >> 4) ^ (top >> 3)) & 0xf) as u8;
+    }
+    masks.as_flattened_mut().zeroize();
 }
 
 /// A solution `x` of `A x = y` drawn by the randomizer `r` (`sample_solution`, Algorithm 2 of the
 /// specification), into `x`, or `false` if `A` has rank below `m`. `a` holds `m` rows of `k·o + 1`
 /// elements, the last column free for `y − A r`, `r` holds `k·o` elements and `x` one more, a slot
-/// for the last column that the back substitution may visit with a zero factor.
-pub(crate) fn sample_solution(p: &Params, a: &mut [u8], y: &[u8], r: &[u8], x: &mut [u8]) -> bool {
+/// for the last column that the back substitution may visit with a zero factor. `W` is the number
+/// of words of a row in the echelon form, `⌈(k·o + 1)/16⌉`.
+pub(crate) fn sample_solution<const W: usize>(
+    p: &Params,
+    a: &mut [u8],
+    y: &[u8],
+    r: &[u8],
+    x: &mut [u8],
+) -> bool {
     let (m, ko) = (p.m(), p.k() * p.o());
     let cols = ko + 1;
     debug_assert!(a.len() == m * cols && r.len() == ko && x.len() == ko + 1);
     x[..ko].copy_from_slice(r);
     x[ko] = 0;
-    // y − A r into the last column
-    for (row, &yi) in a.chunks_exact_mut(cols).zip(y) {
-        let mut ar = 0u8;
-        for (&e, &ri) in row[..ko].iter().zip(r) {
-            ar ^= gf16::mul(e, ri);
-        }
-        row[ko] = yi ^ ar;
-    }
-    echelon_form(a, m, cols);
+    subtract_a_times_r(a, y, r, ko);
+    echelon_form::<W>(a, m, cols);
     let mut full_rank = 0u8;
     for &e in &a[(m - 1) * cols..][..ko] {
         full_rank |= e;
@@ -176,6 +218,7 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
+    use crate::params::with_shape;
 
     /// A plain Gaussian elimination with row swaps, independent of `echelon_form`: the solution
     /// with every free variable zero, plus `r`, or `None` below full rank.
@@ -246,7 +289,9 @@ mod tests {
                     wide[i * (ko + 1)..][..ko].copy_from_slice(&a[i * ko..][..ko]);
                 }
                 let mut x = vec![0u8; ko + 1];
-                let found = sample_solution(&p, &mut wide, &y, &r, &mut x);
+                let found = with_shape!(p, [W = row_words] => {
+                    sample_solution::<W>(&p, &mut wide, &y, &r, &mut x)
+                });
                 let expected = solve_plain(&a, &y, &r, m, ko);
                 assert_eq!(found, expected.is_some(), "{} trial {trial}", p.name());
                 if let Some(e) = expected {
@@ -262,11 +307,16 @@ mod tests {
     }
 
     #[test]
+    fn the_bound_of_r_covers_every_set() {
+        assert!(Params::ALL.iter().all(|p| p.k() * p.o() <= KO_MAX));
+    }
+
+    #[test]
     fn echelon_form_has_leading_ones() {
         let mut rng = StdRng::seed_from_u64(0x6566_0002);
         let (m, cols) = (64, 66);
         let mut a: Vec<u8> = (0..m * cols).map(|_| rng.gen_range(0..16)).collect();
-        echelon_form(&mut a, m, cols);
+        echelon_form::<5>(&mut a, m, cols);
         let mut last = None;
         for i in 0..m {
             let lead = (0..cols)

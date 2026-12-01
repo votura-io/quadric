@@ -14,8 +14,6 @@ pub(crate) const LAMBDA_SEED_BYTES: usize = 32;
 /// The coefficients of $`f(z) - z^m`$ that may be non-zero, those of $`z^0, \dots, z^3`$
 /// (`F_TAIL_LEN`).
 pub(crate) const F_TAIL_LEN: usize = 4;
-/// The most 64-bit limbs of an m-vector: MAYO_5, $`\lceil 142/16 \rceil`$.
-pub(crate) const M_VEC_LIMBS_MAX: usize = 9;
 /// The largest $`k(k+1)/2`$ (MAYO_5, `k = 12`): the number of powers of `z` in the whipping.
 pub(crate) const TRI_K_MAX: usize = 78;
 
@@ -61,6 +59,7 @@ const WHIP_12: [u8; 156] = [
 /// signature is `k` vectors of `n` elements, packed two to a byte, followed by the salt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Params {
+    set: Set,
     name: &'static str,
     n: usize,
     m: usize,
@@ -72,6 +71,48 @@ pub struct Params {
     whip: &'static [u8],
 }
 
+/// Which of the four parameter sets a [`Params`] is, for [`with_shape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Set {
+    Mayo1,
+    Mayo2,
+    Mayo3,
+    Mayo5,
+}
+
+/// Evaluates `$body` with sizes of the parameter set `$p` as constants, so that the code it calls
+/// is compiled once for each set with those sizes known, as MAYO-C compiles one library for each
+/// set: the loops over the limbs of an m-vector unroll, and copies of a fixed length need no call
+/// of `memcpy`. Each binding `NAME = method` declares `const NAME: usize` as the value of the
+/// `const fn` method of [`Params`] for the set:
+///
+/// ```text
+/// with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => keygen_core::<L, MB>(p, seed))
+/// ```
+macro_rules! with_shape {
+    ($p:expr, [$($name:ident = $method:ident),+ $(,)?] => $body:expr) => {
+        match $p.set() {
+            $crate::params::Set::Mayo1 => {
+                $(const $name: usize = $crate::params::Params::MAYO_1.$method();)+
+                $body
+            }
+            $crate::params::Set::Mayo2 => {
+                $(const $name: usize = $crate::params::Params::MAYO_2.$method();)+
+                $body
+            }
+            $crate::params::Set::Mayo3 => {
+                $(const $name: usize = $crate::params::Params::MAYO_3.$method();)+
+                $body
+            }
+            $crate::params::Set::Mayo5 => {
+                $(const $name: usize = $crate::params::Params::MAYO_5.$method();)+
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_shape;
+
 /// The number of entries of an upper triangular $`\mathit{dim} \times \mathit{dim}`$ matrix.
 pub const fn triangle(dim: usize) -> usize {
     dim * (dim + 1) / 2
@@ -81,6 +122,7 @@ impl Params {
     /// MAYO_1: `(n, m, o, k) = (88, 80, 8, 10)`, NIST security level 1, the smaller public key of
     /// the two level-1 sets.
     pub const MAYO_1: Self = Self {
+        set: Set::Mayo1,
         name: "MAYO_1",
         n: 88,
         m: 80,
@@ -93,6 +135,7 @@ impl Params {
     };
     /// MAYO_2: `(n, m, o, k) = (86, 64, 13, 5)`, NIST security level 1, the smaller signature.
     pub const MAYO_2: Self = Self {
+        set: Set::Mayo2,
         name: "MAYO_2",
         n: 86,
         m: 64,
@@ -105,6 +148,7 @@ impl Params {
     };
     /// MAYO_3: `(n, m, o, k) = (118, 108, 10, 11)`, NIST security level 3.
     pub const MAYO_3: Self = Self {
+        set: Set::Mayo3,
         name: "MAYO_3",
         n: 118,
         m: 108,
@@ -117,6 +161,7 @@ impl Params {
     };
     /// MAYO_5: `(n, m, o, k) = (154, 142, 12, 12)`, NIST security level 5.
     pub const MAYO_5: Self = Self {
+        set: Set::Mayo5,
         name: "MAYO_5",
         n: 154,
         m: 142,
@@ -238,6 +283,23 @@ impl Params {
         self.m.div_ceil(16)
     }
 
+    /// The 64-bit limbs of a vector of `v` elements, sixteen to a limb, as a column of `O` takes
+    /// them in [`crate::matrix::o_times_x`].
+    pub(crate) const fn v_limbs(&self) -> usize {
+        self.v().div_ceil(16)
+    }
+
+    /// The 64-bit words of a row of the linear system of signing, `k·o + 1` elements sixteen to a
+    /// word, as the echelon form packs them.
+    pub(crate) const fn row_words(&self) -> usize {
+        (self.k * self.o + 1).div_ceil(16)
+    }
+
+    /// The parameter set, for [`with_shape`].
+    pub(crate) const fn set(&self) -> Set {
+        self.set
+    }
+
     /// The coefficients of $`z^0, \dots, z^3`$ in the irreducible polynomial `f` of degree `m`.
     pub(crate) const fn f_tail(&self) -> &[u8; F_TAIL_LEN] {
         &self.f_tail
@@ -331,7 +393,7 @@ mod tests {
             );
             let want = (limbs, o, v, r, p1, p2, p3, csk, cpk, sig);
             assert_eq!(got, want, "{}", p.name());
-            assert!(p.m_vec_limbs() <= M_VEC_LIMBS_MAX && p.sk_seed_bytes() <= SK_SEED_BYTES_MAX);
+            assert!(p.sk_seed_bytes() <= SK_SEED_BYTES_MAX);
             assert!(triangle(p.k()) <= TRI_K_MAX);
             // the conditions of section 2.1.1, and the fold of compute_A, which reduces the
             // k(k+1)/2 rows above m once: k(k+1)/2 + 3 ≤ m
