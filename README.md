@@ -7,8 +7,7 @@ quadratic polynomials, quadrics, over a finite field. One crate per scheme:
 |---|---|---|
 | [`quadric-uov`](uov) | UOV of round 3 of NIST's call for additional signatures: uov-Ip, uov-III and uov-V in the classic, pkc and pkc-skc formats | 0.1, byte compatible with the reference implementation |
 
-MAYO, QR-UOV, SNOVA and MQOM are planned, as `quadric-mayo`, `quadric-qruov`, `quadric-snova` and
-`quadric-mqom`.
+MAYO, QR-UOV and MQOM are planned, as `quadric-mayo`, `quadric-qruov` and `quadric-mqom`.
 
 Every crate follows the same rules:
 
