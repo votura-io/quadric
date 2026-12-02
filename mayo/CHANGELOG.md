@@ -3,7 +3,7 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-02
 
 ### Added
 
@@ -26,6 +26,8 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   generation, the expansion of the secret key and signing take 2.2 to 3.0 times less time than in
   0.1.0, verification 2.0 to 2.7 times less, and the expansion of the public key, which only
   expands AES-128-CTR, 1.35 to 1.43 times less.
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.0. Other targets keep
+  the portable code.
 
 ## [0.1.0] - 2026-12-01
 
