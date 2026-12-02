@@ -85,14 +85,20 @@ optimization barrier (`core::hint::black_box`): without it, LLVM turned the mask
 of the scalar into a branch on x86-64, as its assembly showed. Secret keys compare without an
 early exit (`subtle`).
 
-Key generation, the expansion of a secret seed, signing and the comparison of secret keys run
-with Arm's DIT set where the processor has it (side-channel-toolkit's `dit`: FEAT_DIT known at
-compile time on `aarch64-apple-darwin`, detected at run time elsewhere), followed by a
-speculation barrier, and restored on return. With DIT set, Arm requires the time of every
-instruction they use, `TBL` included, not to depend on its data, and on Apple's M3 DIT also turned
+Key generation, the expansion of a secret seed, signing and the comparison of secret keys run with
+Arm's DIT set where the processor has it (side-channel-toolkit's `dit`: FEAT_DIT known at compile
+time on `aarch64-apple-darwin`, detected at run time elsewhere), followed by a speculation barrier,
+and restored on return. With DIT set, Arm requires the time of every data-independent-time
+instruction not to depend on its data (Arm Architecture Reference Manual, DDI 0487 M.d, section
+B1.5.6 and the operational information of each instruction), and every instruction that these
+operations apply to secrets is one, `TBL` included: the vector instructions, the moves, loads,
+stores and arithmetic of general-purpose registers, and the SHA3 instructions of SHAKE256, as the
+assembly of the release build for aarch64-apple-darwin showed (checked on 2026-12-01). The build
+also uses instructions outside that list, `UDIV` on lengths, `FMOV` in the key schedule of AES for
+the public seed and branches on counters, but only on public values. On Apple's M3 DIT also turned
 off the data memory-dependent prefetcher in the measurements of the GoFetch authors (USENIX
-Security 2024). A guard costs about 31 ns on the M4, a nested one 1 ns. Without DIT, whether
-`TBL` takes the same time for all data is up to the processor.
+Security 2024). A guard costs about 31 ns on the M4, a nested one 1 ns. Without DIT, whether `TBL`
+takes the same time for all data is up to the processor.
 
 Signing retries exactly when a linear system is singular, which reveals the number of attempts,
 as in the reference. Memcheck checks the build that it runs, on the inputs that it runs: it does

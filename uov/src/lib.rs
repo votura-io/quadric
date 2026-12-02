@@ -53,10 +53,13 @@
 //! the top bit a branch on x86-64. Secret keys compare without an early exit. Key generation, the
 //! expansion of a seed, signing and the comparison of secret keys run with Arm's DIT set where the
 //! processor has it ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of
-//! every instruction they use, `TBL` included, not to depend on its data. Without the feature,
-//! the pivot search, the comparison of secret keys and the portable products run in variable
-//! time, and no guard sets DIT. Signing retries a vinegar vector exactly when its linear system is
-//! singular, which reveals the number of attempts, as in the reference.
+//! every data-independent-time instruction not to depend on its data (DDI 0487 M.d, section
+//! B1.5.6). Every instruction that these operations apply to secrets is one, `TBL` included, as
+//! the assembly of the release build for aarch64-apple-darwin showed. Others (`UDIV`, `FMOV`,
+//! branches) appear only on public values. Without the feature, the pivot search, the comparison
+//! of secret keys and the portable products run in variable time, and no guard sets DIT. Signing
+//! retries a vinegar vector exactly when its linear system is singular, which reveals the number
+//! of attempts, as in the reference.
 //!
 //! The secrets are wiped on drop, eight bytes at a time, and key generation, the expansion of a
 //! seed and signing overwrite the stack below their frames, with the feature `zeroize`, on by
