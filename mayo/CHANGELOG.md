@@ -3,18 +3,22 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-03
 
 ### Changed
 
 - MAYO_1 and MAYO_2, whose m-vectors are their limbs without padding, take `P1` and `P2` from the
-  AES-128-CTR stream in place, without the copy of the unpacking.
+  AES-128-CTR stream in place, without the copy of the unpacking. On the Apple M4 against 0.1.1
+  (the README's method, the median of three runs), the expansion of the public key of MAYO_1 and
+  MAYO_2 takes 1.13 to 1.17 times less time, their key generation 1.05 to 1.08 times less and
+  their compact verification 1.05 times less. MAYO_3 and MAYO_5 change by 0 to 5 %.
 - Key generation, the expansion of a secret key and signing overwrite 8 KiB of stack after they
   return instead of 16 KiB: about 1.7 times the most they use (4,752 bytes on x86-64, 4,112 on
   AArch64), as quadric-uov wipes about twice its use.
 - The NEON kernels are functions of their own (`#[inline(never)]`), so that a change elsewhere
   cannot move them into their wrappers or out of them, which earlier moved key generation by
   several percent. Measured neutral.
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.1.
 
 ## [0.1.1] - 2026-12-02
 

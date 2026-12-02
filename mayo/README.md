@@ -183,45 +183,44 @@ over three runs per build, the builds alternated with the C builds
 the package's `ref` and `neon` builds, as its CMake files configure them with Apple clang 21.0.0
 (`-O3 -mcpu=apple-m1`, AES with the ARMv8 instructions in both), and their median over the same
 three runs (`sh tools/bench/bench_ref.sh <MAYO> <scratch>`). The desktop was running (load average
-3.2 to 7.4 when a build started). For every build and operation two of the three runs agree within
-4.9 %, and all three within 20.5 %.
+2.7 to 7.3 when a build started). For every build and operation two of the three runs agree within
+3.4 %, and all three within 125.8 %.
 
 | MAYO_1 | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 27.8 µs | 27.1 µs | 240.8 µs | 30.0 µs |
-| expansion of the secret key | 36.6 µs | 36.5 µs | 382.5 µs | 38.1 µs |
-| expansion of the public key | 9.6 µs | 9.3 µs | 14.8 µs | 14.8 µs |
-| signing (compact key) | 95.8 µs | 89.0 µs | 731.7 µs | 94.0 µs |
-| signing (expanded key) | 57.6 µs | 65.8 µs | 430.4 µs | 57.8 µs |
-| verification (expanded key) | 24.8 µs | 24.2 µs | 140.7 µs | 36.5 µs |
-| verification (compact key) | 34.2 µs | 33.2 µs | 155.4 µs | 50.9 µs |
+| key generation | 25.5 µs | 26.6 µs | 242.5 µs | 30.0 µs |
+| expansion of the secret key | 34.6 µs | 35.2 µs | 387.1 µs | 38.2 µs |
+| expansion of the public key | 8.0 µs | 8.2 µs | 14.9 µs | 15.0 µs |
+| signing (compact key) | 88.3 µs | 89.6 µs | 731.0 µs | 93.4 µs |
+| signing (expanded key) | 57.7 µs | 59.2 µs | 429.3 µs | 58.2 µs |
+| verification (expanded key) | 24.4 µs | 24.5 µs | 141.8 µs | 36.9 µs |
+| verification (compact key) | 32.4 µs | 32.8 µs | 157.9 µs | 51.7 µs |
 
 | the NIST API | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| MAYO_1 key generation | 27.8 µs | 27.1 µs | 240.8 µs | 30.0 µs |
-| MAYO_1 signing | 95.8 µs | 89.0 µs | 731.7 µs | 94.0 µs |
-| MAYO_1 verification | 34.2 µs | 33.2 µs | 155.4 µs | 50.9 µs |
-| MAYO_2 key generation | 26.3 µs | 26.3 µs | 290.1 µs | 27.5 µs |
-| MAYO_2 signing | 46.1 µs | 45.1 µs | 301.8 µs | 53.5 µs |
-| MAYO_2 verification | 16.3 µs | 15.9 µs | 80.8 µs | 30.5 µs |
-| MAYO_3 key generation | 70.6 µs | 70.8 µs | 810.7 µs | 82.5 µs |
-| MAYO_3 signing | 192.7 µs | 192.2 µs | 1,983.6 µs | 221.4 µs |
-| MAYO_3 verification | 86.4 µs | 86.1 µs | 385.4 µs | 124.2 µs |
-| MAYO_5 key generation | 167.6 µs | 173.1 µs | 1,976.5 µs | 197.2 µs |
-| MAYO_5 signing | 378.5 µs | 386.8 µs | 4,418.0 µs | 435.7 µs |
-| MAYO_5 verification | 178.9 µs | 179.7 µs | 504.2 µs | 250.9 µs |
+| MAYO_1 key generation | 25.5 µs | 26.6 µs | 242.5 µs | 30.0 µs |
+| MAYO_1 signing | 88.3 µs | 89.6 µs | 731.0 µs | 93.4 µs |
+| MAYO_1 verification | 32.4 µs | 32.8 µs | 157.9 µs | 51.7 µs |
+| MAYO_2 key generation | 25.1 µs | 25.5 µs | 295.6 µs | 27.6 µs |
+| MAYO_2 signing | 43.2 µs | 44.0 µs | 300.5 µs | 54.1 µs |
+| MAYO_2 verification | 15.3 µs | 15.4 µs | 82.8 µs | 30.9 µs |
+| MAYO_3 key generation | 71.2 µs | 72.5 µs | 812.2 µs | 84.0 µs |
+| MAYO_3 signing | 189.5 µs | 192.2 µs | 1,974.6 µs | 222.0 µs |
+| MAYO_3 verification | 86.2 µs | 86.7 µs | 391.6 µs | 127.4 µs |
+| MAYO_5 key generation | 169.1 µs | 172.1 µs | 2,022.4 µs | 199.8 µs |
+| MAYO_5 signing | 383.7 µs | 387.3 µs | 4,431.1 µs | 446.8 µs |
+| MAYO_5 verification | 178.2 µs | 180.5 µs | 519.7 µs | 258.5 µs |
 
-The feature `constant-time` costs at most 3.3 %, except in signing with the expanded key of MAYO_1
-to MAYO_3, where its column is 12 to 16 % higher in all three runs. That gap did not reproduce when
-these cases ran alone, interleaved with the default build (from 7 % less to 4 % more time), so it
-depends on what ran before them in the benchmark's process, not on the feature, which adds only DIT
-and a comparison of keys without an early exit. Key generation, the expansion of the secret key and
-signing take 5.7 to 13.9 times less time than in the C reference, which uses the same algorithms
-with run-time parameters and multiplies bit planes by integers, and from 16 % less to 2 % more time
-than in the NEON build, whose products also look up tables in vector registers. Verification takes
-2.8 to 7.5 times less time than in the C reference and 1.35 to 2.10 times less than in the NEON
-build. The expansion of the public key, which multiplies nothing, takes 1.54 to 3.79 times less
-time than in the C reference and 31 to 38 % less time than in the NEON build.
+The feature `constant-time` costs at most 4.4 % in the operations that it guards (the expansion of
+the secret key of MAYO_5), about the spread of the runs: the operations that it leaves alone,
+verification and the expansion of the public key, differ by up to 6.4 % between the two builds. Key
+generation, the expansion of the secret key and signing take 5.9 to 14.2 times less time than in
+the C reference, which uses the same algorithms with run-time parameters and multiplies bit planes
+by integers, and 1 to 20 % less time than in the NEON build, whose products also look up tables in
+vector registers. Verification takes 2.9 to 7.8 times less time than in the C reference and 1.37 to
+2.16 times less than in the NEON build. The expansion of the public key, which multiplies nothing,
+takes 1.86 to 4.08 times less time than in the C reference and 35 to 46 % less time than in the
+NEON build.
 
 ## License
 
