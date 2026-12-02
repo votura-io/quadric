@@ -59,20 +59,21 @@ randomized function takes the caller's generator (the `rand_core` 0.6 traits).
 * **Constants**: the whipping schedules against the matrices Z5, Z10, Z11 and Z12 of the
   specification, and the sizes against `mayo_constants.h` and Table 2.1.
 * **Arithmetic**: every product and inverse of GF(16) against schoolbook multiplication, the
-  products of m-vectors by a scalar (masked, and in the reference's multiplying form), by $`x`$
-  and by $`x^{-1}`$, the weighted sums of bins, the transposition of 16 × 16 nibbles, the
-  encodings, and AES-128-CTR, read whole and in pieces, with an IV whose last word would carry
-  under addition, and on AArch64 the stream of the AES instructions against the `aes` crate's,
-  for lengths around the groups of eight blocks and streams read in pieces. The limbs that MAYO_1
-  and MAYO_2 take from the stream in place against its bytes, and `P1` and `P2` written in place
-  against the unpacked ones.
+  products of m-vectors by a scalar (masked, and in the reference's multiplying form), by $`x`$ and
+  by $`x^{-1}`$, the weighted sums of bins, the transposition of 16 × 16 nibbles, the encodings,
+  and AES-128-CTR, read whole and in pieces, with an IV whose last word would carry under addition,
+  and on AArch64 and on x86-64 (AES-NI) the stream of the AES instructions against the `aes`
+  crate's, for lengths around the groups of eight blocks and streams read in pieces. The limbs that
+  MAYO_1 and MAYO_2 take from the stream in place against its bytes, and `P1` and `P2` written in
+  place against the unpacked ones.
 * **Products**: each product of signing, key generation and verification (`P1 O`,
   `Oᵀ (P1 O + P2)`, `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and
   `S P Sᵀ`) against the matrices written out, for the four parameter sets. On AArch64, each NEON
   kernel against the portable one (key generation, the expansion, both paths of signing,
-  verification and `y − A r`), every table of two scalars against the scalar products, and the
-  NEON echelon form against the portable one on random matrices, also of rank below `m`, with a
-  zero column and sparse.
+  verification and `y − A r`), every table of two scalars against the scalar products, and the NEON
+  echelon form against the portable one on random matrices, also of rank below `m`, with a zero
+  column and sparse. On x86-64 with AVX2 the same for each AVX2 kernel, table and the AVX2 echelon
+  form (skipped, with a note, where the processor lacks AVX2, as under Rosetta).
 * **Linear systems**: the constant-time solver against a plain Gaussian elimination with row
   swaps, on random systems of the shapes of the four sets, of full rank and below it.
 * **Refusals** (`tests/negative.rs`): every byte of a signature flipped, another message, salt or
@@ -114,23 +115,30 @@ run with DIT set (below). So are all the vector instructions that the release bu
 code applies to secrets, as its assembly shows: the sums of `y − A r` leave the vector registers
 through `UMOV`, written as assembly, because the `FMOV` that LLVM chose there is not on the list.
 Without DIT the architecture makes no statement about the timing of any instruction, so whether
-`TBL` takes the same time for all data is up to the processor. Elsewhere, and for the products that
-NEON does not take, the product of a vector (an m-vector, a row of the linear system of signing, a
-column of $`O`$) by a scalar $`c`$ adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$,
-computed once per vector by shifts and XORs, selected by masks of the four bits of $`c`$. Scalar
-products select with masks, and the echelon form and the back substitution of signing select their
-rows and columns with masks. The masks pass through an optimization barrier
-(`core::hint::black_box`), so that the compiler, knowing a mask to be 0 or all ones, cannot turn a
-select into a branch. The masks of the echelon form need it twice: with the barrier only before the
-shift that spreads the sign bit, LLVM still made conditional selects on the pivot count for AArch64
-(rustc 1.100.1, seen in the assembly of the portable echelon form). With both, the release builds
-for AArch64 and x86-64 have no conditional select or move on a secret in key generation, expansion
-and signing, but for the result of the comparison of secret keys (checked on 2026-12-01, again
-after the change to the masked products and after the NEON backend: the conditional selects left on
-AArch64 test lengths, indices and the overlap of buffers in vectorized loops, none a value from a
-vector register). The source multiplies no secret as an integer. The reference's products multiply
-the bit planes of each limb by the integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on
-multiplication taking a time independent of its operands.
+`TBL` takes the same time for all data is up to the processor. On x86-64 processors with AVX2,
+detected at run time, the same operations use AVX2, after MAYO-C's AVX2 build: the same tables,
+looked up with `VPSHUFB` (each table in both 128-bit lanes), and built with `PSHUFB` on the
+constant tables, the exponent reduced by 15 with a compare and a subtraction because `PSHUFB` takes
+sixteen entries. There `VPSHUFB` is the instruction whose time could depend on a secret, as
+`PSHUFB` in quadric-uov: no feature of this crate asks x86-64 processors for data-independent
+timing, so whether it takes the same time for all data is up to the processor. Elsewhere (other
+targets, and x86-64 without AVX2), and for the products that the vector backends do not take, the
+product of a vector (an m-vector, a row of the linear system of signing, a column of $`O`$) by a
+scalar $`c`$ adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$, computed once per vector by
+shifts and XORs, selected by masks of the four bits of $`c`$. Scalar products select with masks,
+and the echelon form and the back substitution of signing select their rows and columns with masks.
+The masks pass through an optimization barrier (`core::hint::black_box`), so that the compiler,
+knowing a mask to be 0 or all ones, cannot turn a select into a branch. The masks of the echelon
+form need it twice: with the barrier only before the shift that spreads the sign bit, LLVM still
+made conditional selects on the pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the
+portable echelon form). With both, the release builds for AArch64 and x86-64 have no conditional
+select or move on a secret in key generation, expansion and signing, but for the result of the
+comparison of secret keys (checked on 2026-12-01, again after the change to the masked products and
+after the NEON backend: the conditional selects left on AArch64 test lengths, indices and the
+overlap of buffers in vectorized loops, none a value from a vector register). The source multiplies
+no secret as an integer. The reference's products multiply the bit planes of each limb by the
+integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on multiplication taking a time independent
+of its operands.
 
 The pivot of a column is sought in the 32 rows past the highest row that a full-rank matrix allows
 for it, and the leading one of row `r` in the columns $`r, \dots, r + \lfloor 32/(m - r) \rfloor`$.
@@ -221,6 +229,35 @@ vector registers. Verification takes 2.9 to 7.8 times less time than in the C re
 2.16 times less than in the NEON build. The expansion of the public key, which multiplies nothing,
 takes 1.86 to 4.08 times less time than in the C reference and 35 to 46 % less time than in the
 NEON build.
+
+On x86-64 the crate was measured on an AMD EPYC (Zen 3) virtual machine shared with other users,
+under a load average of 120 to 252, so the times are slower than on an idle machine and only their
+ratios carry over (2026-12-02, rustc 1.100.0, the median of three alternated runs of criterion,
+`--warm-up-time 2 --measurement-time 4`, in a benchmark crate outside this repository that calls
+the public API). The columns: this crate with AVX2 and AES-NI, the same with the detection of AVX2
+switched off (the portable products, with AES-NI), which processors without AVX2 run, and the `oqs`
+crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2 with AVX2 and AES through OpenSSL). Round 2 has
+other parameters for MAYO_1 and MAYO_2.
+
+| x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) |
+|---|---|---|---|
+| MAYO_1 key generation | 63.2 µs | 173.5 µs | 73.6 µs |
+| MAYO_1 signing | 149.6 µs | 460.9 µs | 216.6 µs |
+| MAYO_1 verification | 51.3 µs | 152.7 µs | 81.7 µs |
+| MAYO_2 key generation | 35.6 µs | 138.8 µs | 38.8 µs |
+| MAYO_2 signing | 76.5 µs | 189.9 µs | 105.2 µs |
+| MAYO_2 verification | 26.2 µs | 65.6 µs | 21.4 µs |
+| MAYO_3 key generation | 106.1 µs | 385.5 µs | 162.1 µs |
+| MAYO_3 signing | 298.0 µs | 1,011.4 µs | 400.8 µs |
+| MAYO_3 verification | 125.2 µs | 354.4 µs | 177.1 µs |
+| MAYO_5 key generation | 284.6 µs | 913.5 µs | 367.6 µs |
+| MAYO_5 signing | 612.0 µs | 2,201.3 µs | 999.8 µs |
+| MAYO_5 verification | 279.2 µs | 697.0 µs | 400.1 µs |
+
+With AVX2 every operation takes 2.5 to 4.6 times less time than with AVX2 off, the ones with the
+expanded keys included. Against oqs, key generation takes 1.09 to 1.53 times less time, signing
+1.34 to 1.63 times less and verification 1.41 to 1.59 times less, but for MAYO_2, whose
+verification takes 1.22 times more: round 2's MAYO_2 has a smaller `v` and `k`.
 
 ## License
 

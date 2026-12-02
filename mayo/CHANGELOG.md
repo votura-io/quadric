@@ -3,6 +3,32 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- An AVX2 backend on x86-64, detected at run time, after MAYO-C's AVX2 build: the products of
+  m-vectors by scalars of key generation, the expansion of a secret key, signing and verification,
+  `y − A r` and the echelon form use `VPSHUFB` table lookups in vector registers, with the tables
+  of the NEON backend, built with `PSHUFB` on constant tables without loads at addresses that
+  depend on a secret. Processors without AVX2 keep the portable code. The outputs are unchanged
+  (the 400 known answers), and each kernel is tested against the portable one. On an AMD EPYC (Zen
+  3), with AES-NI, every operation takes 2.5 to 4.6 times less time than in the portable code, and
+  key generation, signing and verification take less time than in liboqs's MAYO-C with AVX2 but for
+  the verification of MAYO_2 (the README's x86-64 table).
+- AES-128-CTR on AES-NI where the processor has it, as on the AES instructions of AArch64: the
+  counter blocks formed in registers and eight blocks encrypted together. Elsewhere the `aes`
+  crate serves.
+
+### Changed
+
+- The portable products of signing take `k` and `o` as constants and the masks of `V` in the
+  order of `Vᵀ`, as those of verification and key generation did already. They serve processors
+  without AVX2 and targets without a vector backend: on x86-64 with AVX2 switched off, signing
+  took 1.00 to 1.11 times less time.
+- The 8 KiB stack wipe covers about 1.6 times the deepest use, which the AVX2 backend raises to
+  5,144 bytes on x86-64 (signing with a compact key of MAYO_5).
+
 ## [0.1.2] - 2026-12-03
 
 ### Changed

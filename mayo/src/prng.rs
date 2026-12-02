@@ -7,10 +7,10 @@
 //! an IV whose last word carries would give another stream under addition. Every input and
 //! output here is public, so the AES backend need not be constant time.
 //!
-//! On little-endian AArch64 processors with the AES instructions, the stream comes from the
-//! instructions directly (`armv8`): the counter blocks are formed in registers and eight blocks
-//! are in flight, which the `aes` crate's batches of blocks prepared in memory do not reach.
-//! Elsewhere the `aes` crate serves, which detects the instructions of x86-64 at run time.
+//! On little-endian AArch64 processors with the AES instructions, and on x86-64 processors with
+//! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`): the counter blocks
+//! are formed in registers and eight blocks are in flight, which the `aes` crate's batches of
+//! blocks prepared in memory do not reach. Elsewhere the `aes` crate serves.
 
 use core::mem::MaybeUninit;
 
@@ -43,6 +43,9 @@ enum Backend {
         target_endian = "little"
     ))]
     Armv8(armv8::RoundKeys),
+    /// AES-NI of x86-64, with the round keys.
+    #[cfg(target_arch = "x86_64")]
+    AesNi(aesni::RoundKeys),
     /// The `aes` crate.
     Crate(Aes128),
 }
@@ -59,6 +62,15 @@ impl Ctr {
             return Self {
                 // SAFETY: the processor has the AES instructions, as just detected.
                 backend: Backend::Armv8(unsafe { armv8::expand_key(key) }),
+                iv: *iv,
+                next: 0,
+            };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            return Self {
+                // SAFETY: the processor has AES-NI, as just detected (SSE2 is in the baseline).
+                backend: Backend::AesNi(unsafe { aesni::expand_key(key) }),
                 iv: *iv,
                 next: 0,
             };
@@ -121,6 +133,18 @@ impl Ctr {
             // and `out` is valid for writes of `out.len()` bytes.
             Backend::Armv8(keys) => unsafe {
                 armv8::fill(
+                    keys,
+                    &self.iv,
+                    self.next,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                );
+            },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `Backend::AesNi` is made only where the processor has AES-NI, and `out` is
+            // valid for writes of `out.len()` bytes.
+            Backend::AesNi(keys) => unsafe {
+                aesni::fill(
                     keys,
                     &self.iv,
                     self.next,
@@ -290,6 +314,130 @@ mod armv8 {
             // inside the caller's buffer.
             unsafe {
                 vst1q_u8(bytes.as_mut_ptr(), block[0]);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(at), len - at);
+            }
+        }
+    }
+}
+
+/// AES-128-CTR with AES-NI of x86-64 (`AESENC`, `AESENCLAST`, `AESKEYGENASSIST`), as `armv8`.
+#[cfg(target_arch = "x86_64")]
+mod aesni {
+    use core::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,
+        _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_si128,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    /// The eleven round keys of AES-128.
+    pub(super) type RoundKeys = [__m128i; 11];
+
+    /// Blocks encrypted together, so that the AES unit need not wait for one block's rounds.
+    const LANES: usize = 8;
+
+    /// One step of the key schedule: the key before with each word added to the ones after it,
+    /// plus the last word of `AESKEYGENASSIST`'s result (`RotWord(SubWord(w)) ⊕ rcon`) in every
+    /// word.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn next_key(key: __m128i, assist: __m128i) -> __m128i {
+        let mut key = key;
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        _mm_xor_si128(key, _mm_shuffle_epi32::<0xff>(assist))
+    }
+
+    /// The key schedule of AES-128 (FIPS 197, section 5.2).
+    #[target_feature(enable = "aes")]
+    pub(super) fn expand_key(key: &[u8; 16]) -> RoundKeys {
+        let mut keys = [_mm_setzero_si128(); 11];
+        // SAFETY: `key` is sixteen bytes.
+        keys[0] = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        keys[1] = next_key(keys[0], _mm_aeskeygenassist_si128::<0x01>(keys[0]));
+        keys[2] = next_key(keys[1], _mm_aeskeygenassist_si128::<0x02>(keys[1]));
+        keys[3] = next_key(keys[2], _mm_aeskeygenassist_si128::<0x04>(keys[2]));
+        keys[4] = next_key(keys[3], _mm_aeskeygenassist_si128::<0x08>(keys[3]));
+        keys[5] = next_key(keys[4], _mm_aeskeygenassist_si128::<0x10>(keys[4]));
+        keys[6] = next_key(keys[5], _mm_aeskeygenassist_si128::<0x20>(keys[5]));
+        keys[7] = next_key(keys[6], _mm_aeskeygenassist_si128::<0x40>(keys[6]));
+        keys[8] = next_key(keys[7], _mm_aeskeygenassist_si128::<0x80>(keys[7]));
+        keys[9] = next_key(keys[8], _mm_aeskeygenassist_si128::<0x1b>(keys[8]));
+        keys[10] = next_key(keys[9], _mm_aeskeygenassist_si128::<0x36>(keys[9]));
+        keys
+    }
+
+    /// The counter block `iv ⊕ i`, `i` big-endian in the last four bytes.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn counter_block(iv: __m128i, i: u32) -> __m128i {
+        _mm_xor_si128(iv, _mm_set_epi32(i.swap_bytes() as i32, 0, 0, 0))
+    }
+
+    /// AES-128 of each block in `blocks`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn encrypt<const N: usize>(keys: &RoundKeys, blocks: &mut [__m128i; N]) {
+        for b in blocks.iter_mut() {
+            *b = _mm_xor_si128(*b, keys[0]);
+        }
+        for &key in &keys[1..10] {
+            for b in blocks.iter_mut() {
+                *b = _mm_aesenc_si128(*b, key);
+            }
+        }
+        for b in blocks.iter_mut() {
+            *b = _mm_aesenclast_si128(*b, keys[10]);
+        }
+    }
+
+    /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
+    /// `armv8::fill`.
+    ///
+    /// # Safety
+    /// The processor has AES-NI, and `out` is valid for writes of `len` bytes, which need not be
+    /// initialized.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn fill(
+        keys: &RoundKeys,
+        iv: &[u8; 16],
+        next: usize,
+        out: *mut u8,
+        len: usize,
+    ) {
+        // SAFETY: `iv` is sixteen bytes.
+        let iv = unsafe { _mm_loadu_si128(iv.as_ptr().cast()) };
+        let mut i = next as u32;
+        let mut at = 0;
+        while at + 16 * LANES <= len {
+            let mut blocks = [_mm_setzero_si128(); LANES];
+            for (j, b) in (0u32..).zip(blocks.iter_mut()) {
+                *b = counter_block(iv, i + j);
+            }
+            encrypt(keys, &mut blocks);
+            for (j, b) in blocks.into_iter().enumerate() {
+                // SAFETY: `at + 16 j + 16 ≤ len`, inside the caller's buffer.
+                unsafe { _mm_storeu_si128(out.add(at + 16 * j).cast(), b) };
+            }
+            i += LANES as u32;
+            at += 16 * LANES;
+        }
+        while at + 16 <= len {
+            let mut block = [counter_block(iv, i)];
+            encrypt(keys, &mut block);
+            // SAFETY: `at + 16 ≤ len`.
+            unsafe { _mm_storeu_si128(out.add(at).cast(), block[0]) };
+            i += 1;
+            at += 16;
+        }
+        if at < len {
+            let mut block = [counter_block(iv, i)];
+            encrypt(keys, &mut block);
+            let mut bytes = [0u8; 16];
+            // SAFETY: `bytes` is sixteen bytes, and the `len - at < 16` bytes copied from it stay
+            // inside the caller's buffer.
+            unsafe {
+                _mm_storeu_si128(bytes.as_mut_ptr().cast(), block[0]);
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(at), len - at);
             }
         }

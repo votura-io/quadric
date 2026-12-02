@@ -189,7 +189,21 @@ pub(crate) fn sample_solution<const W: usize>(
         crate::neon::subtract_a_times_r::<W>(a, y, r, ko);
         crate::neon::echelon_form::<W>(a, m, cols);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(target_arch = "x86_64")]
+    match crate::avx2::detect() {
+        Some(simd) => {
+            crate::avx2::subtract_a_times_r(simd, a, y, r, ko);
+            crate::avx2::echelon_form(simd, a, m, cols);
+        }
+        None => {
+            subtract_a_times_r(a, y, r, ko);
+            echelon_form::<W>(a, m, cols);
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )))]
     {
         subtract_a_times_r(a, y, r, ko);
         echelon_form::<W>(a, m, cols);

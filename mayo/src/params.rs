@@ -301,6 +301,12 @@ impl Params {
         self.m_vec_limbs().div_ceil(2)
     }
 
+    /// The loads of 32 bytes that an m-vector takes in the AVX2 backend, `⌈m_vec_limbs/4⌉`
+    /// (`AVX_REGISTER_PER_M_VEC`), the last at limb `m_vec_limbs − 4`.
+    pub(crate) const fn m_vec_regs32(&self) -> usize {
+        self.m_vec_limbs().div_ceil(4)
+    }
+
     /// The tables of two scalars that `k` scalars take, `⌈k/2⌉` (`K_OVER_2`).
     pub(crate) const fn k_pairs(&self) -> usize {
         self.k.div_ceil(2)

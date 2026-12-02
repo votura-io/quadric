@@ -31,12 +31,12 @@ use core::arch::aarch64::{
 };
 use core::arch::asm;
 
-use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
 
 use crate::gf16;
 use crate::params::{Params, triangle};
 use crate::solve::{eq_mask, gt_mask};
+use crate::wiped::Wiped;
 
 /// `x^k` in GF(16) for `k = 0, …, 31` (`x` generates the multiplicative group, of order 15).
 const EXP: [u8; 32] = {
@@ -76,43 +76,6 @@ const NONZERO_LANES: [u8; 16] = {
     t[0] = 0;
     t
 };
-
-/// A buffer of plain values wiped on drop over its whole allocation, eight bytes per volatile
-/// write ([`wipe::wipe_vec`]), with the feature `zeroize`. `wipe::Secret` of a vector of byte
-/// arrays would wipe it one byte per write, about four microseconds per signature of MAYO_3 for
-/// the tables of `O` and `V` alone.
-pub(crate) struct Wiped<T: Copy>(Vec<T>);
-
-impl<T: Copy> Wiped<T> {
-    /// An empty buffer with room for `capacity` values.
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
-    }
-}
-
-impl<T: Copy> core::ops::Deref for Wiped<T> {
-    type Target = Vec<T>;
-
-    #[inline]
-    fn deref(&self) -> &Vec<T> {
-        &self.0
-    }
-}
-
-impl<T: Copy> core::ops::DerefMut for Wiped<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Vec<T> {
-        &mut self.0
-    }
-}
-
-impl<T: Copy> Drop for Wiped<T> {
-    fn drop(&mut self) {
-        if wipe::ENABLED {
-            wipe::wipe_vec(&mut self.0);
-        }
-    }
-}
 
 /// The constant tables of [`multab1`], loaded once per kernel.
 #[derive(Clone, Copy)]
@@ -891,6 +854,7 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
 #[cfg(test)]
 mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
+    use side_channel_toolkit::wipe;
 
     use super::*;
     use crate::matrix::{self, SignBuffers};
@@ -951,18 +915,19 @@ mod tests {
             assert_eq!(p2a, p2b, "P1 O + P2, {name}");
 
             let (mut la, mut lb) = (p2.clone(), p2.clone());
-            matrix::p1p1t_times_o(p, &p1, &om, &mut la);
+            matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut la);
             p1p1t_times_o::<L, R, OP>(p, &p1, &o_el, &mut lb);
             assert_eq!(la, lb, "(P1 + P1ᵀ) O + P2, {name}");
 
             let v_el = random_elements(&mut rng, k * v);
-            let vm = matrix::masks(&v_el);
+            let mut vm = vec![gf16::Masks::default(); k * v];
+            matrix::masks_transposed(&v_el, k, &mut vm);
             let mut vt = Vec::new();
             v_multabs::<KP>(p, &v_el, &mut vt);
             let ot = o_multabs::<OP>(p, &o_el);
             for (use_l, w) in [(false, &p2), (true, &la)] {
                 let (mut ba, mut bb) = (buffers(p), buffers(p));
-                matrix::m_and_vpv(p, &p1, w, use_l, &om, &vm, &lambda, &mut ba);
+                matrix::m_and_vpv::<L, K, O>(p, &p1, w, use_l, &om, &vm, &lambda, &mut ba);
                 m_and_vpv::<L, R, KP, OP>(p, &p1, w, use_l, &ot, &vt, &lambda, &mut bb);
                 assert_eq!(*ba.m, *bb.m, "M, use_l = {use_l}, {name}");
                 assert_eq!(*ba.vpv, *bb.vpv, "VPV, use_l = {use_l}, {name}");
