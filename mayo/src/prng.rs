@@ -12,6 +12,8 @@
 //! are in flight, which the `aes` crate's batches of blocks prepared in memory do not reach.
 //! Elsewhere the `aes` crate serves, which detects the instructions of x86-64 at run time.
 
+use core::mem::MaybeUninit;
+
 use aes::{
     Aes128,
     cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16},
@@ -75,6 +77,35 @@ impl Ctr {
 
     /// The next `out.len()` bytes of the stream.
     pub(crate) fn fill(&mut self, out: &mut [u8]) {
+        // SAFETY: `fill_uninit` writes only initialized bytes, so `out` stays initialized.
+        let out = unsafe { &mut *(core::ptr::from_mut(out) as *mut [MaybeUninit<u8>]) };
+        self.fill_uninit(out);
+    }
+
+    /// Appends the next `8 · count` bytes of the stream to `out` as `count` limbs, eight bytes a
+    /// limb in little-endian order, written in place: the m-vectors of MAYO_1 and MAYO_2 are their
+    /// limbs without padding, so that `P1` and `P2` need no copy.
+    pub(crate) fn fill_limbs(&mut self, out: &mut Vec<u64>, count: usize) {
+        out.reserve(count);
+        let start = out.len();
+        let spare = &mut out.spare_capacity_mut()[..count];
+        // SAFETY: `spare` is `8 · count` bytes of `count` limbs, and `MaybeUninit<u8>` has
+        // alignment 1 and no invalid values.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<MaybeUninit<u8>>(), 8 * count)
+        };
+        self.fill_uninit(bytes);
+        // SAFETY: `fill_uninit` initialized the `count` limbs past `start`.
+        unsafe { out.set_len(start + count) };
+        if cfg!(target_endian = "big") {
+            for limb in &mut out[start..] {
+                *limb = u64::from_le(*limb);
+            }
+        }
+    }
+
+    /// The next `out.len()` bytes of the stream, into memory that need not be initialized.
+    fn fill_uninit(&mut self, out: &mut [MaybeUninit<u8>]) {
         let blocks = out.len().div_ceil(16);
         assert!(
             u32::try_from(self.next + blocks).is_ok(),
@@ -86,15 +117,29 @@ impl Ctr {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            // SAFETY: `Backend::Armv8` is made only where the processor has the AES instructions.
-            Backend::Armv8(keys) => unsafe { armv8::fill(keys, &self.iv, self.next, out) },
+            // SAFETY: `Backend::Armv8` is made only where the processor has the AES instructions,
+            // and `out` is valid for writes of `out.len()` bytes.
+            Backend::Armv8(keys) => unsafe {
+                armv8::fill(
+                    keys,
+                    &self.iv,
+                    self.next,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                );
+            },
             Backend::Crate(cipher) => {
-                let (whole, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
-                // counter blocks, encrypted in place, in a batch that lets the AES backend
-                // pipeline blocks
-                for (i, block) in whole.iter_mut().enumerate() {
-                    *block = counter_block(&self.iv, self.next + i);
+                // the counter blocks first, which initializes every byte
+                for (i, chunk) in out.chunks_mut(16).enumerate() {
+                    let block = counter_block(&self.iv, self.next + i);
+                    for (dst, &byte) in chunk.iter_mut().zip(block.iter()) {
+                        dst.write(byte);
+                    }
                 }
+                // SAFETY: every byte of `out` was just written.
+                let out = unsafe { &mut *(core::ptr::from_mut(out) as *mut [u8]) };
+                let (whole, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
+                // encrypted in place, in a batch that lets the AES backend pipeline blocks
                 cipher.encrypt_blocks(whole);
                 if !tail.is_empty() {
                     let mut block = counter_block(&self.iv, self.next + whole.len());
@@ -198,41 +243,55 @@ mod armv8 {
         }
     }
 
-    /// The blocks `next, next + 1, …` of the stream into `out`, the last one cut to fit. The
-    /// caller checks that the counter stays below 2³².
+    /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, the last one
+    /// cut to fit. The caller checks that the counter stays below 2³².
+    ///
+    /// # Safety
+    /// The processor has the AES instructions, and `out` is valid for writes of `len` bytes, which
+    /// need not be initialized (they are written, never read).
     #[target_feature(enable = "aes")]
-    pub(super) fn fill(keys: &RoundKeys, iv: &[u8; 16], next: usize, out: &mut [u8]) {
+    pub(super) unsafe fn fill(
+        keys: &RoundKeys,
+        iv: &[u8; 16],
+        next: usize,
+        out: *mut u8,
+        len: usize,
+    ) {
         // SAFETY: `iv` is sixteen bytes.
         let iv = unsafe { vld1q_u8(iv.as_ptr()) };
         let mut i = next as u32;
-        let (groups, rest) = out.as_chunks_mut::<{ 16 * LANES }>();
-        for group in groups {
+        let mut at = 0;
+        while at + 16 * LANES <= len {
             let mut blocks = [vdupq_n_u8(0); LANES];
             for (j, b) in (0u32..).zip(blocks.iter_mut()) {
                 *b = counter_block(iv, i + j);
             }
             encrypt(keys, &mut blocks);
-            for (dst, b) in group.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
-                // SAFETY: `dst` is sixteen bytes.
-                unsafe { vst1q_u8(dst.as_mut_ptr(), b) };
+            for (j, b) in blocks.into_iter().enumerate() {
+                // SAFETY: `at + 16 j + 16 ≤ len`, inside the caller's buffer.
+                unsafe { vst1q_u8(out.add(at + 16 * j), b) };
             }
             i += LANES as u32;
+            at += 16 * LANES;
         }
-        let (whole, tail) = rest.as_chunks_mut::<16>();
-        for dst in whole {
+        while at + 16 <= len {
             let mut block = [counter_block(iv, i)];
             encrypt(keys, &mut block);
-            // SAFETY: `dst` is sixteen bytes.
-            unsafe { vst1q_u8(dst.as_mut_ptr(), block[0]) };
+            // SAFETY: `at + 16 ≤ len`.
+            unsafe { vst1q_u8(out.add(at), block[0]) };
             i += 1;
+            at += 16;
         }
-        if !tail.is_empty() {
+        if at < len {
             let mut block = [counter_block(iv, i)];
             encrypt(keys, &mut block);
             let mut bytes = [0u8; 16];
-            // SAFETY: `bytes` is sixteen bytes.
-            unsafe { vst1q_u8(bytes.as_mut_ptr(), block[0]) };
-            tail.copy_from_slice(&bytes[..tail.len()]);
+            // SAFETY: `bytes` is sixteen bytes, and the `len - at < 16` bytes copied from it stay
+            // inside the caller's buffer.
+            unsafe {
+                vst1q_u8(bytes.as_mut_ptr(), block[0]);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(at), len - at);
+            }
         }
     }
 }
@@ -316,6 +375,37 @@ mod tests {
                 }
                 ctr.fill(&mut parts[at..]);
                 assert_eq!(parts, expected, "round {round}, length {len}, in pieces");
+            }
+        }
+    }
+
+    /// The limbs written in place are the stream's bytes, eight a limb in little-endian order,
+    /// also when they follow pieces of bytes and end in a partial block.
+    #[test]
+    fn limbs_are_the_stream() {
+        let key: [u8; 16] = core::array::from_fn(|i| (7 * i + 3) as u8);
+        let mut iv = [0u8; 16];
+        iv[12..].fill(0xff);
+        for iv in [[0u8; 16], iv] {
+            for (first, count) in [(0, 1), (0, 2), (16, 5), (32, 16), (0, 17), (128, 41)] {
+                let mut expected = vec![0u8; first + 8 * count];
+                Ctr::new(&key, &iv).fill(&mut expected);
+                let mut ctr = Ctr::new(&key, &iv);
+                let mut head = vec![0u8; first];
+                ctr.fill(&mut head);
+                let mut limbs = vec![0x5a5a_5a5a_5a5a_5a5au64; 3];
+                ctr.fill_limbs(&mut limbs, count);
+                assert_eq!(head, expected[..first]);
+                assert_eq!(&limbs[..3], &[0x5a5a_5a5a_5a5a_5a5a; 3]);
+                let got: Vec<u8> = limbs[3..].iter().flat_map(|l| l.to_le_bytes()).collect();
+                assert_eq!(got, expected[first..], "after {first} bytes, {count} limbs");
+                // the crate's backend gives the same limbs
+                let mut ctr = Ctr::with_crate(&key, &iv);
+                let mut head = vec![0u8; first];
+                ctr.fill(&mut head);
+                let mut crate_limbs = vec![0x5a5a_5a5a_5a5a_5a5au64; 3];
+                ctr.fill_limbs(&mut crate_limbs, count);
+                assert_eq!(crate_limbs, limbs);
             }
         }
     }

@@ -185,12 +185,12 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 }
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
-/// after they return ([`wipe::wipe_stack`]): about three and a half times what they use in an
-/// optimized build, which was at most 4,112 bytes on AArch64 macOS (rustc 1.100.1) and 4,688
-/// bytes on x86-64 Linux (rustc 1.100.0), both for signing with a compact key (2026-12-01, the
-/// deepest word changed below the caller's frame, which a probe had filled with a pattern). A
+/// after they return ([`wipe::wipe_stack`]): about 1.7 times what they use in an optimized build,
+/// which was at most 4,112 bytes on AArch64 macOS and 4,752 bytes on x86-64 Linux (rustc 1.100),
+/// both for signing with a compact key (2026-12-01, the deepest word changed below the caller's
+/// frame, which a probe had filled with a pattern), as quadric-uov wipes about twice its use. A
 /// thread that runs these needs about this much more stack.
-const STACK_WIPE: usize = 16 * 1024;
+const STACK_WIPE: usize = 8 * 1024;
 
 /// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
 /// `SHAKE256(seed_sk)`.
@@ -222,10 +222,30 @@ fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
     }
 }
 
-/// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`, read
-/// sixteen m-vectors of `MB` bytes (`MB` blocks) at a time and unpacked as it comes, so that
-/// neither the stream nor the vectors need a zeroed buffer of their whole length.
+/// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`. Where
+/// an m-vector is its limbs without padding (`MB = 8 L`, MAYO_1 and MAYO_2), the stream is written
+/// into the limbs in place, and otherwise unpacked ([`expand_p1_p2_unpacked`]).
 fn expand_p1_p2<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (Vec<u64>, Vec<u64>) {
+    let (n1, n2) = (triangle(p.v()), p.v() * p.o());
+    // P2 goes on where P1 stops, which must be a whole number of blocks
+    if MB == 8 * L && (n1 * MB).is_multiple_of(16) {
+        let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
+        let mut p1 = Vec::with_capacity(n1 * L);
+        ctr.fill_limbs(&mut p1, n1 * L);
+        let mut p2 = Vec::with_capacity(n2 * L);
+        ctr.fill_limbs(&mut p2, n2 * L);
+        return (p1, p2);
+    }
+    expand_p1_p2_unpacked::<L, MB>(p, pk_seed)
+}
+
+/// [`expand_p1_p2`] read sixteen m-vectors of `MB` bytes (`MB` blocks) at a time and unpacked as
+/// it comes, so that neither the stream nor the vectors need a zeroed buffer of their whole
+/// length.
+fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],
 ) -> (Vec<u64>, Vec<u64>) {
@@ -1031,6 +1051,21 @@ impl Signature {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream written into the limbs in place (MAYO_1, MAYO_2) gives the vectors of the
+    /// unpacking path.
+    #[test]
+    fn p1_p2_in_place_is_unpacked() {
+        let seed: [u8; PK_SEED_BYTES] = core::array::from_fn(|i| (31 * i + 5) as u8);
+        for p in [Params::MAYO_1, Params::MAYO_2] {
+            with_shape!(&p, [L = m_vec_limbs, MB = m_bytes] => {
+                assert_eq!(MB, 8 * L, "{}", p.name());
+                let in_place = expand_p1_p2::<L, MB>(&p, &seed);
+                let unpacked = expand_p1_p2_unpacked::<L, MB>(&p, &seed);
+                assert_eq!(in_place, unpacked, "{}", p.name());
+            });
+        }
+    }
     use crate::kat_support as support;
 
     /// The systems of MAYO_1 are square (`k·o = m = 80`) and singular about one time in fifteen,

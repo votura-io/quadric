@@ -3,6 +3,19 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- MAYO_1 and MAYO_2, whose m-vectors are their limbs without padding, take `P1` and `P2` from the
+  AES-128-CTR stream in place, without the copy of the unpacking.
+- Key generation, the expansion of a secret key and signing overwrite 8 KiB of stack after they
+  return instead of 16 KiB: about 1.7 times the most they use (4,752 bytes on x86-64, 4,112 on
+  AArch64), as quadric-uov wipes about twice its use.
+- The NEON kernels are functions of their own (`#[inline(never)]`), so that a change elsewhere
+  cannot move them into their wrappers or out of them, which earlier moved key generation by
+  several percent. Measured neutral.
+
 ## [0.1.1] - 2026-12-02
 
 ### Added

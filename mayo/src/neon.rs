@@ -189,6 +189,10 @@ fn multabs<const NP: usize>(
 }
 
 /// The tables of the rows of `O` (`v × o`, one element a byte): `⌈o/2⌉` per row.
+// The kernels below that end in `_in` stay functions of their own: whether LLVM inlined one into
+// its wrapper changed with unrelated code and moved its speed by several percent, and keeping them
+// apart measured neutral.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
     let od = p.o();
@@ -199,6 +203,7 @@ fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> 
 
 /// The tables of the columns of `V` (`k × v`, row `i` the vinegar vector `v_i`): `⌈k/2⌉` per
 /// column `c`, of the scalars `V[2p][c]` and `V[2p + 1][c]`.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
     let vd = p.v();
@@ -427,6 +432,7 @@ fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as [`crate::matrix::p3_upper`].
 /// `p2` becomes `P1 O + P2`.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
@@ -453,6 +459,7 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
 
 /// `L = (P1 + P1ᵀ) O + P2`, in place of `P2` (`P1P1t_times_O`): row `r` gathers the entries
 /// `P1[c][r]` (`c < r`) and `P1[r][c]` (`c > r`), the diagonal cancelling.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
@@ -563,6 +570,7 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
 /// still holding `Λ_v`) and `M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2`. `ot` and `vt` are the tables of `O`
 /// and of `V`.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize>(
     p: &Params,
@@ -604,6 +612,7 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
 /// [`crate::matrix::sps`], by the products of MAYO-C's NEON verification
 /// (`P1_times_S1_plus_P2_times_S2`, `P3_times_S2`, `S1t_times_PS1`, `S2t_times_PS2`), the tables
 /// those of the columns of `S`. The signature is public: nothing here needs to be constant time.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn sps_in<const L: usize, const R: usize, const KP: usize>(
     p: &Params,
@@ -657,6 +666,7 @@ const WINDOW_MAX: usize = 40;
 /// while each row of the window was eliminated in the columns before, but not when so many
 /// columns lacked a pivot that the current row fell below the window (a matrix of rank below `m`,
 /// which the tests include).
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn echelon_form_in<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert_eq!(ncols.div_ceil(16), W);
@@ -735,6 +745,7 @@ fn echelon_form_in<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
 /// [`crate::solve::subtract_a_times_r`]: sixteen products a register, `x^(log a + log r)` masked
 /// where either is zero, summed along the row and folded once (MAYO-C's `EF_mat_vec_mul`, which
 /// multiplies with `PMUL`).
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn subtract_a_times_r_in<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     let t = Tables::load();

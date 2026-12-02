@@ -63,7 +63,9 @@ randomized function takes the caller's generator (the `rand_core` 0.6 traits).
   and by $`x^{-1}`$, the weighted sums of bins, the transposition of 16 × 16 nibbles, the
   encodings, and AES-128-CTR, read whole and in pieces, with an IV whose last word would carry
   under addition, and on AArch64 the stream of the AES instructions against the `aes` crate's,
-  for lengths around the groups of eight blocks and streams read in pieces.
+  for lengths around the groups of eight blocks and streams read in pieces. The limbs that MAYO_1
+  and MAYO_2 take from the stream in place against its bytes, and `P1` and `P2` written in place
+  against the unpacked ones.
 * **Products**: each product of signing, key generation and verification (`P1 O`,
   `Oᵀ (P1 O + P2)`, `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and
   `S P Sᵀ`) against the matrices written out, for the four parameter sets. On AArch64, each NEON
