@@ -104,26 +104,31 @@ MAYO-C's NEON build: table lookups in vector registers (`TBL`), the table of two
 holding $`ai \mid (bi) \ll 4`$ in byte $`i`$. The tables are built without loads at addresses that
 depend on a scalar and without multiplications, as $`ai = x^{\log a + \log i}`$ with `TBL` on
 constant tables in registers (MAYO-C's NEON build uses `PMUL` there). So `TBL` is the one
-instruction whose time could depend on a secret, as in quadric-uov's NEON path. With the feature
-`constant-time` it runs with DIT set (below). Whether DIT covers `TBL` was not checked against
-Arm's documentation for this crate, and without DIT whether `TBL` takes the same time for all data
-is up to the processor. Elsewhere, and for the products that NEON does not take, the product of a
-vector (an m-vector, a row of the linear system of signing, a column of $`O`$) by a scalar $`c`$
-adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$, computed once per vector by shifts and
-XORs, selected by masks of the four bits of $`c`$. Scalar products select with masks, and the
-echelon form and the back substitution of signing select their rows and columns with masks. The
-masks pass through an optimization barrier (`core::hint::black_box`), so that the compiler, knowing
-a mask to be 0 or all ones, cannot turn a select into a branch. The masks of the echelon form need
-it twice: with the barrier only before the shift that spreads the sign bit, LLVM still made
-conditional selects on the pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the
-portable echelon form). With both, the release builds for AArch64 and x86-64 have no conditional
-select or move on a secret in key generation, expansion and signing, but for the result of the
-comparison of secret keys (checked on 2026-12-01, again after the change to the masked products and
-after the NEON backend: the conditional selects left on AArch64 test lengths, indices and the
-overlap of buffers in vectorized loops, none a value from a vector register). The source multiplies
-no secret as an integer. The reference's products multiply the bit planes of each limb by the
-integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on multiplication taking a time independent
-of its operands.
+instruction whose time could depend on a secret, as in quadric-uov's NEON path. The Arm
+Architecture Reference Manual (DDI 0487 M.d, section B1.5.6 and the operational information of each
+instruction) lists `TBL` among the data-independent-time instructions, whose time must not depend
+on their operands while DIT is set, and with the feature `constant-time` the operations on secrets
+run with DIT set (below). So are all the vector instructions that the release build of the NEON
+code applies to secrets, as its assembly shows: the sums of `y − A r` leave the vector registers
+through `UMOV`, written as assembly, because the `FMOV` that LLVM chose there is not on the list.
+Without DIT the architecture makes no statement about the timing of any instruction, so whether
+`TBL` takes the same time for all data is up to the processor. Elsewhere, and for the products that
+NEON does not take, the product of a vector (an m-vector, a row of the linear system of signing, a
+column of $`O`$) by a scalar $`c`$ adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$,
+computed once per vector by shifts and XORs, selected by masks of the four bits of $`c`$. Scalar
+products select with masks, and the echelon form and the back substitution of signing select their
+rows and columns with masks. The masks pass through an optimization barrier
+(`core::hint::black_box`), so that the compiler, knowing a mask to be 0 or all ones, cannot turn a
+select into a branch. The masks of the echelon form need it twice: with the barrier only before the
+shift that spreads the sign bit, LLVM still made conditional selects on the pivot count for AArch64
+(rustc 1.100.1, seen in the assembly of the portable echelon form). With both, the release builds
+for AArch64 and x86-64 have no conditional select or move on a secret in key generation, expansion
+and signing, but for the result of the comparison of secret keys (checked on 2026-12-01, again
+after the change to the masked products and after the NEON backend: the conditional selects left on
+AArch64 test lengths, indices and the overlap of buffers in vectorized loops, none a value from a
+vector register). The source multiplies no secret as an integer. The reference's products multiply
+the bit planes of each limb by the integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on
+multiplication taking a time independent of its operands.
 
 The pivot of a column is sought in the 32 rows past the highest row that a full-rank matrix allows
 for it, and the leading one of row `r` in the columns $`r, \dots, r + \lfloor 32/(m - r) \rfloor`$.

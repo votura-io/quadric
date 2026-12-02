@@ -16,17 +16,20 @@
 //! only operation here whose time could depend on a secret is `TBL` itself, with secret indices
 //! or a secret table: as in quadric-uov's NEON path, the build relies on `TBL` taking the same
 //! time for all data, which DIT asks of the processor with the feature `constant-time` (see the
-//! crate's documentation). No branch and no memory address depends on a secret.
+//! crate's documentation). The Arm Architecture Reference Manual (DDI 0487 M.d, section B1.5.6
+//! and each instruction's operational information) lists `TBL` and the other vector instructions
+//! that the release build applies to secrets here among the data-independent-time instructions.
+//! No branch and no memory address depends on a secret.
 //!
 //! The kernels give the sums of the portable ones in `matrix` and `solve` (the tests compare
 //! them), and the echelon form follows the same steps on rows of bytes instead of packed words,
 //! so every output stays the reference's.
 
 use core::arch::aarch64::{
-    uint8x16_t, uint8x16x2_t, vaddq_u8, vandq_u8, vbslq_u8, vdupq_n_u8, veor_u8, veorq_u8,
-    vget_high_u8, vget_lane_u64, vget_low_u8, vld1q_u8, vqtbl1q_u8, vqtbl2q_u8,
-    vreinterpret_u64_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vtstq_u8,
+    uint8x16_t, uint8x16x2_t, vaddq_u8, vandq_u8, vbslq_u8, vdupq_n_u8, veorq_u8, vld1q_u8,
+    vqtbl1q_u8, vqtbl2q_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vtstq_u8,
 };
+use core::arch::asm;
 
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
@@ -759,16 +762,40 @@ fn subtract_a_times_r_in<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: u
             let product = vqtbl2q_u8(t.exp, vaddq_u8(vqtbl1q_u8(t.log, av), lr));
             sum = veorq_u8(sum, vandq_u8(product, vandq_u8(vtstq_u8(av, av), nz)));
         }
-        // the sixteen sums folded into one
-        let half = veor_u8(vget_low_u8(sum), vget_high_u8(sum));
-        let mut word = vget_lane_u64::<0>(vreinterpret_u64_u8(half));
-        word ^= word >> 32;
-        word ^= word >> 16;
-        word ^= word >> 8;
-        row[ko] = yi ^ (word as u8 & 0xf);
+        row[ko] = yi ^ (xor_bytes(sum) & 0xf);
     }
     padded.as_flattened_mut().zeroize();
     row_copy.as_flattened_mut().zeroize();
+}
+
+/// The XOR of the sixteen bytes of `v`, folded in the vector register (`EXT`, `EOR`) and moved out
+/// as one byte (`UMOV`), three data-independent-time instructions (DDI 0487 M.d). Written as
+/// assembly because LLVM turns any fold written with intrinsics into its XOR reduction, which
+/// moves a half of the register to a general-purpose register with `FMOV`, an instruction that the
+/// manual does not list.
+#[inline]
+fn xor_bytes(v: uint8x16_t) -> u8 {
+    let byte: u32;
+    // SAFETY: the instructions read and write only the registers named here, with no memory, stack
+    // or flags.
+    unsafe {
+        asm!(
+            "ext {t:v}.16b, {v:v}.16b, {v:v}.16b, #8",
+            "eor {v:v}.16b, {v:v}.16b, {t:v}.16b",
+            "ext {t:v}.16b, {v:v}.16b, {v:v}.16b, #4",
+            "eor {v:v}.16b, {v:v}.16b, {t:v}.16b",
+            "ext {t:v}.16b, {v:v}.16b, {v:v}.16b, #2",
+            "eor {v:v}.16b, {v:v}.16b, {t:v}.16b",
+            "ext {t:v}.16b, {v:v}.16b, {v:v}.16b, #1",
+            "eor {v:v}.16b, {v:v}.16b, {t:v}.16b",
+            "umov {b:w}, {v:v}.b[0]",
+            v = inout(vreg) v => _,
+            t = out(vreg) _,
+            b = out(reg) byte,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    byte as u8
 }
 
 // The entry points for the rest of the crate. The kernels above carry `#[target_feature(enable =

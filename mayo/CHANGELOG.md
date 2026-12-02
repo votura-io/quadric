@@ -12,7 +12,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   echelon form use table lookups in vector registers, built without multiplications and without
   loads at addresses that depend on a secret. The outputs are unchanged (the 400 known answers),
   and the echelon form keeps the reference's arithmetic on every row, also for matrices of rank
-  below `m`.
+  below `m`. The vector instructions that it applies to secrets, `TBL` included, are
+  data-independent-time instructions of the Arm architecture (DDI 0487 M.d), which DIT covers with
+  the feature `constant-time`.
 - AES-128-CTR on the AES instructions of AArch64 (`AESE`, `AESMC`) where the processor has them
   (detected at run time, on little-endian targets), for the expansion of `P1` and `P2` and of Λ:
   the counter blocks are formed in registers and eight blocks are encrypted together. Elsewhere

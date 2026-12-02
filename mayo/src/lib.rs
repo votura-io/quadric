@@ -68,14 +68,16 @@
 //! secret. On AArch64 the products of m-vectors by scalars, `y − A r` and the echelon form use
 //! NEON: table lookups in registers (`TBL`), the tables of a scalar built by `TBL` on constant
 //! tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction whose time could
-//! depend on a secret, as in quadric-uov's NEON path. Elsewhere, and for the products that NEON
-//! does not take, the product of a vector (an m-vector, a row of the linear system, a column of
-//! `O`) by a scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks of the
-//! scalar's bits. The scalar products select with masks, and the echelon form and the back
-//! substitution select their rows and columns with masks. The masks pass through optimization
-//! barriers, so that the compiler cannot turn a select into a branch. The source multiplies no
-//! secret as an integer, where the reference's products multiply bit planes by integers and rely
-//! on multiplication taking a time independent of its operands.
+//! depend on a secret, as in quadric-uov's NEON path. The Arm Architecture Reference Manual (DDI
+//! 0487 M.d, section B1.5.6) lists `TBL`, and every vector instruction that the NEON code applies
+//! to secrets, among the data-independent-time instructions that DIT covers. Elsewhere, and for
+//! the products that NEON does not take, the product of a vector (an m-vector, a row of the linear
+//! system, a column of `O`) by a scalar adds the vector's multiples by `x`, `x²` and `x³` selected
+//! by masks of the scalar's bits. The scalar products select with masks, and the echelon form and
+//! the back substitution select their rows and columns with masks. The masks pass through
+//! optimization barriers, so that the compiler cannot turn a select into a branch. The source
+//! multiplies no secret as an integer, where the reference's products multiply bit planes by
+//! integers and rely on multiplication taking a time independent of its operands.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
