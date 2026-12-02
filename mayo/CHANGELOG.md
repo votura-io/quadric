@@ -13,13 +13,19 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   loads at addresses that depend on a secret. The outputs are unchanged (the 400 known answers),
   and the echelon form keeps the reference's arithmetic on every row, also for matrices of rank
   below `m`.
+- AES-128-CTR on the AES instructions of AArch64 (`AESE`, `AESMC`) where the processor has them
+  (detected at run time, on little-endian targets), for the expansion of `P1` and `P2` and of Λ:
+  the counter blocks are formed in registers and eight blocks are encrypted together. Elsewhere
+  the `aes` crate serves as before. Only public data passes through AES (the public seed, and the
+  key of Λ from the message and the salt), and the stream is the same (the 400 known answers, and
+  a test against the `aes` crate).
 
 ### Changed
 
 - Faster on AArch64. On the Apple M4, measured as in the README (the median of three runs), key
-  generation, the expansion of the secret key and signing take 2.2 to 2.8 times less time than in
-  0.1.0, verification with the expanded key 2.4 to 2.9 times less and with the compact key 1.7 to
-  2.2 times less. The expansion of the public key, which multiplies nothing, is unchanged.
+  generation, the expansion of the secret key and signing take 2.2 to 3.0 times less time than in
+  0.1.0, verification 2.0 to 2.7 times less, and the expansion of the public key, which only
+  expands AES-128-CTR, 1.35 to 1.43 times less.
 
 ## [0.1.0] - 2026-12-01
 

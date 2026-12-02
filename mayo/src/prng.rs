@@ -6,6 +6,11 @@
 //! same blocks and encrypts them in ECB mode). The counter is XORed into the IV, not added to it:
 //! an IV whose last word carries would give another stream under addition. Every input and
 //! output here is public, so the AES backend need not be constant time.
+//!
+//! On little-endian AArch64 processors with the AES instructions, the stream comes from the
+//! instructions directly (`armv8`): the counter blocks are formed in registers and eight blocks
+//! are in flight, which the `aes` crate's batches of blocks prepared in memory do not reach.
+//! Elsewhere the `aes` crate serves, which detects the instructions of x86-64 at run time.
 
 use aes::{
     Aes128,
@@ -21,17 +26,48 @@ pub(crate) fn aes128_ctr(key: &[u8; 16], iv: &[u8; 16], out: &mut [u8]) {
 /// stopped, so that a long stream needs no buffer of its whole length. Every piece but the last
 /// is a whole number of blocks.
 pub(crate) struct Ctr {
-    cipher: Aes128,
+    backend: Backend,
     iv: [u8; 16],
     /// The counter of the next block.
     next: usize,
 }
 
+/// Where the blocks are encrypted.
+enum Backend {
+    /// The AES instructions of AArch64, with the round keys.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Armv8(armv8::RoundKeys),
+    /// The `aes` crate.
+    Crate(Aes128),
+}
+
 impl Ctr {
     /// The stream of `key` and `iv`, from its first block.
     pub(crate) fn new(key: &[u8; 16], iv: &[u8; 16]) -> Self {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            return Self {
+                // SAFETY: the processor has the AES instructions, as just detected.
+                backend: Backend::Armv8(unsafe { armv8::expand_key(key) }),
+                iv: *iv,
+                next: 0,
+            };
+        }
+        Self::with_crate(key, iv)
+    }
+
+    /// The stream of `key` and `iv` from the `aes` crate.
+    fn with_crate(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
-            cipher: Aes128::new(&Array::from(*key)),
+            backend: Backend::Crate(Aes128::new(&Array::from(*key))),
             iv: *iv,
             next: 0,
         }
@@ -39,20 +75,36 @@ impl Ctr {
 
     /// The next `out.len()` bytes of the stream.
     pub(crate) fn fill(&mut self, out: &mut [u8]) {
-        let (blocks, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
-        // counter blocks, encrypted in place, in a batch that lets the AES backend pipeline blocks
-        for (i, block) in blocks.iter_mut().enumerate() {
-            *block = counter_block(&self.iv, self.next + i);
+        let blocks = out.len().div_ceil(16);
+        assert!(
+            u32::try_from(self.next + blocks).is_ok(),
+            "fewer than 2^32 blocks"
+        );
+        match &self.backend {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            // SAFETY: `Backend::Armv8` is made only where the processor has the AES instructions.
+            Backend::Armv8(keys) => unsafe { armv8::fill(keys, &self.iv, self.next, out) },
+            Backend::Crate(cipher) => {
+                let (whole, tail) = Array::<u8, U16>::slice_as_chunks_mut(out);
+                // counter blocks, encrypted in place, in a batch that lets the AES backend
+                // pipeline blocks
+                for (i, block) in whole.iter_mut().enumerate() {
+                    *block = counter_block(&self.iv, self.next + i);
+                }
+                cipher.encrypt_blocks(whole);
+                if !tail.is_empty() {
+                    let mut block = counter_block(&self.iv, self.next + whole.len());
+                    cipher.encrypt_block(&mut block);
+                    tail.copy_from_slice(&block[..tail.len()]);
+                }
+            }
         }
-        self.cipher.encrypt_blocks(blocks);
-        self.next += blocks.len();
-        if !tail.is_empty() {
-            let mut block = counter_block(&self.iv, self.next);
-            self.cipher.encrypt_block(&mut block);
-            tail.copy_from_slice(&block[..tail.len()]);
-            // a partial block ends the stream (the type's contract)
-            self.next += 1;
-        }
+        // a partial block ends the stream (the type's contract)
+        self.next += blocks;
     }
 }
 
@@ -68,6 +120,121 @@ fn counter_block(iv: &[u8; 16], i: usize) -> Array<u8, U16> {
         *b ^= c;
     }
     block
+}
+
+/// AES-128-CTR with the AES instructions of AArch64 (`AESE`, `AESMC`), which the `aes` target
+/// feature names. Little-endian only, for the counter's place in a register.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod armv8 {
+    use core::arch::aarch64::{
+        uint8x16_t, vaeseq_u8, vaesmcq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vgetq_lane_u32,
+        vld1q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vsetq_lane_u32, vst1q_u8,
+    };
+
+    /// The eleven round keys of AES-128.
+    pub(super) type RoundKeys = [uint8x16_t; 11];
+
+    /// Blocks encrypted together, so that the AES units need not wait for one block's rounds:
+    /// on the Apple M4, 8, 12 and 16 ran at the same speed, near 20 GB/s.
+    const LANES: usize = 8;
+
+    /// The key schedule of AES-128 (FIPS 197, section 5.2). `SubWord` is `AESE` with a zero round
+    /// key on the word copied into the four columns, which `ShiftRows` then leaves in place, and
+    /// `RotWord` follows it, the two commuting.
+    #[target_feature(enable = "aes")]
+    pub(super) fn expand_key(key: &[u8; 16]) -> RoundKeys {
+        const RCON: [u32; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let mut w = [0u32; 44];
+        for (word, bytes) in w.iter_mut().zip(key.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        for i in 4..44 {
+            let mut temp = w[i - 1];
+            if i % 4 == 0 {
+                let columns = vreinterpretq_u8_u32(vdupq_n_u32(temp));
+                let sub =
+                    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vaeseq_u8(columns, vdupq_n_u8(0))));
+                temp = sub.rotate_right(8) ^ RCON[i / 4 - 1];
+            }
+            w[i] = w[i - 4] ^ temp;
+        }
+        let mut keys = [vdupq_n_u8(0); 11];
+        for (key, words) in keys.iter_mut().zip(w.as_chunks::<4>().0) {
+            let mut bytes = [0u8; 16];
+            for (b, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *b = word.to_le_bytes();
+            }
+            // SAFETY: `bytes` is sixteen bytes.
+            *key = unsafe { vld1q_u8(bytes.as_ptr()) };
+        }
+        keys
+    }
+
+    /// The counter block `iv ⊕ i`, `i` big-endian in the last four bytes.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn counter_block(iv: uint8x16_t, i: u32) -> uint8x16_t {
+        veorq_u8(
+            iv,
+            vreinterpretq_u8_u32(vsetq_lane_u32::<3>(i.swap_bytes(), vdupq_n_u32(0))),
+        )
+    }
+
+    /// AES-128 of each block in `blocks`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn encrypt<const N: usize>(keys: &RoundKeys, blocks: &mut [uint8x16_t; N]) {
+        for &key in &keys[..9] {
+            for b in blocks.iter_mut() {
+                *b = vaesmcq_u8(vaeseq_u8(*b, key));
+            }
+        }
+        for b in blocks.iter_mut() {
+            *b = veorq_u8(vaeseq_u8(*b, keys[9]), keys[10]);
+        }
+    }
+
+    /// The blocks `next, next + 1, …` of the stream into `out`, the last one cut to fit. The
+    /// caller checks that the counter stays below 2³².
+    #[target_feature(enable = "aes")]
+    pub(super) fn fill(keys: &RoundKeys, iv: &[u8; 16], next: usize, out: &mut [u8]) {
+        // SAFETY: `iv` is sixteen bytes.
+        let iv = unsafe { vld1q_u8(iv.as_ptr()) };
+        let mut i = next as u32;
+        let (groups, rest) = out.as_chunks_mut::<{ 16 * LANES }>();
+        for group in groups {
+            let mut blocks = [vdupq_n_u8(0); LANES];
+            for (j, b) in (0u32..).zip(blocks.iter_mut()) {
+                *b = counter_block(iv, i + j);
+            }
+            encrypt(keys, &mut blocks);
+            for (dst, b) in group.as_chunks_mut::<16>().0.iter_mut().zip(blocks) {
+                // SAFETY: `dst` is sixteen bytes.
+                unsafe { vst1q_u8(dst.as_mut_ptr(), b) };
+            }
+            i += LANES as u32;
+        }
+        let (whole, tail) = rest.as_chunks_mut::<16>();
+        for dst in whole {
+            let mut block = [counter_block(iv, i)];
+            encrypt(keys, &mut block);
+            // SAFETY: `dst` is sixteen bytes.
+            unsafe { vst1q_u8(dst.as_mut_ptr(), block[0]) };
+            i += 1;
+        }
+        if !tail.is_empty() {
+            let mut block = [counter_block(iv, i)];
+            encrypt(keys, &mut block);
+            let mut bytes = [0u8; 16];
+            // SAFETY: `bytes` is sixteen bytes.
+            unsafe { vst1q_u8(bytes.as_mut_ptr(), block[0]) };
+            tail.copy_from_slice(&bytes[..tail.len()]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +273,50 @@ mod tests {
             ctr.fill(second);
             ctr.fill(last);
             assert_eq!(parts, out);
+        }
+    }
+
+    /// Every backend gives the stream of the `aes` crate, for lengths around the groups of
+    /// blocks, IVs whose last word would carry under addition, and streams read in pieces.
+    #[test]
+    fn backends_agree() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut byte = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        for round in 0..40 {
+            let key: [u8; 16] = core::array::from_fn(|_| byte());
+            let mut iv: [u8; 16] = core::array::from_fn(|_| byte());
+            if round % 4 == 0 {
+                iv[12..].fill(0xff);
+            }
+            if round % 4 == 1 {
+                iv = [0; 16];
+            }
+            for len in [
+                0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 640, 864, 1000,
+            ] {
+                let mut expected = vec![0u8; len];
+                Ctr::with_crate(&key, &iv).fill(&mut expected);
+                let mut got = vec![0u8; len];
+                Ctr::new(&key, &iv).fill(&mut got);
+                assert_eq!(got, expected, "round {round}, length {len}");
+                // in pieces of whole blocks, then the rest
+                let mut parts = vec![0u8; len];
+                let mut ctr = Ctr::new(&key, &iv);
+                let mut at = 0;
+                for piece in [16 * 9, 16, 16 * 3] {
+                    if at + piece <= len {
+                        ctr.fill(&mut parts[at..at + piece]);
+                        at += piece;
+                    }
+                }
+                ctr.fill(&mut parts[at..]);
+                assert_eq!(parts, expected, "round {round}, length {len}, in pieces");
+            }
         }
     }
 
