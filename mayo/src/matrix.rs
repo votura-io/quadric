@@ -300,16 +300,17 @@ pub(crate) fn o_times_x<const VL: usize>(cols: &[[[u64; VL]; 4]], x: &[u8]) -> [
     acc
 }
 
-/// The buffers of [`m_and_vpv`], allocated once per signature and wiped on drop.
+/// The buffers of [`m_and_vpv`] (and of the NEON backend's), allocated once per signature and
+/// wiped on drop.
 pub(crate) struct SignBuffers {
     /// The `k` matrices `M_i`, `o` m-vectors each (`Mtmp`).
     pub(crate) m: wipe::Secret<Vec<u64>>,
     /// The `k × k` m-vectors `v_iᵀ P1 v_j`.
     pub(crate) vpv: wipe::Secret<Vec<u64>>,
     /// `P1 Vᵀ`, `v × k` m-vectors.
-    pv: wipe::Secret<Vec<u64>>,
-    /// `P1ᵀ Vᵀ`, without `L` only.
-    pt: wipe::Secret<Vec<u64>>,
+    pub(crate) pv: wipe::Secret<Vec<u64>>,
+    /// `P1ᵀ Vᵀ`, without `L` only, and not in the NEON backend, which adds it to `pv`.
+    pub(crate) pt: wipe::Secret<Vec<u64>>,
 }
 
 impl SignBuffers {
@@ -319,7 +320,14 @@ impl SignBuffers {
             m: wipe::Secret::new(vec![0u64; k * o * mvl]),
             vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
             pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
-            pt: wipe::Secret::new(vec![0u64; if use_l { 0 } else { v * k * mvl }]),
+            pt: wipe::Secret::new(vec![
+                0u64;
+                if use_l || cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+                    0
+                } else {
+                    v * k * mvl
+                }
+            ]),
         }
     }
 }

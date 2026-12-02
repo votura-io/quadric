@@ -3,6 +3,24 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- A NEON backend on AArch64, after MAYO-C's NEON build: the products of m-vectors by scalars of
+  key generation, the expansion of a secret key, signing and verification, `y − A r` and the
+  echelon form use table lookups in vector registers, built without multiplications and without
+  loads at addresses that depend on a secret. The outputs are unchanged (the 400 known answers),
+  and the echelon form keeps the reference's arithmetic on every row, also for matrices of rank
+  below `m`.
+
+### Changed
+
+- Faster on AArch64. On the Apple M4, measured as in the README (the median of three runs), key
+  generation, the expansion of the secret key and signing take 2.2 to 2.8 times less time than in
+  0.1.0, verification with the expanded key 2.4 to 2.9 times less and with the compact key 1.7 to
+  2.2 times less. The expansion of the public key, which multiplies nothing, is unchanged.
+
 ## [0.1.0] - 2026-12-01
 
 First release.

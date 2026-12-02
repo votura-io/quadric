@@ -1,0 +1,1028 @@
+//! The NEON backend of AArch64: the products of m-vectors by scalars and the echelon form with
+//! table lookups in vector registers, after MAYO-C's `neon/shuffle_arithmetic.h`,
+//! `neon/arithmetic_common.h` and `neon/echelon_form_loop.h`. Compiled where NEON is part of the
+//! target, which every AArch64 target of Rust has.
+//!
+//! A table of two scalars `a` and `b` ("multab") holds `a·i | (b·i) << 4` in byte `i`. An m-vector
+//! is read sixteen bytes at a time and split into its low nibbles (the elements of even index) and
+//! its high nibbles (odd index). `TBL` with those as indices gives `a` times each in the low nibble
+//! of a byte and `b` times each in the high nibble. The products of one row of a matrix of
+//! m-vectors with `2·NP` scalars accumulate in `4·NP·R` vector registers (`R` loads per
+//! m-vector), and `SLI`/`SRI` sort the nibbles back into m-vectors once per row ([`flush`]).
+//!
+//! The tables are built without loads at addresses that depend on a scalar and without
+//! multiplications: `a·i = x^(log a + log i)`, the logarithm and the powers of `x` by `TBL` on
+//! constant tables in registers, masked to zero where `a = 0` or `i = 0` ([`multab1`]). So the
+//! only operation here whose time could depend on a secret is `TBL` itself, with secret indices
+//! or a secret table: as in quadric-uov's NEON path, the build relies on `TBL` taking the same
+//! time for all data, which DIT asks of the processor with the feature `constant-time` (see the
+//! crate's documentation). No branch and no memory address depends on a secret.
+//!
+//! The kernels give the sums of the portable ones in `matrix` and `solve` (the tests compare
+//! them), and the echelon form follows the same steps on rows of bytes instead of packed words,
+//! so every output stays the reference's.
+
+use core::arch::aarch64::{
+    uint8x16_t, uint8x16x2_t, vaddq_u8, vandq_u8, vbslq_u8, vdupq_n_u8, veor_u8, veorq_u8,
+    vget_high_u8, vget_lane_u64, vget_low_u8, vld1q_u8, vqtbl1q_u8, vqtbl2q_u8,
+    vreinterpret_u64_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vtstq_u8,
+};
+
+use side_channel_toolkit::wipe;
+use zeroize::Zeroize;
+
+use crate::gf16;
+use crate::params::{Params, triangle};
+use crate::solve::{eq_mask, gt_mask};
+
+/// `x^k` in GF(16) for `k = 0, …, 31` (`x` generates the multiplicative group, of order 15).
+const EXP: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut v = 1u8;
+    let mut k = 0;
+    while k < 32 {
+        t[k] = v;
+        v <<= 1;
+        if v & 0x10 != 0 {
+            v ^= 0x13;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// The discrete logarithm to the base `x` of each non-zero element, 0 for 0 (masked where used).
+const LOG: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut k = 0;
+    while k < 15 {
+        t[EXP[k] as usize] = k as u8;
+        k += 1;
+    }
+    t
+};
+
+/// Zero in the low eight lanes, all ones in the high eight.
+const HIGH_HALF: [u8; 16] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
+/// All ones but in lane 0: the products `a·0` are zero.
+const NONZERO_LANES: [u8; 16] = {
+    let mut t = [0xffu8; 16];
+    t[0] = 0;
+    t
+};
+
+/// A buffer of plain values wiped on drop over its whole allocation, eight bytes per volatile
+/// write ([`wipe::wipe_vec`]), with the feature `zeroize`. `wipe::Secret` of a vector of byte
+/// arrays would wipe it one byte per write, about four microseconds per signature of MAYO_3 for
+/// the tables of `O` and `V` alone.
+pub(crate) struct Wiped<T: Copy>(Vec<T>);
+
+impl<T: Copy> Wiped<T> {
+    /// An empty buffer with room for `capacity` values.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+}
+
+impl<T: Copy> core::ops::Deref for Wiped<T> {
+    type Target = Vec<T>;
+
+    #[inline]
+    fn deref(&self) -> &Vec<T> {
+        &self.0
+    }
+}
+
+impl<T: Copy> core::ops::DerefMut for Wiped<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        &mut self.0
+    }
+}
+
+impl<T: Copy> Drop for Wiped<T> {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            wipe::wipe_vec(&mut self.0);
+        }
+    }
+}
+
+/// The constant tables of [`multab1`], loaded once per kernel.
+#[derive(Clone, Copy)]
+struct Tables {
+    log: uint8x16_t,
+    exp: uint8x16x2_t,
+    nonzero: uint8x16_t,
+    low: uint8x16_t,
+    high_half: uint8x16_t,
+}
+
+impl Tables {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn load() -> Self {
+        // SAFETY: each load reads sixteen bytes of a constant array that has them.
+        unsafe {
+            Self {
+                log: vld1q_u8(LOG.as_ptr()),
+                exp: uint8x16x2_t(vld1q_u8(EXP.as_ptr()), vld1q_u8(EXP.as_ptr().add(16))),
+                nonzero: vld1q_u8(NONZERO_LANES.as_ptr()),
+                low: vdupq_n_u8(0x0f),
+                high_half: vld1q_u8(HIGH_HALF.as_ptr()),
+            }
+        }
+    }
+}
+
+/// `b·i` in byte `i`, for a nibble `b`: `x^(log b + log i)` (at most `x^28`), zero where `b = 0` or
+/// `i = 0`. Every lookup is a `TBL` on a constant table in a register.
+#[inline]
+#[target_feature(enable = "neon")]
+fn multab1(t: &Tables, b: u8) -> uint8x16_t {
+    let bv = vdupq_n_u8(b);
+    let log_b = vqtbl1q_u8(t.log, bv);
+    let product = vqtbl2q_u8(t.exp, vaddq_u8(log_b, t.log));
+    vandq_u8(product, vandq_u8(vtstq_u8(bv, bv), t.nonzero))
+}
+
+/// The table of two scalars: `a·i | (b·i) << 4` in byte `i`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn multab2(t: &Tables, a: u8, b: u8) -> uint8x16_t {
+    vsliq_n_u8::<4>(multab1(t, a), multab1(t, b))
+}
+
+/// The tables of `rows` rows of scalars, `NP` tables of two scalars each: table `p` of row `r` holds
+/// `scalar(r, 2p)` and `scalar(r, 2p + 1)`, the latter zero past `count`. Kept as bytes, so that a
+/// table of secrets can be wiped.
+#[target_feature(enable = "neon")]
+fn multabs<const NP: usize>(
+    rows: usize,
+    count: usize,
+    scalar: impl Fn(usize, usize) -> u8,
+    out: &mut Vec<[[u8; 16]; NP]>,
+) {
+    debug_assert_eq!(count.div_ceil(2), NP);
+    let t = Tables::load();
+    out.clear();
+    for r in 0..rows {
+        let mut tables = [[0u8; 16]; NP];
+        for (pair, table) in tables.iter_mut().enumerate() {
+            let a = scalar(r, 2 * pair);
+            let b = if 2 * pair + 1 < count {
+                scalar(r, 2 * pair + 1)
+            } else {
+                0
+            };
+            // SAFETY: the store writes the sixteen bytes of `table`.
+            unsafe { vst1q_u8(table.as_mut_ptr(), multab2(&t, a, b)) };
+        }
+        out.push(tables);
+    }
+}
+
+/// The tables of the rows of `O` (`v × o`, one element a byte): `⌈o/2⌉` per row.
+#[target_feature(enable = "neon")]
+fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
+    let od = p.o();
+    let mut out = Wiped::with_capacity(p.v());
+    multabs::<OP>(p.v(), od, |r, j| o[r * od + j], &mut out);
+    out
+}
+
+/// The tables of the columns of `V` (`k × v`, row `i` the vinegar vector `v_i`): `⌈k/2⌉` per
+/// column `c`, of the scalars `V[2p][c]` and `V[2p + 1][c]`.
+#[target_feature(enable = "neon")]
+fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
+    let vd = p.v();
+    multabs::<KP>(vd, p.k(), |c, j| v[j * vd + c], out);
+}
+
+/// The accumulators of one row: for each table, the products with the low and with the high
+/// nibbles of the `R` vectors of an m-vector.
+type Acc<const R: usize, const NP: usize> = [[[uint8x16_t; R]; 2]; NP];
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn zero_acc<const R: usize, const NP: usize>() -> Acc<R, NP> {
+    [[[vdupq_n_u8(0); R]; 2]; NP]
+}
+
+/// `acc += e · tables`: the m-vector `e` of `L` limbs, read in `R = ⌈L/2⌉` loads of sixteen bytes
+/// (the last at limb `L − 2`, overlapping the one before when `L` is odd), times the `2·NP`
+/// scalars of `tables` (`MULTIPLY_ACCUMULATE_M_VEC`).
+#[inline]
+#[target_feature(enable = "neon")]
+fn madd_entry<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Acc<R, NP>,
+    e: &[u64; L],
+    tables: &[[u8; 16]; NP],
+) {
+    debug_assert_eq!(L.div_ceil(2), R);
+    let mut lo = [vdupq_n_u8(0); R];
+    let mut hi = [vdupq_n_u8(0); R];
+    let bytes = e.as_ptr().cast::<u8>();
+    for c in 0..R {
+        let offset = if c + 1 == R { 8 * L - 16 } else { 16 * c };
+        // SAFETY: `e` has 8·L ≥ 16 bytes and offset + 16 ≤ 8·L.
+        let x = unsafe { vld1q_u8(bytes.add(offset)) };
+        lo[c] = vandq_u8(x, t.low);
+        hi[c] = vshrq_n_u8::<4>(x);
+    }
+    for (pair, table) in acc.iter_mut().zip(tables) {
+        // SAFETY: a table is sixteen bytes.
+        let tab = unsafe { vld1q_u8(table.as_ptr()) };
+        for c in 0..R {
+            pair[0][c] = veorq_u8(pair[0][c], vqtbl1q_u8(tab, lo[c]));
+            pair[1][c] = veorq_u8(pair[1][c], vqtbl1q_u8(tab, hi[c]));
+        }
+    }
+}
+
+/// `out[j·stride] += product j` for the `n ≤ 2·NP` products of a row (`DISENTANGLE_AND_ACCUMULATE_
+/// M_VECS`): `SLI` gathers those of the first scalar of a table, `SRI` those of the second. The
+/// last sixteen bytes of each m-vector are read before the others are written, so that the limb
+/// that two loads share is added once.
+#[inline]
+#[target_feature(enable = "neon")]
+fn flush<const L: usize, const R: usize, const NP: usize>(
+    acc: &Acc<R, NP>,
+    n: usize,
+    out: &mut [[u64; L]],
+    first: usize,
+    stride: usize,
+) {
+    for j in 0..n {
+        let pair = &acc[j / 2];
+        let dst = out[first + j * stride].as_mut_ptr().cast::<u8>();
+        // SAFETY: every load and store stays in the 8·L bytes of the m-vector `dst` (8·L ≥ 16).
+        unsafe {
+            let last = vld1q_u8(dst.add(8 * L - 16));
+            for c in 0..R {
+                let r = if j % 2 == 0 {
+                    vsliq_n_u8::<4>(pair[0][c], pair[1][c])
+                } else {
+                    vsriq_n_u8::<4>(pair[1][c], pair[0][c])
+                };
+                if c + 1 == R {
+                    vst1q_u8(dst.add(8 * L - 16), veorq_u8(last, r));
+                } else {
+                    let d = dst.add(16 * c);
+                    vst1q_u8(d, veorq_u8(vld1q_u8(d), r));
+                }
+            }
+        }
+    }
+}
+
+/// The accumulators of one chunk of sixteen bytes of a row: for each table, the products with the
+/// low and with the high nibbles.
+type Chunk<const NP: usize> = [[uint8x16_t; 2]; NP];
+
+/// The most accumulators that a row keeps in registers at once. NEON has 32 vector registers, and
+/// the indices of an m-vector and a table take some: above this, a row is taken one chunk of
+/// sixteen bytes at a time, each pass reloading the tables, where one pass would spill its
+/// accumulators to the stack at every entry (MAYO_3 and MAYO_5 have 48 and 60).
+const SINGLE_PASS_MAX: usize = 24;
+
+/// [`madd_entry`] for chunk `c` of the m-vector only.
+#[inline]
+#[target_feature(enable = "neon")]
+fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Chunk<NP>,
+    e: &[u64; L],
+    c: usize,
+    tables: &[[u8; 16]; NP],
+) {
+    let offset = if c + 1 == R { 8 * L - 16 } else { 16 * c };
+    // SAFETY: `e` has 8·L ≥ 16 bytes and offset + 16 ≤ 8·L.
+    let x = unsafe { vld1q_u8(e.as_ptr().cast::<u8>().add(offset)) };
+    let (lo, hi) = (vandq_u8(x, t.low), vshrq_n_u8::<4>(x));
+    for (pair, table) in acc.iter_mut().zip(tables) {
+        // SAFETY: a table is sixteen bytes.
+        let tab = unsafe { vld1q_u8(table.as_ptr()) };
+        pair[0] = veorq_u8(pair[0], vqtbl1q_u8(tab, lo));
+        pair[1] = veorq_u8(pair[1], vqtbl1q_u8(tab, hi));
+    }
+}
+
+/// [`flush`] for chunk `c`. The last chunk of an m-vector of odd `L` repeats in its low eight bytes
+/// the high limb of the chunk before, which that chunk's pass added already: only its high eight
+/// bytes are added.
+#[inline]
+#[target_feature(enable = "neon")]
+fn flush_chunk<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &Chunk<NP>,
+    c: usize,
+    n: usize,
+    out: &mut [[u64; L]],
+    first: usize,
+    stride: usize,
+) {
+    let offset = if c + 1 == R { 8 * L - 16 } else { 16 * c };
+    let keep = if c + 1 == R && L % 2 == 1 {
+        t.high_half
+    } else {
+        vdupq_n_u8(0xff)
+    };
+    for j in 0..n {
+        let pair = &acc[j / 2];
+        let r = if j % 2 == 0 {
+            vsliq_n_u8::<4>(pair[0], pair[1])
+        } else {
+            vsriq_n_u8::<4>(pair[1], pair[0])
+        };
+        // SAFETY: the sixteen bytes at `offset` are inside the m-vector (8·L ≥ offset + 16).
+        unsafe {
+            let dst = out[first + j * stride]
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(offset);
+            vst1q_u8(dst, veorq_u8(vld1q_u8(dst), vandq_u8(r, keep)));
+        }
+    }
+}
+
+/// One row of a product: `out[first + j·stride] += Σ s_j · e` over the pairs `(e, tables)` that
+/// `pairs()` yields, `s_j` scalar `j` of the tables, for the `n ≤ 2·NP` scalars. In one pass with
+/// every accumulator in a register if they fit ([`SINGLE_PASS_MAX`]), else one chunk at a time,
+/// each chunk walking the pairs anew.
+#[inline]
+#[target_feature(enable = "neon")]
+fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
+    t: &Tables,
+    pairs: impl Fn() -> I,
+    n: usize,
+    out: &mut [[u64; L]],
+    first: usize,
+    stride: usize,
+) where
+    I: Iterator<Item = (&'a [u64; L], &'a [[u8; 16]; NP])>,
+{
+    if 2 * R * NP <= SINGLE_PASS_MAX {
+        let mut sum = zero_acc::<R, NP>();
+        for (e, tables) in pairs() {
+            madd_entry(t, &mut sum, e, tables);
+        }
+        flush(&sum, n, out, first, stride);
+    } else {
+        for c in 0..R {
+            let mut sum: Chunk<NP> = [[vdupq_n_u8(0); 2]; NP];
+            for (e, tables) in pairs() {
+                madd_chunk::<L, R, NP>(t, &mut sum, e, c, tables);
+            }
+            flush_chunk::<L, R, NP>(t, &sum, c, n, out, first, stride);
+        }
+    }
+}
+
+/// The index of the first entry of row `r` of an upper triangular `dim × dim` matrix stored row by
+/// row: `Σ_{i<r} (dim − i) = r·dim − r(r − 1)/2`.
+#[inline(always)]
+fn row_start(dim: usize, r: usize) -> usize {
+    r * dim - r * r.saturating_sub(1) / 2
+}
+
+/// `acc += P1 O` (`P1_times_O`), `v × o`.
+#[target_feature(enable = "neon")]
+fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    ot: &[[[u8; 16]; OP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, o) = (p.v(), p.o());
+    let t = Tables::load();
+    for r in 0..v {
+        let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&ot[r..v]);
+        row_products::<L, R, OP, _>(&t, pairs, o, acc, r * o, 1);
+    }
+}
+
+/// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
+#[target_feature(enable = "neon")]
+fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    ot: &[[[u8; 16]; OP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, o) = (p.v(), p.o());
+    let t = Tables::load();
+    for c in 0..o {
+        let pairs = || (0..v).map(move |r| (&w[r * o + c], &ot[r]));
+        row_products::<L, R, OP, _>(&t, pairs, o, acc, c, o);
+    }
+}
+
+/// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as [`crate::matrix::p3_upper`].
+/// `p2` becomes `P1 O + P2`.
+#[target_feature(enable = "neon")]
+fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &mut [[u64; L]],
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    let od = p.o();
+    let ot = o_multabs_in::<OP>(p, o);
+    p1_times_o::<L, R, OP>(p, p1, &ot, p2);
+    let mut full = Wiped(vec![[0u64; L]; od * od]);
+    ot_times_w::<L, R, OP>(p, p2, &ot, &mut full);
+    let mut out = Vec::with_capacity(triangle(od));
+    for r in 0..od {
+        out.push(full[r * od + r]);
+        for c in r + 1..od {
+            let mut e = full[r * od + c];
+            gf16::add(&mut e, &full[c * od + r]);
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// `L = (P1 + P1ᵀ) O + P2`, in place of `P2` (`P1P1t_times_O`): row `r` gathers the entries
+/// `P1[c][r]` (`c < r`) and `P1[r][c]` (`c > r`), the diagonal cancelling.
+#[target_feature(enable = "neon")]
+fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    o: &[u8],
+    l: &mut [[u64; L]],
+) {
+    let (v, od) = (p.v(), p.o());
+    let tables = o_multabs_in::<OP>(p, o);
+    let ot: &[[[u8; 16]; OP]] = &tables;
+    let t = Tables::load();
+    for r in 0..v {
+        let pairs = || {
+            let above = (0..r).map(move |c| (&p1[row_start(v, c) + (r - c)], &ot[c]));
+            above.chain(
+                p1[row_start(v, r) + 1..][..v - r - 1]
+                    .iter()
+                    .zip(&ot[r + 1..v]),
+            )
+        };
+        row_products::<L, R, OP, _>(&t, pairs, od, l, r * od, 1);
+    }
+}
+
+/// `acc += P1 Vᵀ` (`P1_times_Vt`), `v × k`, with the tables of the columns of `V`.
+#[target_feature(enable = "neon")]
+fn p1_times_vt<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    vt: &[[[u8; 16]; KP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    let t = Tables::load();
+    for r in 0..v {
+        let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&vt[r..v]);
+        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
+    }
+}
+
+/// `acc += P1ᵀ Vᵀ` (`P1t_times_Vt`), `v × k`: row `r` gathers the entries `P1[c][r]`, `c ≤ r`.
+#[target_feature(enable = "neon")]
+fn p1t_times_vt<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    vt: &[[[u8; 16]; KP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    let t = Tables::load();
+    for r in 0..v {
+        let pairs = || (0..=r).map(move |c| (&p1[row_start(v, c) + (r - c)], &vt[c]));
+        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
+    }
+}
+
+/// `acc += V W` for `W` of `v × cols` m-vectors, `k × cols`: `V (P1 Vᵀ)` with `cols = k`
+/// (`Vt_times_Pv`), `V L` or `V P2` with `cols = o` (`Vt_times_L`).
+#[target_feature(enable = "neon")]
+fn v_times_w<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    cols: usize,
+    vt: &[[[u8; 16]; KP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, k) = (p.v(), p.k());
+    let t = Tables::load();
+    for c in 0..cols {
+        let pairs = || (0..v).map(move |r| (&w[r * cols + c], &vt[r]));
+        row_products::<L, R, KP, _>(&t, pairs, k, acc, c, cols);
+    }
+}
+
+/// `acc += Wᵀ O` for `W` of `v × k` m-vectors (`Ut_times_O`), `k × o`.
+#[target_feature(enable = "neon")]
+fn wt_times_o<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    w: &[[u64; L]],
+    ot: &[[[u8; 16]; OP]],
+    acc: &mut [[u64; L]],
+) {
+    let (v, o, k) = (p.v(), p.o(), p.k());
+    let t = Tables::load();
+    for c in 0..k {
+        let pairs = || (0..v).map(move |r| (&w[r * k + c], &ot[r]));
+        row_products::<L, R, OP, _>(&t, pairs, o, acc, c * o, 1);
+    }
+}
+
+/// `acc[c] += Σ_r O[r][c] λ_r` over the vinegar columns of Λ (`m_lambda_times_O`), `o` m-vectors.
+#[target_feature(enable = "neon")]
+fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    lambda: &[[u64; L]],
+    ot: &[[[u8; 16]; OP]],
+    acc: &mut [[u64; L]],
+) {
+    let t = Tables::load();
+    let pairs = || lambda.iter().zip(ot).take(p.v());
+    row_products::<L, R, OP, _>(&t, pairs, p.o(), acc, 0, 1);
+}
+
+/// One attempt of signing, as [`crate::matrix::m_and_vpv`], in the order of MAYO-C's multab
+/// backends (`m_calculate_M_and_VPV`): `Λ_v` joins column 0 of `P1 Vᵀ` before `V (P1 Vᵀ)`, which
+/// so gives `Λ_v v_i` in `VPV[i][0]` on both paths. With `use_l`, `M = V L` and `Λ_v O` joins
+/// `M_0` explicitly. Without, `P1ᵀ Vᵀ` joins `P1 Vᵀ` (the diagonal twice, cancelling, column 0
+/// still holding `Λ_v`) and `M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2`. `ot` and `vt` are the tables of `O`
+/// and of `V`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2_or_l: &[[u64; L]],
+    use_l: bool,
+    ot: &[[[u8; 16]; OP]],
+    vt: &[[[u8; 16]; KP]],
+    lambda: &[[u64; L]],
+    buf: &mut crate::matrix::SignBuffers,
+) {
+    use crate::matrix::mvecs_mut;
+    let (v, o, k) = (p.v(), p.o(), p.k());
+    let crate::matrix::SignBuffers { m, vpv, pv, .. } = buf;
+    m.fill(0);
+    vpv.fill(0);
+    pv.fill(0);
+    let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
+    p1_times_vt::<L, R, KP>(p, p1, vt, pv);
+    for r in 0..v {
+        gf16::add(&mut pv[r * k], &lambda[r]);
+    }
+    v_times_w::<L, R, KP>(p, pv, k, vt, vpv);
+    if use_l {
+        v_times_w::<L, R, KP>(p, p2_or_l, o, vt, m);
+        lambda_times_o::<L, R, OP>(p, lambda, ot, m);
+    } else {
+        p1t_times_vt::<L, R, KP>(p, p1, vt, pv);
+        wt_times_o::<L, R, OP>(p, pv, ot, m);
+        v_times_w::<L, R, KP>(p, p2_or_l, o, vt, m);
+    }
+    // Λ_o into M_0 (m_lambda_oil)
+    for col in 0..o {
+        gf16::add(&mut m[col], &lambda[v + col]);
+    }
+}
+
+/// The `k × k` m-vectors `s_iᵀ P s_j` with `Λ s_i` added to entry `(i, 0)`, as
+/// [`crate::matrix::sps`], by the products of MAYO-C's NEON verification
+/// (`P1_times_S1_plus_P2_times_S2`, `P3_times_S2`, `S1t_times_PS1`, `S2t_times_PS2`), the tables
+/// those of the columns of `S`. The signature is public: nothing here needs to be constant time.
+#[target_feature(enable = "neon")]
+fn sps_in<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    let (n, v, o, k) = (p.n(), p.v(), p.o(), p.k());
+    let mut st = Vec::with_capacity(n);
+    multabs::<KP>(n, k, |c, j| s[j * n + c] & 0xf, &mut st);
+    let t = Tables::load();
+    // PS = P Sᵀ, n × k, row by row
+    let mut ps = vec![[0u64; L]; n * k];
+    for r in 0..v {
+        let pairs = || {
+            let p1_row = p1[row_start(v, r)..][..v - r].iter().zip(&st[r..v]);
+            p1_row.chain(p2[r * o..][..o].iter().zip(&st[v..n]))
+        };
+        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+    }
+    for r in v..n {
+        let pairs = || p3[row_start(o, r - v)..][..n - r].iter().zip(&st[r..n]);
+        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+    }
+    // Λ into column 0 of PS: S PS then puts Λ s_i in entry (i, 0) of SPS
+    for (r, lam) in lambda.iter().enumerate().take(n) {
+        gf16::add(&mut ps[r * k], lam);
+    }
+    // SPS = S PS, k × k, column by column
+    let mut sps = vec![[0u64; L]; k * k];
+    for c in 0..k {
+        let pairs = || (0..n).map(|r| (&ps[r * k + c], &st[r]));
+        row_products::<L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
+    }
+    sps
+}
+
+/// The most rows that the search for a pivot visits: 33 past the first row a full-rank matrix
+/// allows, plus `ncols − nrows ≤ 3` (MAYO_3 and MAYO_5).
+const WINDOW_MAX: usize = 40;
+
+/// The echelon form of [`crate::solve::echelon_form`] on rows of bytes, sixteen elements a
+/// register (MAYO-C's `neon/echelon_form_loop.h`): the same window, the same selections, so the
+/// same matrix. The pivot row gathers the rows of the window under masks, is scaled by `TBL`
+/// with the table of the inverse of its pivot, written into the current row with a bit select if
+/// the pivot is not zero, and eliminated from the rows below by `TBL` with the table of each
+/// row's element (zero above the current row). Every register of a row takes part, as in the
+/// reference: MAYO-C's optimized loops skip the registers before the pivot column, which is exact
+/// while each row of the window was eliminated in the columns before, but not when so many
+/// columns lacked a pivot that the current row fell below the window (a matrix of rank below `m`,
+/// which the tests include).
+#[target_feature(enable = "neon")]
+fn echelon_form_in<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
+    debug_assert_eq!(ncols.div_ceil(16), W);
+    debug_assert!(ncols - nrows + 33 <= WINDOW_MAX);
+    let t = Tables::load();
+    let mut rows = Wiped(vec![[[0u8; 16]; W]; nrows]);
+    for (row, src) in rows.iter_mut().zip(a.chunks_exact(ncols)) {
+        row.as_flattened_mut()[..ncols].copy_from_slice(src);
+    }
+    let mut selected = [0u64; WINDOW_MAX];
+    let mut current = 0usize;
+    for pivot_col in 0..ncols {
+        let lower = (pivot_col + nrows).saturating_sub(ncols);
+        let upper = (nrows - 1).min(pivot_col);
+        let last = (nrows - 1).min(upper + 32);
+        let (word, lane) = (pivot_col / 16, pivot_col % 16);
+        // the current row, and the rows below it while the pivot so far is zero
+        let mut pivot = 0u8;
+        let mut still_zero = u64::MAX;
+        for row in lower..=last {
+            let value = rows[row][word][lane];
+            let (eq, gt) = (eq_mask(row, current), gt_mask(row, current));
+            let take = eq | (gt & still_zero);
+            selected[row - lower] = take;
+            pivot ^= take as u8 & value;
+            still_zero &= eq_mask(usize::from(value), 0) | !(eq | gt);
+        }
+        let pivot_is_zero = eq_mask(usize::from(pivot), 0);
+        let mut pivot_row = [vdupq_n_u8(0); W];
+        for row in lower..=last {
+            let mask = vdupq_n_u8(selected[row - lower] as u8);
+            for (j, pr) in pivot_row.iter_mut().enumerate() {
+                // SAFETY: a register of a row is sixteen bytes.
+                let x = unsafe { vld1q_u8(rows[row][j].as_ptr()) };
+                *pr = veorq_u8(*pr, vandq_u8(mask, x));
+            }
+        }
+        let inverse = multab1(&t, gf16::inv(pivot));
+        for pr in pivot_row.iter_mut() {
+            *pr = vqtbl1q_u8(inverse, *pr);
+        }
+        // the rows that may be the current one: it becomes the scaled pivot row if the pivot is
+        // not zero, and the rows below it lose their element in the pivot column
+        for row in lower..=upper {
+            let below = gt_mask(row, current) as u8;
+            let tab = multab1(&t, below & rows[row][word][lane]);
+            let copy = vdupq_n_u8((eq_mask(row, current) & !pivot_is_zero) as u8);
+            for (j, &pr) in pivot_row.iter().enumerate() {
+                let dst = rows[row][j].as_mut_ptr();
+                // SAFETY: a register of a row is sixteen bytes.
+                unsafe {
+                    let x = vbslq_u8(copy, pr, vld1q_u8(dst));
+                    vst1q_u8(dst, veorq_u8(x, vqtbl1q_u8(tab, pr)));
+                }
+            }
+        }
+        // the rows past `upper`, all below the current one but in the elimination's arithmetic
+        for row in upper + 1..nrows {
+            let below = gt_mask(row, current) as u8;
+            let tab = multab1(&t, below & rows[row][word][lane]);
+            for (j, &pr) in pivot_row.iter().enumerate() {
+                let dst = rows[row][j].as_mut_ptr();
+                // SAFETY: a register of a row is sixteen bytes.
+                unsafe { vst1q_u8(dst, veorq_u8(vld1q_u8(dst), vqtbl1q_u8(tab, pr))) };
+            }
+        }
+        current += (!pivot_is_zero & 1) as usize;
+    }
+    for (row, dst) in rows.iter().zip(a.chunks_exact_mut(ncols)) {
+        dst.copy_from_slice(&row.as_flattened()[..ncols]);
+    }
+    selected.zeroize();
+}
+
+/// `y − A r` into the last column of the `m` rows of `a` (`k·o + 1` elements one a byte), as
+/// [`crate::solve::subtract_a_times_r`]: sixteen products a register, `x^(log a + log r)` masked
+/// where either is zero, summed along the row and folded once (MAYO-C's `EF_mat_vec_mul`, which
+/// multiplies with `PMUL`).
+#[target_feature(enable = "neon")]
+fn subtract_a_times_r_in<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
+    let t = Tables::load();
+    let cols = ko + 1;
+    debug_assert_eq!(cols.div_ceil(16), W);
+    // r by registers, zero past k·o (the column of y among them), its logarithms and non-zero lanes
+    let mut padded = [[0u8; 16]; W];
+    padded.as_flattened_mut()[..ko].copy_from_slice(r);
+    let mut log_r = [vdupq_n_u8(0); W];
+    let mut nonzero_r = [vdupq_n_u8(0); W];
+    for ((lr, nz), bytes) in log_r.iter_mut().zip(nonzero_r.iter_mut()).zip(&padded) {
+        // SAFETY: a register of `padded` is sixteen bytes.
+        let rv = unsafe { vld1q_u8(bytes.as_ptr()) };
+        *lr = vqtbl1q_u8(t.log, rv);
+        *nz = vtstq_u8(rv, rv);
+    }
+    // each row through a padded copy, so that no load runs past the row or the matrix
+    let mut row_copy = [[0u8; 16]; W];
+    for (row, &yi) in a.chunks_exact_mut(cols).zip(y) {
+        row_copy.as_flattened_mut()[..cols].copy_from_slice(row);
+        let mut sum = vdupq_n_u8(0);
+        for ((bytes, &lr), &nz) in row_copy.iter().zip(&log_r).zip(&nonzero_r) {
+            // SAFETY: a register of `row_copy` is sixteen bytes.
+            let av = unsafe { vld1q_u8(bytes.as_ptr()) };
+            let product = vqtbl2q_u8(t.exp, vaddq_u8(vqtbl1q_u8(t.log, av), lr));
+            sum = veorq_u8(sum, vandq_u8(product, vandq_u8(vtstq_u8(av, av), nz)));
+        }
+        // the sixteen sums folded into one
+        let half = veor_u8(vget_low_u8(sum), vget_high_u8(sum));
+        let mut word = vget_lane_u64::<0>(vreinterpret_u64_u8(half));
+        word ^= word >> 32;
+        word ^= word >> 16;
+        word ^= word >> 8;
+        row[ko] = yi ^ (word as u8 & 0xf);
+    }
+    padded.as_flattened_mut().zeroize();
+    row_copy.as_flattened_mut().zeroize();
+}
+
+// The entry points for the rest of the crate. The kernels above carry `#[target_feature(enable =
+// "neon")]`, which makes their intrinsics callable without `unsafe`, and calling them needs the
+// feature in the caller's context too: each wrapper below vouches for it.
+
+/// The tables of the rows of `O` ([`o_multabs_in`]).
+pub(crate) fn o_multabs<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
+    // SAFETY: this module is compiled only where NEON is part of the target.
+    unsafe { o_multabs_in::<OP>(p, o) }
+}
+
+/// The tables of the columns of `V` ([`v_multabs_in`]).
+pub(crate) fn v_multabs<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
+    // SAFETY: as for `o_multabs`.
+    unsafe { v_multabs_in::<KP>(p, v, out) }
+}
+
+/// `P3` of key generation ([`p3_upper_in`]).
+pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &mut [[u64; L]],
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    // SAFETY: as for `o_multabs`.
+    unsafe { p3_upper_in::<L, R, OP>(p, p1, p2, o) }
+}
+
+/// `L` of the expanded secret key ([`p1p1t_times_o_in`]).
+pub(crate) fn p1p1t_times_o<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    o: &[u8],
+    l: &mut [[u64; L]],
+) {
+    // SAFETY: as for `o_multabs`.
+    unsafe { p1p1t_times_o_in::<L, R, OP>(p, p1, o, l) }
+}
+
+/// One attempt of signing ([`m_and_vpv_in`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn m_and_vpv<const L: usize, const R: usize, const KP: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2_or_l: &[[u64; L]],
+    use_l: bool,
+    ot: &[[[u8; 16]; OP]],
+    vt: &[[[u8; 16]; KP]],
+    lambda: &[[u64; L]],
+    buf: &mut crate::matrix::SignBuffers,
+) {
+    // SAFETY: as for `o_multabs`.
+    unsafe { m_and_vpv_in::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf) }
+}
+
+/// `S P Sᵀ` of verification ([`sps_in`]).
+pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    // SAFETY: as for `o_multabs`.
+    unsafe { sps_in::<L, R, KP>(p, p1, p2, p3, s, lambda) }
+}
+
+/// `y − A r` of signing ([`subtract_a_times_r_in`]).
+pub(crate) fn subtract_a_times_r<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
+    // SAFETY: as for `o_multabs`.
+    unsafe { subtract_a_times_r_in::<W>(a, y, r, ko) }
+}
+
+/// The echelon form of signing ([`echelon_form_in`]).
+pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
+    // SAFETY: as for `o_multabs`.
+    unsafe { echelon_form_in::<W>(a, nrows, ncols) }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    use super::*;
+    use crate::matrix::{self, SignBuffers};
+    use crate::params::with_shape;
+
+    fn random_mvecs<const L: usize>(rng: &mut StdRng, m: usize, len: usize) -> Vec<[u64; L]> {
+        (0..len)
+            .map(|_| {
+                let mut v: [u64; L] = core::array::from_fn(|_| rng.r#gen());
+                if !m.is_multiple_of(16) {
+                    v[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
+                }
+                v
+            })
+            .collect()
+    }
+
+    fn random_elements(rng: &mut StdRng, len: usize) -> Vec<u8> {
+        (0..len).map(|_| rng.gen_range(0..16)).collect()
+    }
+
+    /// Buffers for both backends: the portable one needs `P1ᵀ Vᵀ` apart.
+    fn buffers(p: &Params) -> SignBuffers {
+        let (v, o, k, mvl) = (p.v(), p.o(), p.k(), p.m_vec_limbs());
+        SignBuffers {
+            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
+            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
+            pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
+            pt: wipe::Secret::new(vec![0u64; v * k * mvl]),
+        }
+    }
+
+    fn kernels_match<
+        const L: usize,
+        const R: usize,
+        const K: usize,
+        const KP: usize,
+        const O: usize,
+        const OP: usize,
+    >(
+        p: &Params,
+    ) {
+        let mut rng = StdRng::seed_from_u64(0x6e65_6f6e);
+        let (n, m, v, o, k) = (p.n(), p.m(), p.v(), p.o(), p.k());
+        let name = p.name();
+        for _ in 0..3 {
+            let p1 = random_mvecs::<L>(&mut rng, m, triangle(v));
+            let p2 = random_mvecs::<L>(&mut rng, m, v * o);
+            let p3 = random_mvecs::<L>(&mut rng, m, triangle(o));
+            let lambda = random_mvecs::<L>(&mut rng, m, n);
+            let o_el = random_elements(&mut rng, v * o);
+            let om = matrix::masks(&o_el);
+
+            let (mut p2a, mut p2b) = (p2.clone(), p2.clone());
+            let a = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
+            let b = p3_upper::<L, R, OP>(p, &p1, &mut p2b, &o_el);
+            assert_eq!(a, b, "P3, {name}");
+            assert_eq!(p2a, p2b, "P1 O + P2, {name}");
+
+            let (mut la, mut lb) = (p2.clone(), p2.clone());
+            matrix::p1p1t_times_o(p, &p1, &om, &mut la);
+            p1p1t_times_o::<L, R, OP>(p, &p1, &o_el, &mut lb);
+            assert_eq!(la, lb, "(P1 + P1ᵀ) O + P2, {name}");
+
+            let v_el = random_elements(&mut rng, k * v);
+            let vm = matrix::masks(&v_el);
+            let mut vt = Vec::new();
+            v_multabs::<KP>(p, &v_el, &mut vt);
+            let ot = o_multabs::<OP>(p, &o_el);
+            for (use_l, w) in [(false, &p2), (true, &la)] {
+                let (mut ba, mut bb) = (buffers(p), buffers(p));
+                matrix::m_and_vpv(p, &p1, w, use_l, &om, &vm, &lambda, &mut ba);
+                m_and_vpv::<L, R, KP, OP>(p, &p1, w, use_l, &ot, &vt, &lambda, &mut bb);
+                assert_eq!(*ba.m, *bb.m, "M, use_l = {use_l}, {name}");
+                assert_eq!(*ba.vpv, *bb.vpv, "VPV, use_l = {use_l}, {name}");
+            }
+
+            let s = random_elements(&mut rng, k * n);
+            assert_eq!(
+                matrix::sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda),
+                sps::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
+                "S P Sᵀ, {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn kernels_agree_with_the_portable_ones() {
+        for p in Params::ALL {
+            with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
+                kernels_match::<L, R, K, KP, O, OP>(&p)
+            });
+        }
+    }
+
+    #[test]
+    fn echelon_form_agrees_with_the_portable_one() {
+        let mut rng = StdRng::seed_from_u64(0x6e65_6f6f);
+        for p in Params::ALL {
+            let (m, cols) = (p.m(), p.k() * p.o() + 1);
+            for trial in 0..12 {
+                let mut a = random_elements(&mut rng, m * cols);
+                match trial % 4 {
+                    // rank below m: a row repeated
+                    1 => {
+                        let first = a[..cols].to_vec();
+                        a[(m - 1) * cols..].copy_from_slice(&first);
+                    }
+                    // a zero column in the middle, and zero pivots to skip
+                    2 => {
+                        for row in 0..m {
+                            a[row * cols + cols / 2] = 0;
+                        }
+                    }
+                    // sparse rows: few non-zero elements
+                    3 => {
+                        for e in a.iter_mut() {
+                            if rng.gen_range(0..8) != 0 {
+                                *e = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let mut b = a.clone();
+                with_shape!(p, [W = row_words] => {
+                    crate::solve::echelon_form::<W>(&mut a, m, cols);
+                    echelon_form::<W>(&mut b, m, cols);
+                });
+                assert_eq!(a, b, "{} trial {trial}", p.name());
+            }
+        }
+    }
+
+    #[test]
+    fn a_times_r_agrees_with_the_portable_one() {
+        let mut rng = StdRng::seed_from_u64(0x6e65_6f70);
+        for p in Params::ALL {
+            let (m, ko) = (p.m(), p.k() * p.o());
+            for _ in 0..10 {
+                // the last column holds anything: both overwrite it
+                let mut a = random_elements(&mut rng, m * (ko + 1));
+                let y = random_elements(&mut rng, m);
+                let r = random_elements(&mut rng, ko);
+                let mut b = a.clone();
+                crate::solve::subtract_a_times_r(&mut a, &y, &r, ko);
+                with_shape!(p, [W = row_words] => subtract_a_times_r::<W>(&mut b, &y, &r, ko));
+                assert_eq!(a, b, "{}", p.name());
+            }
+        }
+    }
+
+    #[test]
+    fn tables_hold_the_products() {
+        // SAFETY: NEON is part of the target of this module.
+        let t = unsafe { Tables::load() };
+        for a in 0..16u8 {
+            for b in 0..16u8 {
+                let mut bytes = [0u8; 16];
+                // SAFETY: as above, and the store writes the sixteen bytes of `bytes`.
+                unsafe { vst1q_u8(bytes.as_mut_ptr(), multab2(&t, a, b)) };
+                for (i, &byte) in bytes.iter().enumerate() {
+                    let i = i as u8;
+                    assert_eq!(
+                        byte,
+                        gf16::mul(a, i) | (gf16::mul(b, i) << 4),
+                        "{a}, {b}, {i}"
+                    );
+                }
+            }
+        }
+    }
+}

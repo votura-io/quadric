@@ -65,13 +65,17 @@
 //! # Side channels
 //!
 //! The arithmetic on secrets is branch-free in every build, and no memory address depends on a
-//! secret. The product of a vector (an m-vector, a row of the linear system, a column of `O`) by a
-//! scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks of the scalar's
-//! bits, the scalar products select with masks, and the echelon form and the back substitution
-//! select their rows and columns with masks. The masks pass through optimization barriers, so that
-//! the compiler cannot turn a select into a branch. The source multiplies no secret as an integer,
-//! where the reference's products multiply bit planes by integers and rely on multiplication
-//! taking a time independent of its operands.
+//! secret. On AArch64 the products of m-vectors by scalars, `y − A r` and the echelon form use
+//! NEON: table lookups in registers (`TBL`), the tables of a scalar built by `TBL` on constant
+//! tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction whose time could
+//! depend on a secret, as in quadric-uov's NEON path. Elsewhere, and for the products that NEON
+//! does not take, the product of a vector (an m-vector, a row of the linear system, a column of
+//! `O`) by a scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks of the
+//! scalar's bits. The scalar products select with masks, and the echelon form and the back
+//! substitution select their rows and columns with masks. The masks pass through optimization
+//! barriers, so that the compiler cannot turn a select into a branch. The source multiplies no
+//! secret as an integer, where the reference's products multiply bit planes by integers and rely
+//! on multiplication taking a time independent of its operands.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
@@ -94,7 +98,15 @@ mod gf16;
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
 mod kat_support;
+// the portable products serve the targets without a vector backend and the tests of the NEON
+// backend, which takes their place on AArch64
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
 mod matrix;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon;
 mod params;
 mod prng;
 mod solve;
@@ -114,7 +126,6 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::gf16::Masks;
 use crate::params::LAMBDA_SEED_BYTES;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, triangle};
 
@@ -173,7 +184,7 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about three and a half times what they use in an
-/// optimized build, which was at most 4,080 bytes on AArch64 macOS (rustc 1.100.1) and 4,688
+/// optimized build, which was at most 4,112 bytes on AArch64 macOS (rustc 1.100.1) and 4,688
 /// bytes on x86-64 Linux (rustc 1.100.0), both for signing with a compact key (2026-12-01, the
 /// deepest word changed below the caller's frame, which a probe had filled with a pattern). A
 /// thread that runs these needs about this much more stack.
@@ -292,19 +303,28 @@ pub fn keygen_from_seed(params: &Params, seed: &[u8]) -> Result<KeyPair, Error> 
 fn keygen_inner(p: &Params, seed: &[u8]) -> PublicKey {
     #[cfg(feature = "constant-time")]
     let _dit = side_channel_toolkit::dit::DitGuard::new();
-    with_shape!(p, [L = m_vec_limbs, MB = m_bytes, O = o] => keygen_core::<L, MB, O>(p, seed))
+    with_shape!(p, [L = m_vec_limbs, MB = m_bytes, O = o, R = m_vec_regs, OP = o_pairs] => {
+        keygen_core::<L, MB, O, R, OP>(p, seed)
+    })
 }
 
-fn keygen_core<const L: usize, const MB: usize, const O: usize>(
+/// Key generation with the sizes of the set as constants: `O` for the portable products, `R` (the
+/// loads of an m-vector) and `OP` (the tables of a row of `O`) for the NEON ones.
+fn keygen_core<const L: usize, const MB: usize, const O: usize, const R: usize, const OP: usize>(
     p: &Params,
     seed: &[u8],
 ) -> PublicKey {
     let parts = expand_seed(p, seed);
     let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-    let om = wipe::Secret::new(matrix::masks(&parts.o));
     // P2 becomes P1 O + P2, which depends on O
     let mut p2 = wipe::Secret::new(p2);
-    let p3 = matrix::p3_upper::<L, O>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &om);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let p3 = neon::p3_upper::<L, R, OP>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let p3 = {
+        let om = wipe::Secret::new(matrix::masks(&parts.o));
+        matrix::p3_upper::<L, O>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &om)
+    };
     let mut p3_bytes = vec![0u8; p.p3_bytes()];
     gf16::pack_m_vecs::<L, MB>(&p3, &mut p3_bytes);
     // the public key, derived from the secret seed (ctgrind)
@@ -415,17 +435,26 @@ impl SecretKey {
     fn expand_inner(&self) -> ExpandedSecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
-        with_shape!(self.params, [L = m_vec_limbs, MB = m_bytes] => self.expand_core::<L, MB>())
+        with_shape!(self.params, [L = m_vec_limbs, MB = m_bytes, R = m_vec_regs, OP = o_pairs] => {
+            self.expand_core::<L, MB, R, OP>()
+        })
     }
 
-    fn expand_core<const L: usize, const MB: usize>(&self) -> ExpandedSecretKey {
+    fn expand_core<const L: usize, const MB: usize, const R: usize, const OP: usize>(
+        &self,
+    ) -> ExpandedSecretKey {
         let p = &self.params;
         let mut parts = expand_seed(p, self.seed());
         let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-        let om = wipe::Secret::new(matrix::masks(&parts.o));
         // L = (P1 + P1ᵀ) O + P2, secret from here on
         let mut l = wipe::Secret::new(p2);
-        matrix::p1p1t_times_o(p, mvecs::<L>(&p1), &om, mvecs_mut::<L>(&mut l));
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(&p1), &parts.o, mvecs_mut::<L>(&mut l));
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let om = wipe::Secret::new(matrix::masks(&parts.o));
+            matrix::p1p1t_times_o(p, mvecs::<L>(&p1), &om, mvecs_mut::<L>(&mut l));
+        }
         ExpandedSecretKey {
             params: *p,
             seed: self.seed,
@@ -472,10 +501,13 @@ impl SecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let p = &self.params;
-        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words] => {
+        with_shape!(p, [
+            L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words,
+            R = m_vec_regs, KP = k_pairs, OP = o_pairs,
+        ] => {
             let parts = expand_seed(p, self.seed());
             let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-            sign_core::<L, MB, VL, W>(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
+            sign_core::<L, MB, VL, W, R, KP, OP>(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
         })
     }
 }
@@ -648,8 +680,11 @@ impl ExpandedSecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let p = &self.params;
-        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words] => {
-            sign_core::<L, MB, VL, W>(p, self.seed(), &self.o, &self.p1, &self.l, true, msg, r)
+        with_shape!(p, [
+            L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words,
+            R = m_vec_regs, KP = k_pairs, OP = o_pairs,
+        ] => {
+            sign_core::<L, MB, VL, W, R, KP, OP>(p, self.seed(), &self.o, &self.p1, &self.l, true, msg, r)
         })
     }
 }
@@ -662,9 +697,18 @@ thread_local! {
 
 /// `MAYO.Sign` (`sign_signature_internal`) for a key that holds `L` (`use_l`) or `P2`, with the
 /// sizes of the parameter set as constants ([`with_shape`]): `L` limbs and `MB` bytes an m-vector,
-/// `VL` limbs a vector of `v` elements, `W` words a row of the linear system.
+/// `VL` limbs a vector of `v` elements, `W` words a row of the linear system, and for the NEON
+/// backend `R` loads an m-vector, `KP` and `OP` tables `k` and `o` scalars.
 #[allow(clippy::too_many_arguments)]
-fn sign_core<const L: usize, const MB: usize, const VL: usize, const W: usize>(
+fn sign_core<
+    const L: usize,
+    const MB: usize,
+    const VL: usize,
+    const W: usize,
+    const R: usize,
+    const KP: usize,
+    const OP: usize,
+>(
     p: &Params,
     seed: &[u8],
     o: &[u8],
@@ -689,11 +733,18 @@ fn sign_core<const L: usize, const MB: usize, const VL: usize, const W: usize>(
     h.update(digest);
     h.update(&salt);
     h.update(seed);
+    // the tables of O and of V (NEON), or their masks (portable)
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let ot = neon::o_multabs::<OP>(p, o);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let mut vt = neon::Wiped::<[[u8; 16]; KP]>::with_capacity(v);
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     let om = wipe::Secret::new(matrix::masks(o));
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let mut vm = wipe::Secret::new(vec![gf16::Masks::default(); k * v]);
     let ocols = matrix::o_columns::<VL>(p, o);
     let mut vbytes = wipe::Secret::new(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
     let mut vdec = wipe::Secret::new(vec![0u8; k * v]);
-    let mut vm = wipe::Secret::new(vec![Masks::default(); k * v]);
     let mut buf = matrix::SignBuffers::new(p, use_l);
     let cols = k * od + 1;
     let mut a = wipe::Secret::new(vec![0u8; p.m() * cols]);
@@ -710,11 +761,19 @@ fn sign_core<const L: usize, const MB: usize, const VL: usize, const W: usize>(
         for (i, vi) in vdec.chunks_exact_mut(v).enumerate() {
             gf16::decode(&vbytes[i * p.v_bytes()..], vi);
         }
-        for (f, &e) in vm.iter_mut().zip(vdec.iter()) {
-            *f = Masks::new(e);
-        }
         let (p1, p2_or_l) = (mvecs::<L>(p1), mvecs::<L>(p2_or_l));
-        matrix::m_and_vpv(p, p1, p2_or_l, use_l, &om, &vm, &lambda, &mut buf);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            neon::v_multabs::<KP>(p, &vdec, &mut vt);
+            neon::m_and_vpv::<L, R, KP, OP>(p, p1, p2_or_l, use_l, &ot, &vt, &lambda, &mut buf);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            for (f, &e) in vm.iter_mut().zip(vdec.iter()) {
+                *f = gf16::Masks::new(e);
+            }
+            matrix::m_and_vpv(p, p1, p2_or_l, use_l, &om, &vm, &lambda, &mut buf);
+        }
         matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
         matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), &mut a);
         gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
@@ -881,10 +940,18 @@ impl ExpandedPublicKey {
         if sig.s.len() != (p.k() * p.n()).div_ceil(2) || sig.salt.len() != p.salt_bytes() {
             return false;
         }
-        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, K = k] => self.verify_core::<L, MB, K>(msg, sig))
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, K = k, R = m_vec_regs, KP = k_pairs] => {
+            self.verify_core::<L, MB, K, R, KP>(msg, sig)
+        })
     }
 
-    fn verify_core<const L: usize, const MB: usize, const K: usize>(
+    fn verify_core<
+        const L: usize,
+        const MB: usize,
+        const K: usize,
+        const R: usize,
+        const KP: usize,
+    >(
         &self,
         msg: &[u8],
         sig: &Signature,
@@ -901,6 +968,9 @@ impl ExpandedPublicKey {
             mvecs::<L>(&self.p2),
             mvecs::<L>(&self.p3),
         );
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let mut sps = neon::sps::<L, R, KP>(p, p1, p2, p3, &s, &lambda);
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         let mut sps = matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda);
         let mut y = vec![0u8; p.m()];
         matrix::compute_rhs(p, &mut sps, &vec![0u8; p.m()], &mut y);

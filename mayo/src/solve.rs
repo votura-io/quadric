@@ -28,7 +28,7 @@ const KO_MAX: usize = 144;
 /// it cannot know it to be 0 or all ones and turn the use into a conditional select on a secret
 /// (as LLVM did for AArch64 without it, rustc 1.100.1).
 #[inline(always)]
-fn eq_mask(a: usize, b: usize) -> u64 {
+pub(crate) fn eq_mask(a: usize, b: usize) -> u64 {
     let x = (a ^ b) as u64;
     let top = black_box(x | x.wrapping_neg());
     black_box(((!top as i64) >> 63) as u64)
@@ -37,7 +37,7 @@ fn eq_mask(a: usize, b: usize) -> u64 {
 /// All ones if `a > b`, else zero (`ct_64_is_greater_than`), for `a, b < 2⁶³`: the sign of
 /// `b − a`, spread by an arithmetic shift, with the barriers of [`eq_mask`].
 #[inline(always)]
-fn gt_mask(a: usize, b: usize) -> u64 {
+pub(crate) fn gt_mask(a: usize, b: usize) -> u64 {
     let difference = black_box((b as i64).wrapping_sub(a as i64));
     black_box((difference >> 63) as u64)
 }
@@ -46,7 +46,13 @@ fn gt_mask(a: usize, b: usize) -> u64 {
 /// leading ones (`EF`). The rows are packed sixteen elements to a word, `W = ⌈ncols/16⌉` words, a
 /// constant of the parameter set. For each column, the pivot row accumulates the current row and,
 /// while its element in the column is zero, each row below it in the window, it is scaled to a
-/// leading one, written to the current row if non-zero, and eliminated from the rows below.
+/// leading one, written to the current row if non-zero, and eliminated from the rows below. On
+/// AArch64 the NEON backend takes its place ([`crate::neon::echelon_form`]), and the tests compare
+/// the two.
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
 pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert_eq!(ncols.div_ceil(16), W);
     let mut packed = wipe::Secret::new(vec![[0u64; W]; nrows]);
@@ -125,7 +131,11 @@ fn word_of_bytes(bytes: &[u8], i: usize) -> u64 {
 /// the bit planes of `r`, spread to masks, the carry-less products (at most seven bits a byte)
 /// summed unreduced along the row, the eight sums folded into one and reduced once
 /// (`EF_mat_vec_mul` of MAYO-C's NEON backend does it with vector multiplications).
-fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     const LOW_BITS: u64 = 0x0101_0101_0101_0101;
     let words = ko.div_ceil(8);
     // bit b of each element of r spread over its byte, eight elements a word, zero past k·o
@@ -174,8 +184,16 @@ pub(crate) fn sample_solution<const W: usize>(
     debug_assert!(a.len() == m * cols && r.len() == ko && x.len() == ko + 1);
     x[..ko].copy_from_slice(r);
     x[ko] = 0;
-    subtract_a_times_r(a, y, r, ko);
-    echelon_form::<W>(a, m, cols);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        crate::neon::subtract_a_times_r::<W>(a, y, r, ko);
+        crate::neon::echelon_form::<W>(a, m, cols);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        subtract_a_times_r(a, y, r, ko);
+        echelon_form::<W>(a, m, cols);
+    }
     let mut full_rank = 0u8;
     for &e in &a[(m - 1) * cols..][..ko] {
         full_rank |= e;

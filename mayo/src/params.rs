@@ -295,6 +295,22 @@ impl Params {
         (self.k * self.o + 1).div_ceil(16)
     }
 
+    /// The loads of sixteen bytes that an m-vector takes in the NEON backend, `⌈L/2⌉`
+    /// (`NEON_REGISTER_PER_M_VEC`), the last one at limb `L − 2`.
+    pub(crate) const fn m_vec_regs(&self) -> usize {
+        self.m_vec_limbs().div_ceil(2)
+    }
+
+    /// The tables of two scalars that `k` scalars take, `⌈k/2⌉` (`K_OVER_2`).
+    pub(crate) const fn k_pairs(&self) -> usize {
+        self.k.div_ceil(2)
+    }
+
+    /// The tables of two scalars that `o` scalars take, `⌈o/2⌉` (`O_NEON_ROUND_UP / 2`).
+    pub(crate) const fn o_pairs(&self) -> usize {
+        self.o.div_ceil(2)
+    }
+
     /// The parameter set, for [`with_shape`].
     pub(crate) const fn set(&self) -> Set {
         self.set
