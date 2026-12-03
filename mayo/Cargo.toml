@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mayo"
-version = "0.1.2"
+version = "0.1.3"
 description = "The MAYO signature scheme of the NIST round-3 submission (MAYO_1, MAYO_2, MAYO_3, MAYO_5), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mayo"
 readme = "README.md"

@@ -3,7 +3,7 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-04
 
 ### Added
 
@@ -28,6 +28,7 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   took 1.00 to 1.11 times less time.
 - The 8 KiB stack wipe covers about 1.6 times the deepest use, which the AVX2 backend raises to
   5,144 bytes on x86-64 (signing with a compact key of MAYO_5).
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.2.
 
 ## [0.1.2] - 2026-12-03
 
