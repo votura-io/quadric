@@ -26,8 +26,8 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   order of `Vᵀ`, as those of verification and key generation did already. They serve processors
   without AVX2 and targets without a vector backend: on x86-64 with AVX2 switched off, signing
   took 1.00 to 1.11 times less time.
-- The 8 KiB stack wipe covers about 1.6 times the deepest use, which the AVX2 backend raises to
-  5,144 bytes on x86-64 (signing with a compact key of MAYO_5).
+- The 8 KiB stack wipe covers about 1.6 times the deepest use, 5,208 bytes on x86-64 with AVX2
+  (signing with a compact key of MAYO_2) and 5,192 without, up from 4,752 in 0.1.2.
 - The API, the outputs and the minimum Rust version (1.95) are those of 0.1.2.
 
 ## [0.1.2] - 2026-12-03
