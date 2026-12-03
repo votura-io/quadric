@@ -18,13 +18,17 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8,
-    _mm_cmpgt_epi8, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi8,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_si128, _mm_storeu_si128,
-    _mm_sub_epi8, _mm_xor_si128, _mm256_add_epi8, _mm256_and_si256, _mm256_andnot_si256,
-    _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cmpgt_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_or_si256,
-    _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
-    _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
+    _mm_cmpgt_epi8, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_or_si128,
+    _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_sll_epi64, _mm_slli_epi16,
+    _mm_srl_epi64, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
+    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi8,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256,
+    _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sll_epi64, _mm256_slli_epi16,
+    _mm256_srl_epi64, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
 
 use zeroize::Zeroize;
@@ -807,8 +811,269 @@ fn subtract_a_times_r_in(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     row_copy.zeroize();
 }
 
+/// Sixteen bytes of ones, then sixteen of zeros: the sixteen bytes at `16 − n` keep the first `n`.
+const FIRST_LANES: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = 0xff;
+        i += 1;
+    }
+    t
+};
+
+/// The 16 × 16 bytes at `src` (rows `ss` bytes apart) transposed into `dst` (rows `ds` bytes
+/// apart), `dst[j·ds + i] = src[i·ss + j]`, by the unpacks of ever wider lanes, the network of the
+/// NEON backend's `transpose_16x16`.
+///
+/// # Safety
+/// The sixteen rows of sixteen bytes at `src` and at `dst` are inside their buffers.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_16x16(src: *const u8, ss: usize, dst: *mut u8, ds: usize) {
+    let mut r = [_mm_setzero_si128(); 16];
+    let mut t = [_mm_setzero_si128(); 16];
+    for (i, ri) in r.iter_mut().enumerate() {
+        // SAFETY: row `i` of the block at `src` is inside the caller's buffer.
+        *ri = unsafe { _mm_loadu_si128(src.add(i * ss).cast()) };
+    }
+    for i in 0..8 {
+        t[2 * i] = _mm_unpacklo_epi8(r[2 * i], r[2 * i + 1]);
+        t[2 * i + 1] = _mm_unpackhi_epi8(r[2 * i], r[2 * i + 1]);
+    }
+    for g in 0..4 {
+        let (a, b, c, d) = (t[4 * g], t[4 * g + 1], t[4 * g + 2], t[4 * g + 3]);
+        r[4 * g] = _mm_unpacklo_epi16(a, c);
+        r[4 * g + 1] = _mm_unpackhi_epi16(a, c);
+        r[4 * g + 2] = _mm_unpacklo_epi16(b, d);
+        r[4 * g + 3] = _mm_unpackhi_epi16(b, d);
+    }
+    for h in 0..2 {
+        for j in 0..4 {
+            let (a, b) = (r[8 * h + j], r[8 * h + j + 4]);
+            t[8 * h + 2 * j] = _mm_unpacklo_epi32(a, b);
+            t[8 * h + 2 * j + 1] = _mm_unpackhi_epi32(a, b);
+        }
+    }
+    for j in 0..8 {
+        r[2 * j] = _mm_unpacklo_epi64(t[j], t[j + 8]);
+        r[2 * j + 1] = _mm_unpackhi_epi64(t[j], t[j + 8]);
+    }
+    for (i, &ri) in r.iter().enumerate() {
+        // SAFETY: row `i` of the block at `dst` is inside the caller's buffer.
+        unsafe { _mm_storeu_si128(dst.add(i * ds).cast(), ri) };
+    }
+}
+
+/// The back substitution of [`crate::solve::back_substitution`], as the NEON backend's: the
+/// coefficient columns transposed once, the rows above losing `u` times their element in a column
+/// sixteen at a time with `PSHUFB` and the table of `u`.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    let cols = ko + 1;
+    assert!(m >= 16 && ko >= 16 && a.len() == m * cols && x.len() > ko);
+    let t = Tables::load();
+    let stride = m.div_ceil(16) * 16;
+    let mut tt = Wiped(vec![0u8; ko * stride]);
+    for bc in 0..ko.div_ceil(16) {
+        let col = (16 * bc).min(ko - 16);
+        for br in 0..m.div_ceil(16) {
+            let i = (16 * br).min(m - 16);
+            // SAFETY: rows i..i + 16 < m and columns col..col + 16 ≤ ko of `a`, and rows
+            // col..col + 16 ≤ ko and columns i..i + 16 ≤ stride of `tt`.
+            unsafe {
+                transpose_16x16(
+                    a.as_ptr().add(i * cols + col),
+                    cols,
+                    tt.as_mut_ptr().add(col * stride + i),
+                    stride,
+                );
+            }
+        }
+    }
+    let mut y = Wiped(vec![0u8; stride]);
+    for (yi, row) in y.iter_mut().zip(a.chunks_exact(cols)) {
+        *yi = row[ko];
+    }
+    for row in (0..m).rev() {
+        let mut finished = 0u8;
+        let col_upper_bound = (row + 32 / (m - row)).min(ko);
+        let (full, rem) = (row / 16, row % 16);
+        // SAFETY: the sixteen bytes at 16 − rem are inside the 32 of the table.
+        let above = unsafe { _mm_loadu_si128(FIRST_LANES.as_ptr().add(16 - rem).cast()) };
+        for col in row..=col_upper_bound {
+            let elt = if col < ko {
+                a[row * cols + col]
+            } else {
+                y[row]
+            };
+            let correct = (!eq_mask(usize::from(elt), 0) as u8) & !finished;
+            let u = correct & y[row];
+            x[col] ^= u;
+            let tab = multab1(&t, u);
+            for c in 0..=full {
+                // SAFETY: the sixteen bytes at 16c ≤ 16·full < stride are inside `y`, and inside
+                // column `col` of `tt` when col < ko.
+                unsafe {
+                    let yp = y.as_mut_ptr().add(16 * c).cast::<__m128i>();
+                    let yv = _mm_loadu_si128(yp);
+                    let cv = if col < ko {
+                        _mm_loadu_si128(tt.as_ptr().add(col * stride + 16 * c).cast())
+                    } else {
+                        yv
+                    };
+                    let mut product = _mm_shuffle_epi8(tab, cv);
+                    if c == full {
+                        product = _mm_and_si128(product, above);
+                    }
+                    _mm_storeu_si128(yp, _mm_xor_si128(yv, product));
+                }
+            }
+            finished |= correct;
+        }
+    }
+}
+
+/// `d[..4] ^= v`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn xor_words4(d: &mut [u64], v: __m256i) {
+    let d = &mut d[..4];
+    // SAFETY: the four words of `d`.
+    unsafe {
+        let p = d.as_mut_ptr().cast::<__m256i>();
+        _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), v));
+    }
+}
+
+/// `d[..2] ^= v`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn xor_words2(d: &mut [u64], v: __m128i) {
+    let d = &mut d[..2];
+    // SAFETY: the two words of `d`.
+    unsafe {
+        let p = d.as_mut_ptr().cast::<__m128i>();
+        _mm_storeu_si128(p, _mm_xor_si128(_mm_loadu_si128(p), v));
+    }
+}
+
+/// The words `s[..4]`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_words4(s: &[u64]) -> __m256i {
+    let s = &s[..4];
+    // SAFETY: the four words of `s`.
+    unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
+}
+
+/// The words `s[..2]`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_words2(s: &[u64]) -> __m128i {
+    let s = &s[..2];
+    // SAFETY: the two words of `s`.
+    unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
+}
+
+/// [`crate::matrix::add_shifted`] after MAYO-C's AVX2 `m_compute_A_acc`: limbs `l, …, l + 3` of
+/// the m-vectors of four columns transposed in registers (`avx2_transpose_4x4_epi64`) into the
+/// words of four rows, shifted left by `bits` and right by `64 − bits` into their rows of `A`;
+/// then two columns with SSE2, and an odd last column with the portable code. Where MAYO-C reads
+/// past the last limb into slack, a group of limbs short of four is the group that ends at the
+/// last limb, of which the rows already done are skipped.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn add_shifted_in<const L: usize>(
+    a: &mut [u64],
+    width: usize,
+    row0: usize,
+    col: usize,
+    mcols: &[[u64; L]],
+    bits: usize,
+) {
+    const { assert!(L >= 4) };
+    let (shl, shr) = (
+        _mm_cvtsi32_si128(bits as i32),
+        _mm_cvtsi32_si128(64 - bits as i32),
+    );
+    let o = mcols.len();
+    let mut c = 0;
+    while c + 4 <= o {
+        let mut l = 0;
+        while l < L {
+            let base = l.min(L - 4);
+            let (t0, t1, t2, t3) = (
+                load_words4(&mcols[c][base..]),
+                load_words4(&mcols[c + 1][base..]),
+                load_words4(&mcols[c + 2][base..]),
+                load_words4(&mcols[c + 3][base..]),
+            );
+            let (u0, u1) = (_mm256_unpacklo_epi64(t0, t1), _mm256_unpackhi_epi64(t0, t1));
+            let (u2, u3) = (_mm256_unpacklo_epi64(t2, t3), _mm256_unpackhi_epi64(t2, t3));
+            let rows = [
+                _mm256_permute2x128_si256::<0x20>(u0, u2),
+                _mm256_permute2x128_si256::<0x20>(u1, u3),
+                _mm256_permute2x128_si256::<0x31>(u0, u2),
+                _mm256_permute2x128_si256::<0x31>(u1, u3),
+            ];
+            for (j, &r) in rows.iter().enumerate().skip(l - base) {
+                let i = (row0 + base + j) * width + col + c;
+                xor_words4(&mut a[i..], _mm256_sll_epi64(r, shl));
+                if bits > 0 {
+                    xor_words4(&mut a[i + width..], _mm256_srl_epi64(r, shr));
+                }
+            }
+            l = base + 4;
+        }
+        c += 4;
+    }
+    if c + 2 <= o {
+        let mut l = 0;
+        while l < L {
+            let base = l.min(L - 2);
+            let (t0, t1) = (
+                load_words2(&mcols[c][base..]),
+                load_words2(&mcols[c + 1][base..]),
+            );
+            let rows = [_mm_unpacklo_epi64(t0, t1), _mm_unpackhi_epi64(t0, t1)];
+            for (j, &r) in rows.iter().enumerate().skip(l - base) {
+                let i = (row0 + base + j) * width + col + c;
+                xor_words2(&mut a[i..], _mm_sll_epi64(r, shl));
+                if bits > 0 {
+                    xor_words2(&mut a[i + width..], _mm_srl_epi64(r, shr));
+                }
+            }
+            l = base + 2;
+        }
+        c += 2;
+    }
+    crate::matrix::add_shifted(a, width, row0, col + c, &mcols[c..], bits);
+}
+
 // The entry points for the rest of the crate. Each takes the token that `detect` made, which is
 // the safety argument of its one `unsafe` call.
+
+/// The products by `z^l` of `compute_a`.
+pub(crate) fn add_shifted<const L: usize>(
+    _: Avx2,
+    a: &mut [u64],
+    width: usize,
+    row0: usize,
+    col: usize,
+    mcols: &[[u64; L]],
+    bits: usize,
+) {
+    // SAFETY: an `Avx2` token exists only where the processor has AVX2.
+    unsafe { add_shifted_in(a, width, row0, col, mcols, bits) }
+}
+
+/// The back substitution of signing.
+pub(crate) fn back_substitution(_: Avx2, a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    // SAFETY: an `Avx2` token exists only where the processor has AVX2.
+    unsafe { back_substitution_in(a, x, m, ko) }
+}
 
 /// The echelon form of the linear system of signing.
 pub(crate) fn echelon_form(_: Avx2, a: &mut [u8], nrows: usize, ncols: usize) {
@@ -1039,6 +1304,94 @@ mod tests {
                 assert_eq!(a, b, "{} trial {trial}", p.name());
             }
         }
+    }
+
+    #[test]
+    fn transpose_transposes() {
+        if detect().is_none() {
+            eprintln!("no AVX2: the AVX2 transpose was not run");
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(0x6176_7835);
+        let (rows, cols, ds) = (20, 37, 24);
+        let src = random_elements(&mut rng, rows * cols);
+        for (i0, j0) in [(0, 0), (4, 21), (3, 7)] {
+            let mut dst = vec![0u8; 16 * ds];
+            // SAFETY: AVX2 was just detected, and the blocks are inside both buffers.
+            unsafe {
+                transpose_16x16(src.as_ptr().add(i0 * cols + j0), cols, dst.as_mut_ptr(), ds)
+            };
+            for i in 0..16 {
+                for j in 0..16 {
+                    assert_eq!(
+                        dst[j * ds + i],
+                        src[(i0 + i) * cols + j0 + j],
+                        "({i0}, {j0}) {i} {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The back substitution against the portable one, on the echelon forms of random systems of
+    /// full rank.
+    #[test]
+    fn back_substitution_agrees_with_the_portable_one() {
+        let Some(simd) = detect() else {
+            eprintln!("no AVX2: the AVX2 back substitution was not run");
+            return;
+        };
+        let mut rng = StdRng::seed_from_u64(0x6176_7836);
+        for p in Params::ALL {
+            let (m, ko) = (p.m(), p.k() * p.o());
+            let cols = ko + 1;
+            let mut done = 0;
+            while done < 6 {
+                let mut a = random_elements(&mut rng, m * cols);
+                with_shape!(p, [W = row_words] => crate::solve::echelon_form::<W>(&mut a, m, cols));
+                if a[(m - 1) * cols..][..ko].iter().all(|&e| e == 0) {
+                    continue;
+                }
+                let mut x = random_elements(&mut rng, ko + 1);
+                x[ko] = 0;
+                let (mut a2, mut x2) = (a.clone(), x.clone());
+                crate::solve::back_substitution(&mut a, &mut x, m, ko);
+                back_substitution(simd, &mut a2, &mut x2, m, ko);
+                assert_eq!(x, x2, "{}", p.name());
+                done += 1;
+            }
+        }
+    }
+
+    /// `add_shifted` against the portable one, for the limb counts of the four sets, every number
+    /// of columns up to 17 and every shift of the first two blocks of rows.
+    #[test]
+    fn add_shifted_agrees_with_the_portable_one() {
+        let Some(simd) = detect() else {
+            eprintln!("no AVX2: the AVX2 add_shifted was not run");
+            return;
+        };
+        fn check<const L: usize>(rng: &mut StdRng, simd: Avx2) {
+            let (width, col) = (48, 3);
+            for o in 1..=17 {
+                let mcols: Vec<[u64; L]> = (0..o)
+                    .map(|_| core::array::from_fn(|_| rng.r#gen()))
+                    .collect();
+                for l in 0..32 {
+                    let (row0, bits) = (l / 16, 4 * (l % 16));
+                    let a: Vec<u64> = (0..width * (row0 + L + 1)).map(|_| rng.r#gen()).collect();
+                    let (mut a1, mut a2) = (a.clone(), a);
+                    crate::matrix::add_shifted(&mut a1, width, row0, col, &mcols, bits);
+                    add_shifted(simd, &mut a2, width, row0, col, &mcols, bits);
+                    assert_eq!(a1, a2, "L {L}, o {o}, l {l}");
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x6176_7837);
+        check::<4>(&mut rng, simd);
+        check::<5>(&mut rng, simd);
+        check::<7>(&mut rng, simd);
+        check::<9>(&mut rng, simd);
     }
 
     #[test]

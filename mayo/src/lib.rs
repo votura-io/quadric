@@ -65,22 +65,22 @@
 //! # Side channels
 //!
 //! The arithmetic on secrets is branch-free in every build, and no memory address depends on a
-//! secret. On AArch64 the products of m-vectors by scalars, `y − A r` and the echelon form use
-//! NEON: table lookups in registers (`TBL`), the tables of a scalar built by `TBL` on constant
-//! tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction whose time could
-//! depend on a secret, as in quadric-uov's NEON path. The Arm Architecture Reference Manual (DDI
-//! 0487 M.d, section B1.5.6) lists `TBL`, and every vector instruction that the NEON code applies
-//! to secrets, among the data-independent-time instructions that DIT covers. On x86-64 processors
-//! with AVX2, detected at run time, the same operations use `VPSHUFB` on the same tables (built
-//! with `PSHUFB`), as quadric-uov uses `PSHUFB`: no feature of this crate asks x86-64 processors
-//! for data-independent timing. Elsewhere (other targets, and x86-64 without AVX2), and for the
-//! products that the vector backends do not take, the product of a vector (an m-vector, a row of
-//! the linear system, a column of `O`) by a scalar adds the vector's multiples by `x`, `x²` and
-//! `x³` selected by masks of the scalar's bits. The scalar products select with masks, and the
-//! echelon form and the back substitution select their rows and columns with masks. The masks pass
-//! through optimization barriers, so that the compiler cannot turn a select into a branch. The
-//! source multiplies no secret as an integer, where the reference's products multiply bit planes
-//! by integers and rely on multiplication taking a time independent of its operands.
+//! secret. On AArch64 the products of m-vectors by scalars, `y − A r`, the echelon form and the
+//! back substitution use NEON: table lookups in registers (`TBL`), the tables of a scalar built by
+//! `TBL` on constant tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction
+//! whose time could depend on a secret, as in quadric-uov's NEON path. The Arm Architecture
+//! Reference Manual (DDI 0487 M.d, section B1.5.6) lists `TBL`, and every vector instruction that
+//! the NEON code applies to secrets, among the data-independent-time instructions that DIT covers.
+//! On x86-64 processors with AVX2, detected at run time, the same operations use `VPSHUFB` on the
+//! same tables (built with `PSHUFB`), as quadric-uov uses `PSHUFB`: no feature of this crate asks
+//! x86-64 processors for data-independent timing. Elsewhere (other targets, and x86-64 without
+//! AVX2), and for the products that the vector backends do not take, the product of a vector (an
+//! m-vector, a row of the linear system, a column of `O`) by a scalar adds the vector's multiples
+//! by `x`, `x²` and `x³` selected by masks of the scalar's bits. The scalar products select with
+//! masks, and the echelon form and the back substitution select their rows and columns with masks.
+//! The masks pass through optimization barriers, so that the compiler cannot turn a select into a
+//! branch. The source multiplies no secret as an integer, where the reference's products multiply
+//! bit planes by integers and rely on multiplication taking a time independent of its operands.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
@@ -196,7 +196,7 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about 1.6 times what they use in an optimized build,
-/// which was at most 4,048 bytes on AArch64 macOS, and on x86-64 Linux 5,208 bytes with AVX2 and
+/// which was at most 3,840 bytes on AArch64 macOS, and on x86-64 Linux 5,208 bytes with AVX2 and
 /// 5,192 without (rustc 1.100), each for signing with a compact key (2026-12-03, the deepest word
 /// changed below the caller's frame, which a probe had filled with a pattern), as quadric-uov
 /// wipes about twice its use. A thread that runs these needs about this much more stack.

@@ -47,8 +47,8 @@ pub(crate) fn gt_mask(a: usize, b: usize) -> u64 {
 /// constant of the parameter set. For each column, the pivot row accumulates the current row and,
 /// while its element in the column is zero, each row below it in the window, it is scaled to a
 /// leading one, written to the current row if non-zero, and eliminated from the rows below. On
-/// AArch64 the NEON backend takes its place ([`crate::neon::echelon_form`]), and the tests compare
-/// the two.
+/// AArch64 the NEON backend takes its place (`neon::echelon_form`), on x86-64 with AVX2 the AVX2
+/// backend (`avx2::echelon_form`), and the tests compare each with this.
 #[cfg_attr(
     all(target_arch = "aarch64", target_feature = "neon"),
     allow(dead_code)
@@ -217,6 +217,32 @@ pub(crate) fn sample_solution<const W: usize>(
         return false;
     }
     // back substitution, the column of each row's leading one secret
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    crate::neon::back_substitution(a, x, m, ko);
+    #[cfg(target_arch = "x86_64")]
+    match crate::avx2::detect() {
+        Some(simd) => crate::avx2::back_substitution(simd, a, x, m, ko),
+        None => back_substitution(a, x, m, ko),
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )))]
+    back_substitution(a, x, m, ko);
+    true
+}
+
+/// The back substitution of [`sample_solution`] on the echelon form `a` (`m` rows of `k·o + 1`
+/// elements, one a byte), `x` holding `r`: from the last row up, the column of each row's leading
+/// one, secret, is found under masks among `row, …, row + ⌊32/(m − row)⌋`, `x` gains the row's
+/// value there, and the rows above lose that value times their element in that column, which
+/// changes their last column (`y`). The vector backends do the same on columns transposed once.
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    let cols = ko + 1;
     for row in (0..m).rev() {
         let mut finished = 0u8;
         let col_upper_bound = (row + 32 / (m - row)).min(ko);
@@ -242,7 +268,6 @@ pub(crate) fn sample_solution<const W: usize>(
             finished |= correct;
         }
     }
-    true
 }
 
 #[cfg(test)]

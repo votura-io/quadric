@@ -66,14 +66,17 @@ randomized function takes the caller's generator (the `rand_core` 0.6 traits).
   crate's, for lengths around the groups of eight blocks and streams read in pieces. The limbs that
   MAYO_1 and MAYO_2 take from the stream in place against its bytes, and `P1` and `P2` written in
   place against the unpacked ones.
-* **Products**: each product of signing, key generation and verification (`P1 O`,
-  `Oᵀ (P1 O + P2)`, `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and
-  `S P Sᵀ`) against the matrices written out, for the four parameter sets. On AArch64, each NEON
-  kernel against the portable one (key generation, the expansion, both paths of signing,
-  verification and `y − A r`), every table of two scalars against the scalar products, and the NEON
-  echelon form against the portable one on random matrices, also of rank below `m`, with a zero
-  column and sparse. On x86-64 with AVX2 the same for each AVX2 kernel, table and the AVX2 echelon
-  form (skipped, with a note, where the processor lacks AVX2, as under Rosetta).
+* **Products**: each product of signing, key generation and verification (`P1 O`, `Oᵀ (P1 O + P2)`,
+  `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and `S P Sᵀ`) against the matrices
+  written out, for the four parameter sets. On AArch64, each NEON kernel against the portable one
+  (key generation, the expansion, both paths of signing, verification and `y − A r`), every table
+  of two scalars against the scalar products, and the NEON echelon form against the portable one on
+  random matrices, also of rank below `m`, with a zero column and sparse. On x86-64 with AVX2 the
+  same for each AVX2 kernel, table and the AVX2 echelon form (skipped, with a note, where the
+  processor lacks AVX2, as under Rosetta). On both, the back substitution against the portable one
+  on the echelon forms of random systems of full rank, and the 16 × 16 byte transposes that it
+  takes. With AVX2 also the sums of shifted m-vectors of the linear system against the portable
+  ones, for every number of columns up to 17 and every shift.
 * **Linear systems**: the constant-time solver against a plain Gaussian elimination with row
   swaps, on random systems of the shapes of the four sets, of full rank and below it.
 * **Refusals** (`tests/negative.rs`): every byte of a signature flipped, another message, salt or
@@ -102,43 +105,45 @@ files agreed.
 ## Side channels
 
 The arithmetic on secrets is branch-free in every build, and no memory address depends on a secret.
-On AArch64 the products of m-vectors by scalars, `y − A r` and the echelon form use NEON, after
-MAYO-C's NEON build: table lookups in vector registers (`TBL`), the table of two scalars $`a, b`$
-holding $`ai \mid (bi) \ll 4`$ in byte $`i`$. The tables are built without loads at addresses that
-depend on a scalar and without multiplications, as $`ai = x^{\log a + \log i}`$ with `TBL` on
-constant tables in registers (MAYO-C's NEON build uses `PMUL` there). So `TBL` is the one
-instruction whose time could depend on a secret, as in quadric-uov's NEON path. The Arm
-Architecture Reference Manual (DDI 0487 M.d, section B1.5.6 and the operational information of each
-instruction) lists `TBL` among the data-independent-time instructions, whose time must not depend
-on their operands while DIT is set, and with the feature `constant-time` the operations on secrets
-run with DIT set (below). So are all the vector instructions that the release build of the NEON
-code applies to secrets, as its assembly shows: the sums of `y − A r` leave the vector registers
-through `UMOV`, written as assembly, because the `FMOV` that LLVM chose there is not on the list.
-Without DIT the architecture makes no statement about the timing of any instruction, so whether
-`TBL` takes the same time for all data is up to the processor. On x86-64 processors with AVX2,
-detected at run time, the same operations use AVX2, after MAYO-C's AVX2 build: the same tables,
-looked up with `VPSHUFB` (each table in both 128-bit lanes), and built with `PSHUFB` on the
-constant tables, the exponent reduced by 15 with a compare and a subtraction because `PSHUFB` takes
-sixteen entries. There `VPSHUFB` is the instruction whose time could depend on a secret, as
-`PSHUFB` in quadric-uov: no feature of this crate asks x86-64 processors for data-independent
-timing, so whether it takes the same time for all data is up to the processor. Elsewhere (other
-targets, and x86-64 without AVX2), and for the products that the vector backends do not take, the
-product of a vector (an m-vector, a row of the linear system of signing, a column of $`O`$) by a
-scalar $`c`$ adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$, computed once per vector by
-shifts and XORs, selected by masks of the four bits of $`c`$. Scalar products select with masks,
-and the echelon form and the back substitution of signing select their rows and columns with masks.
-The masks pass through an optimization barrier (`core::hint::black_box`), so that the compiler,
-knowing a mask to be 0 or all ones, cannot turn a select into a branch. The masks of the echelon
-form need it twice: with the barrier only before the shift that spreads the sign bit, LLVM still
-made conditional selects on the pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the
-portable echelon form). With both, the release builds for AArch64 and x86-64 have no conditional
-select or move on a secret in key generation, expansion and signing, but for the result of the
-comparison of secret keys (checked on 2026-12-01, again after the change to the masked products and
-after the NEON backend: the conditional selects left on AArch64 test lengths, indices and the
-overlap of buffers in vectorized loops, none a value from a vector register). The source multiplies
-no secret as an integer. The reference's products multiply the bit planes of each limb by the
-integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on multiplication taking a time independent
-of its operands.
+On AArch64 the products of m-vectors by scalars, `y − A r`, the echelon form and the back
+substitution use NEON, after MAYO-C's NEON build: table lookups in vector registers (`TBL`), the
+table of two scalars $`a, b`$ holding $`ai \mid (bi) \ll 4`$ in byte $`i`$. The tables are built
+without loads at addresses that depend on a scalar and without multiplications, as
+$`ai = x^{\log a + \log i}`$ with `TBL` on constant tables in registers (MAYO-C's NEON build uses
+`PMUL` there). So `TBL` is the one instruction whose time could depend on a secret, as in
+quadric-uov's NEON path. The Arm Architecture Reference Manual (DDI 0487 M.d, section B1.5.6 and
+the operational information of each instruction) lists `TBL` among the data-independent-time
+instructions, whose time must not depend on their operands while DIT is set, and with the feature
+`constant-time` the operations on secrets run with DIT set (below). So are all the vector
+instructions that the release build of the NEON code applies to secrets, as its assembly shows: the
+sums of `y − A r` leave the vector registers through `UMOV`, written as assembly, because the
+`FMOV` that LLVM chose there is not on the list. Without DIT the architecture makes no statement
+about the timing of any instruction, so whether `TBL` takes the same time for all data is up to the
+processor. On x86-64 processors with AVX2, detected at run time, the same operations use AVX2,
+after MAYO-C's AVX2 build: the same tables, looked up with `VPSHUFB` (each table in both 128-bit
+lanes), and built with `PSHUFB` on the constant tables, the exponent reduced by 15 with a compare
+and a subtraction because `PSHUFB` takes sixteen entries. There `VPSHUFB` is the instruction whose
+time could depend on a secret, as `PSHUFB` in quadric-uov: no feature of this crate asks x86-64
+processors for data-independent timing, so whether it takes the same time for all data is up to the
+processor. With AVX2 the sums of shifted m-vectors that make the linear system of signing (MAYO-C's
+`m_compute_A_acc`) also move four words at a time, with shifts by public amounts, unpacks and XORs,
+as the portable code does on single words. Elsewhere (other targets, and x86-64 without AVX2), and
+for the products that the vector backends do not take, the product of a vector (an m-vector, a row
+of the linear system of signing, a column of $`O`$) by a scalar $`c`$ adds the vector's multiples
+by $`x`$, $`x^2`$ and $`x^3`$, computed once per vector by shifts and XORs, selected by masks of
+the four bits of $`c`$. Scalar products select with masks, and the echelon form and the back
+substitution of signing select their rows and columns with masks. The masks pass through an
+optimization barrier (`core::hint::black_box`), so that the compiler, knowing a mask to be 0 or all
+ones, cannot turn a select into a branch. The masks of the echelon form need it twice: with the
+barrier only before the shift that spreads the sign bit, LLVM still made conditional selects on the
+pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the portable echelon form). With
+both, the release builds for AArch64 and x86-64 have no conditional select or move on a secret in
+key generation, expansion and signing, but for the result of the comparison of secret keys (checked
+on 2026-12-01, again after the change to the masked products and after the NEON backend: the
+conditional selects left on AArch64 test lengths, indices and the overlap of buffers in vectorized
+loops, none a value from a vector register). The source multiplies no secret as an integer. The
+reference's products multiply the bit planes of each limb by the integers $`c`$, $`cx`$, $`cx^2`$
+and $`cx^3`$ and rely on multiplication taking a time independent of its operands.
 
 The pivot of a column is sought in the 32 rows past the highest row that a full-rank matrix allows
 for it, and the leading one of row `r` in the columns $`r, \dots, r + \lfloor 32/(m - r) \rfloor`$.
@@ -184,55 +189,54 @@ may copy a secret where no wiped object reaches.
 
 ## Performance
 
-Apple M4, macOS 27.2.1, 2026-12-01. Rust: rustc 1.100.1, the median of criterion's point estimates
+Apple M4, macOS 27.2.1, 2026-12-03. Rust: rustc 1.100.1, the median of criterion's point estimates
 over three runs per build, the builds alternated with the C builds
 (`cargo bench -p quadric-mayo --bench mayo -- --warm-up-time 2 --measurement-time 4`, with
 `--features constant-time` for the second column). C: the medians of 200 calls of each function of
 the package's `ref` and `neon` builds, as its CMake files configure them with Apple clang 21.0.0
 (`-O3 -mcpu=apple-m1`, AES with the ARMv8 instructions in both), and their median over the same
 three runs (`sh tools/bench/bench_ref.sh <MAYO> <scratch>`). The desktop was running (load average
-2.7 to 7.3 when a build started). For every build and operation two of the three runs agree within
-3.4 %, and all three within 125.8 %.
+4.9 to 11.3 when a build started). For every build and operation two of the three runs agree within
+2.5 %, and all three within 11.8 %.
 
 | MAYO_1 | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 25.5 µs | 26.6 µs | 242.5 µs | 30.0 µs |
-| expansion of the secret key | 34.6 µs | 35.2 µs | 387.1 µs | 38.2 µs |
-| expansion of the public key | 8.0 µs | 8.2 µs | 14.9 µs | 15.0 µs |
-| signing (compact key) | 88.3 µs | 89.6 µs | 731.0 µs | 93.4 µs |
-| signing (expanded key) | 57.7 µs | 59.2 µs | 429.3 µs | 58.2 µs |
-| verification (expanded key) | 24.4 µs | 24.5 µs | 141.8 µs | 36.9 µs |
-| verification (compact key) | 32.4 µs | 32.8 µs | 157.9 µs | 51.7 µs |
+| key generation | 26.2 µs | 25.3 µs | 237.5 µs | 30.0 µs |
+| expansion of the secret key | 34.7 µs | 34.0 µs | 374.8 µs | 37.7 µs |
+| expansion of the public key | 8.1 µs | 8.2 µs | 14.8 µs | 14.7 µs |
+| signing (compact key) | 83.2 µs | 82.8 µs | 705.2 µs | 91.8 µs |
+| signing (expanded key) | 53.3 µs | 54.8 µs | 420.8 µs | 57.4 µs |
+| verification (expanded key) | 24.2 µs | 24.0 µs | 140.3 µs | 36.9 µs |
+| verification (compact key) | 32.8 µs | 32.1 µs | 152.7 µs | 51.7 µs |
 
 | the NIST API | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| MAYO_1 key generation | 25.5 µs | 26.6 µs | 242.5 µs | 30.0 µs |
-| MAYO_1 signing | 88.3 µs | 89.6 µs | 731.0 µs | 93.4 µs |
-| MAYO_1 verification | 32.4 µs | 32.8 µs | 157.9 µs | 51.7 µs |
-| MAYO_2 key generation | 25.1 µs | 25.5 µs | 295.6 µs | 27.6 µs |
-| MAYO_2 signing | 43.2 µs | 44.0 µs | 300.5 µs | 54.1 µs |
-| MAYO_2 verification | 15.3 µs | 15.4 µs | 82.8 µs | 30.9 µs |
-| MAYO_3 key generation | 71.2 µs | 72.5 µs | 812.2 µs | 84.0 µs |
-| MAYO_3 signing | 189.5 µs | 192.2 µs | 1,974.6 µs | 222.0 µs |
-| MAYO_3 verification | 86.2 µs | 86.7 µs | 391.6 µs | 127.4 µs |
-| MAYO_5 key generation | 169.1 µs | 172.1 µs | 2,022.4 µs | 199.8 µs |
-| MAYO_5 signing | 383.7 µs | 387.3 µs | 4,431.1 µs | 446.8 µs |
-| MAYO_5 verification | 178.2 µs | 180.5 µs | 519.7 µs | 258.5 µs |
+| MAYO_1 key generation | 26.2 µs | 25.3 µs | 237.5 µs | 30.0 µs |
+| MAYO_1 signing | 83.2 µs | 82.8 µs | 705.2 µs | 91.8 µs |
+| MAYO_1 verification | 32.8 µs | 32.1 µs | 152.7 µs | 51.7 µs |
+| MAYO_2 key generation | 24.9 µs | 26.3 µs | 285.4 µs | 27.0 µs |
+| MAYO_2 signing | 40.5 µs | 41.0 µs | 290.6 µs | 53.5 µs |
+| MAYO_2 verification | 15.3 µs | 15.1 µs | 81.0 µs | 30.5 µs |
+| MAYO_3 key generation | 74.0 µs | 72.0 µs | 784.9 µs | 81.3 µs |
+| MAYO_3 signing | 181.4 µs | 181.2 µs | 1,921.5 µs | 216.5 µs |
+| MAYO_3 verification | 86.2 µs | 85.7 µs | 378.5 µs | 122.6 µs |
+| MAYO_5 key generation | 168.3 µs | 169.3 µs | 1,950.5 µs | 194.8 µs |
+| MAYO_5 signing | 368.9 µs | 370.4 µs | 4,360.7 µs | 435.0 µs |
+| MAYO_5 verification | 178.9 µs | 177.1 µs | 511.5 µs | 252.2 µs |
 
-The feature `constant-time` costs at most 4.4 % in the operations that it guards (the expansion of
-the secret key of MAYO_5), about the spread of the runs: the operations that it leaves alone,
-verification and the expansion of the public key, differ by up to 6.4 % between the two builds. Key
-generation, the expansion of the secret key and signing take 5.9 to 14.2 times less time than in
-the C reference, which uses the same algorithms with run-time parameters and multiplies bit planes
-by integers, and 1 to 20 % less time than in the NEON build, whose products also look up tables in
-vector registers. Verification takes 2.9 to 7.8 times less time than in the C reference and 1.37 to
-2.16 times less than in the NEON build. The expansion of the public key, which multiplies nothing,
-takes 1.86 to 4.08 times less time than in the C reference and 35 to 46 % less time than in the
-NEON build.
+The feature `constant-time` costs at most 5.7 % in the operations that it guards (key generation of
+MAYO_2), about the spread of the runs: the operations that it leaves alone, verification and the
+expansion of the public key, differ by up to 4.8 % between the two builds. Key generation, the
+expansion of the secret key and signing take 6.1 to 13.9 times less time than in the C reference,
+which uses the same algorithms with run-time parameters and multiplies bit planes by integers, and
+5 to 24 % less time than in the NEON build, whose products also look up tables in vector registers.
+Verification takes 2.9 to 7.2 times less time than in the C reference and 1.36 to 2.05 times less
+than in the NEON build. The expansion of the public key, which multiplies nothing, takes 1.82 to
+3.70 times less time than in the C reference and 30 to 45 % less time than in the NEON build.
 
 On x86-64 the crate was measured on an AMD EPYC (Zen 3) virtual machine shared with other users,
-under a load average of 120 to 252, so the times are slower than on an idle machine and only their
-ratios carry over (2026-12-02, rustc 1.100.0, the median of three alternated runs of criterion,
+under a load average of 116 to 136, so the times are slower than on an idle machine and only their
+ratios carry over (2026-12-03, rustc 1.100.0, the median of three alternated runs of criterion,
 `--warm-up-time 2 --measurement-time 4`, in a benchmark crate outside this repository that calls
 the public API). The columns: this crate with AVX2 and AES-NI, the same with the detection of AVX2
 switched off (the portable products, with AES-NI), which processors without AVX2 run, and the `oqs`
@@ -241,23 +245,23 @@ other parameters for MAYO_1 and MAYO_2.
 
 | x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) |
 |---|---|---|---|
-| MAYO_1 key generation | 63.2 µs | 173.5 µs | 73.6 µs |
-| MAYO_1 signing | 149.6 µs | 460.9 µs | 216.6 µs |
-| MAYO_1 verification | 51.3 µs | 152.7 µs | 81.7 µs |
-| MAYO_2 key generation | 35.6 µs | 138.8 µs | 38.8 µs |
-| MAYO_2 signing | 76.5 µs | 189.9 µs | 105.2 µs |
-| MAYO_2 verification | 26.2 µs | 65.6 µs | 21.4 µs |
-| MAYO_3 key generation | 106.1 µs | 385.5 µs | 162.1 µs |
-| MAYO_3 signing | 298.0 µs | 1,011.4 µs | 400.8 µs |
-| MAYO_3 verification | 125.2 µs | 354.4 µs | 177.1 µs |
-| MAYO_5 key generation | 284.6 µs | 913.5 µs | 367.6 µs |
-| MAYO_5 signing | 612.0 µs | 2,201.3 µs | 999.8 µs |
-| MAYO_5 verification | 279.2 µs | 697.0 µs | 400.1 µs |
+| MAYO_1 key generation | 62.7 µs | 172.3 µs | 72.8 µs |
+| MAYO_1 signing | 132.3 µs | 456.8 µs | 213.3 µs |
+| MAYO_1 verification | 51.2 µs | 154.8 µs | 81.5 µs |
+| MAYO_2 key generation | 35.5 µs | 134.3 µs | 38.8 µs |
+| MAYO_2 signing | 66.9 µs | 186.1 µs | 104.7 µs |
+| MAYO_2 verification | 26.2 µs | 66.3 µs | 21.3 µs |
+| MAYO_3 key generation | 105.8 µs | 392.2 µs | 161.2 µs |
+| MAYO_3 signing | 269.8 µs | 1,006.5 µs | 395.5 µs |
+| MAYO_3 verification | 124.9 µs | 350.9 µs | 176.4 µs |
+| MAYO_5 key generation | 282.8 µs | 912.9 µs | 365.3 µs |
+| MAYO_5 signing | 573.6 µs | 2,200.7 µs | 994.2 µs |
+| MAYO_5 verification | 277.4 µs | 701.7 µs | 398.7 µs |
 
-With AVX2 every operation takes 2.5 to 4.6 times less time than with AVX2 off, the ones with the
-expanded keys included. Against oqs, key generation takes 1.09 to 1.53 times less time, signing
-1.34 to 1.63 times less and verification 1.41 to 1.59 times less, but for MAYO_2, whose
-verification takes 1.22 times more: round 2's MAYO_2 has a smaller `v` and `k`.
+With AVX2 every operation takes 2.5 to 4.8 times less time than with AVX2 off, the ones with the
+expanded keys included. Against oqs, key generation takes 1.09 to 1.52 times less time, signing
+1.47 to 1.73 times less and verification 1.41 to 1.59 times less, but for MAYO_2, whose
+verification takes 1.23 times more: round 2's MAYO_2 has a smaller `v` and `k`.
 
 ## License
 

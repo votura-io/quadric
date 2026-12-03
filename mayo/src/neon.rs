@@ -27,7 +27,10 @@
 
 use core::arch::aarch64::{
     uint8x16_t, uint8x16x2_t, vaddq_u8, vandq_u8, vbslq_u8, vdupq_n_u8, veorq_u8, vld1q_u8,
-    vqtbl1q_u8, vqtbl2q_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vtstq_u8,
+    vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+    vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u64_u8, vshrq_n_u8, vsliq_n_u8,
+    vsriq_n_u8, vst1q_u8, vtstq_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip1q_u64, vzip2q_u8,
+    vzip2q_u16, vzip2q_u32, vzip2q_u64,
 };
 use core::arch::asm;
 
@@ -742,6 +745,138 @@ fn subtract_a_times_r_in<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: u
     row_copy.as_flattened_mut().zeroize();
 }
 
+/// Sixteen bytes of ones, then sixteen of zeros: the sixteen bytes at `16 − n` keep the first `n`.
+const FIRST_LANES: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = 0xff;
+        i += 1;
+    }
+    t
+};
+
+/// The 16 × 16 bytes at `src` (rows `ss` bytes apart) transposed into `dst` (rows `ds` bytes
+/// apart), `dst[j·ds + i] = src[i·ss + j]`, by `ZIP1` and `ZIP2` of ever wider lanes (MAYO-C's
+/// `ef_transpose_16x16`).
+///
+/// # Safety
+/// The sixteen rows of sixteen bytes at `src` and at `dst` are inside their buffers.
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_16x16(src: *const u8, ss: usize, dst: *mut u8, ds: usize) {
+    let mut r = [vdupq_n_u8(0); 16];
+    let mut t = [vdupq_n_u8(0); 16];
+    for (i, ri) in r.iter_mut().enumerate() {
+        // SAFETY: row `i` of the block at `src` is inside the caller's buffer.
+        *ri = unsafe { vld1q_u8(src.add(i * ss)) };
+    }
+    for i in 0..8 {
+        t[2 * i] = vzip1q_u8(r[2 * i], r[2 * i + 1]);
+        t[2 * i + 1] = vzip2q_u8(r[2 * i], r[2 * i + 1]);
+    }
+    let (u16s, u8s) = (vreinterpretq_u16_u8, vreinterpretq_u8_u16);
+    for g in 0..4 {
+        let (a, b, c, d) = (t[4 * g], t[4 * g + 1], t[4 * g + 2], t[4 * g + 3]);
+        r[4 * g] = u8s(vzip1q_u16(u16s(a), u16s(c)));
+        r[4 * g + 1] = u8s(vzip2q_u16(u16s(a), u16s(c)));
+        r[4 * g + 2] = u8s(vzip1q_u16(u16s(b), u16s(d)));
+        r[4 * g + 3] = u8s(vzip2q_u16(u16s(b), u16s(d)));
+    }
+    let (u32s, u8w) = (vreinterpretq_u32_u8, vreinterpretq_u8_u32);
+    for h in 0..2 {
+        for j in 0..4 {
+            let (a, b) = (r[8 * h + j], r[8 * h + j + 4]);
+            t[8 * h + 2 * j] = u8w(vzip1q_u32(u32s(a), u32s(b)));
+            t[8 * h + 2 * j + 1] = u8w(vzip2q_u32(u32s(a), u32s(b)));
+        }
+    }
+    let (u64s, u8d) = (vreinterpretq_u64_u8, vreinterpretq_u8_u64);
+    for j in 0..8 {
+        r[2 * j] = u8d(vzip1q_u64(u64s(t[j]), u64s(t[j + 8])));
+        r[2 * j + 1] = u8d(vzip2q_u64(u64s(t[j]), u64s(t[j + 8])));
+    }
+    for (i, &ri) in r.iter().enumerate() {
+        // SAFETY: row `i` of the block at `dst` is inside the caller's buffer.
+        unsafe { vst1q_u8(dst.add(i * ds), ri) };
+    }
+}
+
+/// The back substitution of [`crate::solve::back_substitution`] (MAYO-C's `EF_backsub`): the
+/// coefficient columns of `a` transposed once, so that the rows above lose `u` times their element
+/// in a column sixteen at a time, with `TBL` and the table of `u`. The column that a row's leading
+/// one may be in is `y` itself at most, read live, as in the portable code.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    let cols = ko + 1;
+    assert!(m >= 16 && ko >= 16 && a.len() == m * cols && x.len() > ko);
+    let t = Tables::load();
+    let stride = m.div_ceil(16) * 16;
+    // column c of the coefficients in tt[c·stride..][..m], zero past m; the last block of each
+    // axis anchored at its end, overlapping the one before with the same values
+    let mut tt = Wiped(vec![0u8; ko * stride]);
+    for bc in 0..ko.div_ceil(16) {
+        let col = (16 * bc).min(ko - 16);
+        for br in 0..m.div_ceil(16) {
+            let i = (16 * br).min(m - 16);
+            // SAFETY: rows i..i + 16 < m and columns col..col + 16 ≤ ko of `a`, and rows
+            // col..col + 16 ≤ ko and columns i..i + 16 ≤ stride of `tt`.
+            unsafe {
+                transpose_16x16(
+                    a.as_ptr().add(i * cols + col),
+                    cols,
+                    tt.as_mut_ptr().add(col * stride + i),
+                    stride,
+                );
+            }
+        }
+    }
+    let mut y = Wiped(vec![0u8; stride]);
+    for (yi, row) in y.iter_mut().zip(a.chunks_exact(cols)) {
+        *yi = row[ko];
+    }
+    for row in (0..m).rev() {
+        let mut finished = 0u8;
+        let col_upper_bound = (row + 32 / (m - row)).min(ko);
+        let (full, rem) = (row / 16, row % 16);
+        // SAFETY: the sixteen bytes at 16 − rem are inside the 32 of the table.
+        let above = unsafe { vld1q_u8(FIRST_LANES.as_ptr().add(16 - rem)) };
+        for col in row..=col_upper_bound {
+            let elt = if col < ko {
+                a[row * cols + col]
+            } else {
+                y[row]
+            };
+            let correct = (!eq_mask(usize::from(elt), 0) as u8) & !finished;
+            let u = correct & y[row];
+            x[col] ^= u;
+            let tab = multab1(&t, u);
+            // the rows 0..row, sixteen a register, the last register masked to the rows below
+            // `row`; row < m ≤ stride, so register `full` is inside `y`
+            for c in 0..=full {
+                // SAFETY: the sixteen bytes at 16c ≤ 16·full < stride are inside `y`, and inside
+                // column `col` of `tt` when col < ko.
+                unsafe {
+                    let yp = y.as_mut_ptr().add(16 * c);
+                    let yv = vld1q_u8(yp);
+                    let cv = if col < ko {
+                        vld1q_u8(tt.as_ptr().add(col * stride + 16 * c))
+                    } else {
+                        yv
+                    };
+                    let mut product = vqtbl1q_u8(tab, cv);
+                    if c == full {
+                        product = vandq_u8(product, above);
+                    }
+                    vst1q_u8(yp, veorq_u8(yv, product));
+                }
+            }
+            finished |= correct;
+        }
+    }
+}
+
 /// The XOR of the sixteen bytes of `v`, folded in the vector register (`EXT`, `EOR`) and moved out
 /// as one byte (`UMOV`), three data-independent-time instructions (DDI 0487 M.d). Written as
 /// assembly because LLVM turns any fold written with intrinsics into its XOR reduction, which
@@ -843,6 +978,12 @@ pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
 pub(crate) fn subtract_a_times_r<const W: usize>(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     // SAFETY: as for `o_multabs`.
     unsafe { subtract_a_times_r_in::<W>(a, y, r, ko) }
+}
+
+/// The back substitution of signing ([`back_substitution_in`]).
+pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    // SAFETY: this module is compiled only where NEON is part of the target.
+    unsafe { back_substitution_in(a, x, m, ko) }
 }
 
 /// The echelon form of signing ([`echelon_form_in`]).
@@ -986,6 +1127,56 @@ mod tests {
                     echelon_form::<W>(&mut b, m, cols);
                 });
                 assert_eq!(a, b, "{} trial {trial}", p.name());
+            }
+        }
+    }
+
+    #[test]
+    fn transpose_transposes() {
+        let mut rng = StdRng::seed_from_u64(0x6e65_6f71);
+        let (rows, cols, ds) = (20, 37, 24);
+        let src = random_elements(&mut rng, rows * cols);
+        for (i0, j0) in [(0, 0), (4, 21), (3, 7)] {
+            let mut dst = vec![0u8; 16 * ds];
+            // SAFETY: rows i0..i0 + 16 < 20 and columns j0..j0 + 16 < 37 of `src`, and the sixteen
+            // rows of sixteen bytes of `dst`.
+            unsafe {
+                transpose_16x16(src.as_ptr().add(i0 * cols + j0), cols, dst.as_mut_ptr(), ds)
+            };
+            for i in 0..16 {
+                for j in 0..16 {
+                    assert_eq!(
+                        dst[j * ds + i],
+                        src[(i0 + i) * cols + j0 + j],
+                        "({i0}, {j0}) {i} {j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The back substitution against the portable one, on the echelon forms of random systems of
+    /// full rank.
+    #[test]
+    fn back_substitution_agrees_with_the_portable_one() {
+        let mut rng = StdRng::seed_from_u64(0x6e65_6f72);
+        for p in Params::ALL {
+            let (m, ko) = (p.m(), p.k() * p.o());
+            let cols = ko + 1;
+            let mut done = 0;
+            while done < 6 {
+                let mut a = random_elements(&mut rng, m * cols);
+                with_shape!(p, [W = row_words] => crate::solve::echelon_form::<W>(&mut a, m, cols));
+                if a[(m - 1) * cols..][..ko].iter().all(|&e| e == 0) {
+                    continue;
+                }
+                let mut x = random_elements(&mut rng, ko + 1);
+                x[ko] = 0;
+                let (mut a2, mut x2) = (a.clone(), x.clone());
+                crate::solve::back_substitution(&mut a, &mut x, m, ko);
+                back_substitution(&mut a2, &mut x2, m, ko);
+                assert_eq!(x, x2, "{}", p.name());
+                done += 1;
             }
         }
     }

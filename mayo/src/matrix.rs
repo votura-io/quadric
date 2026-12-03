@@ -477,11 +477,23 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
     // one block more: the carry of a shift out of the highest limb of an m-vector
     let mut a = wipe::Secret::new(vec![0u64; width * (row_blocks + 1)]);
     clear_tails(mm, m);
+    #[cfg(target_arch = "x86_64")]
+    let simd = crate::avx2::detect();
     for (l, (row, col)) in p.whip().enumerate() {
         let (words, bits) = (l / 16, 4 * (l % 16));
-        add_shifted(&mut a, width, words, o * row, &mm[col * o..][..o], bits);
-        if row != col {
-            add_shifted(&mut a, width, words, o * col, &mm[row * o..][..o], bits);
+        // the block of x_row gains z^l M_col and, off the diagonal, the block of x_col z^l M_row
+        let blocks = [(row, col), (col, row)];
+        for &(block, m_index) in &blocks[..if row == col { 1 } else { 2 }] {
+            let (col0, mcols) = (o * block, &mm[m_index * o..][..o]);
+            #[cfg(target_arch = "x86_64")]
+            match simd {
+                Some(simd) => {
+                    crate::avx2::add_shifted(simd, &mut a, width, words, col0, mcols, bits)
+                }
+                None => add_shifted(&mut a, width, words, col0, mcols, bits),
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            add_shifted(&mut a, width, words, col0, mcols, bits);
         }
     }
     // width is a multiple of 16: the blocks of 16 words tile the rows
@@ -510,23 +522,42 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
     }
     src.zeroize();
     dst.zeroize();
-    // the rows, sixteen elements a word
+    // the rows, sixteen elements a word, each nibble spread into a byte
     for row in 0..m {
         let base = (row / 16) * width + row % 16;
         let out = &mut a_out[row * cols..][..cols];
         for c in (0..ko).step_by(16) {
-            let word = a[base + c];
-            for j in 0..16.min(ko - c) {
-                out[c + j] = ((word >> (4 * j)) & 0xf) as u8;
-            }
+            let bytes = spread_nibbles(a[base + c]);
+            let n = 16.min(ko - c);
+            out[c..c + n].copy_from_slice(&bytes[..n]);
         }
         out[ko] = 0;
     }
 }
 
-/// `A[(row0 + l)·width + col + c] ^= M_c[l] << bits` for the limbs `l` of the `o` m-vectors
-/// `M_c`, with the carry into the next block of rows (`m_compute_A_acc`).
-fn add_shifted<const L: usize>(
+/// The sixteen nibbles of `word` as sixteen bytes, nibble `j` in byte `j`: each half of eight
+/// nibbles spread over eight bytes by shifts and masks (halves of 16 bits apart, then bytes, then
+/// nibbles).
+#[inline]
+fn spread_nibbles(word: u64) -> [u8; 16] {
+    let spread = |half: u64| {
+        let mut x = half & 0xffff_ffff;
+        x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
+        x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
+        (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f
+    };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&spread(word).to_le_bytes());
+    out[8..].copy_from_slice(&spread(word >> 32).to_le_bytes());
+    out
+}
+
+/// `A[(row0 + l)·width + col + c] ^= M_c[l] << bits` for the limbs `l` of the m-vectors `M_c`,
+/// with the carry into the next block of rows (`m_compute_A_acc`). The AVX2 backend takes four
+/// columns at a time and leaves an odd last one to this. Out of line: inlined into `compute_a`, it
+/// grew that frame, the deepest of signing on AArch64, by 560 bytes.
+#[inline(never)]
+pub(crate) fn add_shifted<const L: usize>(
     a: &mut [u64],
     width: usize,
     row0: usize,
@@ -658,6 +689,17 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     use super::*;
+
+    /// The spread of the nibbles of a word into bytes, against extracting each nibble.
+    #[test]
+    fn nibbles_spread_into_bytes() {
+        let mut word = 0x0123_4567_89ab_cdefu64;
+        for _ in 0..64 {
+            let expected: [u8; 16] = core::array::from_fn(|j| ((word >> (4 * j)) & 0xf) as u8);
+            assert_eq!(spread_nibbles(word), expected, "{word:#x}");
+            word = word.rotate_left(13) ^ (word >> 3) ^ 0x9e37_79b9_7f4a_7c15;
+        }
+    }
     use crate::gf16::{Mults, madd};
     use crate::params::with_shape;
 

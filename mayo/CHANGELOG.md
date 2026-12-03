@@ -3,6 +3,28 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The back substitution of signing on NEON and AVX2, after MAYO-C's `EF_backsub`: the coefficient
+  columns of the echelon form transposed once (16 × 16 bytes at a time, `ZIP1`/`ZIP2` or the
+  unpacks of SSE2), so that each candidate column updates the rows above sixteen at a time with a
+  table lookup, where the portable code gathers the column eight bytes at a time.
+- `compute_a` spreads the nibbles of `A` into bytes eight at a time with shifts and masks.
+- On x86-64 with AVX2, the sums of shifted m-vectors that make the linear system of signing take
+  four columns at a time, after MAYO-C's AVX2 `m_compute_A_acc` (a 4 × 4 transpose of words in
+  registers). Two columns at a time with NEON measured no faster on the Apple M4 and is not used.
+- The deepest stack use is 3,840 bytes on AArch64 (4,048 in 0.1.3) and unchanged on x86-64 (5,208
+  bytes), with the shifted sums of `compute_a` kept out of line: inlined, they grew the frame of
+  `compute_a` by 560 bytes.
+- Signing takes less time, key generation and verification as before. On the Apple M4 against
+  0.1.3 (the README's method), signing with an expanded key takes 1.03 to 1.16 times less time and
+  with a compact key 1.02 to 1.06 times less. On the x86-64 machine with AVX2, in alternated runs
+  against 0.1.3, signing with an expanded key takes 1.14 to 1.24 times less time and with a compact
+  key 1.06 to 1.14 times less without the AVX2 shifted sums, which take off a further 1 to 3 %.
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.3.
+
 ## [0.1.3] - 2026-12-04
 
 ### Added
