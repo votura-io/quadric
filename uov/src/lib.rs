@@ -6,7 +6,11 @@
 //! |---|---|---|
 //! | classic | [`PublicKey`] (`P1 ‖ P2 ‖ P3`, 321,300 B for uov-Ip) | [`SecretKey::to_bytes`] (`sk_seed ‖ O ‖ P1 ‖ S`, 278,087 B) |
 //! | pkc | [`CompressedPublicKey`] (`pk_seed ‖ P3`, 46,591 B) | the same as classic |
-//! | pkc-skc | [`CompressedPublicKey`] | [`SecretKey::seed`] (32 B) |
+//! | pkc-skc | [`CompressedPublicKey`] | [`CompressedSecretKey`] (the seed, 32 B) |
+//!
+//! [`CompressedSecretKey`] signs from the seed with `S` left implicit, as the package's pkc-skc
+//! signing, in far less time than [`SecretKey::from_seed`] followed by [`SecretKey::sign`], with
+//! the same signatures.
 //!
 //! The known-answer tests (`tests/kat.rs`) replay the NIST AES-256 CTR DRBG of the reference
 //! package and compare digests of the keys and the signatures of all nine variants with vectors
@@ -185,9 +189,10 @@ pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> 
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
 /// they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build, which was
-/// at most 4.3 KiB on x86-64 Linux and 3.3 KiB on AArch64 macOS (rustc 1.100, 2026-11-27, each
-/// run in a thread under a chain of frames of 1 KiB, to the longest chain that fits). A larger
-/// wipe would only cost stack: a thread that runs these needs about this much more.
+/// at most 3,616 bytes on x86-64 Linux (signing from the seed) and 2,448 on AArch64 macOS (rustc
+/// 1.100, 2026-12-04, the deepest word changed below the caller's frame, which a probe had filled
+/// with a pattern). A larger wipe would only cost stack: a thread that runs these needs about this
+/// much more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -402,35 +407,197 @@ impl SecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let p = &self.params;
-        let (v, m) = (p.v(), p.m());
-        let mut h = Shake256::default();
-        h.update(msg);
-        h.update(salt);
-        let mut h_vinegar = h.clone();
-        let mut t = vec![0u8; m];
-        h.finalize_xof().read(&mut t);
-        h_vinegar.update(&self.seed);
-        let mut vinegar = wipe::Secret::new(vec![0u8; v]);
-        for attempt in 0..MAX_ATTEMPTS {
-            let mut hv = h_vinegar.clone();
-            // MAX_ATTEMPTS = 256: the counter is one byte
-            hv.update(&[attempt as u8]);
-            hv.finalize_xof().read(&mut vinegar);
-            let l = wipe::Scratch::from_vec(matrix::linear_part(p, &self.s, &vinegar));
-            let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part(p, &self.p1, &vinegar));
-            field::add(&mut rhs, &t);
-            let Some(x) = matrix::solve(m, &l, &rhs) else {
-                continue;
-            };
-            let x = wipe::Secret::new(x);
-            let mut s = vinegar.to_vec();
-            for (j, &xj) in x.iter().enumerate() {
-                field::madd(&mut s, &self.o[j * v..][..v], xj);
-            }
-            s.extend_from_slice(&x);
-            return Ok(Signature { s, salt: *salt });
+        sign_core(p, &self.seed, &self.p1, &self.o, msg, salt, |vinegar| {
+            matrix::linear_part(p, &self.s, vinegar)
+        })
+    }
+
+    /// The compressed secret key of this key, its seed.
+    pub fn compressed(&self) -> CompressedSecretKey {
+        CompressedSecretKey::new(&self.params, &self.seed)
+    }
+}
+
+/// The signing loop of `ov_sign_core`, for a key whose linear part `linear(vinegar)` is the
+/// matrix `vinegarᵀ S` of the linear system. Called with DIT set.
+fn sign_core(
+    p: &Params,
+    seed: &[u8; SK_SEED_BYTES],
+    p1: &[u8],
+    o: &[u8],
+    msg: &[u8],
+    salt: &[u8; SALT_BYTES],
+    linear: impl Fn(&[u8]) -> Vec<u8>,
+) -> Result<Signature, Error> {
+    let (v, m) = (p.v(), p.m());
+    let mut h = Shake256::default();
+    h.update(msg);
+    h.update(salt);
+    let mut h_vinegar = h.clone();
+    let mut t = vec![0u8; m];
+    h.finalize_xof().read(&mut t);
+    h_vinegar.update(seed);
+    let mut vinegar = wipe::Secret::new(vec![0u8; v]);
+    for attempt in 0..MAX_ATTEMPTS {
+        let mut hv = h_vinegar.clone();
+        // MAX_ATTEMPTS = 256: the counter is one byte
+        hv.update(&[attempt as u8]);
+        hv.finalize_xof().read(&mut vinegar);
+        let l = wipe::Scratch::from_vec(linear(&vinegar));
+        let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part(p, p1, &vinegar));
+        field::add(&mut rhs, &t);
+        let Some(x) = matrix::solve(m, &l, &rhs) else {
+            continue;
+        };
+        let x = wipe::Secret::new(x);
+        let mut s = vinegar.to_vec();
+        for (j, &xj) in x.iter().enumerate() {
+            field::madd(&mut s, &o[j * v..][..v], xj);
         }
-        Err(Error::SigningFailed)
+        s.extend_from_slice(&x);
+        return Ok(Signature { s, salt: *salt });
+    }
+    Err(Error::SigningFailed)
+}
+
+/// A compressed secret key: the secret seed alone, the secret key of the pkc-skc format (`csk_t`,
+/// 32 bytes). Wiped on drop ([`wipe`]).
+///
+/// Signing expands `O`, `P1` and `P2` from the seed and leaves `S` implicit, as the package's
+/// `ov_expand_and_sign`: the matrix of each linear system is
+/// $`\mathit{vin}^\top P^{(2)} + \bigl(\mathit{vin}^\top (P^{(1)} + P^{(1)\top})\bigr)\, O`$,
+/// about $`v^2 + 2vm`$ products of entries where forming $`S`$ takes about $`v^2 m`$. So one
+/// signature takes far less time than [`SecretKey::from_seed`] followed by [`SecretKey::sign`],
+/// with the same result. A signer of many messages expands the key once ([`Self::expand`]) and
+/// signs with the [`SecretKey`], whose signatures take less time each.
+#[derive(Clone)]
+pub struct CompressedSecretKey {
+    params: Params,
+    seed: [u8; SK_SEED_BYTES],
+}
+
+impl core::fmt::Debug for CompressedSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CompressedSecretKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Zeroize for CompressedSecretKey {
+    fn zeroize(&mut self) {
+        wipe::wipe(&mut self.seed);
+    }
+}
+
+impl Drop for CompressedSecretKey {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            self.zeroize();
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl ZeroizeOnDrop for CompressedSecretKey {}
+
+impl PartialEq for CompressedSecretKey {
+    /// Compares the seeds without an early exit with the feature `constant-time`.
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        #[cfg(feature = "constant-time")]
+        let same = bool::from(self.seed.ct_eq(&other.seed));
+        #[cfg(not(feature = "constant-time"))]
+        let same = self.seed == other.seed;
+        self.params == other.params && same
+    }
+}
+
+impl Eq for CompressedSecretKey {}
+
+impl CompressedSecretKey {
+    /// The compressed secret key of a seed.
+    pub fn new(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> Self {
+        Self {
+            params: *params,
+            seed: *seed,
+        }
+    }
+
+    /// Decodes the pkc-skc format, the 32-byte seed.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, SK_SEED_BYTES)?;
+        Ok(Self::new(params, bytes.try_into().expect("32 bytes")))
+    }
+
+    /// The pkc-skc format, the seed, in a buffer wiped on drop.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.seed.to_vec())
+    }
+
+    /// The secret seed.
+    pub fn seed(&self) -> &[u8; SK_SEED_BYTES] {
+        &self.seed
+    }
+
+    /// The parameter set.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The expanded secret key (`expand_sk`), which forms `S`.
+    pub fn expand(&self) -> SecretKey {
+        SecretKey::from_seed(&self.params, &self.seed)
+    }
+
+    /// The compressed public key, recomputed from the seed (key generation).
+    pub fn public_key(&self) -> CompressedPublicKey {
+        keygen_from_seed(&self.params, &self.seed).public
+    }
+
+    /// Signs `msg` (`crypto_sign_signature` of pkc-skc): ONE call of `rng.fill_bytes` for the
+    /// 16-byte salt, then [`Self::sign_with_salt`].
+    ///
+    /// # Errors
+    /// [`Error::SigningFailed`] if every vinegar vector gives a singular system.
+    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
+        &self,
+        msg: &[u8],
+        rng: &mut R,
+    ) -> Result<Signature, Error> {
+        let mut salt = [0u8; SALT_BYTES];
+        rng.fill_bytes(&mut salt);
+        self.sign_with_salt(msg, &salt)
+    }
+
+    /// Signs `msg` under the given salt (`ov_expand_and_sign`), with the signatures of
+    /// [`SecretKey::sign_with_salt`].
+    ///
+    /// # Errors
+    /// [`Error::SigningFailed`] if every vinegar vector gives a singular system.
+    pub fn sign_with_salt(&self, msg: &[u8], salt: &[u8; SALT_BYTES]) -> Result<Signature, Error> {
+        let signature = self.sign_inner(msg, salt);
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        signature
+    }
+
+    #[inline(never)]
+    fn sign_inner(&self, msg: &[u8], salt: &[u8; SALT_BYTES]) -> Result<Signature, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let p = &self.params;
+        let (mut pk_seed, o) = expand_seed(p, &self.seed);
+        let o = wipe::Secret::new(o);
+        // P1 and P2 come from the public seed: public, like the public key (`ctgrind`)
+        ctgrind::public(&mut pk_seed);
+        let (p1, p2) = expand_p1_p2(p, &pk_seed);
+        sign_core(p, &self.seed, &p1, &o, msg, salt, |vinegar| {
+            matrix::linear_part_implicit(p, &p1, &p2, &o, vinegar)
+        })
     }
 }
 

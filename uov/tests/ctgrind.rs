@@ -12,14 +12,15 @@
 //! ```
 //!
 //! For each parameter set it runs key generation from a secret seed, signing with the secret key,
-//! the public map at a secret point and the verification of a secret signature (as a holder who
+//! signing from the secret seed (`CompressedSecretKey`, `S` implicit), the public map at a secret point and the verification of a secret signature (as a holder who
 //! keeps the signature secret computes them), the expansion of a secret seed, and the comparison
 //! of two secret keys. `CTGRIND_PARAMS` names the sets (comma-separated: Ip, III, V, all three by
 //! default). Without the feature `ctgrind`, or outside Valgrind, it runs the same operations and
 //! checks nothing, and fails if `CTGRIND_REQUIRED=1`.
 
 use quadric_uov::{
-    CompressedPublicKey, Params, SALT_BYTES, SK_SEED_BYTES, SecretKey, keygen_from_seed,
+    CompressedPublicKey, CompressedSecretKey, Params, SALT_BYTES, SK_SEED_BYTES, SecretKey,
+    keygen_from_seed,
 };
 use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
 use side_channel_toolkit::ctgrind::{declassify, public, running_on_valgrind, secret};
@@ -107,6 +108,16 @@ fn check(params: &Params, rng: &mut SecretRng) {
             .sign_with_salt(b"message", &salt)
             .expect("signature")
     });
+    let from_seed = step(&format!("{name}: signing from the seed"), || {
+        CompressedSecretKey::new(params, &seed)
+            .sign_with_salt(b"message", &salt)
+            .expect("signature")
+    });
+    // compared in the open: the comparison is the test's, not the signer's
+    let (mut a, mut b) = (from_seed.to_bytes(), signature.to_bytes());
+    public(&mut a[..]);
+    public(&mut b[..]);
+    assert_eq!(a, b, "signing from the seed gives the same signature");
     let mut pk_bytes = pair.public.to_bytes();
     public(&mut pk_bytes[..]);
     let pk = CompressedPublicKey::from_bytes(params, &pk_bytes)

@@ -100,6 +100,38 @@ pub(crate) fn linear_part(params: &Params, s: &[u8], vinegar: &[u8]) -> Vec<u8> 
     l
 }
 
+/// `L = vᵀ S` with `S = (P1 + P1ᵀ) O + P2` left implicit, for signing from the seed
+/// (`l1_mat_from_p2`): `vᵀ P2`, then `p = (P1 + P1ᵀ) v` (`v` entries of `m` bytes, the diagonal of
+/// `P1` cancelling in characteristic 2), then column `j` of `L` gains `Σ_k O[k][j] · p_k`. About
+/// `v² + 2vm` products of entries, where forming `S` takes about `v²m`. The result is that of
+/// [`linear_part`] on `S`.
+pub(crate) fn linear_part_implicit(
+    params: &Params,
+    p1: &[u8],
+    p2: &[u8],
+    o: &[u8],
+    vinegar: &[u8],
+) -> Vec<u8> {
+    let (v, m) = (params.v(), params.m());
+    let mut l = linear_part(params, p2, vinegar);
+    let vt = Secret::new(tables(vinegar));
+    // p_j = Σ_{k > j} P1[j][k] v_k + Σ_{k < j} P1[k][j] v_k: row j of P1 above the diagonal both
+    // gives p_j (times v_k) and adds v_j times its entries to the p_k with k > j
+    let mut p = Scratch::zeroed(v * m);
+    for j in 0..v {
+        let above = &p1[tri_offset(j, j, v, m) + m..][..(v - j - 1) * m];
+        gf256::dot_entries(&mut p[j * m..][..m], above, &vt[j + 1..]);
+        madd_table(&mut p[(j + 1) * m..], above, &vt[j]);
+    }
+    // O[k][j] is byte j·v + k
+    for (j, column) in l.chunks_exact_mut(m).enumerate() {
+        for (k, pk) in p.chunks_exact(m).enumerate() {
+            gf256::madd(column, pk, o[j * v + k]);
+        }
+    }
+    l
+}
+
 /// `(vᵀ P1_e v)_e`, the vinegar part of the public map (`batch_quad_trimat_eval`).
 pub(crate) fn vinegar_part(params: &Params, p1: &[u8], vinegar: &[u8]) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
@@ -329,6 +361,30 @@ mod tests {
             }
         }
         assert_eq!(next, width * crate::params::triangle(dim));
+    }
+
+    /// The linear part with `S` implicit equals the one with `S` formed, for the three sets.
+    #[test]
+    fn implicit_s_gives_the_same_linear_part() {
+        let mut rng = StdRng::seed_from_u64(0x6c31_6d61);
+        for p in Params::ALL {
+            let (v, m) = (p.v(), p.m());
+            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.r#gen()).collect();
+            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.r#gen()).collect();
+            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.r#gen()).collect();
+            let s = s_and_p3(&p, &p1, &p2, &o, None);
+            for _ in 0..3 {
+                let vinegar: Vec<u8> = (0..v).map(|_| rng.r#gen()).collect();
+                let expected = linear_part(&p, &s, &vinegar);
+                assert_eq!(expected.len(), m * m);
+                assert_eq!(
+                    linear_part_implicit(&p, &p1, &p2, &o, &vinegar),
+                    expected,
+                    "{}",
+                    p.name()
+                );
+            }
+        }
     }
 
     /// The dispatched solver against the reference's elimination, for the sizes of the three sets

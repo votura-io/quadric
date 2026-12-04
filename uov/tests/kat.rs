@@ -10,7 +10,9 @@
 
 mod support;
 
-use quadric_uov::{CompressedPublicKey, Params, PublicKey, SecretKey, Signature, keygen};
+use quadric_uov::{
+    CompressedPublicKey, CompressedSecretKey, Params, PublicKey, SecretKey, Signature, keygen,
+};
 use sha2::{Digest, Sha256};
 use support::{NistDrbg, kat_seeds_and_messages, parse_kat};
 
@@ -61,11 +63,23 @@ fn run(params: Params, format: Format, file: &str, header: &str) {
         // the reference signs with the key in its format: decode it as a signer would
         let signer = match format {
             Format::Classic | Format::Pkc => SecretKey::from_bytes(&params, &sk).expect("sk"),
-            Format::PkcSkc => SecretKey::from_seed(&params, &sk.try_into().expect("seed")),
+            Format::PkcSkc => {
+                SecretKey::from_seed(&params, &sk.as_slice().try_into().expect("seed"))
+            }
         };
         assert_eq!(signer, pair.secret);
         let sig = signer.sign(msg, &mut rng).expect("sign");
         assert_eq!(sig.to_bytes(), vector.sig, "signature of {count}");
+        // pkc-skc signs from the seed with S implicit (`ov_expand_and_sign`): the same signature
+        if let Format::PkcSkc = format {
+            let compressed = CompressedSecretKey::from_bytes(&params, &sk).expect("seed");
+            let again = compressed.sign_with_salt(msg, sig.salt()).expect("sign");
+            assert_eq!(
+                again.to_bytes(),
+                vector.sig,
+                "signature of {count} from the seed"
+            );
+        }
 
         // and the verifiers of the format accept it
         let decoded = Signature::from_bytes(&params, &vector.sig).expect("signature");

@@ -164,10 +164,33 @@ pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
     }
 }
 
-/// `acc += c · x`.
+/// `acc += c · x`. On NEON and SSSE3 the table of `c` is built in registers, as the vector
+/// elimination of signing builds it, so that many products by different scalars do not each
+/// store a table and load it back.
 #[inline]
 pub fn madd(acc: &mut [u8], x: &[u8], c: u8) {
-    madd_table(acc, x, &MulTable::new(c));
+    debug_assert_eq!(acc.len(), x.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON is part of the target (checked by the cfg above).
+        unsafe { neon::madd_scalar(acc, x, c) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if x86::available() {
+            // SAFETY: SSSE3 was detected.
+            unsafe { x86::madd_scalar(acc, x, c) }
+        } else {
+            portable::madd_table(acc, x, &MulTable::new(c))
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )))]
+    {
+        portable::madd_table(acc, x, &MulTable::new(c))
+    }
 }
 
 /// `acc += Σ_i c_i · e_i` for the consecutive entries `e_i = entries[i·m..(i + 1)·m]`,
@@ -584,14 +607,47 @@ mod x86 {
             super::portable::madd_table(&mut acc[..n], &x[..n], table);
             return;
         }
-        let chunks = n / 16;
-        let tail = n % 16;
-        // SAFETY: every load and store stays inside `acc[..n]` and `x[..n]` (n ≥ 16), the table
-        // has two halves of 16 bytes, and `TAIL_MASKS[tail..tail + 16]` is in bounds for
-        // tail < 16. Unaligned loads and stores have no alignment requirement.
+        // SAFETY: the table has two halves of 16 bytes, and n ≥ 16.
         unsafe {
             let lo = _mm_loadu_si128(table.lo.as_ptr().cast());
             let hi = _mm_loadu_si128(table.hi.as_ptr().cast());
+            madd_regs(&mut acc[..n], &x[..n], lo, hi);
+        }
+    }
+
+    /// `acc += c · x` as [`madd_table`], with the table of `c` built in registers.
+    ///
+    /// # Safety
+    /// SSSE3 must be available.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn madd_scalar(acc: &mut [u8], x: &[u8], c: u8) {
+        let n = acc.len().min(x.len());
+        if n < 16 {
+            super::portable::madd_table(&mut acc[..n], &x[..n], &MulTable::new(c));
+            return;
+        }
+        let (lo, hi) = multab(c);
+        // SAFETY: n ≥ 16.
+        unsafe { madd_regs(&mut acc[..n], &x[..n], lo, hi) };
+    }
+
+    /// `acc += c · x` for the table `(lo, hi)` of `c`, sixteen bytes per step, the tail as in
+    /// [`madd_table`].
+    ///
+    /// # Safety
+    /// SSSE3 must be available, and `acc` and `x` have the same length, at least 16.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn madd_regs(acc: &mut [u8], x: &[u8], lo: __m128i, hi: __m128i) {
+        let n = acc.len();
+        debug_assert!(n >= 16 && x.len() == n);
+        let chunks = n / 16;
+        let tail = n % 16;
+        // SAFETY: every load and store stays inside `acc` and `x` (n ≥ 16), and
+        // `TAIL_MASKS[tail..tail + 16]` is in bounds for tail < 16. Unaligned loads and stores
+        // have no alignment requirement.
+        unsafe {
             let nibble = _mm_set1_epi8(0x0f);
             for i in 0..chunks {
                 let xv = _mm_loadu_si128(x.as_ptr().add(16 * i).cast());
@@ -855,13 +911,46 @@ mod neon {
             super::portable::madd_table(&mut acc[..n], &x[..n], table);
             return;
         }
-        let chunks = n / 16;
-        let tail = n % 16;
-        // SAFETY: every pointer below stays inside `acc[..n]` and `x[..n]` (n ≥ 16), the table
-        // is 32 aligned bytes, and `TAIL_MASKS[tail..tail + 16]` is in bounds for tail < 16.
+        // SAFETY: the table is 32 aligned bytes, and n ≥ 16.
         unsafe {
             let lo = vld1q_u8(table.lo.as_ptr());
             let hi = vld1q_u8(table.hi.as_ptr());
+            madd_regs(&mut acc[..n], &x[..n], lo, hi);
+        }
+    }
+
+    /// `acc += c · x` as [`madd_table`], with the table of `c` built in registers.
+    ///
+    /// # Safety
+    /// NEON must be available.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn madd_scalar(acc: &mut [u8], x: &[u8], c: u8) {
+        let n = acc.len().min(x.len());
+        if n < 16 {
+            super::portable::madd_table(&mut acc[..n], &x[..n], &MulTable::new(c));
+            return;
+        }
+        let (lo, hi) = multab(c);
+        // SAFETY: n ≥ 16.
+        unsafe { madd_regs(&mut acc[..n], &x[..n], lo, hi) };
+    }
+
+    /// `acc += c · x` for the table `(lo, hi)` of `c`, sixteen bytes per step, the tail as in
+    /// [`madd_table`].
+    ///
+    /// # Safety
+    /// NEON must be available, and `acc` and `x` have the same length, at least 16.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn madd_regs(acc: &mut [u8], x: &[u8], lo: uint8x16_t, hi: uint8x16_t) {
+        let n = acc.len();
+        debug_assert!(n >= 16 && x.len() == n);
+        let chunks = n / 16;
+        let tail = n % 16;
+        // SAFETY: every pointer below stays inside `acc` and `x` (n ≥ 16), and
+        // `TAIL_MASKS[tail..tail + 16]` is in bounds for tail < 16.
+        unsafe {
             let nibble = vdupq_n_u8(0x0f);
             let product = |xv| {
                 veorq_u8(
@@ -1089,6 +1178,24 @@ mod tests {
                     .map(|(&s, &t)| s ^ mul_reference(c, t))
                     .collect();
                 assert_eq!(a, expected);
+            }
+        }
+    }
+
+    /// `madd`, whose vector paths build the table in registers, against the portable product at
+    /// every length up to 70 and for every scalar.
+    #[test]
+    fn madd_with_register_tables_agrees() {
+        let mut rng = StdRng::seed_from_u64(0x6d61_6464);
+        for len in 0..70 {
+            for c in 0..=255u8 {
+                let x: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+                let acc: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+                let mut a = acc.clone();
+                let mut b = acc.clone();
+                madd(&mut a, &x, c);
+                portable::madd_table(&mut b, &x, &MulTable::new(c));
+                assert_eq!(a, b, "len = {len}, c = {c}");
             }
         }
     }

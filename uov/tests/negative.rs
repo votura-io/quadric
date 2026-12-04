@@ -3,8 +3,8 @@
 //! compressed and expanded verifiers.
 
 use quadric_uov::{
-    CompressedPublicKey, Error, Params, PublicKey, SALT_BYTES, SK_SEED_BYTES, SecretKey, Signature,
-    keygen, keygen_from_seed, target,
+    CompressedPublicKey, CompressedSecretKey, Error, Params, PublicKey, SALT_BYTES, SK_SEED_BYTES,
+    SecretKey, Signature, keygen, keygen_from_seed, target,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -100,6 +100,10 @@ fn encodings_of_the_wrong_length_are_refused() {
     assert!(PublicKey::from_bytes(&params, &pk_bytes[1..]).is_err());
     let sk_bytes = sk.to_bytes();
     assert!(SecretKey::from_bytes(&params, &sk_bytes[..sk_bytes.len() - 1]).is_err());
+    assert_eq!(
+        CompressedSecretKey::from_bytes(&params, &sk.seed()[1..]),
+        Err(len_err(SK_SEED_BYTES, SK_SEED_BYTES - 1))
+    );
     // a signature of another parameter set does not decode, and an s of the wrong length does
     // not verify
     let other =
@@ -120,6 +124,13 @@ fn round_trips_of_the_encodings() {
         assert_eq!(decoded, sk);
         assert!(decoded.is_consistent());
         assert_eq!(SecretKey::from_seed(&params, sk.seed()), sk);
+        let csk = sk.compressed();
+        assert_eq!(
+            CompressedSecretKey::from_bytes(&params, &csk.to_bytes()).unwrap(),
+            csk
+        );
+        assert_eq!(csk.expand(), sk);
+        assert_eq!(csk.public_key(), cpk);
         assert_eq!(sk.public_key(), cpk);
         assert_eq!(pk.to_bytes().len(), params.expanded_pk_bytes());
         assert_eq!(cpk.to_bytes().len(), params.compressed_pk_bytes());
@@ -157,6 +168,25 @@ fn signing_fails_after_256_singular_systems() {
         degenerate.sign_with_salt(b"msg", &[0; SALT_BYTES]),
         Err(Error::SigningFailed)
     );
+}
+
+/// Signing from the seed with `S` implicit gives the signatures of the expanded key, for every
+/// set, and they verify.
+#[test]
+fn signing_from_the_seed_gives_the_same_signatures() {
+    for params in Params::ALL {
+        let (sk, cpk, _) = fixture(params, 12);
+        let csk = sk.compressed();
+        for salt in [[0u8; SALT_BYTES], [7; SALT_BYTES], [0xff; SALT_BYTES]] {
+            let expected = sk.sign_with_salt(b"message", &salt).unwrap();
+            let sig = csk.sign_with_salt(b"message", &salt).unwrap();
+            assert_eq!(sig, expected, "{}", params.name());
+            assert!(cpk.verify(b"message", &sig));
+        }
+        let mut rng = StdRng::seed_from_u64(13);
+        let sig = csk.sign(b"other", &mut rng).unwrap();
+        assert!(cpk.verify(b"other", &sig));
+    }
 }
 
 #[test]

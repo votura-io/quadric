@@ -3,6 +3,27 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `CompressedSecretKey`, the secret key of the pkc-skc format (the 32-byte seed), which signs
+  as the package's `ov_expand_and_sign`: it expands `O`, `P1` and `P2` and leaves `S` implicit, so
+  that the matrix of each linear system is `vᵀP2 + (vᵀ(P1 + P1ᵀ))O` instead of `vᵀS`. Signatures
+  are those of the expanded key (the 300 pkc-skc known answers, signed both ways). On the Apple
+  M4 one signature from the seed takes 6.4 (uov-Ip, 62.4 µs, the README's table) to 14.7 (uov-V)
+  times less time than `SecretKey::from_seed` followed by `SecretKey::sign`, and 1.08 times as
+  long as the package's NEON build for uov-Ip. Its stack use, at most 3,616 bytes on x86-64,
+  stays inside the 8 KiB wipe. `SecretKey::compressed` gives the compressed key of an expanded
+  one.
+
+### Changed
+
+- `field::madd` builds the table of its scalar in registers on NEON and SSSE3, as the
+  elimination of 0.1.2 does, instead of storing it and loading it back.
+- The API of 0.1.2 is unchanged, and the outputs and the minimum Rust version (1.95) are those
+  of 0.1.2.
+
 ## [0.1.2] - 2026-12-04
 
 ### Changed

@@ -29,16 +29,19 @@ assert!(pk.verify(b"message", &sig));
 ```
 
 Beyond the NIST API: `PublicKey::row` and `PublicKey::entry` give the coefficients of the public
-map, `PublicKey::eval` evaluates it, `SecretKey::sign_with_salt` signs deterministically, and
-every randomized function takes the caller's generator (the `rand_core` 0.6 traits).
+map, `PublicKey::eval` evaluates it, `SecretKey::sign_with_salt` signs deterministically,
+`CompressedSecretKey` signs from the 32-byte seed of the pkc-skc format with `S` left implicit, as
+the package does, in far less time than expanding the key first, and every randomized function
+takes the caller's generator (the `rand_core` 0.6 traits).
 
 ## What is tested
 
 * **Known answers** (`tests/kat.rs`): all 100 vectors of the NIST generator for each of the nine
-  variants, 900 in all. Every vector checks the SHA-256 of the public key and of the secret key
-  in the variant's format, the full signature, its decoding and its verification. The tests
-  replay the NIST AES-256 CTR DRBG (`tests/support/mod.rs`). The vectors come from the
-  reference code (`tools/kat/gen_kats.sh`, below).
+  variants, 900 in all. Every vector checks the SHA-256 of the public key and of the secret key in
+  the variant's format, the full signature, for pkc-skc also the signature from the seed
+  (`CompressedSecretKey`), its decoding and its verification. The tests replay the NIST AES-256 CTR
+  DRBG (`tests/support/mod.rs`). The vectors come from the reference code (`tools/kat/gen_kats.sh`,
+  below).
 * **The relations of key generation in dense form** (unit test): for a uov-Ip key,
   $`P^{(3)}_e = \mathrm{Upper}(O^\top P^{(1)}_e O + O^\top P^{(2)}_e)`$ and
   $`S_e = (P^{(1)}_e + P^{(1)\top}_e)\, O + P^{(2)}_e`$ recomputed with dense matrices from the
@@ -56,11 +59,11 @@ every randomized function takes the caller's generator (the `rand_core` 0.6 trai
   unknowns (the three sets, one vector a row and more), on random systems, systems with zero pivots
   that rows below repair, sparse ones and singular ones: both refuse the same systems and agree on
   the solutions of the others.
-* **Constant time** (`tests/ctgrind.rs`): key generation, signing, the public map at a secret
-  point, the verification of a secret signature, the expansion of a secret seed and the
-  comparison of secret keys, for the three parameter sets, under Valgrind's Memcheck with every
-  secret marked undefined. CI runs it with the feature `constant-time` on x86-64 Linux (the
-  SSSE3 path) and arm64 Linux (NEON), and Memcheck must report nothing.
+* **Constant time** (`tests/ctgrind.rs`): key generation, signing, signing from the seed, the
+  public map at a secret point, the verification of a secret signature, the expansion of a secret
+  seed and the comparison of secret keys, for the three parameter sets, under Valgrind's Memcheck
+  with every secret marked undefined. CI runs it with the feature `constant-time` on x86-64 Linux
+  (the SSSE3 path) and arm64 Linux (NEON), and Memcheck must report nothing.
 
 ## Provenance of the known answers
 
@@ -114,11 +117,12 @@ as in the reference. Memcheck checks the build that it runs, on the inputs that 
 not see instructions whose time depends on their operands, or the microarchitecture.
 
 The secrets are wiped on drop, eight bytes at a time where `zeroize` writes one, and sixteen per
-multiplication table (side-channel-toolkit's `wipe`): the secret key over its whole allocation,
-the vinegar vector and its tables, the linear systems and their solution, the sponge that holds
-the secret seed, and the tables and partial sums of the public map, evaluated at a point that may
-be secret. Key generation, the expansion of a seed and signing then overwrite 8 KiB of stack
-below their frames, about twice what they use, which held copies of secrets that no type owns.
+multiplication table (side-channel-toolkit's `wipe`): the secret key over its whole allocation, the
+compressed secret key and the `O` it expands to sign, the vinegar vector and its tables, the linear
+systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
+of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
+and signing then overwrite 8 KiB of stack below their frames, about twice what they use (at most
+3,616 bytes, signing from the seed on x86-64), which held copies of secrets that no type owns.
 Wiping is best effort: the compiler may copy a secret where no wiped object reaches.
 
 ## Features
@@ -146,30 +150,30 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
 Apple M4 (performance cores). Rust: macOS 27.2.1, rustc 1.100.1, 2026-12-04, the median of
 criterion's point estimates over three runs per build, the builds alternated with each other and
 with the C programs (`cargo bench -p quadric-uov --bench uov -- uov-Ip`, with
-`--features constant-time` for the second column), with the desktop running (load average 3.0 to
-8.2). For every build and operation two of the three runs agree within 5.6 %. C: the same runs,
-each the median of 50 key generations and 2000 signatures and verifications of the package's
-reference and NEON implementations, Apple clang 21.0.0 `-O3`
+`--features constant-time` for the second column), with the desktop running (load average 2.3 to
+6.2). For every build and operation two of the three runs agree within 0.8 %, and all three within
+3.6 %. C: the same runs, each the median of 50 key generations and 2000 signatures and
+verifications of the package's reference and NEON implementations, Apple clang 21.0.0 `-O3`
 (`sh tools/bench/bench_ref.sh <UOV-R3> <scratch>` builds them).
 
 | uov-Ip | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 540.1 µs | 562.6 µs | 13,744 µs | 446.2 µs |
-| signing (expanded key) | 14.0 µs | 16.0 µs | 219.1 µs | 13.8 µs |
-| signing from the seed (pkc-skc) | 413.3 µs | 408.1 µs | 2,360 µs | 58.0 µs |
-| verification (expanded key) | 9.2 µs | 8.7 µs | 32.2 µs | 13.4 µs |
-| verification (compressed key) | 35.3 µs | 34.7 µs | 1,850 µs | 28.5 µs |
-| expansion of the public key | 26.2 µs | 26.2 µs |  |  |
+| key generation | 530.1 µs | 535.6 µs | 13,662 µs | 442.4 µs |
+| signing (expanded key) | 13.2 µs | 15.6 µs | 217.0 µs | 13.8 µs |
+| signing from the seed (pkc-skc) | 62.4 µs | 64.8 µs | 2,341 µs | 57.8 µs |
+| verification (expanded key) | 8.6 µs | 8.6 µs | 32.5 µs | 13.3 µs |
+| verification (compressed key) | 34.3 µs | 34.3 µs | 1,799 µs | 28.2 µs |
+| expansion of the public key | 25.8 µs | 25.7 µs |  |  |
 
 The C reference is portable C with a software AES. The NEON build uses the AES instructions, like
-this crate. Signing with the expanded key takes as long as in the NEON build, whose Gaussian
-elimination this crate follows since 0.1.2, and 1.6 times less time than with 0.1.1 (1.9 times with
-`constant-time`). The feature `constant-time` costs signing about 14 % and key generation about
-4 %, and the other operations differ by up to 6 %, the spread of these runs. Key generation takes
-1.2 times as long as in the NEON build, verification with the expanded key 1.45 times less, and
-with the compressed key 1.24 times as long. Signing from the seed is 7 times as slow as in the NEON
-build: this crate forms `S`, which the NEON build leaves implicit, and the pkc-skc row adds the
-expansion of the secret key (399 µs and 392 µs) and the signing benchmark.
+this crate. Signing with the expanded key takes about as long as in the NEON build, whose Gaussian
+elimination this crate follows since 0.1.2. Signing from the seed (`CompressedSecretKey`, since
+0.1.3) leaves `S` implicit, as the NEON build does: 6.4 times less time than in 0.1.2, which
+expanded the key first, and 1.08 times as long as in the NEON build. A profile puts about a quarter
+of it in the expansion of `P1 ‖ P2` by AES, which verification with the compressed key also takes,
+1.22 times as long as in the NEON build. The feature `constant-time` costs signing about 18 %,
+signing from the seed about 4 %, and the other operations at most 1 %. Key generation takes 1.2
+times as long as in the NEON build, and verification with the expanded key 1.55 times less.
 
 ## License
 

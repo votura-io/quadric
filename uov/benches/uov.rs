@@ -14,6 +14,7 @@
 //! | `expand_pk` | `P1 ‖ P2` from the public seed, the expanded key | part of the pkc verification |
 //! | `expand_sk` | the expanded secret key of a seed | part of the pkc-skc signature |
 //! | `sign` | a signature on 32 bytes with an expanded key | `crypto_sign_signature` (classic, pkc) |
+//! | `sign_seed` | a signature from the seed, `S` implicit | `crypto_sign_signature` (pkc-skc) |
 //! | `verify` | with an expanded key | `crypto_sign_verify` (classic) |
 //! | `verify_compressed` | expansion and verification | `crypto_sign_verify` (pkc, pkc-skc) |
 //!
@@ -23,7 +24,7 @@ use std::hint::black_box;
 
 use criterion::Criterion;
 use quadric_uov::{
-    Params, SALT_BYTES, SecretKey,
+    CompressedSecretKey, Params, SALT_BYTES, SecretKey,
     field::{MulTable, madd_table, portable},
     keygen,
 };
@@ -49,6 +50,13 @@ fn bench(c: &mut Criterion, params: Params) {
         b.iter(|| {
             let salt: [u8; SALT_BYTES] = rng.r#gen();
             pair.secret.sign_with_salt(black_box(&msg), &salt)
+        })
+    });
+    let compressed = CompressedSecretKey::new(&params, &seed);
+    group.bench_function("sign_seed", |b| {
+        b.iter(|| {
+            let salt: [u8; SALT_BYTES] = rng.r#gen();
+            compressed.sign_with_salt(black_box(&msg), &salt)
         })
     });
     group.bench_function("verify", |b| {
