@@ -45,17 +45,20 @@
 //! # Side channels
 //!
 //! With the feature `constant-time`, no branch and no memory address depends on a secret. The
-//! scalar field arithmetic and the Gaussian elimination are those of the reference. Vector
+//! scalar field arithmetic is that of the reference, and the Gaussian elimination that of the
+//! package's NEON build: whole vectors of padded rows, with the pivot search under masks. Vector
 //! products use table lookups in registers, not memory: NEON's `TBL` on AArch64 and SSSE3's
-//! `PSHUFB` on x86-64, detected at run time. Everything else multiplies without tables, eight
-//! bytes at a time: short inputs, the scaling of a pivot row and the portable path of other
-//! targets. Their masks pass through an optimization barrier, without which LLVM made the mask of
-//! the top bit a branch on x86-64. Secret keys compare without an early exit. Key generation, the
-//! expansion of a seed, signing and the comparison of secret keys run with Arm's DIT set where the
-//! processor has it ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of
-//! every data-independent-time instruction not to depend on its data (DDI 0487 M.d, section
-//! B1.5.6). Every instruction that these operations apply to secrets is one, `TBL` included, as
-//! the assembly of the release build for aarch64-apple-darwin showed. Others (`UDIV`, `FMOV`,
+//! `PSHUFB` on x86-64, detected at run time, and the elimination builds the table of each
+//! multiplier in registers too (`PMUL` and `TBL` with NEON, masks and `PSHUFB` with SSSE3).
+//! Everything else multiplies without tables, eight bytes at a time: short inputs and the portable
+//! path of other targets, whose elimination is the reference's. Their masks pass through an
+//! optimization barrier, without which LLVM made the mask of the top bit a branch on x86-64.
+//! Secret keys compare without an early exit. Key generation, the expansion of a seed, signing and
+//! the comparison of secret keys run with Arm's DIT set where the processor has it
+//! ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of every
+//! data-independent-time instruction not to depend on its data (DDI 0487 M.d, section B1.5.6).
+//! Every instruction that these operations apply to secrets is one, `TBL` included, as the
+//! assembly of the release build for aarch64-apple-darwin showed. Others (`UDIV`, `FMOV`,
 //! branches) appear only on public values. Without the feature, the pivot search, the comparison
 //! of secret keys and the portable products run in variable time, and no guard sets DIT. Signing
 //! retries a vinegar vector exactly when its linear system is singular, which reveals the number

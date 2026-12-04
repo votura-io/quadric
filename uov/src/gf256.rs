@@ -2,15 +2,16 @@
 //! implementation (`gf16.h`, polynomial `0x11b`). A byte is a field element, its bit `i` the
 //! coefficient of `xⁱ`.
 //!
-//! Every operation is free of branches and memory addresses that depend on its operands, which
-//! may be secret. The scalar functions are those of the reference. The vector operation
-//! `acc += c·x` uses a [`MulTable`] of `c`, the products of `c` with the sixteen low and the
-//! sixteen high nibbles, so that `c·x = lo[x & 15] ⊕ hi[x >> 4]`: on AArch64 the lookups are NEON
-//! table instructions (`TBL`), which read registers, not memory (crate docs, "Side channels").
-//! Inputs shorter than sixteen bytes, [`scale`], and the [`portable`] path of other targets
-//! (available on AArch64 for the tests) multiply without tables instead, eight bytes at a time
-//! in a `u64` (`swar`). The paths compute the same bytes (tested). [`MulTable::mul`] itself reads
-//! the table in memory and is for public operands only.
+//! Every operation is free of branches and memory addresses that depend on its operands, which may
+//! be secret. The scalar functions are those of the reference. The vector operation `acc += c·x`
+//! uses a [`MulTable`] of `c`, the products of `c` with the sixteen low and the sixteen high
+//! nibbles, so that `c·x = lo[x & 15] ⊕ hi[x >> 4]`: on AArch64 the lookups are NEON table
+//! instructions (`TBL`), which read registers, not memory (crate docs, "Side channels"). The row
+//! operations of the vector elimination ([`Rows`]) build the table of their scalar in registers as
+//! well. Inputs shorter than sixteen bytes, [`scale`], and the [`portable`] path of other targets
+//! (available on AArch64 for the tests) multiply without tables instead, eight bytes at a time in
+//! a `u64` (`swar`). The paths compute the same bytes (tested). [`MulTable::mul`] itself reads the
+//! table in memory and is for public operands only.
 
 /// $`a \cdot x`$ (multiplication by the generator $`x`$, "xtime").
 #[inline(always)]
@@ -32,26 +33,39 @@ pub const fn mul(a: u8, b: u8) -> u8 {
     r
 }
 
-/// `a²`.
+/// `a²`, constant time and without masks: squaring maps $`a(x)`$ to $`a(x^2)`$, so the bits of
+/// `a` spread to the even positions of 15 bits, and the high byte `h` (from $`x^8`$ on) adds
+/// $`h \cdot \mathtt{0x1b}`$ ($`x^8 = \mathtt{0x1b}`$), whose own bits from $`x^8`$ on add their
+/// multiple of `0x1b` again. Each carry-less product by $`\mathtt{0x1b} = (1 + x)(1 + x^3)`$ is a
+/// chain of two shifts and XORs: written as four terms, LLVM vectorized their sum and moved it
+/// back with `FMOV`, which Arm's DIT does not cover.
 #[inline]
 pub const fn square(a: u8) -> u8 {
-    mul(a, a)
+    let mut s = a as u16;
+    s = (s | (s << 4)) & 0x0f0f;
+    s = (s | (s << 2)) & 0x3333;
+    s = (s | (s << 1)) & 0x5555;
+    let h = s >> 8;
+    let mut t = h ^ (h << 1);
+    t ^= t << 3;
+    let g = t >> 8;
+    let mut u = g ^ (g << 1);
+    u ^= u << 3;
+    ((s ^ t ^ u) & 0xff) as u8
 }
 
-/// $`a^{-1} = a^{254}`$, with $`0^{-1} = 0`$, constant time.
+/// $`a^{-1} = a^{254}`$, with $`0^{-1} = 0`$, constant time: the chain of the package's
+/// optimized builds (Fermat), seven squarings and four multiplications.
 pub const fn inv(a: u8) -> u8 {
-    // a^254 = a^(2 + 4 + 8 + 16 + 32 + 64 + 128)
     let a2 = square(a);
-    let a3 = mul(a2, a);
-    let a6 = square(a3);
-    let a7 = mul(a6, a);
-    let a14 = square(a7);
-    let a15 = mul(a14, a);
-    let a30 = square(a15);
-    let a60 = square(a30);
-    let a120 = square(a60);
-    let a127 = mul(a120, a7);
-    square(a127)
+    let a4 = square(a2);
+    let a8 = square(a4);
+    let a6 = mul(a4, a2);
+    let a14 = mul(a6, a8);
+    let a112 = square(square(square(a14)));
+    let a126 = mul(a112, a14);
+    let a252 = square(a126);
+    mul(a2, a252)
 }
 
 /// The products of a scalar `c` with every nibble: `lo[i] = c · i` and `hi[i] = c · (i << 4)`.
@@ -202,6 +216,49 @@ pub const fn is_nonzero(a: u8) -> u8 {
     ((0u16.wrapping_sub(a as u16)) >> 8) as u8 & 1
 }
 
+/// The row operations of the vector elimination (`matrix::solve`), on rows of a multiple of
+/// sixteen bytes, by the backends whose products look tables up in registers: the table of a
+/// scalar is built in registers too, with no memory address that depends on it.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+pub(crate) trait Rows: Copy {
+    /// `dst ^= src & mask` for a mask of `0` or `0xff`.
+    fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8);
+    /// `x = c · x`.
+    fn scale(self, x: &mut [u8], c: u8);
+    /// `acc += c · x`.
+    fn madd(self, acc: &mut [u8], x: &[u8], c: u8);
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+pub(crate) use neon::Neon;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::Ssse3;
+
+/// `REDUCE[k] = k·x⁸`, `k < 16`: the reduction of the bits `x⁸` to `x¹¹` of a product (the
+/// package's `__gf256_bit8_11_reduce`).
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+static REDUCE: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut k = 0;
+    while k < 16 {
+        t[k] = mul(k as u8, 0x1b);
+        k += 1;
+    }
+    t
+};
+
 /// Products of a vector by a scalar without lookup tables, eight bytes at a time in a `u64`: the
 /// vector is doubled seven times (`xtime` on every byte at once) and each multiple is added under
 /// a mask made from one bit of the scalar. No branch and no memory address depends on the scalar
@@ -318,11 +375,173 @@ pub mod portable {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_setzero_si128,
-        _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_xor_si128,
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_storeu_si128,
+        _mm_xor_si128,
     };
 
-    use super::MulTable;
+    use super::{MulTable, REDUCE, Rows};
+
+    /// A token that SSSE3 is available: only [`Ssse3::detect`] makes one, so that the row
+    /// operations, safe functions, may use SSSE3.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Ssse3(());
+
+    impl Ssse3 {
+        /// The token, where the processor has SSSE3.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            available().then_some(Self(()))
+        }
+    }
+
+    /// `BIT[b]` holds `0xff` in the lanes `i` with bit `b` of `i` set.
+    static BITS: [[u8; 16]; 4] = {
+        let mut t = [[0u8; 16]; 4];
+        let mut b = 0;
+        while b < 4 {
+            let mut i = 0;
+            while i < 16 {
+                if (i >> b) & 1 == 1 {
+                    t[b][i] = 0xff;
+                }
+                i += 1;
+            }
+            b += 1;
+        }
+        t
+    };
+
+    /// `xtime` on each byte: the byte doubled by an addition, and `0x1b` where its top bit was
+    /// set (a signed comparison with zero).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn xtime16(v: __m128i) -> __m128i {
+        let top = _mm_cmpgt_epi8(_mm_setzero_si128(), v);
+        _mm_xor_si128(_mm_add_epi8(v, v), _mm_and_si128(top, _mm_set1_epi8(0x1b)))
+    }
+
+    /// The table of `c` in registers, as [`MulTable::new`]: `lo` from the multiples `c·xᵇ`,
+    /// `b < 4`, each in the lanes whose index has bit `b`, then `hi = lo·x⁴` as the shift of each
+    /// byte by four bits with the reduction of the bits shifted out (`REDUCE`, by `PSHUFB`).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn multab(c: u8) -> (__m128i, __m128i) {
+        let nibble = _mm_set1_epi8(0x0f);
+        let c0 = _mm_set1_epi8(c as i8);
+        let c1 = xtime16(c0);
+        let c2 = xtime16(c1);
+        let c3 = xtime16(c2);
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (b0, b1, b2, b3, reduce) = unsafe {
+            (
+                _mm_loadu_si128(BITS[0].as_ptr().cast()),
+                _mm_loadu_si128(BITS[1].as_ptr().cast()),
+                _mm_loadu_si128(BITS[2].as_ptr().cast()),
+                _mm_loadu_si128(BITS[3].as_ptr().cast()),
+                _mm_loadu_si128(REDUCE.as_ptr().cast()),
+            )
+        };
+        let lo = _mm_xor_si128(
+            _mm_xor_si128(_mm_and_si128(b0, c0), _mm_and_si128(b1, c1)),
+            _mm_xor_si128(_mm_and_si128(b2, c2), _mm_and_si128(b3, c3)),
+        );
+        let shifted = _mm_and_si128(_mm_slli_epi16::<4>(lo), _mm_set1_epi8(0xf0u8 as i8));
+        let out = _mm_and_si128(_mm_srli_epi16::<4>(lo), nibble);
+        (lo, _mm_xor_si128(shifted, _mm_shuffle_epi8(reduce, out)))
+    }
+
+    /// [`Rows::xor_masked`].
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn xor_masked(dst: &mut [u8], src: &[u8], mask: u8) {
+        debug_assert!(dst.len() == src.len() && dst.len().is_multiple_of(16));
+        let m = _mm_set1_epi8(mask as i8);
+        for (d, s) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<16>().0)
+        {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let v = _mm_xor_si128(
+                    _mm_loadu_si128(d.as_ptr().cast()),
+                    _mm_and_si128(_mm_loadu_si128(s.as_ptr().cast()), m),
+                );
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
+    }
+
+    /// [`Rows::scale`].
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn scale(x: &mut [u8], c: u8) {
+        debug_assert!(x.len().is_multiple_of(16));
+        let (lo, hi) = multab(c);
+        let nibble = _mm_set1_epi8(0x0f);
+        for d in x.as_chunks_mut::<16>().0 {
+            // SAFETY: one chunk of sixteen bytes.
+            unsafe {
+                let v = product(lo, hi, nibble, _mm_loadu_si128(d.as_ptr().cast()));
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
+    }
+
+    /// [`Rows::madd`].
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn madd(acc: &mut [u8], x: &[u8], c: u8) {
+        debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
+        let (lo, hi) = multab(c);
+        let nibble = _mm_set1_epi8(0x0f);
+        for (d, s) in acc
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(x.as_chunks::<16>().0)
+        {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let p = product(lo, hi, nibble, _mm_loadu_si128(s.as_ptr().cast()));
+                let v = _mm_xor_si128(_mm_loadu_si128(d.as_ptr().cast()), p);
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
+    }
+
+    // SAFETY (of each call below): an `Ssse3` token exists only where the processor has SSSE3.
+    impl Rows for Ssse3 {
+        #[inline(always)]
+        fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
+            unsafe { xor_masked(dst, src, mask) }
+        }
+
+        #[inline(always)]
+        fn scale(self, x: &mut [u8], c: u8) {
+            unsafe { scale(x, c) }
+        }
+
+        #[inline(always)]
+        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd(acc, x, c) }
+        }
+    }
+
+    /// The table of `c` as [`multab`] builds it, for the tests.
+    #[cfg(test)]
+    pub(super) fn multab_bytes(_: Ssse3, c: u8) -> ([u8; 16], [u8; 16]) {
+        let (mut l, mut h) = ([0u8; 16], [0u8; 16]);
+        // SAFETY: the token, and two stores of sixteen bytes into arrays of sixteen.
+        unsafe {
+            let (lo, hi) = multab(c);
+            _mm_storeu_si128(l.as_mut_ptr().cast(), lo);
+            _mm_storeu_si128(h.as_mut_ptr().cast(), hi);
+        }
+        (l, h)
+    }
 
     /// Whether SSSE3 is available (std caches the detection).
     #[inline]
@@ -473,10 +692,139 @@ mod x86 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use core::arch::aarch64::{
-        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+        uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmulq_p8, vqtbl1q_u8,
+        vreinterpretq_p8_u8, vreinterpretq_u8_p8, vshlq_n_u8, vshrq_n_u8, vst1q_u8,
     };
 
-    use super::MulTable;
+    use super::{MulTable, REDUCE, Rows};
+
+    /// The NEON row operations (NEON is part of every target this module is compiled for).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Neon;
+
+    /// The sixteen nibbles `0, 1, …, 15`.
+    static INDEX: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+    /// The table of `c` in registers, as [`MulTable::new`] (the package's
+    /// `_gf256v_get_multab_neon` for Apple silicon): `c = c_h·x⁴ + c_l`, the carry-less products
+    /// `c_l·i` and `c_h·i` of four-bit polynomials by `PMUL`, which need no reduction, then
+    /// `lo = c_l·i + (c_h·i)·x⁴` with the bits from `x⁸` on reduced by `REDUCE` (`TBL`), and
+    /// `hi = lo·x⁴` the same way.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn multab(c: u8) -> (uint8x16_t, uint8x16_t) {
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (index, reduce) = unsafe { (vld1q_u8(INDEX.as_ptr()), vld1q_u8(REDUCE.as_ptr())) };
+        let a = vdupq_n_u8(c);
+        let low = vreinterpretq_u8_p8(vmulq_p8(
+            vreinterpretq_p8_u8(vandq_u8(a, vdupq_n_u8(0x0f))),
+            vreinterpretq_p8_u8(index),
+        ));
+        let high = vreinterpretq_u8_p8(vmulq_p8(
+            vreinterpretq_p8_u8(vshrq_n_u8::<4>(a)),
+            vreinterpretq_p8_u8(index),
+        ));
+        let lo = veorq_u8(
+            veorq_u8(low, vshlq_n_u8::<4>(high)),
+            vqtbl1q_u8(reduce, vshrq_n_u8::<4>(high)),
+        );
+        let hi = veorq_u8(vshlq_n_u8::<4>(lo), vqtbl1q_u8(reduce, vshrq_n_u8::<4>(lo)));
+        (lo, hi)
+    }
+
+    /// `c · x` for the sixteen bytes of `x` and the table `(lo, hi)` of `c`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn product(lo: uint8x16_t, hi: uint8x16_t, x: uint8x16_t) -> uint8x16_t {
+        veorq_u8(
+            vqtbl1q_u8(lo, vandq_u8(x, vdupq_n_u8(0x0f))),
+            vqtbl1q_u8(hi, vshrq_n_u8::<4>(x)),
+        )
+    }
+
+    /// [`Rows::xor_masked`].
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn xor_masked(dst: &mut [u8], src: &[u8], mask: u8) {
+        debug_assert!(dst.len() == src.len() && dst.len().is_multiple_of(16));
+        let m = vdupq_n_u8(mask);
+        for (d, s) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<16>().0)
+        {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let v = veorq_u8(vld1q_u8(d.as_ptr()), vandq_u8(vld1q_u8(s.as_ptr()), m));
+                vst1q_u8(d.as_mut_ptr(), v);
+            }
+        }
+    }
+
+    /// [`Rows::scale`].
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn scale(x: &mut [u8], c: u8) {
+        debug_assert!(x.len().is_multiple_of(16));
+        let (lo, hi) = multab(c);
+        for d in x.as_chunks_mut::<16>().0 {
+            // SAFETY: one chunk of sixteen bytes.
+            unsafe { vst1q_u8(d.as_mut_ptr(), product(lo, hi, vld1q_u8(d.as_ptr()))) };
+        }
+    }
+
+    /// [`Rows::madd`].
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn madd(acc: &mut [u8], x: &[u8], c: u8) {
+        debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
+        let (lo, hi) = multab(c);
+        for (d, s) in acc
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(x.as_chunks::<16>().0)
+        {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let v = veorq_u8(vld1q_u8(d.as_ptr()), product(lo, hi, vld1q_u8(s.as_ptr())));
+                vst1q_u8(d.as_mut_ptr(), v);
+            }
+        }
+    }
+
+    // SAFETY (of each call below): NEON is part of every target this module is compiled for.
+    impl Rows for Neon {
+        #[inline(always)]
+        fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
+            unsafe { xor_masked(dst, src, mask) }
+        }
+
+        #[inline(always)]
+        fn scale(self, x: &mut [u8], c: u8) {
+            unsafe { scale(x, c) }
+        }
+
+        #[inline(always)]
+        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd(acc, x, c) }
+        }
+    }
+
+    /// The table of `c` as [`multab`] builds it, for the tests.
+    #[cfg(test)]
+    pub(super) fn multab_bytes(c: u8) -> ([u8; 16], [u8; 16]) {
+        let (mut l, mut h) = ([0u8; 16], [0u8; 16]);
+        // SAFETY: NEON is part of the target, and two stores of sixteen bytes into arrays of
+        // sixteen.
+        unsafe {
+            let (lo, hi) = multab(c);
+            vst1q_u8(l.as_mut_ptr(), lo);
+            vst1q_u8(h.as_mut_ptr(), hi);
+        }
+        (l, h)
+    }
 
     /// Sixteen zero bytes then sixteen `0xff`: the 16 bytes at offset `t` select the last `t`
     /// lanes of a vector.
@@ -654,6 +1002,30 @@ mod tests {
                 assert_eq!(mul(a, b), expected, "{a} * {b}");
                 assert_eq!(table.mul(b), expected, "{a} * {b} by table");
             }
+        }
+    }
+
+    /// The linear squaring and the tables built in registers, for every element.
+    #[test]
+    fn squares_and_register_tables_of_every_element() {
+        for a in 0..=255u8 {
+            assert_eq!(square(a), mul_reference(a, a), "{a}²");
+            let table = MulTable::new(a);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            assert_eq!(
+                neon::multab_bytes(a),
+                (table.lo, table.hi),
+                "NEON table of {a}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            if let Some(token) = x86::Ssse3::detect() {
+                assert_eq!(
+                    x86::multab_bytes(token, a),
+                    (table.lo, table.hi),
+                    "SSSE3 table of {a}"
+                );
+            }
+            let _ = table;
         }
     }
 

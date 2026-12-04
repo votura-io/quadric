@@ -13,7 +13,7 @@ use side_channel_toolkit::{
 };
 
 use crate::{
-    gf256::{self, MulTable, madd_table},
+    gf256::{self, MulTable, Rows, madd_table},
     params::Params,
 };
 
@@ -115,12 +115,138 @@ pub(crate) fn vinegar_part(params: &Params, p1: &[u8], vinegar: &[u8]) -> Vec<u8
     y
 }
 
-/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]` with the Gaussian
-/// elimination of the reference (`gf256mat_gaussian_elim_ref`, then
-/// `gf256mat_back_substitute_ref`): constant time but for the result, which is `None` exactly
-/// when `A` is singular. When `A` is invertible the solution is unique, so the signatures do not
-/// depend on how the system is solved. The augmented matrix is wiped on return.
+/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]`: constant time but for the
+/// result, which is `None` exactly when `A` is singular. When `A` is invertible the solution is
+/// unique, so the signatures do not depend on how the system is solved. With NEON, or SSSE3
+/// where the processor has it, the elimination of the package's optimized builds
+/// ([`solve_rows`]), elsewhere that of the reference ([`solve_scalar`]).
 pub(crate) fn solve(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        solve_rows(gf256::Neon, m, l, b)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        match gf256::Ssse3::detect() {
+            // SAFETY: the token says that the processor has SSSE3.
+            Some(token) => unsafe { solve_ssse3(token, m, l, b) },
+            None => solve_scalar(m, l, b),
+        }
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )))]
+    {
+        solve_scalar(m, l, b)
+    }
+}
+
+/// [`solve_rows`] compiled with SSSE3, so that its row operations inline.
+///
+/// # Safety
+/// The processor has SSSE3 (the token's own guarantee, repeated for the attribute).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+#[inline(never)]
+unsafe fn solve_ssse3(token: gf256::Ssse3, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    solve_rows(token, m, l, b)
+}
+
+/// The elimination of the package's optimized builds (`gf256mat_gaussian_elim_neon` and
+/// `gf256mat_back_substitute_neon`), on rows padded to `w`, the multiple of sixteen bytes from
+/// `m + 1` on, and aligned to the right: `A[e][j]` is byte `offset + j` of row `e`, `b[e]` its
+/// last byte. Step `i` works on whole vectors from the one that holds column `offset + i`, whose
+/// bytes to the left of it are zero in every row from `i` on. The pivot search adds the rows below
+/// under a mask while the pivot is zero (every row with the feature `constant-time`, until the
+/// pivot is not zero without it), the pivot row is scaled by the inverse of its pivot and its
+/// multiples are subtracted from the rows below, each with the table of its multiplier built in
+/// registers. The back substitution adds `x_i` times column `i` above the diagonal to `x`, for
+/// `i` from the last down, sixteen rows at a time. The buffers are wiped on drop.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn solve_rows<R: Rows>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    let w = (m + 1).next_multiple_of(16);
+    let offset = w - (m + 1);
+    let mut a = Scratch::zeroed(m * w);
+    let a = &mut a[..];
+    for e in 0..m {
+        let row = &mut a[e * w..(e + 1) * w];
+        for j in 0..m {
+            row[offset + j] = l[j * m + e];
+        }
+        row[w - 1] = b[e];
+    }
+    let mut ok = 1u8;
+    for i in 0..m {
+        let col = offset + i;
+        let start = col / 16 * 16;
+        let (upper, lower) = a.split_at_mut((i + 1) * w);
+        let row_i = &mut upper[i * w + start..];
+        let mut pivot = row_i[col - start];
+        for row_j in lower.chunks_exact(w) {
+            let row_j = &row_j[start..];
+            #[cfg(feature = "constant-time")]
+            {
+                let mask = 0u8.wrapping_sub(1 ^ gf256::is_nonzero(pivot));
+                rows.xor_masked(row_i, row_j, mask);
+                pivot ^= mask & row_j[col - start];
+            }
+            #[cfg(not(feature = "constant-time"))]
+            {
+                if pivot != 0 {
+                    break;
+                }
+                rows.xor_masked(row_i, row_j, 0xff);
+                pivot ^= row_j[col - start];
+            }
+        }
+        ok &= gf256::is_nonzero(pivot);
+        rows.scale(row_i, gf256::inv(pivot));
+        for row_j in lower.chunks_exact_mut(w) {
+            let row_j = &mut row_j[start..];
+            let factor = row_j[col - start];
+            rows.madd(row_j, row_i, factor);
+        }
+    }
+    // the one decision on secrets, which signing reveals by its retry (`ct`)
+    if ctgrind::declassify(ok) == 0 {
+        return None;
+    }
+    let padded = m.next_multiple_of(16);
+    let mut x = Scratch::zeroed(padded);
+    let mut column = Scratch::zeroed(padded);
+    for e in 0..m {
+        x[e] = a[e * w + w - 1];
+    }
+    // column i above the diagonal, zero from row i on: each step writes rows 0..i and clears row
+    // i, which the step before wrote, and the rows below i were cleared by the steps before
+    for i in (1..m).rev() {
+        for j in 0..i {
+            column[j] = a[j * w + offset + i];
+        }
+        column[i] = 0;
+        let n = i.next_multiple_of(16);
+        let xi = x[i];
+        rows.madd(&mut x[..n], &column[..n], xi);
+    }
+    Some(x[..m].to_vec())
+}
+
+/// The Gaussian elimination of the reference (`gf256mat_gaussian_elim_ref`, then
+/// `gf256mat_back_substitute_ref`), for the targets without a vector backend and as the
+/// reference of the tests. The augmented matrix is wiped on return.
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+pub(crate) fn solve_scalar(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     // The matrix lives in a buffer wiped on drop, also on unwind, and the elimination works on it
     // as a plain slice: through `Scratch`'s `DerefMut` in its loops, signing took 8 % longer.
     let mut a = Scratch::zeroed(m * (m + 1));
@@ -203,6 +329,51 @@ mod tests {
             }
         }
         assert_eq!(next, width * crate::params::triangle(dim));
+    }
+
+    /// The dispatched solver against the reference's elimination, for the sizes of the three sets
+    /// and small ones (one vector a row and more), on random systems, systems whose pivots are
+    /// zero until rows below repair them, and singular ones, so that both agree on which systems
+    /// are singular and on the solutions of the others.
+    #[test]
+    fn vector_solver_agrees_with_the_reference() {
+        let mut rng = StdRng::seed_from_u64(0x7665_6373);
+        for m in [1usize, 2, 3, 15, 16, 17, 31, 44, 72, 96] {
+            for trial in 0..60 {
+                let mut l: Vec<u8> = (0..m * m).map(|_| rng.r#gen()).collect();
+                match trial % 4 {
+                    // the first few columns of every row zero but in the last rows: the pivot
+                    // search adds rows below
+                    1 => {
+                        for j in 0..m.min(3) {
+                            for e in 0..m.saturating_sub(2) {
+                                l[j * m + e] = 0;
+                            }
+                        }
+                    }
+                    // two equal columns: singular
+                    2 if m > 1 => {
+                        let (first, rest) = l.split_at_mut(m);
+                        rest[..m].copy_from_slice(first);
+                    }
+                    // sparse
+                    3 => {
+                        for v in l.iter_mut() {
+                            if rng.gen_range(0..4) != 0 {
+                                *v = 0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let b: Vec<u8> = (0..m).map(|_| rng.r#gen()).collect();
+                assert_eq!(
+                    solve(m, &l, &b),
+                    solve_scalar(m, &l, &b),
+                    "m = {m}, trial {trial}"
+                );
+            }
+        }
     }
 
     /// The solver returns the solution of random invertible systems and refuses a singular one.

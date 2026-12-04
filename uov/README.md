@@ -46,11 +46,16 @@ every randomized function takes the caller's generator (the `rand_core` 0.6 trai
 * **Refusals** (`tests/negative.rs`): every byte of a signature flipped, another message, salt or
   key, the zero vector, encodings of the wrong length, an inconsistent decoded secret key, and a
   secret key with $`S = 0`$, whose 256 systems are all singular (`Error::SigningFailed`).
-* **Field arithmetic**: every product of GF(256) against schoolbook multiplication, every inverse,
-  the FIPS 197 products, and the NEON and SSSE3 paths equal to the portable ones at every length
-  (the SSSE3 path tested as x86-64 code under Rosetta 2 on Apple silicon). Under AddressSanitizer
+* **Field arithmetic**: every product of GF(256) against schoolbook multiplication, every inverse
+  and square, the FIPS 197 products, the tables that the elimination builds in registers for every
+  scalar, and the NEON and SSSE3 paths equal to the portable ones at every length (the SSSE3 path
+  tested as x86-64 code under Rosetta 2 on Apple silicon). Under AddressSanitizer
   (`RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p quadric-uov --target aarch64-apple-darwin`)
   the vector paths stay inside their inputs.
+* **Linear systems** (unit test): the vector elimination against the reference's, for 1 to 96
+  unknowns (the three sets, one vector a row and more), on random systems, systems with zero pivots
+  that rows below repair, sparse ones and singular ones: both refuse the same systems and agree on
+  the solutions of the others.
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing, the public map at a secret
   point, the verification of a secret signature, the expansion of a secret seed and the
   comparison of secret keys, for the three parameter sets, under Valgrind's Memcheck with every
@@ -73,17 +78,20 @@ signed message. Generated on 2026-11-24 with Apple clang 21.0.0 and OpenSSL 3 fr
 
 ## Side channels
 
-With the feature `constant-time`, no branch and no memory address depends on a secret: the key,
-the vinegar vectors, the linear systems of signing, or a signature that its holder keeps secret
-and evaluates with the public map. The scalar field arithmetic and the Gaussian elimination are
-those of the reference. Vector products use table lookups in registers, not memory: NEON's `TBL`
-on AArch64, and SSSE3's `PSHUFB` on x86-64, which the baseline target lacks and which is
-therefore detected at run time. Everything else multiplies without tables, eight bytes at a time
-in a `u64`: inputs shorter than sixteen bytes, the scaling of a pivot row, and the whole portable
-path of other targets. The masks that select the multiples of a vector pass through an
-optimization barrier (`core::hint::black_box`): without it, LLVM turned the mask of the top bit
-of the scalar into a branch on x86-64, as its assembly showed. Secret keys compare without an
-early exit (`subtle`).
+With the feature `constant-time`, no branch and no memory address depends on a secret: the key, the
+vinegar vectors, the linear systems of signing, or a signature that its holder keeps secret and
+evaluates with the public map. The scalar field arithmetic is that of the reference, and the
+Gaussian elimination that of the package's NEON build: rows padded to whole vectors, the pivot
+search under masks, and the multiples of the pivot row subtracted sixteen bytes at a time. Vector
+products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and SSSE3's `PSHUFB`
+on x86-64, which the baseline target lacks and which is therefore detected at run time. The
+elimination builds the table of each multiplier in registers too, with `PMUL` and `TBL` on AArch64
+(as the package's NEON build) and with masks of the bits of each index and `PSHUFB` on x86-64.
+Everything else multiplies without tables, eight bytes at a time in a `u64`: inputs shorter than
+sixteen bytes, and the whole portable path of other targets, whose elimination is the reference's.
+The masks that select the multiples of a vector pass through an optimization barrier
+(`core::hint::black_box`): without it, LLVM turned the mask of the top bit of the scalar into a
+branch on x86-64, as its assembly showed. Secret keys compare without an early exit (`subtle`).
 
 Key generation, the expansion of a secret seed, signing and the comparison of secret keys run with
 Arm's DIT set where the processor has it (side-channel-toolkit's `dit`: FEAT_DIT known at compile
@@ -93,12 +101,13 @@ instruction not to depend on its data (Arm Architecture Reference Manual, DDI 04
 B1.5.6 and the operational information of each instruction), and every instruction that these
 operations apply to secrets is one, `TBL` included: the vector instructions, the moves, loads,
 stores and arithmetic of general-purpose registers, and the SHA3 instructions of SHAKE256, as the
-assembly of the release build for aarch64-apple-darwin showed (checked on 2026-12-01). The build
-also uses instructions outside that list, `UDIV` on lengths, `FMOV` in the key schedule of AES for
-the public seed and branches on counters, but only on public values. On Apple's M3 DIT also turned
-off the data memory-dependent prefetcher in the measurements of the GoFetch authors (USENIX
-Security 2024). A guard costs about 31 ns on the M4, a nested one 1 ns. Without DIT, whether `TBL`
-takes the same time for all data is up to the processor.
+assembly of the release build for aarch64-apple-darwin showed (checked on 2026-12-01, and again on
+2026-12-04 for the vector elimination, whose `PMUL`, `SHL` and `LD1R` are data-independent-time
+instructions too). The build also uses instructions outside that list, `UDIV` on lengths, `FMOV` in
+the key schedule of AES for the public seed and branches on counters, but only on public values. On
+Apple's M3 DIT also turned off the data memory-dependent prefetcher in the measurements of the
+GoFetch authors (USENIX Security 2024). A guard costs about 31 ns on the M4, a nested one 1 ns.
+Without DIT, whether `TBL` takes the same time for all data is up to the processor.
 
 Signing retries exactly when a linear system is singular, which reveals the number of attempts,
 as in the reference. Memcheck checks the build that it runs, on the inputs that it runs: it does
@@ -118,12 +127,12 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
 
 * `constant-time`: the measures that cost time. These are Arm's DIT around the computations on
   secrets, the masked pivot search of the Gaussian elimination, the comparison of secret keys
-  without an early exit, and the products without tables of the portable path (inputs shorter
-  than sixteen bytes, the scaling of a pivot row, and every product on targets with neither NEON
-  nor SSSE3). Without it no guard sets DIT, the elimination adds rows below a zero pivot only
+  without an early exit, and the products without tables of the portable path (inputs shorter than
+  sixteen bytes, and every product on targets with neither NEON nor SSSE3, whose elimination is the
+  reference's). Without it no guard sets DIT, the elimination adds rows below a zero pivot only
   until it is not zero, keys compare with early exits, and the portable products read 32-byte
-  tables at addresses given by the data. The vector paths, the scalar product and inverse, and
-  the barriers on masks stay. Enable it wherever an attacker can time the signer.
+  tables at addresses given by the data. The vector paths, the scalar product and inverse, and the
+  barriers on masks stay. Enable it wherever an attacker can time the signer.
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
   temporaries of signing, the overwriting of the stack after key generation, the expansion of a
   seed and signing, and the sponge (`shake/zeroize`). Explicit calls (`Zeroize::zeroize`) and the
@@ -134,30 +143,33 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
 
 ## Performance
 
-Apple M4 (performance cores). Rust: macOS 27.2.1, rustc 1.100.1, 2026-11-30, the mean of
-criterion's means over two runs per build, the builds alternated
-(`cargo bench -p quadric-uov --bench uov -- uov-Ip`, with `--features constant-time` for the
-second column), with the desktop running (load average 5.3 to 6.0). The two runs of a build agree
-within 6 %, but for one verification with the feature (14 %). C: macOS 27.2, 2026-11-24, medians
-of 50 key generations and 2000 signatures and verifications of the package's reference and NEON
-implementations, Apple clang 21.0.0 `-O3`, at the user-interactive QoS class
-(`sh tools/bench/bench_ref.sh <UOV-R3> <scratch>`).
+Apple M4 (performance cores). Rust: macOS 27.2.1, rustc 1.100.1, 2026-12-04, the median of
+criterion's point estimates over three runs per build, the builds alternated with each other and
+with the C programs (`cargo bench -p quadric-uov --bench uov -- uov-Ip`, with
+`--features constant-time` for the second column), with the desktop running (load average 3.0 to
+8.2). For every build and operation two of the three runs agree within 5.6 %. C: the same runs,
+each the median of 50 key generations and 2000 signatures and verifications of the package's
+reference and NEON implementations, Apple clang 21.0.0 `-O3`
+(`sh tools/bench/bench_ref.sh <UOV-R3> <scratch>` builds them).
 
 | uov-Ip | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 594 µs | 587 µs | 14,013 µs | 523 µs |
-| signing (expanded key) | 22.9 µs | 29.1 µs | 222.9 µs | 13.9 µs |
-| signing from the seed (pkc-skc) | 440 µs | 449 µs | 2,349 µs | 117.8 µs |
-| verification (expanded key) | 9.24 µs | 9.78 µs | 32.4 µs | 13.5 µs |
-| verification (compressed key) | 35.8 µs | 37.6 µs | 1,849 µs | 28.3 µs |
-| expansion of the public key | 27.6 µs | 26.9 µs | | |
+| key generation | 540.1 µs | 562.6 µs | 13,744 µs | 446.2 µs |
+| signing (expanded key) | 14.0 µs | 16.0 µs | 219.1 µs | 13.8 µs |
+| signing from the seed (pkc-skc) | 413.3 µs | 408.1 µs | 2,360 µs | 58.0 µs |
+| verification (expanded key) | 9.2 µs | 8.7 µs | 32.2 µs | 13.4 µs |
+| verification (compressed key) | 35.3 µs | 34.7 µs | 1,850 µs | 28.5 µs |
+| expansion of the public key | 26.2 µs | 26.2 µs |  |  |
 
 The C reference is portable C with a software AES. The NEON build uses the AES instructions, like
-this crate. The feature `constant-time` costs signing about 27 %, and the other operations at most
-6 %, within the spread of these runs. Signing remains 1.6 times as slow as the NEON build without
-the feature and 2.1 times with it: the NEON build solves its linear system with vector
-instructions, where this crate uses the scalar elimination of the reference. The pkc-skc row adds
-the expansion of the secret key (417 µs and 420 µs) and the signing benchmark.
+this crate. Signing with the expanded key takes as long as in the NEON build, whose Gaussian
+elimination this crate follows since 0.1.2, and 1.6 times less time than with 0.1.1 (1.9 times with
+`constant-time`). The feature `constant-time` costs signing about 14 % and key generation about
+4 %, and the other operations differ by up to 6 %, the spread of these runs. Key generation takes
+1.2 times as long as in the NEON build, verification with the expanded key 1.45 times less, and
+with the compressed key 1.24 times as long. Signing from the seed is 7 times as slow as in the NEON
+build: this crate forms `S`, which the NEON build leaves implicit, and the pkc-skc row adds the
+expansion of the secret key (399 µs and 392 µs) and the signing benchmark.
 
 ## License
 

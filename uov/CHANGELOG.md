@@ -3,6 +3,21 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- Signing solves its linear system with the Gaussian elimination of the package's NEON build
+  instead of the reference's, on AArch64 and on x86-64 with SSSE3: rows padded to whole vectors
+  of sixteen bytes, the pivot search under masks as before, and the multiples of the pivot row
+  subtracted with the table of each multiplier built in registers (`PMUL` and `TBL` with NEON,
+  masks and `PSHUFB` with SSSE3), then a back substitution sixteen rows at a time. Other targets
+  keep the reference's elimination. A system has one solution when it is invertible, so the
+  signatures are unchanged (the 900 known answers).
+- The inverse in GF(256) takes the chain of the package's optimized builds, seven squarings and
+  four products, with the squaring as a linear map of the bits, where it took eleven products.
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.1.
+
 ## [0.1.1] - 2026-12-02
 
 ### Changed
