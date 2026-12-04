@@ -3,7 +3,7 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-04
 
 ### Changed
 
@@ -16,6 +16,8 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   signatures are unchanged (the 900 known answers).
 - The inverse in GF(256) takes the chain of the package's optimized builds, seven squarings and
   four products, with the squaring as a linear map of the bits, where it took eleven products.
+- Signing with the expanded key of uov-Ip takes 1.6 times less time on the Apple M4 (1.9 times
+  with `constant-time`), about as long as the package's NEON build (the README's table).
 - The API, the outputs and the minimum Rust version (1.95) are those of 0.1.1.
 
 ## [0.1.1] - 2026-12-02
