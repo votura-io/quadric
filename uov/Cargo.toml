@@ -25,7 +25,8 @@ include = [
 
 [dependencies]
 # AES-128 in counter mode expands the public blocks P1 and P2 from the public seed, as the
-# reference does with OpenSSL (`utils_prng.c`). ARMv8 AES instructions are detected at run time.
+# reference does with OpenSSL (`utils_prng.c`). This crate uses the AES instructions of AArch64 and
+# AES-NI directly where it detects them at run time (`src/prng.rs`), and the `aes` crate elsewhere.
 aes = { version = "0.9", default-features = false }
 # SHAKE256: the hash of message and salt, the vinegar vectors and the expansion of the secret
 # seed. With the feature `zeroize` (below), its own feature `zeroize` wipes the sponge on drop:

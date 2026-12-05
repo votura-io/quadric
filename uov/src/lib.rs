@@ -163,12 +163,14 @@ fn expand_seed(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> ([u8; PK_SEED_BYT
     (pk_seed, o)
 }
 
-/// `P1 ‖ P2`, expanded from the public seed.
+/// `P1` and `P2`, expanded from the public seed, each written in place.
 fn expand_p1_p2(params: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Vec<u8>, Vec<u8>) {
-    let mut p1p2 = vec![0u8; params.p1_bytes() + params.p2_bytes()];
-    prng::expand(pk_seed, &mut p1p2);
-    let p2 = p1p2.split_off(params.p1_bytes());
-    (p1p2, p2)
+    let mut stream = prng::Ctr::new(pk_seed);
+    let mut p1 = Vec::with_capacity(params.p1_bytes());
+    stream.append(&mut p1, params.p1_bytes());
+    let mut p2 = Vec::with_capacity(params.p2_bytes());
+    stream.append(&mut p2, params.p2_bytes());
+    (p1, p2)
 }
 
 /// A key pair: the expanded secret key and the compressed public key.
@@ -188,11 +190,11 @@ pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> 
 }
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
-/// they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build, which was
-/// at most 3,616 bytes on x86-64 Linux (signing from the seed) and 2,448 on AArch64 macOS (rustc
-/// 1.100, 2026-12-04, the deepest word changed below the caller's frame, which a probe had filled
-/// with a pattern). A larger wipe would only cost stack: a thread that runs these needs about this
-/// much more.
+/// they return ([`wipe::wipe_stack`]): about three times what they use in an optimized build,
+/// which was at most 2,528 bytes on AArch64 macOS and 2,464 on x86-64 Linux, both signing from the
+/// seed (rustc 1.100, 2026-12-04, the deepest word changed below the caller's frame, which a probe
+/// had filled with a pattern). A larger wipe would only cost stack: a thread that runs these needs
+/// about this much more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -652,16 +654,96 @@ impl CompressedPublicKey {
         &self.pk_seed
     }
 
-    /// The expanded public key (`expand_pk`): `P1 ‖ P2` from the seed, then `P3`.
+    /// The expanded public key (`expand_pk`): `P1 ‖ P2` from the seed, then `P3`. The stream
+    /// goes straight into the rows of the key.
     pub fn expand(&self) -> PublicKey {
-        let (p1, p2) = expand_p1_p2(&self.params, &self.pk_seed);
-        PublicKey::from_blocks(&self.params, &p1, &p2, &self.p3)
+        let (n, v, m) = (self.params.n(), self.params.v(), self.params.m());
+        let mut p1 = prng::Ctr::new(&self.pk_seed);
+        let mut p2 = prng::Ctr::at(&self.pk_seed, self.params.p1_bytes());
+        let mut upper = Vec::with_capacity(self.params.expanded_pk_bytes());
+        for j in 0..v {
+            p1.append(&mut upper, (v - j) * m);
+            p2.append(&mut upper, m * m);
+        }
+        for j in v..n {
+            upper.extend_from_slice(self.p3_row(j));
+        }
+        debug_assert_eq!(upper.len(), self.params.expanded_pk_bytes());
+        PublicKey {
+            params: self.params,
+            upper,
+        }
     }
 
-    /// Verifies a signature (`ov_expand_and_verify`), expanding the key first. A verifier of
-    /// many signatures expands once and keeps the [`PublicKey`].
+    /// Row `j ≥ v` of the upper triangle of the public map, a row of `P3`.
+    fn p3_row(&self, j: usize) -> &[u8] {
+        let (n, v, m) = (self.params.n(), self.params.v(), self.params.m());
+        &self.p3[matrix::tri_offset(j - v, j - v, m, m)..][..(n - j) * m]
+    }
+
+    /// Verifies a signature (`ov_expand_and_verify`). The rows of `P1 ‖ P2` are expanded one at a
+    /// time into a buffer and added to the public map there, so that no expanded key is stored:
+    /// a verifier of many signatures expands once ([`Self::expand`]) and keeps the [`PublicKey`].
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        self.expand().verify(msg, sig)
+        if sig.s.len() != self.params.n() {
+            return false;
+        }
+        let expected = target(&self.params, msg, &sig.salt);
+        // constant time comparison, as `_ov_verify`
+        bool::from(expected.ct_eq(&self.eval(&sig.s)))
+    }
+
+    /// The public map at `x`, a point of `n` elements, as [`PublicKey::eval`] of the expanded key,
+    /// with the rows of `P1 ‖ P2` expanded one at a time.
+    fn eval(&self, x: &[u8]) -> Vec<u8> {
+        let (n, v, m) = (self.params.n(), self.params.v(), self.params.m());
+        let mut eval = Evaluation::new(&self.params, x);
+        let mut p1 = prng::Ctr::new(&self.pk_seed);
+        let mut p2 = prng::Ctr::at(&self.pk_seed, self.params.p1_bytes());
+        let mut row = Vec::with_capacity(n * m);
+        for j in 0..v {
+            row.clear();
+            p1.append(&mut row, (v - j) * m);
+            p2.append(&mut row, m * m);
+            eval.add_row(j, &row);
+        }
+        for j in v..n {
+            eval.add_row(j, self.p3_row(j));
+        }
+        eval.finish()
+    }
+}
+
+/// The public map at a point, $`P(x) = \sum_j x_j \sum_{k \ge j} x_k P_{jk}`$, summed row by
+/// row of the upper triangle. It uses no memory address that depends on `x`, which may be secret
+/// (crate docs, "Side channels"): the point's tables and the partial sums are wiped.
+struct Evaluation {
+    xt: wipe::Secret<Vec<gf256::MulTable>>,
+    y: Vec<u8>,
+    tmp: wipe::Scratch,
+}
+
+impl Evaluation {
+    /// The sum over no rows at `x`, a point of `n` elements.
+    fn new(params: &Params, x: &[u8]) -> Self {
+        let m = params.m();
+        Self {
+            xt: wipe::Secret::new(matrix::tables(x)),
+            y: vec![0u8; m],
+            tmp: wipe::Scratch::zeroed(m),
+        }
+    }
+
+    /// Adds row `j`: the entries `(j, k)`, `k = j, …, n − 1`, each `m` bytes.
+    fn add_row(&mut self, j: usize, row: &[u8]) {
+        self.tmp.fill(0);
+        gf256::dot_entries(&mut self.tmp, row, &self.xt[j..]);
+        field::madd_table(&mut self.y, &self.tmp, &self.xt[j]);
+    }
+
+    /// `P(x)`, once every row is added.
+    fn finish(self) -> Vec<u8> {
+        self.y
     }
 }
 
@@ -762,19 +844,15 @@ impl PublicKey {
     /// # Panics
     /// If `x` does not have `n` elements.
     pub fn eval(&self, x: &[u8]) -> Vec<u8> {
-        let (n, m) = (self.params.n(), self.params.m());
+        let n = self.params.n();
         assert_eq!(x.len(), n, "a point of {n} elements");
         // the point may be secret (a signature that its holder keeps secret and checks): its
         // tables and the partial sums are wiped
-        let xt = wipe::Secret::new(matrix::tables(x));
-        let mut y = vec![0u8; m];
-        let mut tmp = wipe::Scratch::zeroed(m);
+        let mut eval = Evaluation::new(&self.params, x);
         for j in 0..n {
-            tmp.fill(0);
-            gf256::dot_entries(&mut tmp, self.row(j), &xt[j..]);
-            field::madd_table(&mut y, &tmp, &xt[j]);
+            eval.add_row(j, self.row(j));
         }
-        y
+        eval.finish()
     }
 
     /// Verifies a signature (`ov_verify`): `P(s) = SHAKE256(msg ‖ salt)[..m]`.
@@ -996,6 +1074,21 @@ mod tests {
             }
         }
         assert_eq!(key.eval(&x), expected);
+    }
+
+    /// The compressed key's public map, its rows expanded one at a time, is the expanded key's,
+    /// for every set.
+    #[test]
+    fn rows_expanded_one_at_a_time_give_the_public_map() {
+        let mut rng = StdRng::seed_from_u64(0x726f_7773);
+        for p in Params::ALL {
+            let key = keygen_from_seed(&p, &[3u8; 32]).public;
+            let expanded = key.expand();
+            for _ in 0..3 {
+                let x: Vec<u8> = (0..p.n()).map(|_| rng.r#gen()).collect();
+                assert_eq!(key.eval(&x), expanded.eval(&x), "{}", p.name());
+            }
+        }
     }
 
     /// The equality of secret keys, without an early exit, still sees one byte of any component,

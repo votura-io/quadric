@@ -46,9 +46,15 @@ takes the caller's generator (the `rand_core` 0.6 traits).
   $`P^{(3)}_e = \mathrm{Upper}(O^\top P^{(1)}_e O + O^\top P^{(2)}_e)`$ and
   $`S_e = (P^{(1)}_e + P^{(1)\top}_e)\, O + P^{(2)}_e`$ recomputed with dense matrices from the
   encodings, and $`P`$ vanishing on the oil space.
-* **Refusals** (`tests/negative.rs`): every byte of a signature flipped, another message, salt or
-  key, the zero vector, encodings of the wrong length, an inconsistent decoded secret key, and a
-  secret key with $`S = 0`$, whose 256 systems are all singular (`Error::SigningFailed`).
+* **Refusals** (`tests/negative.rs`): every byte of a signature flipped (under both forms of the
+  public key), another message, salt or key, the zero vector, encodings of the wrong length, an
+  inconsistent decoded secret key, and a secret key with $`S = 0`$, whose 256 systems are all
+  singular (`Error::SigningFailed`).
+* **The expansion of `P1 ‖ P2`** (unit tests): the AES instructions (AArch64, AES-NI) against the
+  `aes` crate and single encryptions of the counter blocks, for 24 keys, lengths around groups of
+  eight blocks, pieces of any length and any starting offset, and the FIPS 197 block. The public
+  map of the compressed key, whose rows verification expands one at a time, equals that of the
+  expanded key at random points of every set.
 * **Field arithmetic**: every product of GF(256) against schoolbook multiplication, every inverse
   and square, the FIPS 197 products, the tables that the elimination builds in registers for every
   scalar, and the NEON and SSSE3 paths equal to the portable ones at every length (the SSSE3 path
@@ -60,10 +66,11 @@ takes the caller's generator (the `rand_core` 0.6 traits).
   that rows below repair, sparse ones and singular ones: both refuse the same systems and agree on
   the solutions of the others.
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing, signing from the seed, the
-  public map at a secret point, the verification of a secret signature, the expansion of a secret
-  seed and the comparison of secret keys, for the three parameter sets, under Valgrind's Memcheck
-  with every secret marked undefined. CI runs it with the feature `constant-time` on x86-64 Linux
-  (the SSSE3 path) and arm64 Linux (NEON), and Memcheck must report nothing.
+  public map at a secret point, the verification of a secret signature with both forms of the
+  public key, the expansion of a secret seed and the comparison of secret keys, for the three
+  parameter sets, under Valgrind's Memcheck with every secret marked undefined. CI runs it with the
+  feature `constant-time` on x86-64 Linux (the SSSE3 path) and arm64 Linux (NEON), and Memcheck
+  must report nothing.
 
 ## Provenance of the known answers
 
@@ -121,8 +128,9 @@ multiplication table (side-channel-toolkit's `wipe`): the secret key over its wh
 compressed secret key and the `O` it expands to sign, the vinegar vector and its tables, the linear
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
-and signing then overwrite 8 KiB of stack below their frames, about twice what they use (at most
-3,616 bytes, signing from the seed on x86-64), which held copies of secrets that no type owns.
+and signing then overwrite 8 KiB of stack below their frames, about three times what they use (at
+most 2,528 bytes, signing from the seed on AArch64), which held copies of secrets that no type
+owns.
 Wiping is best effort: the compiler may copy a secret where no wiped object reaches.
 
 ## Features
@@ -148,32 +156,33 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
 ## Performance
 
 Apple M4 (performance cores). Rust: macOS 27.2.1, rustc 1.100.1, 2026-12-04, the median of
-criterion's point estimates over three runs per build, the builds alternated with each other and
-with the C programs (`cargo bench -p quadric-uov --bench uov -- uov-Ip`, with
-`--features constant-time` for the second column), with the desktop running (load average 2.3 to
-6.2). For every build and operation two of the three runs agree within 0.8 %, and all three within
-3.6 %. C: the same runs, each the median of 50 key generations and 2000 signatures and
-verifications of the package's reference and NEON implementations, Apple clang 21.0.0 `-O3`
+criterion's point estimates over three runs per build, the builds alternated with each other
+(`cargo bench -p quadric-uov --bench uov -- uov-Ip`, with `--features constant-time` for the
+second column), with the desktop running (load average 2.3 to 10.9). For every build and operation
+two of the three runs agree within 1.4 %, and all three within 38 % (one disturbed run). C: three
+runs right after, each the median of 50 key generations and 2000 signatures and verifications of
+the package's reference and NEON implementations, Apple clang 21.0.0 `-O3`
 (`sh tools/bench/bench_ref.sh <UOV-R3> <scratch>` builds them).
 
 | uov-Ip | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 530.1 µs | 535.6 µs | 13,662 µs | 442.4 µs |
-| signing (expanded key) | 13.2 µs | 15.6 µs | 217.0 µs | 13.8 µs |
-| signing from the seed (pkc-skc) | 62.4 µs | 64.8 µs | 2,341 µs | 57.8 µs |
-| verification (expanded key) | 8.6 µs | 8.6 µs | 32.5 µs | 13.3 µs |
-| verification (compressed key) | 34.3 µs | 34.3 µs | 1,799 µs | 28.2 µs |
-| expansion of the public key | 25.8 µs | 25.7 µs |  |  |
+| key generation | 536.7 µs | 511.7 µs | 13,699 µs | 450.0 µs |
+| signing (expanded key) | 13.5 µs | 15.6 µs | 217.9 µs | 13.8 µs |
+| signing from the seed (pkc-skc) | 56.7 µs | 57.4 µs | 2,362 µs | 57.8 µs |
+| verification (expanded key) | 9.0 µs | 8.7 µs | 32.4 µs | 13.3 µs |
+| verification (compressed key) | 22.8 µs | 21.8 µs | 1,801 µs | 28.1 µs |
+| expansion of the public key | 15.0 µs | 14.6 µs |  |  |
 
 The C reference is portable C with a software AES. The NEON build uses the AES instructions, like
 this crate. Signing with the expanded key takes about as long as in the NEON build, whose Gaussian
-elimination this crate follows since 0.1.2. Signing from the seed (`CompressedSecretKey`, since
-0.1.3) leaves `S` implicit, as the NEON build does: 6.4 times less time than in 0.1.2, which
-expanded the key first, and 1.08 times as long as in the NEON build. A profile puts about a quarter
-of it in the expansion of `P1 ‖ P2` by AES, which verification with the compressed key also takes,
-1.22 times as long as in the NEON build. The feature `constant-time` costs signing about 18 %,
-signing from the seed about 4 %, and the other operations at most 1 %. Key generation takes 1.2
-times as long as in the NEON build, and verification with the expanded key 1.55 times less.
+elimination this crate follows since 0.1.2, and so does signing from the seed
+(`CompressedSecretKey`, since 0.1.3), which leaves `S` implicit as the NEON build does. Since 0.1.4
+the expansion of `P1 ‖ P2` runs on the AES instructions with the counter blocks in registers and
+goes straight into the rows of the key, and verification with the compressed key expands one row
+at a time without storing the expanded key: it takes 1.23 times less time than in the NEON build.
+The feature `constant-time` costs signing about 16 %, and the other operations differ by up to 5 %
+either way between the two builds, about the spread of the runs. Key generation takes 1.2 times as
+long as in the NEON build, and verification with the expanded key 1.47 times less.
 
 ## License
 

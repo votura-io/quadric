@@ -12,9 +12,10 @@
 //! ```
 //!
 //! For each parameter set it runs key generation from a secret seed, signing with the secret key,
-//! signing from the secret seed (`CompressedSecretKey`, `S` implicit), the public map at a secret point and the verification of a secret signature (as a holder who
-//! keeps the signature secret computes them), the expansion of a secret seed, and the comparison
-//! of two secret keys. `CTGRIND_PARAMS` names the sets (comma-separated: Ip, III, V, all three by
+//! signing from the secret seed (`CompressedSecretKey`, `S` implicit), the public map at a secret
+//! point and the verification of a secret signature with both forms of the public key (as a holder
+//! who keeps the signature secret computes them), the expansion of a secret seed, and the
+//! comparison of two secret keys. `CTGRIND_PARAMS` names the sets (comma-separated: Ip, III, V, all three by
 //! default). Without the feature `ctgrind`, or outside Valgrind, it runs the same operations and
 //! checks nothing, and fails if `CTGRIND_REQUIRED=1`.
 
@@ -120,9 +121,8 @@ fn check(params: &Params, rng: &mut SecretRng) {
     assert_eq!(a, b, "signing from the seed gives the same signature");
     let mut pk_bytes = pair.public.to_bytes();
     public(&mut pk_bytes[..]);
-    let pk = CompressedPublicKey::from_bytes(params, &pk_bytes)
-        .expect("public key")
-        .expand();
+    let cpk = CompressedPublicKey::from_bytes(params, &pk_bytes).expect("public key");
+    let pk = cpk.expand();
     let image = step(&format!("{name}: the public map at a secret point"), || {
         pk.eval(signature.s())
     });
@@ -132,6 +132,14 @@ fn check(params: &Params, rng: &mut SecretRng) {
         || pk.verify(b"message", &signature),
     );
     assert!(declassify(valid), "the signature verifies");
+    let valid = step(
+        &format!("{name}: the verification of a secret signature with the compressed key"),
+        || cpk.verify(b"message", &signature),
+    );
+    assert!(
+        declassify(valid),
+        "the signature verifies with the compressed key"
+    );
     let key = step(&format!("{name}: the expansion of a secret seed"), || {
         SecretKey::from_seed(params, &seed)
     });

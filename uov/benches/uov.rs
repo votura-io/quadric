@@ -11,12 +11,12 @@
 //! | id | what it measures | NIST API of the reference |
 //! |---|---|---|
 //! | `keygen` | the seed, `O`, `P1`, `P2`, `S` and `P3` | `crypto_sign_keypair` (every format) |
-//! | `expand_pk` | `P1 ‖ P2` from the public seed, the expanded key | part of the pkc verification |
+//! | `expand_pk` | the expanded key, `P1 ‖ P2` from the public seed | none (a verifier of many signatures) |
 //! | `expand_sk` | the expanded secret key of a seed | part of the pkc-skc signature |
 //! | `sign` | a signature on 32 bytes with an expanded key | `crypto_sign_signature` (classic, pkc) |
 //! | `sign_seed` | a signature from the seed, `S` implicit | `crypto_sign_signature` (pkc-skc) |
 //! | `verify` | with an expanded key | `crypto_sign_verify` (classic) |
-//! | `verify_compressed` | expansion and verification | `crypto_sign_verify` (pkc, pkc-skc) |
+//! | `verify_compressed` | with the compressed key, its rows expanded one at a time | `crypto_sign_verify` (pkc, pkc-skc) |
 //!
 //! Seeded inputs (`StdRng::seed_from_u64(0x756f_7600)`), so every run measures the same keys.
 

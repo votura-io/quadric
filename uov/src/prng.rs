@@ -2,41 +2,427 @@
 //! AES-128 in counter mode under the key `pk_seed`, with a zero nonce and a 32-bit big-endian
 //! block counter in the last four bytes, starting at 0 (`prng_gen_publicinputs` of
 //! `utils_prng.c`). The reference buffers its output in chunks of 64 bytes, which does not change
-//! the stream. The counter of the reference wraps at 2³² blocks, far beyond the 3.2 MB of the
-//! largest expansion (uov-V).
+//! the stream. The counter of the reference wraps at 2³² blocks, far beyond the 2.8 MB of the
+//! largest expansion (uov-V). Every input and output here is public, so the AES backend need not
+//! be constant time.
+//!
+//! [`Ctr`] reads the stream in pieces of any length and from any byte offset, so that `P1` and
+//! `P2` go straight into the row layout of [`PublicKey`](crate::PublicKey), or row by row into a
+//! buffer for verification with the compressed key, without the copy of a whole expansion.
+//!
+//! On little-endian AArch64 processors with the AES instructions, and on x86-64 processors with
+//! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`, after
+//! quadric-mayo's): the counter blocks are formed in registers and eight blocks are in flight.
+//! Elsewhere the `aes` crate serves.
+
+use core::mem::MaybeUninit;
 
 use aes::{
     Aes128,
-    cipher::{Array, BlockCipherEncrypt, KeyInit},
+    cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16},
 };
 
-/// Writes the first `out.len()` bytes of the keystream of `pk_seed` into `out`.
-pub fn expand(pk_seed: &[u8; 16], out: &mut [u8]) {
-    let cipher = Aes128::new(&Array::from(*pk_seed));
-    let (blocks, tail) = Array::<u8, _>::slice_as_chunks_mut(out);
-    // counter blocks, encrypted in place, in a batch that lets the AES backend pipeline blocks
-    for (counter, block) in blocks.iter_mut().enumerate() {
-        *block = counter_block(counter);
+/// The keystream of a public seed, read in pieces.
+pub(crate) struct Ctr {
+    backend: Backend,
+    /// The counter of the next block to encrypt.
+    next: usize,
+    /// The last block encrypted, of which the bytes from `used` on are not read yet.
+    rest: [u8; 16],
+    used: usize,
+}
+
+/// Where the blocks are encrypted.
+enum Backend {
+    /// The AES instructions of AArch64, with the round keys.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Armv8(armv8::RoundKeys),
+    /// AES-NI of x86-64, with the round keys.
+    #[cfg(target_arch = "x86_64")]
+    AesNi(aesni::RoundKeys),
+    /// The `aes` crate.
+    Crate(Aes128),
+}
+
+impl Backend {
+    /// The round keys of `key` for the AES instructions where the processor has them.
+    fn new(key: &[u8; 16]) -> Self {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if std::arch::is_aarch64_feature_detected!("aes") {
+            // SAFETY: the processor has the AES instructions, as just detected.
+            return Backend::Armv8(unsafe { armv8::expand_key(key) });
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("aes") {
+            // SAFETY: the processor has AES-NI, as just detected (SSE2 is in the baseline).
+            return Backend::AesNi(unsafe { aesni::expand_key(key) });
+        }
+        Backend::Crate(Aes128::new(&Array::from(*key)))
     }
-    cipher.encrypt_blocks(blocks);
-    if !tail.is_empty() {
-        let mut block = counter_block(blocks.len());
-        cipher.encrypt_block(&mut block);
-        tail.copy_from_slice(&block[..tail.len()]);
+
+    /// The blocks `first, first + 1, …` of the stream into `out`, a whole number of blocks.
+    fn blocks(&self, first: usize, out: &mut [MaybeUninit<u8>]) {
+        debug_assert_eq!(out.len() % 16, 0);
+        if out.is_empty() {
+            return;
+        }
+        assert!(
+            u32::try_from(first + out.len() / 16).is_ok(),
+            "fewer than 2^32 blocks"
+        );
+        match self {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            // SAFETY: `Backend::Armv8` is made only where the processor has the AES instructions,
+            // and `out` is valid for writes of `out.len()` bytes.
+            Backend::Armv8(keys) => unsafe {
+                armv8::blocks(keys, first as u32, out.as_mut_ptr().cast(), out.len() / 16);
+            },
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: `Backend::AesNi` is made only where the processor has AES-NI, and `out` is
+            // valid for writes of `out.len()` bytes.
+            Backend::AesNi(keys) => unsafe {
+                aesni::blocks(keys, first as u32, out.as_mut_ptr().cast(), out.len() / 16);
+            },
+            Backend::Crate(cipher) => {
+                // the counter blocks first, which initializes every byte
+                for (i, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    for (dst, &byte) in chunk.iter_mut().zip(counter_block(first + i).iter()) {
+                        dst.write(byte);
+                    }
+                }
+                // SAFETY: every byte of `out` was just written.
+                let out = unsafe { &mut *(core::ptr::from_mut(out) as *mut [u8]) };
+                // encrypted in place, in a batch that lets the AES backend pipeline blocks
+                cipher.encrypt_blocks(Array::<u8, U16>::slice_as_chunks_mut(out).0);
+            }
+        }
+    }
+}
+
+impl Ctr {
+    /// The stream of `pk_seed` from its first byte.
+    pub(crate) fn new(pk_seed: &[u8; 16]) -> Self {
+        Self {
+            backend: Backend::new(pk_seed),
+            next: 0,
+            rest: [0; 16],
+            used: 16,
+        }
+    }
+
+    /// The stream of `pk_seed` from byte `offset` on.
+    pub(crate) fn at(pk_seed: &[u8; 16], offset: usize) -> Self {
+        let mut ctr = Self::new(pk_seed);
+        ctr.next = offset / 16;
+        if !offset.is_multiple_of(16) {
+            ctr.refill();
+            ctr.used = offset % 16;
+        }
+        ctr
+    }
+
+    /// The next block of the stream into `rest`, none of it read.
+    fn refill(&mut self) {
+        let mut block = [MaybeUninit::uninit(); 16];
+        self.backend.blocks(self.next, &mut block);
+        // SAFETY: `blocks` wrote all sixteen bytes.
+        self.rest = unsafe { core::mem::transmute::<[MaybeUninit<u8>; 16], [u8; 16]>(block) };
+        self.next += 1;
+        self.used = 0;
+    }
+
+    /// The next `out.len()` bytes of the stream.
+    #[cfg(test)]
+    fn fill(&mut self, out: &mut [u8]) {
+        // SAFETY: `fill_uninit` writes only initialized bytes, so `out` stays initialized.
+        let out = unsafe { &mut *(core::ptr::from_mut(out) as *mut [MaybeUninit<u8>]) };
+        self.fill_uninit(out);
+    }
+
+    /// Appends the next `len` bytes of the stream to `out`, written in place.
+    pub(crate) fn append(&mut self, out: &mut Vec<u8>, len: usize) {
+        out.reserve(len);
+        let start = out.len();
+        self.fill_uninit(&mut out.spare_capacity_mut()[..len]);
+        // SAFETY: `fill_uninit` initialized the `len` bytes past `start`.
+        unsafe { out.set_len(start + len) };
+    }
+
+    /// The next `out.len()` bytes of the stream, into memory that need not be initialized.
+    fn fill_uninit(&mut self, out: &mut [MaybeUninit<u8>]) {
+        // what is left of the last block
+        let head = out.len().min(16 - self.used);
+        let (first, out) = out.split_at_mut(head);
+        for (dst, &byte) in first.iter_mut().zip(&self.rest[self.used..]) {
+            dst.write(byte);
+        }
+        self.used += head;
+        // whole blocks, straight into `out`
+        let (whole, tail) = out.split_at_mut(out.len() / 16 * 16);
+        self.backend.blocks(self.next, whole);
+        self.next += whole.len() / 16;
+        // and the start of one more
+        if !tail.is_empty() {
+            self.refill();
+            for (dst, &byte) in tail.iter_mut().zip(&self.rest) {
+                dst.write(byte);
+            }
+            self.used = tail.len();
+        }
     }
 }
 
 /// The input block of counter `i`: twelve zero bytes and `i` as a big-endian 32-bit word.
-fn counter_block(i: usize) -> Array<u8, aes::cipher::consts::U16> {
+fn counter_block(i: usize) -> Array<u8, U16> {
     let mut block = Array::default();
-    // usize → u32: the expansions are below 2^32 blocks (module docs)
-    block[12..].copy_from_slice(&(i as u32).to_be_bytes());
+    block[12..].copy_from_slice(
+        &u32::try_from(i)
+            .expect("fewer than 2^32 blocks")
+            .to_be_bytes(),
+    );
     block
+}
+
+/// AES-128-CTR with the AES instructions of AArch64 (`AESE`, `AESMC`), which the `aes` target
+/// feature names. Little-endian only, for the counter's place in a register.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+mod armv8 {
+    use core::arch::aarch64::{
+        uint8x16_t, vaeseq_u8, vaesmcq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vgetq_lane_u32,
+        vld1q_u8, vreinterpretq_u8_u32, vreinterpretq_u32_u8, vsetq_lane_u32, vst1q_u8,
+    };
+
+    /// The eleven round keys of AES-128.
+    pub(super) type RoundKeys = [uint8x16_t; 11];
+
+    /// Blocks encrypted together, so that the AES units need not wait for one block's rounds:
+    /// on the Apple M4, 8, 12 and 16 ran at the same speed, near 20 GB/s (quadric-mayo).
+    const LANES: usize = 8;
+
+    /// The key schedule of AES-128 (FIPS 197, section 5.2). `SubWord` is `AESE` with a zero round
+    /// key on the word copied into the four columns, which `ShiftRows` then leaves in place, and
+    /// `RotWord` follows it, the two commuting.
+    #[target_feature(enable = "aes")]
+    pub(super) fn expand_key(key: &[u8; 16]) -> RoundKeys {
+        const RCON: [u32; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let mut w = [0u32; 44];
+        for (word, bytes) in w.iter_mut().zip(key.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
+        }
+        for i in 4..44 {
+            let mut temp = w[i - 1];
+            if i % 4 == 0 {
+                let columns = vreinterpretq_u8_u32(vdupq_n_u32(temp));
+                let sub =
+                    vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vaeseq_u8(columns, vdupq_n_u8(0))));
+                temp = sub.rotate_right(8) ^ RCON[i / 4 - 1];
+            }
+            w[i] = w[i - 4] ^ temp;
+        }
+        let mut keys = [vdupq_n_u8(0); 11];
+        for (key, words) in keys.iter_mut().zip(w.as_chunks::<4>().0) {
+            let mut bytes = [0u8; 16];
+            for (b, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *b = word.to_le_bytes();
+            }
+            // SAFETY: `bytes` is sixteen bytes.
+            *key = unsafe { vld1q_u8(bytes.as_ptr()) };
+        }
+        keys
+    }
+
+    /// The counter block of `i`, big-endian in the last four bytes.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn counter_block(i: u32) -> uint8x16_t {
+        vreinterpretq_u8_u32(vsetq_lane_u32::<3>(i.swap_bytes(), vdupq_n_u32(0)))
+    }
+
+    /// AES-128 of each block in `blocks`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn encrypt<const N: usize>(keys: &RoundKeys, blocks: &mut [uint8x16_t; N]) {
+        for &key in &keys[..9] {
+            for b in blocks.iter_mut() {
+                *b = vaesmcq_u8(vaeseq_u8(*b, key));
+            }
+        }
+        for b in blocks.iter_mut() {
+            *b = veorq_u8(vaeseq_u8(*b, keys[9]), keys[10]);
+        }
+    }
+
+    /// The `count` blocks `first, first + 1, …` of the stream into the `16 · count` bytes at
+    /// `out`. The caller checks that the counter stays below 2³².
+    ///
+    /// # Safety
+    /// The processor has the AES instructions, and `out` is valid for writes of `16 · count`
+    /// bytes, which need not be initialized (they are written, never read).
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn blocks(keys: &RoundKeys, first: u32, out: *mut u8, count: usize) {
+        let mut i = first;
+        let mut at = 0;
+        while at + LANES <= count {
+            let mut blocks = [vdupq_n_u8(0); LANES];
+            for (j, b) in (0u32..).zip(blocks.iter_mut()) {
+                *b = counter_block(i + j);
+            }
+            encrypt(keys, &mut blocks);
+            for (j, b) in blocks.into_iter().enumerate() {
+                // SAFETY: `at + j < count`, inside the caller's buffer.
+                unsafe { vst1q_u8(out.add(16 * (at + j)), b) };
+            }
+            i += LANES as u32;
+            at += LANES;
+        }
+        while at < count {
+            let mut block = [counter_block(i)];
+            encrypt(keys, &mut block);
+            // SAFETY: `at < count`.
+            unsafe { vst1q_u8(out.add(16 * at), block[0]) };
+            i += 1;
+            at += 1;
+        }
+    }
+}
+
+/// AES-128-CTR with AES-NI of x86-64 (`AESENC`, `AESENCLAST`, `AESKEYGENASSIST`), as `armv8`.
+#[cfg(target_arch = "x86_64")]
+mod aesni {
+    use core::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,
+        _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_si128,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    /// The eleven round keys of AES-128.
+    pub(super) type RoundKeys = [__m128i; 11];
+
+    /// Blocks encrypted together, so that the AES unit need not wait for one block's rounds.
+    const LANES: usize = 8;
+
+    /// One step of the key schedule: the key before with each word added to the ones after it,
+    /// plus the last word of `AESKEYGENASSIST`'s result (`RotWord(SubWord(w)) ⊕ rcon`) in every
+    /// word.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn next_key(key: __m128i, assist: __m128i) -> __m128i {
+        let mut key = key;
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        key = _mm_xor_si128(key, _mm_slli_si128::<4>(key));
+        _mm_xor_si128(key, _mm_shuffle_epi32::<0xff>(assist))
+    }
+
+    /// The key schedule of AES-128 (FIPS 197, section 5.2).
+    #[target_feature(enable = "aes")]
+    pub(super) fn expand_key(key: &[u8; 16]) -> RoundKeys {
+        let mut keys = [_mm_setzero_si128(); 11];
+        // SAFETY: `key` is sixteen bytes.
+        keys[0] = unsafe { _mm_loadu_si128(key.as_ptr().cast()) };
+        keys[1] = next_key(keys[0], _mm_aeskeygenassist_si128::<0x01>(keys[0]));
+        keys[2] = next_key(keys[1], _mm_aeskeygenassist_si128::<0x02>(keys[1]));
+        keys[3] = next_key(keys[2], _mm_aeskeygenassist_si128::<0x04>(keys[2]));
+        keys[4] = next_key(keys[3], _mm_aeskeygenassist_si128::<0x08>(keys[3]));
+        keys[5] = next_key(keys[4], _mm_aeskeygenassist_si128::<0x10>(keys[4]));
+        keys[6] = next_key(keys[5], _mm_aeskeygenassist_si128::<0x20>(keys[5]));
+        keys[7] = next_key(keys[6], _mm_aeskeygenassist_si128::<0x40>(keys[6]));
+        keys[8] = next_key(keys[7], _mm_aeskeygenassist_si128::<0x80>(keys[7]));
+        keys[9] = next_key(keys[8], _mm_aeskeygenassist_si128::<0x1b>(keys[8]));
+        keys[10] = next_key(keys[9], _mm_aeskeygenassist_si128::<0x36>(keys[9]));
+        keys
+    }
+
+    /// The counter block of `i`, big-endian in the last four bytes.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn counter_block(i: u32) -> __m128i {
+        _mm_set_epi32(i.swap_bytes() as i32, 0, 0, 0)
+    }
+
+    /// AES-128 of each block in `blocks`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn encrypt<const N: usize>(keys: &RoundKeys, blocks: &mut [__m128i; N]) {
+        for b in blocks.iter_mut() {
+            *b = _mm_xor_si128(*b, keys[0]);
+        }
+        for &key in &keys[1..10] {
+            for b in blocks.iter_mut() {
+                *b = _mm_aesenc_si128(*b, key);
+            }
+        }
+        for b in blocks.iter_mut() {
+            *b = _mm_aesenclast_si128(*b, keys[10]);
+        }
+    }
+
+    /// The `count` blocks `first, first + 1, …` of the stream into the `16 · count` bytes at
+    /// `out`, as `armv8::blocks`.
+    ///
+    /// # Safety
+    /// The processor has AES-NI, and `out` is valid for writes of `16 · count` bytes, which need
+    /// not be initialized.
+    #[target_feature(enable = "aes")]
+    pub(super) unsafe fn blocks(keys: &RoundKeys, first: u32, out: *mut u8, count: usize) {
+        let mut i = first;
+        let mut at = 0;
+        while at + LANES <= count {
+            let mut blocks = [_mm_setzero_si128(); LANES];
+            for (j, b) in (0u32..).zip(blocks.iter_mut()) {
+                *b = counter_block(i + j);
+            }
+            encrypt(keys, &mut blocks);
+            for (j, b) in blocks.into_iter().enumerate() {
+                // SAFETY: `at + j < count`, inside the caller's buffer.
+                unsafe { _mm_storeu_si128(out.add(16 * (at + j)).cast(), b) };
+            }
+            i += LANES as u32;
+            at += LANES;
+        }
+        while at < count {
+            let mut block = [counter_block(i)];
+            encrypt(keys, &mut block);
+            // SAFETY: `at < count`.
+            unsafe { _mm_storeu_si128(out.add(16 * at).cast(), block[0]) };
+            i += 1;
+            at += 1;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stream of the `aes` crate, block by block.
+    fn reference(key: &[u8; 16], len: usize) -> Vec<u8> {
+        let cipher = Aes128::new(&Array::from(*key));
+        let mut out = Vec::with_capacity(len + 16);
+        for i in 0..len.div_ceil(16) {
+            let mut block = counter_block(i);
+            cipher.encrypt_block(&mut block);
+            out.extend_from_slice(&block);
+        }
+        out.truncate(len);
+        out
+    }
 
     /// NIST SP 800-38A, F.5.1 uses a non-zero initial counter, so this test checks the stream
     /// against single AES-128 encryptions of the counter blocks instead, with the key of FIPS 197
@@ -47,7 +433,7 @@ mod tests {
         let key: [u8; 16] = core::array::from_fn(|i| i as u8);
         let cipher = Aes128::new(&Array::from(key));
         let mut out = vec![0u8; 16 * 5 + 7];
-        expand(&key, &mut out);
+        Ctr::new(&key).fill(&mut out);
         for i in 0..6 {
             let mut block = counter_block(i);
             cipher.encrypt_block(&mut block);
@@ -56,8 +442,63 @@ mod tests {
         }
         // prefixes of the stream are the stream of a shorter request
         let mut short = vec![0u8; 21];
-        expand(&key, &mut short);
+        Ctr::new(&key).fill(&mut short);
         assert_eq!(short, out[..21]);
+    }
+
+    /// Every backend gives the stream block by block, for lengths around the groups of eight
+    /// blocks, streams read in pieces of any length, and streams started at any byte offset.
+    #[test]
+    fn backends_agree() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..24 {
+            let key: [u8; 16] = core::array::from_fn(|_| next() as u8);
+            let expected = reference(&key, 2000);
+            for len in [0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 1000, 2000] {
+                for ctr in [Ctr::new(&key), crate_ctr(&key, 0)] {
+                    let mut ctr = ctr;
+                    let mut got = vec![0u8; len];
+                    ctr.fill(&mut got);
+                    assert_eq!(got, expected[..len], "round {round}, length {len}");
+                }
+            }
+            // pieces of random lengths, by `fill` and `append`, from a random offset
+            let offset = (next() % 300) as usize;
+            for ctr in [Ctr::at(&key, offset), crate_ctr(&key, offset)] {
+                let mut ctr = ctr;
+                let mut got = Vec::new();
+                while got.len() < 1600 {
+                    let piece = (next() % 150) as usize;
+                    if next() % 2 == 0 {
+                        ctr.append(&mut got, piece);
+                    } else {
+                        let start = got.len();
+                        got.resize(start + piece, 0x5a);
+                        ctr.fill(&mut got[start..]);
+                    }
+                }
+                assert_eq!(
+                    got,
+                    expected[offset..][..got.len()],
+                    "round {round}, from {offset}"
+                );
+            }
+        }
+    }
+
+    /// A stream of the `aes` crate's backend, from byte `offset`.
+    fn crate_ctr(key: &[u8; 16], offset: usize) -> Ctr {
+        let mut ctr = Ctr::at(key, 0);
+        ctr.backend = Backend::Crate(Aes128::new(&Array::from(*key)));
+        let mut skip = vec![0u8; offset];
+        ctr.fill(&mut skip);
+        ctr
     }
 
     /// FIPS 197, Appendix C.1: AES-128 of 00112233…ff under the key 000102…0f.

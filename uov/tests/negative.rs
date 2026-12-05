@@ -33,7 +33,7 @@ fn honest_signatures_verify_under_both_key_forms() {
 #[test]
 fn every_tampered_byte_is_refused() {
     let params = Params::IP;
-    let (sk, _, pk) = fixture(params, 3);
+    let (sk, cpk, pk) = fixture(params, 3);
     let mut rng = StdRng::seed_from_u64(4);
     let msg = b"a 32-byte request C, for example";
     let sig = sk.sign(msg, &mut rng).expect("sign");
@@ -44,6 +44,10 @@ fn every_tampered_byte_is_refused() {
             tampered[i] ^= flip;
             let tampered = Signature::from_bytes(&params, &tampered).expect("length");
             assert!(!pk.verify(msg, &tampered), "byte {i} ^ {flip:#x}");
+            assert!(
+                !cpk.verify(msg, &tampered),
+                "byte {i} ^ {flip:#x}, compressed key"
+            );
         }
     }
 }

@@ -3,6 +3,37 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The expansion of `P1 ‖ P2` runs on the AES instructions directly where the processor has them
+  (`AESE` and `AESMC` of AArch64, AES-NI), with the counter blocks formed in registers and eight
+  blocks in flight, as in quadric-mayo, instead of through the `aes` crate, which stays for other
+  processors. The stream is read in pieces of any length from any offset and written in place:
+  into the rows of `PublicKey` (`CompressedPublicKey::expand`), and into `P1` and `P2` without the
+  zeroed buffer and the split of 0.1.3. On the Apple M4 the expansion of the public key takes 1.73
+  (uov-Ip, 15.0 µs, the README's table) to 1.92 (uov-V) times less time, and signing from the seed
+  1.11 to 1.24 times less, as long as in the package's NEON build for uov-Ip.
+- `CompressedPublicKey::verify` expands the rows of `P1 ‖ P2` one at a time into a buffer of one
+  row and adds each to the public map, instead of expanding the whole key first: 1.54 (uov-Ip,
+  22.8 µs, 1.23 times less than the NEON build) to 1.70 times less time on the M4. A verifier of
+  many signatures still expands once and keeps the `PublicKey`.
+- On x86-64 Linux (AMD EPYC Milan, a shared machine at a load average of 77 to 92) the expansion
+  of the public key takes 1.56 (uov-Ip) and 1.74 (uov-III) times less time, and 14 times less for
+  uov-V, whose expansion in 0.1.3 took about 1,700 page faults a call (fresh memory each time)
+  against almost none now. Verification with the compressed key takes 1.39 to 10.6 times less,
+  signing from the seed 1.09 to 1.18.
+- Key generation, the expansion of a secret key, signing with the expanded key and verification
+  with it are unchanged, within the spread of the runs. The stack peaks measured 2,528 bytes on
+  AArch64 and 2,464 on x86-64 (0.1.3: 2,400 and 3,616), inside the 8 KiB wipe.
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.3.
+
+### Fixed
+
+- `docs/katex-header.html` named the alias that builds the docs locally `cargo docs`: it is
+  `cargo docs-uov`.
+
 ## [0.1.3] - 2026-12-05
 
 ### Added
