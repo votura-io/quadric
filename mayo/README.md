@@ -69,9 +69,12 @@ randomized function takes the caller's generator (the `rand_core` 0.6 traits).
 * **Products**: each product of signing, key generation and verification (`P1 O`, `Oᵀ (P1 O + P2)`,
   `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and `S P Sᵀ`) against the matrices
   written out, for the four parameter sets. On AArch64, each NEON kernel against the portable one
-  (key generation, the expansion, both paths of signing, verification and `y − A r`), every table
-  of two scalars against the scalar products, and the NEON echelon form against the portable one on
-  random matrices, also of rank below `m`, with a zero column and sparse. On x86-64 with AVX2 the
+  (key generation, the expansion, both paths of signing, verification and `y − A r`), the
+  verification of MAYO_1, MAYO_3 and MAYO_5 also with an odd number of rows of `P1 ‖ P2` and of
+  `P3`, which leaves a row without a partner for its last limb (CI runs them with `EOR3` on macOS
+  and without it on Linux arm64), every table of two scalars against the scalar products, and the
+  NEON echelon form against the portable one on random matrices, also of rank below `m`, with a
+  zero column and sparse. On x86-64 with AVX2 the
   same for each AVX2 kernel, table and the AVX2 echelon form (skipped, with a note, where the
   processor lacks AVX2, as under Rosetta). On both, the back substitution against the portable one
   on the echelon forms of random systems of full rank, and the 16 × 16 byte transposes that it
@@ -107,7 +110,10 @@ files agreed.
 The arithmetic on secrets is branch-free in every build, and no memory address depends on a secret.
 On AArch64 the products of m-vectors by scalars, `y − A r`, the echelon form and the back
 substitution use NEON, after MAYO-C's NEON build: table lookups in vector registers (`TBL`), the
-table of two scalars $`a, b`$ holding $`ai \mid (bi) \ll 4`$ in byte $`i`$. The tables are built
+table of two scalars $`a, b`$ holding $`ai \mid (bi) \ll 4`$ in byte $`i`$. The products take
+two entries at a time, each sum adding both lookups with one `EOR3` of the SHA-3 instructions where
+the target has them, as `aarch64-apple-darwin` does (two `EOR` elsewhere), and in verification of
+MAYO_1, MAYO_3 and MAYO_5 the last limbs of two rows share a register. The tables are built
 without loads at addresses that depend on a scalar and without multiplications, as
 $`ai = x^{\log a + \log i}`$ with `TBL` on constant tables in registers (MAYO-C's NEON build uses
 `PMUL` there). So `TBL` is the one instruction whose time could depend on a secret, as in
@@ -166,9 +172,10 @@ decoded from, and `L` of the keys, and the temporaries of key generation, expans
 among them `P1 O + P2`, the vinegar vectors and their factors, the matrices `M_i`, the linear
 systems and their solutions, and the sponges that hold the secret seed. `P1` and `P2` are not
 wiped: the public key determines them. Key generation, the expansion of a secret key and signing
-then overwrite 16 KiB of stack below their frames, which held copies of secrets that no type owns.
-They used at most 3,984 bytes of it on AArch64 macOS (signing with a compact key, rustc 1.100.1,
-measured by filling the stack below the caller with a pattern). Wiping is best effort: the compiler
+then overwrite 8 KiB of stack below their frames, which held copies of secrets that no type owns.
+They used at most 3,792 bytes of it on AArch64 macOS and 5,208 bytes on x86-64 Linux with AVX2
+(signing with a compact key, rustc 1.100, measured by filling the stack below the caller with a
+pattern). Wiping is best effort: the compiler
 may copy a secret where no wiped object reaches.
 
 ## Features
@@ -189,50 +196,52 @@ may copy a secret where no wiped object reaches.
 
 ## Performance
 
-Apple M4, macOS 27.2.1, 2026-12-03. Rust: rustc 1.100.1, the median of criterion's point estimates
+Apple M4, macOS 27.2.1, 2026-12-04. Rust: rustc 1.100.1, the median of criterion's point estimates
 over three runs per build, the builds alternated with the C builds
 (`cargo bench -p quadric-mayo --bench mayo -- --warm-up-time 2 --measurement-time 4`, with
 `--features constant-time` for the second column). C: the medians of 200 calls of each function of
 the package's `ref` and `neon` builds, as its CMake files configure them with Apple clang 21.0.0
 (`-O3 -mcpu=apple-m1`, AES with the ARMv8 instructions in both), and their median over the same
 three runs (`sh tools/bench/bench_ref.sh <MAYO> <scratch>`). The desktop was running (load average
-4.9 to 11.3 when a build started). For every build and operation two of the three runs agree within
-2.5 %, and all three within 11.8 %.
+3.1 to 8.4 when a build started). For every build and operation two of the three runs agree within
+7.1 %, and all three within 150 % (one disturbed run).
 
 | MAYO_1 | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| key generation | 26.2 µs | 25.3 µs | 237.5 µs | 30.0 µs |
-| expansion of the secret key | 34.7 µs | 34.0 µs | 374.8 µs | 37.7 µs |
-| expansion of the public key | 8.1 µs | 8.2 µs | 14.8 µs | 14.7 µs |
-| signing (compact key) | 83.2 µs | 82.8 µs | 705.2 µs | 91.8 µs |
-| signing (expanded key) | 53.3 µs | 54.8 µs | 420.8 µs | 57.4 µs |
-| verification (expanded key) | 24.2 µs | 24.0 µs | 140.3 µs | 36.9 µs |
-| verification (compact key) | 32.8 µs | 32.1 µs | 152.7 µs | 51.7 µs |
+| key generation | 27.1 µs | 25.4 µs | 245.2 µs | 31.5 µs |
+| expansion of the secret key | 34.6 µs | 34.6 µs | 385.9 µs | 40.0 µs |
+| expansion of the public key | 8.2 µs | 8.0 µs | 14.8 µs | 15.6 µs |
+| signing (compact key) | 72.9 µs | 74.2 µs | 732.0 µs | 98.0 µs |
+| signing (expanded key) | 48.6 µs | 50.2 µs | 433.7 µs | 61.8 µs |
+| verification (expanded key) | 17.9 µs | 18.1 µs | 141.2 µs | 39.1 µs |
+| verification (compact key) | 26.1 µs | 26.0 µs | 154.2 µs | 54.8 µs |
 
 | the NIST API | this crate | with `constant-time` | C reference | C NEON |
 |---|---|---|---|---|
-| MAYO_1 key generation | 26.2 µs | 25.3 µs | 237.5 µs | 30.0 µs |
-| MAYO_1 signing | 83.2 µs | 82.8 µs | 705.2 µs | 91.8 µs |
-| MAYO_1 verification | 32.8 µs | 32.1 µs | 152.7 µs | 51.7 µs |
-| MAYO_2 key generation | 24.9 µs | 26.3 µs | 285.4 µs | 27.0 µs |
-| MAYO_2 signing | 40.5 µs | 41.0 µs | 290.6 µs | 53.5 µs |
-| MAYO_2 verification | 15.3 µs | 15.1 µs | 81.0 µs | 30.5 µs |
-| MAYO_3 key generation | 74.0 µs | 72.0 µs | 784.9 µs | 81.3 µs |
-| MAYO_3 signing | 181.4 µs | 181.2 µs | 1,921.5 µs | 216.5 µs |
-| MAYO_3 verification | 86.2 µs | 85.7 µs | 378.5 µs | 122.6 µs |
-| MAYO_5 key generation | 168.3 µs | 169.3 µs | 1,950.5 µs | 194.8 µs |
-| MAYO_5 signing | 368.9 µs | 370.4 µs | 4,360.7 µs | 435.0 µs |
-| MAYO_5 verification | 178.9 µs | 177.1 µs | 511.5 µs | 252.2 µs |
+| MAYO_1 key generation | 27.1 µs | 25.4 µs | 245.2 µs | 31.5 µs |
+| MAYO_1 signing | 72.9 µs | 74.2 µs | 732.0 µs | 98.0 µs |
+| MAYO_1 verification | 26.1 µs | 26.0 µs | 154.2 µs | 54.8 µs |
+| MAYO_2 key generation | 22.7 µs | 22.6 µs | 304.5 µs | 28.0 µs |
+| MAYO_2 signing | 38.0 µs | 38.1 µs | 298.2 µs | 54.3 µs |
+| MAYO_2 verification | 13.8 µs | 13.7 µs | 82.7 µs | 31.1 µs |
+| MAYO_3 key generation | 63.3 µs | 61.6 µs | 800.6 µs | 83.3 µs |
+| MAYO_3 signing | 161.2 µs | 160.7 µs | 1,982.3 µs | 220.5 µs |
+| MAYO_3 verification | 72.4 µs | 72.1 µs | 391.4 µs | 125.0 µs |
+| MAYO_5 key generation | 147.8 µs | 144.0 µs | 2,007.2 µs | 196.7 µs |
+| MAYO_5 signing | 327.1 µs | 324.6 µs | 4,433.4 µs | 440.6 µs |
+| MAYO_5 verification | 154.5 µs | 151.4 µs | 515.7 µs | 256.6 µs |
 
-The feature `constant-time` costs at most 5.7 % in the operations that it guards (key generation of
-MAYO_2), about the spread of the runs: the operations that it leaves alone, verification and the
-expansion of the public key, differ by up to 4.8 % between the two builds. Key generation, the
-expansion of the secret key and signing take 6.1 to 13.9 times less time than in the C reference,
-which uses the same algorithms with run-time parameters and multiplies bit planes by integers, and
-5 to 24 % less time than in the NEON build, whose products also look up tables in vector registers.
-Verification takes 2.9 to 7.2 times less time than in the C reference and 1.36 to 2.05 times less
-than in the NEON build. The expansion of the public key, which multiplies nothing, takes 1.82 to
-3.70 times less time than in the C reference and 30 to 45 % less time than in the NEON build.
+The feature `constant-time` costs at most 3.9 % in the operations that it guards (signing MAYO_2
+with an expanded key), about the spread of the runs: the operations that it leaves alone,
+verification and the expansion of the public key, differ by up to 5.1 % between the two builds. Key
+generation, the expansion of the secret key and signing take 7.0 to 16.4 times less time than in the
+C reference, which uses the same algorithms with run-time parameters and multiplies bit planes by
+integers, and 13 to 30 % less time than in the NEON build, whose products also look up tables in
+vector registers. Verification takes 3.3 to 9.2 times less time than in the C reference and 1.66 to
+2.66 times less than in the NEON build: since 0.1.5 the products add two table lookups with one
+`EOR3`, and those of MAYO_1, MAYO_3 and MAYO_5 take the last limbs of two rows together. The
+expansion of the public key, which multiplies nothing, takes 1.80 to 3.70 times less time than in
+the C reference and 30 to 48 % less time than in the NEON build.
 
 On x86-64 the crate was measured on an AMD EPYC (Zen 3) virtual machine shared with other users,
 under a load average of 116 to 136, so the times are slower than on an idle machine and only their

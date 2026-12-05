@@ -3,6 +3,40 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The NEON products of m-vectors by scalars take two entries at a time, and each sum adds both
+  table lookups with one `EOR3` of the SHA-3 instructions, where the target has them, as
+  `aarch64-apple-darwin` does (FEAT_SHA3, a data-independent-time instruction under DIT). Other
+  AArch64 targets add them with two `EOR`. A row that keeps all its sums in registers takes its
+  entries one at a time where two would not fit (MAYO_1's products with `O`), since the spill cost
+  its key generation 9 %.
+- Verification of MAYO_1, MAYO_3 and MAYO_5, whose m-vectors have an odd number of limbs, takes the
+  last limb of two rows in one register, where the last load of an m-vector repeated eight bytes of
+  the one before.
+- On the Apple M4 against 0.1.4 (the README's method), verification with an expanded key takes 1.21
+  (MAYO_2) to 1.35 (MAYO_1) times less time and with a compact key 1.11 to 1.24 times less,
+  signing 1.06 to 1.15 times less, key generation and the expansion of a secret key 1.12 to 1.18
+  times less for MAYO_2, MAYO_3 and MAYO_5 and as before for MAYO_1. The expansion of the public key
+  is unchanged. Against the crates of round 2 on crates.io, MAYO-C's NEON build through
+  `sriracha-mayo` 0.0.4 and `oqs` 0.11.0, verification with a compact key now takes 1.06 to 1.57
+  times less time in every set, and with an expanded key 1.22 to 1.29 times less than
+  `sriracha-mayo` for MAYO_1, MAYO_3 and MAYO_5. Its MAYO_2 still takes 0.72 times our time there:
+  round 3's MAYO_2 (`k = 5`, `n = 86`) needs about 1.7 times the table lookups of round 2's.
+- x86-64 is unchanged: AVX2 has no XOR of three registers.
+- The deepest stack use on AArch64 is 3,792 bytes (MAYO_5, signing with a compact key), against
+  4,160 for the code of 0.1.4 measured the same day (its documentation said 3,840), and unchanged on
+  x86-64 (5,208 bytes).
+- The API, the outputs and the minimum Rust version (1.95) are those of 0.1.4.
+
+### Fixed
+
+- The README said that key generation, the expansion of a secret key and signing overwrite 16 KiB
+  of stack, using at most 3,984 bytes: the wipe is 8 KiB since 0.1.2 (`STACK_WIPE`), and the
+  figures are those above.
+
 ## [0.1.4] - 2026-12-05
 
 ### Changed

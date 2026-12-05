@@ -317,6 +317,13 @@ impl Params {
         self.o.div_ceil(2)
     }
 
+    /// The set with another dimension `o` of the oil space and the same `n`, for tests of the
+    /// kernels with other numbers of rows than the four sets have (odd `v` and `o`).
+    #[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+    pub(crate) const fn with_oil(self, o: usize) -> Self {
+        Self { o, ..self }
+    }
+
     /// The parameter set, for [`with_shape`].
     pub(crate) const fn set(&self) -> Set {
         self.set

@@ -8,7 +8,10 @@
 //! its high nibbles (odd index). `TBL` with those as indices gives `a` times each in the low nibble
 //! of a byte and `b` times each in the high nibble. The products of one row of a matrix of
 //! m-vectors with `2·NP` scalars accumulate in `4·NP·R` vector registers (`R` loads per
-//! m-vector), and `SLI`/`SRI` sort the nibbles back into m-vectors once per row ([`flush`]).
+//! m-vector), and `SLI`/`SRI` sort the nibbles back into m-vectors once per row ([`flush`]). The
+//! entries go two at a time, both lookups added to a sum with one `EOR3` ([`xor3`]), and in
+//! verification of the sets with an odd number of limbs two rows share the register of their last
+//! limb ([`tail_products`]).
 //!
 //! The tables are built without loads at addresses that depend on a scalar and without
 //! multiplications: `a·i = x^(log a + log i)`, the logarithm and the powers of `x` by `TBL` on
@@ -25,12 +28,15 @@
 //! them), and the echelon form follows the same steps on rows of bytes instead of packed words,
 //! so every output stays the reference's.
 
+#[cfg(target_feature = "sha3")]
+use core::arch::aarch64::veor3q_u8;
 use core::arch::aarch64::{
-    uint8x16_t, uint8x16x2_t, vaddq_u8, vandq_u8, vbslq_u8, vdupq_n_u8, veorq_u8, vld1q_u8,
-    vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-    vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u64_u8, vshrq_n_u8, vsliq_n_u8,
-    vsriq_n_u8, vst1q_u8, vtstq_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip1q_u64, vzip2q_u8,
-    vzip2q_u16, vzip2q_u32, vzip2q_u64,
+    uint8x16_t, uint8x16x2_t, uint64x1_t, vaddq_u8, vandq_u8, vbslq_u8, vcombine_u64, vdupq_n_u8,
+    veorq_u8, vgetq_lane_u64, vld1_u64, vld1q_lane_u64, vld1q_u8, vqtbl1q_u8, vqtbl2q_u8,
+    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8,
+    vreinterpretq_u32_u8, vreinterpretq_u64_u8, vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8,
+    vtstq_u8, vzip1q_u8, vzip1q_u16, vzip1q_u32, vzip1q_u64, vzip2q_u8, vzip2q_u16, vzip2q_u32,
+    vzip2q_u64,
 };
 use core::arch::asm;
 
@@ -198,6 +204,41 @@ fn madd_entry<const L: usize, const R: usize, const NP: usize>(
     tables: &[[u8; 16]; NP],
 ) {
     debug_assert_eq!(L.div_ceil(2), R);
+    let (lo, hi) = nibbles::<L, R>(t, e);
+    for (pair, table) in acc.iter_mut().zip(tables) {
+        // SAFETY: a table is sixteen bytes.
+        let tab = unsafe { vld1q_u8(table.as_ptr()) };
+        for c in 0..R {
+            pair[0][c] = veorq_u8(pair[0][c], vqtbl1q_u8(tab, lo[c]));
+            pair[1][c] = veorq_u8(pair[1][c], vqtbl1q_u8(tab, hi[c]));
+        }
+    }
+}
+
+/// `a ⊕ b ⊕ c`: one `EOR3` where the target has the SHA-3 instructions (FEAT_SHA3, part of
+/// `aarch64-apple-darwin`), two `EOR` elsewhere. `EOR3` is a data-independent-time instruction
+/// (DDI 0487 M.d, section B1.5.6), like `EOR`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn xor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    // SAFETY: the target has the SHA-3 instructions (the cfg above).
+    unsafe {
+        veor3q_u8(a, b, c)
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    {
+        veorq_u8(veorq_u8(a, b), c)
+    }
+}
+
+/// The low and the high nibbles of the `R` loads of the m-vector `e`, as [`madd_entry`] reads it.
+#[inline]
+#[target_feature(enable = "neon")]
+fn nibbles<const L: usize, const R: usize>(
+    t: &Tables,
+    e: &[u64; L],
+) -> ([uint8x16_t; R], [uint8x16_t; R]) {
     let mut lo = [vdupq_n_u8(0); R];
     let mut hi = [vdupq_n_u8(0); R];
     let bytes = e.as_ptr().cast::<u8>();
@@ -208,12 +249,37 @@ fn madd_entry<const L: usize, const R: usize, const NP: usize>(
         lo[c] = vandq_u8(x, t.low);
         hi[c] = vshrq_n_u8::<4>(x);
     }
-    for (pair, table) in acc.iter_mut().zip(tables) {
+    (lo, hi)
+}
+
+/// [`madd_entry`] for two entries at once, `acc += e1 · tables1 + e2 · tables2`: each accumulator
+/// takes both products in one [`xor3`], so that a pair of entries costs one instruction less per
+/// lookup pair than two entries one after the other.
+#[inline]
+#[target_feature(enable = "neon")]
+fn madd_entries<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Acc<R, NP>,
+    (e1, tables1): (&[u64; L], &[[u8; 16]; NP]),
+    (e2, tables2): (&[u64; L], &[[u8; 16]; NP]),
+) {
+    debug_assert_eq!(L.div_ceil(2), R);
+    let (lo1, hi1) = nibbles::<L, R>(t, e1);
+    let (lo2, hi2) = nibbles::<L, R>(t, e2);
+    for ((pair, table1), table2) in acc.iter_mut().zip(tables1).zip(tables2) {
         // SAFETY: a table is sixteen bytes.
-        let tab = unsafe { vld1q_u8(table.as_ptr()) };
+        let (tab1, tab2) = unsafe { (vld1q_u8(table1.as_ptr()), vld1q_u8(table2.as_ptr())) };
         for c in 0..R {
-            pair[0][c] = veorq_u8(pair[0][c], vqtbl1q_u8(tab, lo[c]));
-            pair[1][c] = veorq_u8(pair[1][c], vqtbl1q_u8(tab, hi[c]));
+            pair[0][c] = xor3(
+                pair[0][c],
+                vqtbl1q_u8(tab1, lo1[c]),
+                vqtbl1q_u8(tab2, lo2[c]),
+            );
+            pair[1][c] = xor3(
+                pair[1][c],
+                vqtbl1q_u8(tab1, hi1[c]),
+                vqtbl1q_u8(tab2, hi2[c]),
+            );
         }
     }
 }
@@ -264,6 +330,15 @@ type Chunk<const NP: usize> = [[uint8x16_t; 2]; NP];
 /// accumulators to the stack at every entry (MAYO_3 and MAYO_5 have 48 and 60).
 const SINGLE_PASS_MAX: usize = 24;
 
+/// Whether a row that keeps every accumulator in a register also takes its entries two at a time
+/// ([`madd_entries`]): the nibbles of two entries, `4·R` registers, must fit beside the `2·R·NP`
+/// accumulators, the tables and the constants. They do for the products of MAYO_2 with `k` (12
+/// and 8), but not for those of MAYO_1 with `o` (24 and 12), whose key generation then spilled to
+/// the stack and took 9 % more time.
+const fn pairs_in_one_pass<const R: usize, const NP: usize>() -> bool {
+    2 * R * NP + 4 * R <= 28
+}
+
 /// [`madd_entry`] for chunk `c` of the m-vector only.
 #[inline]
 #[target_feature(enable = "neon")]
@@ -283,6 +358,34 @@ fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
         let tab = unsafe { vld1q_u8(table.as_ptr()) };
         pair[0] = veorq_u8(pair[0], vqtbl1q_u8(tab, lo));
         pair[1] = veorq_u8(pair[1], vqtbl1q_u8(tab, hi));
+    }
+}
+
+/// [`madd_chunk`] for two entries at once, as [`madd_entries`].
+#[inline]
+#[target_feature(enable = "neon")]
+fn madd_chunks<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Chunk<NP>,
+    c: usize,
+    (e1, tables1): (&[u64; L], &[[u8; 16]; NP]),
+    (e2, tables2): (&[u64; L], &[[u8; 16]; NP]),
+) {
+    let offset = if c + 1 == R { 8 * L - 16 } else { 16 * c };
+    // SAFETY: each m-vector has 8·L ≥ 16 bytes and offset + 16 ≤ 8·L.
+    let (x1, x2) = unsafe {
+        (
+            vld1q_u8(e1.as_ptr().cast::<u8>().add(offset)),
+            vld1q_u8(e2.as_ptr().cast::<u8>().add(offset)),
+        )
+    };
+    let (lo1, hi1) = (vandq_u8(x1, t.low), vshrq_n_u8::<4>(x1));
+    let (lo2, hi2) = (vandq_u8(x2, t.low), vshrq_n_u8::<4>(x2));
+    for ((pair, table1), table2) in acc.iter_mut().zip(tables1).zip(tables2) {
+        // SAFETY: a table is sixteen bytes.
+        let (tab1, tab2) = unsafe { (vld1q_u8(table1.as_ptr()), vld1q_u8(table2.as_ptr())) };
+        pair[0] = xor3(pair[0], vqtbl1q_u8(tab1, lo1), vqtbl1q_u8(tab2, lo2));
+        pair[1] = xor3(pair[1], vqtbl1q_u8(tab1, hi1), vqtbl1q_u8(tab2, hi2));
     }
 }
 
@@ -327,7 +430,8 @@ fn flush_chunk<const L: usize, const R: usize, const NP: usize>(
 /// One row of a product: `out[first + j·stride] += Σ s_j · e` over the pairs `(e, tables)` that
 /// `pairs()` yields, `s_j` scalar `j` of the tables, for the `n ≤ 2·NP` scalars. In one pass with
 /// every accumulator in a register if they fit ([`SINGLE_PASS_MAX`]), else one chunk at a time,
-/// each chunk walking the pairs anew.
+/// each chunk walking the pairs anew. The entries go two at a time ([`madd_entries`]) where the
+/// registers allow ([`pairs_in_one_pass`]), the last one alone if their number is odd.
 #[inline]
 #[target_feature(enable = "neon")]
 fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
@@ -342,17 +446,127 @@ fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
 {
     if 2 * R * NP <= SINGLE_PASS_MAX {
         let mut sum = zero_acc::<R, NP>();
-        for (e, tables) in pairs() {
-            madd_entry(t, &mut sum, e, tables);
+        let mut entries = pairs();
+        if pairs_in_one_pass::<R, NP>() {
+            while let Some(first) = entries.next() {
+                match entries.next() {
+                    Some(second) => madd_entries(t, &mut sum, first, second),
+                    None => madd_entry(t, &mut sum, first.0, first.1),
+                }
+            }
+        } else {
+            for (e, tables) in entries {
+                madd_entry(t, &mut sum, e, tables);
+            }
         }
         flush(&sum, n, out, first, stride);
     } else {
         for c in 0..R {
-            let mut sum: Chunk<NP> = [[vdupq_n_u8(0); 2]; NP];
-            for (e, tables) in pairs() {
-                madd_chunk::<L, R, NP>(t, &mut sum, e, c, tables);
+            chunk_pass::<L, R, NP, _>(t, pairs(), c, n, out, first, stride);
+        }
+    }
+}
+
+/// The pass of [`row_products`] over chunk `c` of the m-vectors.
+#[inline]
+#[target_feature(enable = "neon")]
+fn chunk_pass<'a, const L: usize, const R: usize, const NP: usize, I>(
+    t: &Tables,
+    mut entries: I,
+    c: usize,
+    n: usize,
+    out: &mut [[u64; L]],
+    first: usize,
+    stride: usize,
+) where
+    I: Iterator<Item = (&'a [u64; L], &'a [[u8; 16]; NP])>,
+{
+    let mut sum: Chunk<NP> = [[vdupq_n_u8(0); 2]; NP];
+    while let Some(one) = entries.next() {
+        match entries.next() {
+            Some(two) => madd_chunks::<L, R, NP>(t, &mut sum, c, one, two),
+            None => madd_chunk::<L, R, NP>(t, &mut sum, one.0, c, one.1),
+        }
+    }
+    flush_chunk::<L, R, NP>(t, &sum, c, n, out, first, stride);
+}
+
+/// Whether the products of verification take the last limbs of two rows in one register
+/// ([`tail_products`]): for an odd number `L` of limbs, where the last load of an m-vector repeats
+/// eight bytes of the one before, and where a row goes one chunk at a time anyway (MAYO_1, MAYO_3
+/// and MAYO_5).
+const fn shared_tails<const L: usize, const R: usize, const NP: usize>() -> bool {
+    L % 2 == 1 && 2 * R * NP > SINGLE_PASS_MAX
+}
+
+/// The nibbles of the last limbs of two m-vectors, the first in the low eight bytes.
+#[inline]
+#[target_feature(enable = "neon")]
+fn tail_nibbles<const L: usize>(
+    t: &Tables,
+    e1: &[u64; L],
+    e2: &[u64; L],
+) -> (uint8x16_t, uint8x16_t) {
+    // SAFETY: limb `L − 1` is inside each m-vector.
+    let x = unsafe {
+        let low: uint64x1_t = vld1_u64(e1.as_ptr().add(L - 1));
+        vreinterpretq_u8_u64(vld1q_lane_u64::<1>(
+            e2.as_ptr().add(L - 1),
+            vcombine_u64(low, low),
+        ))
+    };
+    (vandq_u8(x, t.low), vshrq_n_u8::<4>(x))
+}
+
+/// The last limbs of the products of two rows that share their tables, entry by entry:
+/// `out[first1 + j·stride] += Σ s_j · e1` and `out[first2 + j·stride] += Σ s_j · e2` over the
+/// entries `(e1, e2, tables)`, in limb `L − 1` only, for the `n ≤ 2·NP` scalars. Each lookup takes
+/// both rows, one in each half of the register, where [`chunk_pass`] would take one row per
+/// register and repeat the limb before. An entry that a row lacks is a zero m-vector, and so is
+/// the second row of a lone one (`first2` then `None`).
+#[inline]
+#[target_feature(enable = "neon")]
+#[allow(clippy::type_complexity)]
+fn tail_products<'a, const L: usize, const NP: usize, I>(
+    t: &Tables,
+    mut entries: I,
+    n: usize,
+    out: &mut [[u64; L]],
+    (first1, first2): (usize, Option<usize>),
+    stride: usize,
+) where
+    I: Iterator<Item = (&'a [u64; L], &'a [u64; L], &'a [[u8; 16]; NP])>,
+{
+    let mut sum: Chunk<NP> = [[vdupq_n_u8(0); 2]; NP];
+    while let Some((a1, a2, tables_a)) = entries.next() {
+        let (lo_a, hi_a) = tail_nibbles::<L>(t, a1, a2);
+        if let Some((b1, b2, tables_b)) = entries.next() {
+            let (lo_b, hi_b) = tail_nibbles::<L>(t, b1, b2);
+            for ((pair, ta), tb) in sum.iter_mut().zip(tables_a).zip(tables_b) {
+                // SAFETY: a table is sixteen bytes.
+                let (ta, tb) = unsafe { (vld1q_u8(ta.as_ptr()), vld1q_u8(tb.as_ptr())) };
+                pair[0] = xor3(pair[0], vqtbl1q_u8(ta, lo_a), vqtbl1q_u8(tb, lo_b));
+                pair[1] = xor3(pair[1], vqtbl1q_u8(ta, hi_a), vqtbl1q_u8(tb, hi_b));
             }
-            flush_chunk::<L, R, NP>(t, &sum, c, n, out, first, stride);
+        } else {
+            for (pair, ta) in sum.iter_mut().zip(tables_a) {
+                // SAFETY: a table is sixteen bytes.
+                let ta = unsafe { vld1q_u8(ta.as_ptr()) };
+                pair[0] = veorq_u8(pair[0], vqtbl1q_u8(ta, lo_a));
+                pair[1] = veorq_u8(pair[1], vqtbl1q_u8(ta, hi_a));
+            }
+        }
+    }
+    for j in 0..n {
+        let pair = &sum[j / 2];
+        let r = vreinterpretq_u64_u8(if j % 2 == 0 {
+            vsliq_n_u8::<4>(pair[0], pair[1])
+        } else {
+            vsriq_n_u8::<4>(pair[1], pair[0])
+        });
+        out[first1 + j * stride][L - 1] ^= vgetq_lane_u64::<0>(r);
+        if let Some(first2) = first2 {
+            out[first2 + j * stride][L - 1] ^= vgetq_lane_u64::<1>(r);
         }
     }
 }
@@ -592,6 +806,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     let mut st = Vec::with_capacity(n);
     multabs::<KP>(n, k, |c, j| s[j * n + c] & 0xf, &mut st);
     let t = Tables::load();
+    let tails = shared_tails::<L, R, KP>();
     // PS = P Sᵀ, n × k, row by row
     let mut ps = vec![[0u64; L]; n * k];
     for r in 0..v {
@@ -599,11 +814,58 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
             let p1_row = p1[row_start(v, r)..][..v - r].iter().zip(&st[r..v]);
             p1_row.chain(p2[r * o..][..o].iter().zip(&st[v..n]))
         };
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+        head_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
     }
     for r in v..n {
         let pairs = || p3[row_start(o, r - v)..][..n - r].iter().zip(&st[r..n]);
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+        head_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+    }
+    let zero = [0u64; L];
+    if tails {
+        // the last limbs two rows at a time, those of P1 ‖ P2 and those of P3 apart, the diagonal
+        // entry of the first row with a zero one for the second
+        for r in (0..v).step_by(2) {
+            let first = row_start(v, r);
+            let diagonal = core::iter::once((&p1[first], &zero, &st[r]));
+            if r + 1 < v {
+                let second = row_start(v, r + 1);
+                let rest = p1[first + 1..][..v - r - 1]
+                    .iter()
+                    .zip(&p1[second..][..v - r - 1])
+                    .chain(p2[r * o..][..o].iter().zip(&p2[(r + 1) * o..][..o]))
+                    .zip(&st[r + 1..n])
+                    .map(|((a, b), tables)| (a, b, tables));
+                let rows = (r * k, Some(r * k + k));
+                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
+            } else {
+                let rest = p1[first + 1..][..v - r - 1]
+                    .iter()
+                    .chain(&p2[r * o..][..o])
+                    .zip(&st[r + 1..n])
+                    .map(|(a, tables)| (a, &zero, tables));
+                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, (r * k, None), 1);
+            }
+        }
+        for r in (v..n).step_by(2) {
+            let first = row_start(o, r - v);
+            let diagonal = core::iter::once((&p3[first], &zero, &st[r]));
+            if r + 1 < n {
+                let second = row_start(o, r + 1 - v);
+                let rest = p3[first + 1..][..n - r - 1]
+                    .iter()
+                    .zip(&p3[second..][..n - r - 1])
+                    .zip(&st[r + 1..n])
+                    .map(|((a, b), tables)| (a, b, tables));
+                let rows = (r * k, Some(r * k + k));
+                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
+            } else {
+                let rest = p3[first + 1..][..n - r - 1]
+                    .iter()
+                    .zip(&st[r + 1..n])
+                    .map(|(a, tables)| (a, &zero, tables));
+                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, (r * k, None), 1);
+            }
+        }
     }
     // Λ into column 0 of PS: S PS then puts Λ s_i in entry (i, 0) of SPS
     for (r, lam) in lambda.iter().enumerate().take(n) {
@@ -613,9 +875,43 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     let mut sps = vec![[0u64; L]; k * k];
     for c in 0..k {
         let pairs = || (0..n).map(|r| (&ps[r * k + c], &st[r]));
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
+        head_products::<L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
+    }
+    if tails {
+        // the last limbs two columns at a time
+        for c in (0..k).step_by(2) {
+            let c2 = (c + 1 < k).then_some(c + 1);
+            let entries = ps
+                .chunks_exact(k)
+                .zip(&st)
+                .map(|(row, tables)| (&row[c], c2.map_or(&zero, |c2| &row[c2]), tables));
+            tail_products::<L, KP, _>(&t, entries, k, &mut sps, (c, c2), k);
+        }
     }
     sps
+}
+
+/// [`row_products`], but without the last limb of each m-vector where [`shared_tails`] holds: the
+/// caller adds those with [`tail_products`].
+#[inline]
+#[target_feature(enable = "neon")]
+fn head_products<'a, const L: usize, const R: usize, const NP: usize, I>(
+    t: &Tables,
+    pairs: impl Fn() -> I,
+    n: usize,
+    out: &mut [[u64; L]],
+    first: usize,
+    stride: usize,
+) where
+    I: Iterator<Item = (&'a [u64; L], &'a [[u8; 16]; NP])>,
+{
+    if shared_tails::<L, R, NP>() {
+        for c in 0..R - 1 {
+            chunk_pass::<L, R, NP, _>(t, pairs(), c, n, out, first, stride);
+        }
+    } else {
+        row_products::<L, R, NP, _>(t, pairs, n, out, first, stride);
+    }
 }
 
 /// The most rows that the search for a pivot visits: 33 past the first row a full-rank matrix
@@ -1080,6 +1376,35 @@ mod tests {
                 sps::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
                 "S P Sᵀ, {name}"
             );
+        }
+    }
+
+    /// The verification of the sets whose last limbs two rows share (MAYO_1, MAYO_3, MAYO_5), with
+    /// an odd number of rows of `P1 ‖ P2` and of `P3` too, which leaves one row of each alone.
+    #[test]
+    fn shared_tails_with_odd_numbers_of_rows() {
+        let mut rng = StdRng::seed_from_u64(0x7461_696c);
+        for p in [
+            Params::MAYO_1.with_oil(9),
+            Params::MAYO_3.with_oil(11),
+            Params::MAYO_5.with_oil(13),
+        ] {
+            with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs] => {
+                assert!(shared_tails::<L, R, KP>());
+                let (n, m, v, o, k) = (p.n(), p.m(), p.v(), p.o(), p.k());
+                assert!(v % 2 == 1 && o % 2 == 1);
+                let p1 = random_mvecs::<L>(&mut rng, m, triangle(v));
+                let p2 = random_mvecs::<L>(&mut rng, m, v * o);
+                let p3 = random_mvecs::<L>(&mut rng, m, triangle(o));
+                let lambda = random_mvecs::<L>(&mut rng, m, n);
+                let s = random_elements(&mut rng, k * n);
+                assert_eq!(
+                    matrix::sps::<L, K>(&p, &p1, &p2, &p3, &s, &lambda),
+                    sps::<L, R, KP>(&p, &p1, &p2, &p3, &s, &lambda),
+                    "S P Sᵀ, {} with o = {o}",
+                    p.name()
+                );
+            });
         }
     }
 

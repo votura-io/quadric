@@ -195,11 +195,12 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 }
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
-/// after they return ([`wipe::wipe_stack`]): about 1.6 times what they use in an optimized build,
-/// which was at most 3,840 bytes on AArch64 macOS, and on x86-64 Linux 5,208 bytes with AVX2 and
-/// 5,192 without (rustc 1.100), each for signing with a compact key (2026-12-03, the deepest word
-/// changed below the caller's frame, which a probe had filled with a pattern), as quadric-uov
-/// wipes about twice its use. A thread that runs these needs about this much more stack.
+/// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
+/// AArch64 and 1.6 times on x86-64, which was at most 3,792 bytes on AArch64 macOS (2026-12-04),
+/// and on x86-64 Linux 5,208 bytes with AVX2 and 5,192 without (2026-12-03), each for signing with
+/// a compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
+/// filled with a pattern), as quadric-uov wipes about twice its use. A thread that runs these needs
+/// about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
