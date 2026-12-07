@@ -3,6 +3,53 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- `Error` is `#[non_exhaustive]`, so that a later minor version can add an error. A `match` on it
+  outside the crate needs a wildcard arm: `Err(_) => …` or `e => …` after the named variants.
+- `Params::ALL` is a slice, `&'static [Params]`, instead of `[Params; 4]`, so that a minor
+  version can add a parameter set. `for p in Params::ALL` now yields `&Params`.
+  `SK_SEED_BYTES_MAX` may grow with a new set.
+- The crate is `no_std` with `alloc`. The standard library comes with the new feature `std`, on by
+  default, which detects AVX2 and AES-NI on x86-64, the AES instructions on AArch64 and DIT at run
+  time, as before. A build with `default-features = false` now has no `std` and uses only what the
+  target enables at compile time: add `features = ["std"]` (or `-C target-feature=+avx2,+aes`) to
+  keep the detection. `Error` implements `core::error::Error`, the trait that `std::error::Error`
+  names.
+- Key generation and signing take a `CryptoRng` of `rand_core` 0.10, the version of `rand` 0.10
+  and of the `signature` crate 3.0, instead of `RngCore + CryptoRng` of `rand_core` 0.6 (`rand`
+  0.8). The crate re-exports it as `quadric_mayo::rand_core`. `rand::rng()` fits as it is. The
+  operating system's generator is fallible in `rand_core` 0.10 (`rand::rngs::SysRng`,
+  `getrandom::SysRng`) and goes in wrapped: `UnwrapErr(SysRng)` panics if it fails, as `OsRng` of
+  `rand_core` 0.6 did. Each function still makes one request of the same length, so the same
+  random bytes give the same keys and signatures.
+
+### Added
+
+- `Backend` and `Backend::selected`, which tell which code multiplies on the running processor
+  (`Neon`, `Avx2`, `Portable`), with `Backend::name` and `Display`. `tests/ctgrind.rs` prints it.
+- `--cfg quadric_mayo_backend="portable"` (in `RUSTFLAGS`) forces the portable products and the
+  `aes` crate on every target. It is a configuration of the final build, as the `aes` crate's
+  `--cfg aes_backend="soft"`, not a Cargo feature, so that no dependency can turn it on for every
+  user. CI runs the tests, the known answers, clippy and the constant-time check under Valgrind
+  with it on x86-64 and arm64 Linux.
+- `KeyPair` implements `Clone` and `Debug` (the secret key's `Debug` shows only its parameter set).
+- Builds for `no_std` targets, which CI checks for `aarch64-unknown-none` (with NEON),
+  `thumbv7em-none-eabihf` and `x86_64-unknown-none`. The x86-64 vector code now requires SSE2, which
+  every x86-64 target but the soft-float ones has.
+- The README states the policy on the minimum Rust version, still 1.95: a new minimum comes only
+  in a minor release and only to a compiler stable for at least six months.
+
+### Fixed
+
+- The stack figures of 0.1.5 said that signing used at most 3,792 bytes on AArch64 macOS. Probed
+  eight times, each in a new thread, the code of 0.1.5 and of this version reach 4,208 bytes
+  (MAYO_1, signing with a compact key): on macOS the depth changes from run to run by up to 520
+  bytes (less after a first call in the same thread), and the earlier figure missed the deeper
+  runs. The 8 KiB wipe is about twice that. x86-64 is unchanged at 5,208 bytes.
+
 ## [0.1.5] - 2026-12-06
 
 ### Changed

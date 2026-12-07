@@ -7,7 +7,7 @@ use aes::{
     Aes256,
     cipher::{Array, BlockCipherEncrypt, KeyInit},
 };
-use rand_core::{CryptoRng, RngCore};
+use rand_core::{Infallible, TryCryptoRng, TryRng};
 
 /// The DRBG of `nistkat/rng.c` (`randombytes_init`, `randombytes`): AES-256 in counter mode with
 /// an update after every request. One `fill_bytes` call is one `randombytes` call: the bytes of
@@ -75,30 +75,28 @@ impl NistDrbg {
     }
 }
 
-impl RngCore for NistDrbg {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for NistDrbg {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut b = [0u8; 4];
         self.randombytes(&mut b);
-        u32::from_le_bytes(b)
+        Ok(u32::from_le_bytes(b))
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut b = [0u8; 8];
         self.randombytes(&mut b);
-        u64::from_le_bytes(b)
+        Ok(u64::from_le_bytes(b))
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.randombytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         self.randombytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for NistDrbg {}
+impl TryCryptoRng for NistDrbg {}
 
 /// The seeds and messages of the 100 vectors of a NIST KAT file, as `PQCgenKAT_sign.c` draws
 /// them from the master DRBG (entropy `0, 1, …, 47`): the seed of vector `i`, then its message

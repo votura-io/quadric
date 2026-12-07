@@ -15,42 +15,43 @@
 //! secret key, the expansion of the secret key, signing with the expanded key, and the comparison
 //! of secret keys. The signatures are then published, marked public, and verified: verification
 //! takes public inputs only and indexes memory with the signature, as the reference does.
-//! `CTGRIND_PARAMS` names the sets (comma-separated: 1, 2, 3, 5, all four by default). Without
-//! the feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
-//! fails if `CTGRIND_REQUIRED=1`.
+//! `CTGRIND_PARAMS` names the sets (comma-separated: 1, 2, 3, 5, all four by default). It prints
+//! the backend ([`Backend::selected`]), and `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'`
+//! checks the portable products on a processor that has a vector backend. Without the feature
+//! `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and fails if
+//! `CTGRIND_REQUIRED=1`.
 
-use quadric_mayo::{Params, PublicKey, SecretKey, Signature, keygen_from_seed};
-use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
+use quadric_mayo::{Backend, Params, PublicKey, SecretKey, Signature, keygen_from_seed};
+use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};
+use rand_core::Infallible;
 use side_channel_toolkit::ctgrind::{declassify, public, running_on_valgrind, secret};
 
 /// A random number generator whose every output is secret.
 struct SecretRng(StdRng);
 
-impl RngCore for SecretRng {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for SecretRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut x = self.0.next_u32();
         secret(&mut x);
-        x
+        Ok(x)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut x = self.0.next_u64();
         secret(&mut x);
-        x
+        Ok(x)
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         self.0.fill_bytes(dest);
         secret(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for SecretRng {}
+impl TryCryptoRng for SecretRng {}
 
 /// Runs `f`, its name printed first, so that Memcheck's reports can be placed.
 fn step<T>(name: &str, f: impl FnOnce() -> T) -> T {
@@ -68,6 +69,7 @@ fn main() {
             "not under Valgrind, or built without the feature `ctgrind`: nothing is checked"
         }
     );
+    eprintln!("ctgrind: backend {}", Backend::selected());
     if !checked && std::env::var_os("CTGRIND_REQUIRED").is_some_and(|v| v == "1") {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);

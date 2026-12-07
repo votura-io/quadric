@@ -31,6 +31,7 @@ use core::arch::x86_64::{
     _mm256_unpackhi_epi64, _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
 
+use alloc::{vec, vec::Vec};
 use zeroize::Zeroize;
 
 use crate::gf16;
@@ -42,9 +43,15 @@ use crate::wiped::Wiped;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Avx2(());
 
-/// [`Avx2`] if the processor has AVX2 (cached by the standard library after the first call).
+/// [`Avx2`] if the processor has AVX2: detected at run time with the feature `std` (cached by the
+/// standard library after the first call), and otherwise only if the target enables AVX2 at
+/// compile time. Never with `--cfg quadric_mayo_backend="portable"`.
 pub(crate) fn detect() -> Option<Avx2> {
-    if std::arch::is_x86_feature_detected!("avx2") {
+    #[cfg(feature = "std")]
+    let avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(feature = "std"))]
+    let avx2 = cfg!(target_feature = "avx2");
+    if avx2 && !cfg!(quadric_mayo_backend = "portable") {
         Some(Avx2(()))
     } else {
         None
@@ -1161,7 +1168,7 @@ pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use side_channel_toolkit::wipe;
 
     use super::*;
@@ -1171,7 +1178,7 @@ mod tests {
     fn random_mvecs<const L: usize>(rng: &mut StdRng, m: usize, len: usize) -> Vec<[u64; L]> {
         (0..len)
             .map(|_| {
-                let mut v: [u64; L] = core::array::from_fn(|_| rng.r#gen());
+                let mut v: [u64; L] = core::array::from_fn(|_| rng.random());
                 if !m.is_multiple_of(16) {
                     v[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
                 }
@@ -1181,7 +1188,7 @@ mod tests {
     }
 
     fn random_elements(rng: &mut StdRng, len: usize) -> Vec<u8> {
-        (0..len).map(|_| rng.gen_range(0..16)).collect()
+        (0..len).map(|_| rng.random_range(0..16)).collect()
     }
 
     fn buffers(p: &Params) -> SignBuffers {
@@ -1258,7 +1265,7 @@ mod tests {
             eprintln!("no AVX2: the AVX2 kernels were not run");
             return;
         };
-        for p in Params::ALL {
+        for &p in Params::ALL {
             with_shape!(p, [L = m_vec_limbs, R = m_vec_regs32, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
                 kernels_match::<L, R, K, KP, O, OP>(simd, &p)
             });
@@ -1272,7 +1279,7 @@ mod tests {
             return;
         };
         let mut rng = StdRng::seed_from_u64(0x6176_7833);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, cols) = (p.m(), p.k() * p.o() + 1);
             for trial in 0..12 {
                 let mut a = random_elements(&mut rng, m * cols);
@@ -1291,7 +1298,7 @@ mod tests {
                     // sparse rows: few non-zero elements
                     3 => {
                         for e in a.iter_mut() {
-                            if rng.gen_range(0..8) != 0 {
+                            if rng.random_range(0..8) != 0 {
                                 *e = 0;
                             }
                         }
@@ -1342,7 +1349,7 @@ mod tests {
             return;
         };
         let mut rng = StdRng::seed_from_u64(0x6176_7836);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, ko) = (p.m(), p.k() * p.o());
             let cols = ko + 1;
             let mut done = 0;
@@ -1375,11 +1382,11 @@ mod tests {
             let (width, col) = (48, 3);
             for o in 1..=17 {
                 let mcols: Vec<[u64; L]> = (0..o)
-                    .map(|_| core::array::from_fn(|_| rng.r#gen()))
+                    .map(|_| core::array::from_fn(|_| rng.random()))
                     .collect();
                 for l in 0..32 {
                     let (row0, bits) = (l / 16, 4 * (l % 16));
-                    let a: Vec<u64> = (0..width * (row0 + L + 1)).map(|_| rng.r#gen()).collect();
+                    let a: Vec<u64> = (0..width * (row0 + L + 1)).map(|_| rng.random()).collect();
                     let (mut a1, mut a2) = (a.clone(), a);
                     crate::matrix::add_shifted(&mut a1, width, row0, col, &mcols, bits);
                     add_shifted(simd, &mut a2, width, row0, col, &mcols, bits);
@@ -1401,7 +1408,7 @@ mod tests {
             return;
         };
         let mut rng = StdRng::seed_from_u64(0x6176_7834);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, ko) = (p.m(), p.k() * p.o());
             for _ in 0..10 {
                 let mut a = random_elements(&mut rng, m * (ko + 1));

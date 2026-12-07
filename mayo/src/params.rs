@@ -5,7 +5,8 @@ pub const PK_SEED_BYTES: usize = 16;
 /// The number of attempts before signing fails: the counter byte of the vinegar derivation runs
 /// through 0, 1, …, 255 (`sign_signature_internal`).
 pub const MAX_ATTEMPTS: usize = 256;
-/// The largest secret seed of the four sets (MAYO_5), which is also the largest salt.
+/// The largest secret seed of the sets of this version (MAYO_5's), which is also the largest salt.
+/// A minor version that adds a set may raise it.
 pub const SK_SEED_BYTES_MAX: usize = 40;
 
 /// Bytes of the SHAKE256 stream after the target `t` that seed the linear term
@@ -173,8 +174,10 @@ impl Params {
         whip: &WHIP_12,
     };
 
-    /// Every parameter set, in the order of the specification.
-    pub const ALL: [Self; 4] = [Self::MAYO_1, Self::MAYO_2, Self::MAYO_3, Self::MAYO_5];
+    /// Every parameter set of this version, in the order of the specification. A minor version
+    /// may add sets, at any position, so code should rely neither on the length nor on the
+    /// position of a set.
+    pub const ALL: &'static [Self] = &[Self::MAYO_1, Self::MAYO_2, Self::MAYO_3, Self::MAYO_5];
 
     /// The name of the set, as in the reference (`MAYO_1`, …).
     pub const fn name(&self) -> &'static str {
@@ -319,7 +322,12 @@ impl Params {
 
     /// The set with another dimension `o` of the oil space and the same `n`, for tests of the
     /// kernels with other numbers of rows than the four sets have (odd `v` and `o`).
-    #[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        test,
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
     pub(crate) const fn with_oil(self, o: usize) -> Self {
         Self { o, ..self }
     }

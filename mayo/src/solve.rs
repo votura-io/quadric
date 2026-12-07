@@ -11,6 +11,7 @@
 //! $`16^{-32}`$ by the reference's account. Keeping them keeps every output equal to the
 //! reference's.
 
+use alloc::vec;
 use core::hint::black_box;
 
 use side_channel_toolkit::{ctgrind, wipe};
@@ -50,7 +51,11 @@ pub(crate) fn gt_mask(a: usize, b: usize) -> u64 {
 /// AArch64 the NEON backend takes its place (`neon::echelon_form`), on x86-64 with AVX2 the AVX2
 /// backend (`avx2::echelon_form`), and the tests compare each with this.
 #[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ),
     allow(dead_code)
 )]
 pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
@@ -132,7 +137,11 @@ fn word_of_bytes(bytes: &[u8], i: usize) -> u64 {
 /// summed unreduced along the row, the eight sums folded into one and reduced once
 /// (`EF_mat_vec_mul` of MAYO-C's NEON backend does it with vector multiplications).
 #[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ),
     allow(dead_code)
 )]
 pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
@@ -184,12 +193,16 @@ pub(crate) fn sample_solution<const W: usize>(
     debug_assert!(a.len() == m * cols && r.len() == ko && x.len() == ko + 1);
     x[..ko].copy_from_slice(r);
     x[ko] = 0;
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
     {
         crate::neon::subtract_a_times_r::<W>(a, y, r, ko);
         crate::neon::echelon_form::<W>(a, m, cols);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match crate::avx2::detect() {
         Some(simd) => {
             crate::avx2::subtract_a_times_r(simd, a, y, r, ko);
@@ -201,8 +214,12 @@ pub(crate) fn sample_solution<const W: usize>(
         }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     {
         subtract_a_times_r(a, y, r, ko);
@@ -217,16 +234,24 @@ pub(crate) fn sample_solution<const W: usize>(
         return false;
     }
     // back substitution, the column of each row's leading one secret
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
     crate::neon::back_substitution(a, x, m, ko);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     match crate::avx2::detect() {
         Some(simd) => crate::avx2::back_substitution(simd, a, x, m, ko),
         None => back_substitution(a, x, m, ko),
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     back_substitution(a, x, m, ko);
     true
@@ -238,7 +263,11 @@ pub(crate) fn sample_solution<const W: usize>(
 /// value there, and the rows above lose that value times their element in that column, which
 /// changes their last column (`y`). The vector backends do the same on columns transposed once.
 #[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ),
     allow(dead_code)
 )]
 pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
@@ -272,7 +301,7 @@ pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize)
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::params::with_shape;
@@ -330,17 +359,17 @@ mod tests {
     #[test]
     fn solutions_agree_with_plain_elimination() {
         let mut rng = StdRng::seed_from_u64(0x6566_0001);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, ko) = (p.m(), p.k() * p.o());
             for trial in 0..20 {
-                let mut a: Vec<u8> = (0..m * ko).map(|_| rng.gen_range(0..16)).collect();
+                let mut a: Vec<u8> = (0..m * ko).map(|_| rng.random_range(0..16)).collect();
                 if trial % 5 == 4 {
                     // rank below m: the last row a copy of the first
                     let first = a[..ko].to_vec();
                     a[(m - 1) * ko..].copy_from_slice(&first);
                 }
-                let y: Vec<u8> = (0..m).map(|_| rng.gen_range(0..16)).collect();
-                let r: Vec<u8> = (0..ko).map(|_| rng.gen_range(0..16)).collect();
+                let y: Vec<u8> = (0..m).map(|_| rng.random_range(0..16)).collect();
+                let r: Vec<u8> = (0..ko).map(|_| rng.random_range(0..16)).collect();
                 let mut wide = vec![0u8; m * (ko + 1)];
                 for i in 0..m {
                     wide[i * (ko + 1)..][..ko].copy_from_slice(&a[i * ko..][..ko]);
@@ -372,7 +401,7 @@ mod tests {
     fn echelon_form_has_leading_ones() {
         let mut rng = StdRng::seed_from_u64(0x6566_0002);
         let (m, cols) = (64, 66);
-        let mut a: Vec<u8> = (0..m * cols).map(|_| rng.gen_range(0..16)).collect();
+        let mut a: Vec<u8> = (0..m * cols).map(|_| rng.random_range(0..16)).collect();
         echelon_form::<5>(&mut a, m, cols);
         let mut last = None;
         for i in 0..m {

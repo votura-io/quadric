@@ -18,6 +18,8 @@
 //! with the masks of its bits ([`madd_masked`]): four masks and XORs a limb, where the
 //! reference's `m_vec_mul_add` multiplies four times. The sums are the same.
 
+use alloc::{vec, vec::Vec};
+
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
 
@@ -477,7 +479,7 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
     // one block more: the carry of a shift out of the highest limb of an m-vector
     let mut a = wipe::Secret::new(vec![0u64; width * (row_blocks + 1)]);
     clear_tails(mm, m);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let simd = crate::avx2::detect();
     for (l, (row, col)) in p.whip().enumerate() {
         let (words, bits) = (l / 16, 4 * (l % 16));
@@ -485,14 +487,14 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
         let blocks = [(row, col), (col, row)];
         for &(block, m_index) in &blocks[..if row == col { 1 } else { 2 }] {
             let (col0, mcols) = (o * block, &mm[m_index * o..][..o]);
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             match simd {
                 Some(simd) => {
                     crate::avx2::add_shifted(simd, &mut a, width, words, col0, mcols, bits)
                 }
                 None => add_shifted(&mut a, width, words, col0, mcols, bits),
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
             add_shifted(&mut a, width, words, col0, mcols, bits);
         }
     }
@@ -686,7 +688,7 @@ fn sum_bins<const L: usize>(bins: &mut [[[u64; L]; 16]], out: &mut Vec<[u64; L]>
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
 
@@ -705,7 +707,7 @@ mod tests {
 
     /// A random m-vector, zero past its `m` elements.
     fn random_mvec<const L: usize>(rng: &mut StdRng, m: usize) -> [u64; L] {
-        let mut v: [u64; L] = core::array::from_fn(|_| rng.r#gen());
+        let mut v: [u64; L] = core::array::from_fn(|_| rng.random());
         if !m.is_multiple_of(16) {
             v[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
         }
@@ -717,7 +719,7 @@ mod tests {
     }
 
     fn random_elements(rng: &mut StdRng, len: usize) -> Vec<u8> {
-        (0..len).map(|_| rng.gen_range(0..16)).collect()
+        (0..len).map(|_| rng.random_range(0..16)).collect()
     }
 
     /// The `dim × dim` matrix of an upper triangle stored row by row, zero below the diagonal.
@@ -918,7 +920,7 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_matrix_products() {
-        for p in Params::ALL {
+        for &p in Params::ALL {
             with_shape!(p, [L = m_vec_limbs, VL = v_limbs, K = k, O = o] => {
                 kernels_are_the_matrix_products::<L, VL, K, O>(&p)
             });

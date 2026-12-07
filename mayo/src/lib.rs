@@ -13,11 +13,12 @@
 //! the reference code, rebuilt from source, reproduces byte for byte (`tools/kat/`).
 //!
 //! ```
-//! use quadric_mayo::{Params, keygen};
-//! use rand::rngs::OsRng;
+//! use quadric_mayo::{Params, keygen, rand_core::UnwrapErr};
+//! use rand::rngs::SysRng;
 //!
-//! let pair = keygen(&Params::MAYO_1, &mut OsRng); // one 24-byte request for the seed
-//! let sig = pair.secret.sign(b"message", &mut OsRng)?; // one 24-byte request for R
+//! let mut rng = UnwrapErr(SysRng); // the operating system's generator, which panics if it fails
+//! let pair = keygen(&Params::MAYO_1, &mut rng); // one 24-byte request for the seed
+//! let sig = pair.secret.sign(b"message", &mut rng)?; // one 24-byte request for R
 //! assert!(pair.public.verify(b"message", &sig));
 //! # Ok::<(), quadric_mayo::Error>(())
 //! ```
@@ -97,6 +98,31 @@
 //! key generation, the expansion of a secret key and signing under Valgrind's Memcheck with every
 //! secret marked undefined ([`ctgrind`], the feature `ctgrind`), which then reports each branch
 //! and each memory address that depends on a secret.
+//!
+//! # Backends
+//!
+//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 on
+//! x86-64 processors that have it, and the portable products elsewhere. All give the same outputs.
+//! AES-128-CTR, whose inputs are all public, uses the AES instructions where the processor has
+//! them (FEAT_AES, AES-NI) and the `aes` crate elsewhere. Building with
+//! `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the portable products and the `aes`
+//! crate on every target, as the `aes` crate's own `--cfg aes_backend="soft"` does for it: a
+//! configuration of the final build, not a feature that a dependency could turn on for everyone.
+//!
+//! # `no_std`
+//!
+//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
+//! which detects AVX2, AES-NI, the AES instructions of AArch64 and DIT at run time. Without `std`
+//! the crate is `no_std` and uses only what the target enables at compile time, for example with
+//! `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+#[cfg(all(feature = "std", not(test)))]
+extern crate std;
+
+use alloc::{vec, vec::Vec};
 
 mod gf16;
 // the NIST DRBG of the integration tests, for the unit test of the known answers' retries
@@ -105,21 +131,33 @@ mod gf16;
 mod kat_support;
 // the portable products serve the targets without a vector backend and the tests of the NEON
 // backend, which takes their place on AArch64
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod avx2;
 #[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ),
     allow(dead_code)
 )]
 mod matrix;
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(quadric_mayo_backend = "portable")
+))]
 mod neon;
 mod params;
 mod prng;
 mod solve;
 #[cfg(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64"
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ),
+    all(target_arch = "x86_64", target_feature = "sse2")
 ))]
 mod wiped;
 
@@ -128,7 +166,7 @@ use side_channel_toolkit::{ctgrind, wipe};
 use matrix::{mvecs, mvecs_mut};
 use params::with_shape;
 
-use rand_core::{CryptoRng, RngCore};
+use rand_core::CryptoRng;
 use shake::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
@@ -140,9 +178,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::params::LAMBDA_SEED_BYTES;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, triangle};
+/// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
+/// re-exported so that callers can name its traits and wrappers without depending on it.
+pub use rand_core;
 
-/// The errors of this crate.
+/// The errors of this crate. More may come in a minor version, so a `match` needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// An encoding, a seed or a randomizer of the wrong length.
     InvalidLength {
@@ -172,7 +214,62 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
+
+/// The code that multiplies on this processor ([`Backend::selected`]): the products of m-vectors
+/// by scalars in key generation, the expansion of a secret key, signing and verification, and the
+/// echelon form and back substitution of signing. Every backend gives the same outputs, and each
+/// runs on secrets without a branch or a memory address that depends on them (see the side
+/// channels above).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Backend {
+    /// NEON on AArch64: table lookups in registers (`TBL`), with `EOR3` where the target has the
+    /// SHA-3 instructions.
+    Neon,
+    /// AVX2 on x86-64 processors that have it: table lookups in registers (`VPSHUFB`).
+    Avx2,
+    /// The portable products: the multiples of a vector by `x`, `x²` and `x³` selected by masks.
+    Portable,
+}
+
+impl Backend {
+    /// The backend of this build on this processor: NEON on AArch64 targets with NEON, AVX2 on
+    /// x86-64 processors with AVX2 (detected at run time with the feature `std`, otherwise only
+    /// if the target enables it), and the portable products elsewhere and with
+    /// `--cfg quadric_mayo_backend="portable"`.
+    #[must_use]
+    pub fn selected() -> Self {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ))]
+        return Self::Neon;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if avx2::detect().is_some() {
+            return Self::Avx2;
+        }
+        #[allow(unreachable_code)]
+        Self::Portable
+    }
+
+    /// The name of the backend: `"neon"`, `"avx2"` or `"portable"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Neon => "neon",
+            Self::Avx2 => "avx2",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+impl core::fmt::Display for Backend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
     if bytes.len() == expected {
@@ -196,11 +293,13 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
-/// AArch64 and 1.6 times on x86-64, which was at most 3,792 bytes on AArch64 macOS (2026-12-04),
-/// and on x86-64 Linux 5,208 bytes with AVX2 and 5,192 without (2026-12-03), each for signing with
-/// a compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
-/// filled with a pattern), as quadric-uov wipes about twice its use. A thread that runs these needs
-/// about this much more stack.
+/// AArch64 and 1.6 times on x86-64, which was at most 4,208 bytes on AArch64 macOS and 5,208 bytes
+/// on x86-64 Linux with AVX2 (2026-12-05), and 5,192 without (2026-12-03), each for signing with a
+/// compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
+/// filled with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by
+/// up to 520 bytes, and less after a first call in the same thread. quadric-uov wipes about twice
+/// its use as well.
+/// A thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
@@ -304,6 +403,7 @@ fn target_and_lambda<const L: usize, const MB: usize>(
 }
 
 /// A key pair: the compact secret key and the compact public key.
+#[derive(Clone, Debug)]
 pub struct KeyPair {
     /// The secret key, the seed.
     pub secret: SecretKey,
@@ -314,7 +414,7 @@ pub struct KeyPair {
 /// Key generation (`MAYO.CompactKeyGen`, `crypto_sign_keypair`): ONE call of `rng.fill_bytes`
 /// for the secret seed of `sk_seed_bytes` bytes, as the reference's `randombytes`, then
 /// [`keygen_from_seed`].
-pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
+pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
     let mut seed = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
     let len = params.sk_seed_bytes();
     rng.fill_bytes(&mut seed[..len]);
@@ -364,9 +464,13 @@ fn keygen_core<
         let om = wipe::Secret::new(matrix::masks(&parts.o));
         matrix::p3_upper::<L, O>(p, mvecs::<L>(&p1), p2, &om)
     };
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
     let p3 = neon::p3_upper::<L, R, OP>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let p3 = match avx2::detect() {
         Some(simd) => {
             avx2::p3_upper::<L, R4, OP>(simd, p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o)
@@ -374,8 +478,12 @@ fn keygen_core<
         None => portable(mvecs_mut::<L>(&mut p2)),
     };
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     let p3 = portable(mvecs_mut::<L>(&mut p2));
     let mut p3_bytes = vec![0u8; p.p3_bytes()];
@@ -513,9 +621,13 @@ impl SecretKey {
             let om = wipe::Secret::new(matrix::masks(&parts.o));
             matrix::p1p1t_times_o::<L, O>(p, mvecs::<L>(&p1), &om, l);
         };
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ))]
         neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(&p1), &parts.o, mvecs_mut::<L>(&mut l));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         match avx2::detect() {
             Some(simd) => avx2::p1p1t_times_o::<L, R4, OP>(
                 simd,
@@ -527,8 +639,12 @@ impl SecretKey {
             None => portable(mvecs_mut::<L>(&mut l)),
         }
         #[cfg(not(any(
-            all(target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                not(quadric_mayo_backend = "portable")
+            ),
+            all(target_arch = "x86_64", target_feature = "sse2")
         )))]
         portable(mvecs_mut::<L>(&mut l));
         ExpandedSecretKey {
@@ -547,11 +663,7 @@ impl SecretKey {
     ///
     /// # Errors
     /// [`Error::SigningFailed`] if every counter gives a system of rank below `m`.
-    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Signature, Error> {
+    pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
         let mut r = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
         let len = self.params.salt_bytes();
         rng.fill_bytes(&mut r[..len]);
@@ -726,11 +838,7 @@ impl ExpandedSecretKey {
     ///
     /// # Errors
     /// [`Error::SigningFailed`] if every counter gives a system of rank below `m`.
-    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Signature, Error> {
+    pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
         let mut r = wipe::Secret::new([0u8; SK_SEED_BYTES_MAX]);
         let len = self.params.salt_bytes();
         rng.fill_bytes(&mut r[..len]);
@@ -774,19 +882,27 @@ thread_local! {
 /// How the attempts of signing multiply: with the tables of `O` and of `V` on a vector backend, or
 /// with their masks in the portable products.
 enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usize> {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
     Neon {
         ot: wiped::Wiped<[[u8; 16]; OP]>,
         vt: wiped::Wiped<[[u8; 16]; KP]>,
     },
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2 {
         simd: avx2::Avx2,
         ot: wiped::Wiped<[[u8; 16]; OP]>,
         vt: wiped::Wiped<[[u8; 16]; KP]>,
     },
     #[cfg_attr(
-        all(target_arch = "aarch64", target_feature = "neon"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ),
         allow(dead_code)
     )]
     /// The masks of `O`, and of `V` in the order of `Vᵀ` ([`matrix::masks_transposed`]).
@@ -800,12 +916,16 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
     /// The tables of `O` for the backend of this target and processor, or its masks.
     #[allow(unreachable_code)]
     fn new(p: &Params, o: &[u8]) -> Self {
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ))]
         return Self::Neon {
             ot: neon::o_multabs::<OP>(p, o),
             vt: wiped::Wiped::with_capacity(p.v()),
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(simd) = avx2::detect() {
             return Self::Avx2 {
                 simd,
@@ -837,12 +957,16 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         buf: &mut matrix::SignBuffers,
     ) {
         match self {
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                not(quadric_mayo_backend = "portable")
+            ))]
             Self::Neon { ot, vt } => {
                 neon::v_multabs::<KP>(p, vdec, vt);
                 neon::m_and_vpv::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2 { simd, ot, vt } => {
                 avx2::v_multabs::<KP>(*simd, p, vdec, vt);
                 avx2::m_and_vpv::<L, R4, KP, OP>(*simd, p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
@@ -1115,16 +1239,24 @@ impl ExpandedPublicKey {
             mvecs::<L>(&self.p2),
             mvecs::<L>(&self.p3),
         );
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        ))]
         let mut sps = neon::sps::<L, R, KP>(p, p1, p2, p3, &s, &lambda);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let mut sps = match avx2::detect() {
             Some(simd) => avx2::sps::<L, R4, KP>(simd, p, p1, p2, p3, &s, &lambda),
             None => matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda),
         };
         #[cfg(not(any(
-            all(target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                not(quadric_mayo_backend = "portable")
+            ),
+            all(target_arch = "x86_64", target_feature = "sse2")
         )))]
         let mut sps = matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda);
         let mut y = vec![0u8; p.m()];
@@ -1222,6 +1354,44 @@ mod tests {
         assert!(retried > 0);
     }
 
+    /// The report names the backend that the dispatch takes: NEON wherever the target has it,
+    /// AVX2 where the processor has it (or the target enables it, without `std`), the portable
+    /// products otherwise, and always with `--cfg quadric_mayo_backend="portable"`.
+    #[test]
+    fn backend_report_follows_the_dispatch() {
+        let selected = Backend::selected();
+        let forced = cfg!(quadric_mayo_backend = "portable");
+        let expected = if forced {
+            Backend::Portable
+        } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+            Backend::Neon
+        } else {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let avx2 = avx2::detect().is_some();
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let avx2 = false;
+            if avx2 {
+                Backend::Avx2
+            } else {
+                Backend::Portable
+            }
+        };
+        assert_eq!(selected, expected);
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if !forced {
+            assert_eq!(
+                selected == Backend::Avx2,
+                std::arch::is_x86_feature_detected!("avx2")
+            );
+        }
+        assert_eq!(format!("{selected}"), selected.name());
+        assert_eq!(
+            [Backend::Neon, Backend::Avx2, Backend::Portable].map(Backend::name),
+            ["neon", "avx2", "portable"]
+        );
+        eprintln!("backend: {selected}");
+    }
+
     /// The feature `zeroize` reaches side-channel-toolkit, where it decides what wipes by
     /// itself, and nothing else in this repository's builds turns it on.
     #[test]
@@ -1233,7 +1403,7 @@ mod tests {
     /// same signature, which verifies under both forms of the public key.
     #[test]
     fn compact_and_expanded_signers_agree() {
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let seed: Vec<u8> = (0..p.sk_seed_bytes()).map(|i| i as u8).collect();
             let pair = keygen_from_seed(&p, &seed).expect("seed");
             let esk = pair.secret.expand();

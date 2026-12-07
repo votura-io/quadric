@@ -22,7 +22,7 @@ use std::hint::black_box;
 
 use criterion::Criterion;
 use quadric_mayo::{Params, keygen, keygen_from_seed};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 fn bench(c: &mut Criterion, params: Params) {
     let mut rng = StdRng::seed_from_u64(0x6d61_796f);
@@ -64,7 +64,7 @@ fn bench(c: &mut Criterion, params: Params) {
 
 fn main() {
     let mut c = Criterion::default().configure_from_args();
-    for params in Params::ALL {
+    for &params in Params::ALL {
         bench(&mut c, params);
     }
     c.final_summary();

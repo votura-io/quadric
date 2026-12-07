@@ -110,6 +110,54 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
+  # quadric-mayo with the portable products forced (`--cfg quadric_mayo_backend="portable"`) on
+  # processors that have a vector backend: the tests and known answers, and the constant-time check.
+  mayo-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: '--cfg quadric_mayo_backend="portable"'
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo clippy --locked -p quadric-mayo --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p quadric-mayo
+      - run: cargo test --locked --release -p quadric-mayo --features constant-time,ctgrind --test ctgrind --no-run
+      - name: valgrind --tool=memcheck
+        env:
+          CTGRIND_REQUIRED: "1"
+        run: |
+          bin=$(cargo test --locked --release -p quadric-mayo --features constant-time,ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+
+  # quadric-mayo without the standard library: NEON on bare-metal AArch64, the portable products on
+  # 32-bit Arm and on soft-float x86-64. Release builds: the debug build for x86_64-unknown-none
+  # stops in LLVM ("Do not know how to split the result of this operator", rustc 1.100.1).
+  mayo-no-std:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-unknown-none, thumbv7em-none-eabihf, x86_64-unknown-none]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-mayo --no-default-features --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-mayo --no-default-features --features zeroize,constant-time --target ${{ matrix.target }}
+
   docs:
     runs-on: ubuntu-latest
     env:

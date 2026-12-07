@@ -10,8 +10,11 @@
 //! On little-endian AArch64 processors with the AES instructions, and on x86-64 processors with
 //! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`): the counter blocks
 //! are formed in registers and eight blocks are in flight, which the `aes` crate's batches of
-//! blocks prepared in memory do not reach. Elsewhere the `aes` crate serves.
+//! blocks prepared in memory do not reach. Elsewhere the `aes` crate serves, and so it does with
+//! `--cfg quadric_mayo_backend="portable"`. Without the feature `std` the instructions are used
+//! only where the target enables them at compile time ([`has_aes`]).
 
+use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 
 use aes::{
@@ -44,7 +47,7 @@ enum Backend {
     ))]
     Armv8(armv8::RoundKeys),
     /// AES-NI of x86-64, with the round keys.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     AesNi(aesni::RoundKeys),
     /// The `aes` crate.
     Crate(Aes128),
@@ -58,18 +61,18 @@ impl Ctr {
             target_feature = "neon",
             target_endian = "little"
         ))]
-        if std::arch::is_aarch64_feature_detected!("aes") {
+        if has_aes() {
             return Self {
-                // SAFETY: the processor has the AES instructions, as just detected.
+                // SAFETY: the processor has the AES instructions, as `has_aes` found.
                 backend: Backend::Armv8(unsafe { armv8::expand_key(key) }),
                 iv: *iv,
                 next: 0,
             };
         }
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("aes") {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if has_aes() {
             return Self {
-                // SAFETY: the processor has AES-NI, as just detected (SSE2 is in the baseline).
+                // SAFETY: the processor has AES-NI, as `has_aes` found (SSE2 is in the baseline).
                 backend: Backend::AesNi(unsafe { aesni::expand_key(key) }),
                 iv: *iv,
                 next: 0,
@@ -140,7 +143,7 @@ impl Ctr {
                     out.len(),
                 );
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             // SAFETY: `Backend::AesNi` is made only where the processor has AES-NI, and `out` is
             // valid for writes of `out.len()` bytes.
             Backend::AesNi(keys) => unsafe {
@@ -175,6 +178,29 @@ impl Ctr {
         // a partial block ends the stream (the type's contract)
         self.next += blocks;
     }
+}
+
+/// Whether [`Ctr`] uses the AES instructions of the processor (FEAT_AES on AArch64, AES-NI on
+/// x86-64): detected at run time with the feature `std`, otherwise only where the target enables
+/// them at compile time, and never with `--cfg quadric_mayo_backend="portable"`.
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ),
+    all(target_arch = "x86_64", target_feature = "sse2")
+))]
+fn has_aes() -> bool {
+    if cfg!(quadric_mayo_backend = "portable") {
+        return false;
+    }
+    #[cfg(all(feature = "std", target_arch = "aarch64"))]
+    return std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(all(feature = "std", all(target_arch = "x86_64", target_feature = "sse2")))]
+    return std::arch::is_x86_feature_detected!("aes");
+    #[cfg(not(feature = "std"))]
+    cfg!(target_feature = "aes")
 }
 
 /// `iv ⊕ i` for the block counter `i`. The largest expansion, `P1 ‖ P2` of MAYO_5, takes 52,616
@@ -321,7 +347,7 @@ mod armv8 {
 }
 
 /// AES-128-CTR with AES-NI of x86-64 (`AESENC`, `AESENCLAST`, `AESKEYGENASSIST`), as `armv8`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod aesni {
     use core::arch::x86_64::{
         __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,

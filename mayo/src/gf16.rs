@@ -18,6 +18,7 @@
 //! ones, may turn a masked select into a branch (the reference XORs a volatile zero into the
 //! scalar for the same reason).
 
+use alloc::vec::Vec;
 use core::hint::black_box;
 
 use zeroize::Zeroize;

@@ -1,6 +1,7 @@
 //! A buffer of plain values wiped on drop over its whole allocation, for the tables and rows of the
 //! vector backends.
 
+use alloc::vec::Vec;
 use side_channel_toolkit::wipe;
 
 /// A buffer of plain values wiped on drop over its whole allocation, eight bytes per volatile

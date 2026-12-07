@@ -40,6 +40,8 @@ use core::arch::aarch64::{
 };
 use core::arch::asm;
 
+use alloc::{vec, vec::Vec};
+
 use zeroize::Zeroize;
 
 use crate::gf16;
@@ -1290,7 +1292,7 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
     use side_channel_toolkit::wipe;
 
     use super::*;
@@ -1300,7 +1302,7 @@ mod tests {
     fn random_mvecs<const L: usize>(rng: &mut StdRng, m: usize, len: usize) -> Vec<[u64; L]> {
         (0..len)
             .map(|_| {
-                let mut v: [u64; L] = core::array::from_fn(|_| rng.r#gen());
+                let mut v: [u64; L] = core::array::from_fn(|_| rng.random());
                 if !m.is_multiple_of(16) {
                     v[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
                 }
@@ -1310,7 +1312,7 @@ mod tests {
     }
 
     fn random_elements(rng: &mut StdRng, len: usize) -> Vec<u8> {
-        (0..len).map(|_| rng.gen_range(0..16)).collect()
+        (0..len).map(|_| rng.random_range(0..16)).collect()
     }
 
     /// Buffers for both backends: the portable one needs `P1ᵀ Vᵀ` apart.
@@ -1410,7 +1412,7 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_portable_ones() {
-        for p in Params::ALL {
+        for &p in Params::ALL {
             with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
                 kernels_match::<L, R, K, KP, O, OP>(&p)
             });
@@ -1420,7 +1422,7 @@ mod tests {
     #[test]
     fn echelon_form_agrees_with_the_portable_one() {
         let mut rng = StdRng::seed_from_u64(0x6e65_6f6f);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, cols) = (p.m(), p.k() * p.o() + 1);
             for trial in 0..12 {
                 let mut a = random_elements(&mut rng, m * cols);
@@ -1439,7 +1441,7 @@ mod tests {
                     // sparse rows: few non-zero elements
                     3 => {
                         for e in a.iter_mut() {
-                            if rng.gen_range(0..8) != 0 {
+                            if rng.random_range(0..8) != 0 {
                                 *e = 0;
                             }
                         }
@@ -1485,7 +1487,7 @@ mod tests {
     #[test]
     fn back_substitution_agrees_with_the_portable_one() {
         let mut rng = StdRng::seed_from_u64(0x6e65_6f72);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, ko) = (p.m(), p.k() * p.o());
             let cols = ko + 1;
             let mut done = 0;
@@ -1509,7 +1511,7 @@ mod tests {
     #[test]
     fn a_times_r_agrees_with_the_portable_one() {
         let mut rng = StdRng::seed_from_u64(0x6e65_6f70);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (m, ko) = (p.m(), p.k() * p.o());
             for _ in 0..10 {
                 // the last column holds anything: both overwrite it

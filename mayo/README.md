@@ -9,7 +9,7 @@ MAYO-C), with the changes of round 3: the linear term $`\Lambda`$ of the verific
 MDS whipping schedules and the new parameters of MAYO_1 and MAYO_2.
 
 Part of [quadric](https://github.com/votura-io/quadric), Rust implementations of multivariate
-signature schemes. Version 0.1, not audited.
+signature schemes. Version 0.2, not audited.
 
 | set | secret key | public key | signature | expanded secret key | expanded public key |
 |---|---|---|---|---|---|
@@ -20,23 +20,24 @@ signature schemes. Version 0.1, not audited.
 
 ```toml
 [dependencies]
-quadric-mayo = "0.1"
+quadric-mayo = "0.2"
 ```
 
 ## Usage
 
 ```rust
-use quadric_mayo::{Params, keygen};
-use rand::rngs::OsRng;
+use quadric_mayo::{Params, keygen, rand_core::UnwrapErr};
+use rand::rngs::SysRng;
 
-let pair = keygen(&Params::MAYO_1, &mut OsRng);       // one 24-byte request for the seed
-let sig = pair.secret.sign(b"message", &mut OsRng)?;  // one 24-byte request for R
+let mut rng = UnwrapErr(SysRng);                      // the OS generator, panics if it fails
+let pair = keygen(&Params::MAYO_1, &mut rng);         // one 24-byte request for the seed
+let sig = pair.secret.sign(b"message", &mut rng)?;    // one 24-byte request for R
 assert!(pair.public.verify(b"message", &sig));
 
 // to sign many messages, expand the secret key once, and to verify many signatures, the public key
 let esk = pair.secret.expand();
 let epk = pair.public.expand();
-let sig = esk.sign(b"another message", &mut OsRng)?;
+let sig = esk.sign(b"another message", &mut rng)?;
 assert!(epk.verify(b"another message", &sig));
 # Ok::<(), quadric_mayo::Error>(())
 ```
@@ -45,7 +46,8 @@ The compact keys `SecretKey` and `PublicKey` are those of the NIST API. Beyond i
 `ExpandedSecretKey` and `ExpandedPublicKey` encode and decode the expanded keys of the
 specification (`seed_sk ‖ O ‖ P1 ‖ L` and `P1 ‖ P2 ‖ P3`), `sign_with_randomness` signs with a
 given randomizer `R`, deterministically with `R` all zeros as the specification allows, and every
-randomized function takes the caller's generator (the `rand_core` 0.6 traits).
+randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0.10 (re-exported as
+`quadric_mayo::rand_core`), which `rand::rng()` of `rand` 0.10 is.
 
 ## What is tested
 
@@ -90,6 +92,10 @@ randomized function takes the caller's generator (the `rand_core` 0.6 traits).
   expanded key, the expansion of the secret key and the comparison of secret keys, for the four
   parameter sets, under Valgrind's Memcheck with every secret marked undefined. CI runs it with
   the feature `constant-time` on x86-64 and arm64 Linux, and Memcheck must report nothing.
+* **Backends**: `Backend::selected` against the dispatch of the products. CI runs the tests, the
+  known answers and the constant-time check also with the portable products forced
+  (`--cfg quadric_mayo_backend="portable"`) on x86-64 and arm64 Linux, and builds the crate without
+  `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
 
 ## Provenance of the known answers
 
@@ -173,15 +179,21 @@ among them `P1 O + P2`, the vinegar vectors and their factors, the matrices `M_i
 systems and their solutions, and the sponges that hold the secret seed. `P1` and `P2` are not
 wiped: the public key determines them. Key generation, the expansion of a secret key and signing
 then overwrite 8 KiB of stack below their frames, which held copies of secrets that no type owns.
-They used at most 3,792 bytes of it on AArch64 macOS and 5,208 bytes on x86-64 Linux with AVX2
-(signing with a compact key, rustc 1.100, measured by filling the stack below the caller with a
-pattern). Wiping is best effort: the compiler
-may copy a secret where no wiped object reaches.
+They used at most 4,208 bytes of it on AArch64 macOS and 5,208 bytes on x86-64 Linux with AVX2
+(signing with a compact key, rustc 1.100, measured in a new thread by filling the stack below the
+caller with a pattern, the most of eight runs: on macOS the depth changes from run to run by up to
+520 bytes, less after a first call in the same thread). Wiping is best effort: the compiler may copy
+a secret where no wiped object reaches.
 
 ## Features
 
-`zeroize` is on by default, and `constant-time` is off since it costs time:
+`std` and `zeroize` are on by default, and `constant-time` is off since it costs time:
 
+* `std`: the standard library, which detects at run time AVX2 and AES-NI on x86-64, the AES
+  instructions on AArch64, and DIT (side-channel-toolkit's `std`). Without it the crate is
+  `no_std` and needs only `alloc`, and it uses what the target enables at compile time, for
+  example with `-C target-feature=+avx2,+aes`. CI builds it for `aarch64-unknown-none` (NEON),
+  `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
 * `constant-time`: the measures that cost time. These are Arm's DIT around the computations on
   secrets and the comparison of secret keys without an early exit. Without it no guard sets DIT
   and keys compare with an early exit. The branch-free arithmetic, the masked echelon form and
@@ -193,6 +205,19 @@ may copy a secret where no wiped object reaches.
   the API returns wipe either way, so that no type depends on the feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
+
+`Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx2` or
+`Portable`. To force the portable products, and the `aes` crate in place of the AES instructions,
+build with `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'`. It is a configuration of the final
+build, as the `aes` crate's `--cfg aes_backend="soft"`, not a feature, so that no dependency can
+slow down every user of the crate. The outputs are the same, and CI runs the known answers and the
+constant-time check with it.
+
+## Minimum Rust version
+
+Rust 1.95 (`rust-version`), which CI tests next to the latest stable compiler. A new minimum is a
+minor release (0.2 to 0.3 before 1.0), never a patch release, and only to a compiler that has been
+stable for at least six months.
 
 ## Performance
 

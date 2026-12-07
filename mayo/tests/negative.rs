@@ -6,7 +6,7 @@ use quadric_mayo::{
     Error, ExpandedPublicKey, ExpandedSecretKey, Params, PublicKey, SecretKey, Signature, keygen,
     keygen_from_seed,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 /// A decoder of one kind of encoding, reduced to whether it accepts the bytes.
 type Decoder<'a> = &'a dyn Fn(&[u8]) -> Result<(), Error>;
@@ -20,12 +20,12 @@ fn fixture(params: Params, seed: u64) -> (SecretKey, PublicKey, ExpandedPublicKe
 
 #[test]
 fn honest_signatures_verify_under_both_key_forms() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, epk) = fixture(params, 1);
         let esk = sk.expand();
         let mut rng = StdRng::seed_from_u64(2);
         for len in [0, 1, 32, 1000] {
-            let msg: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+            let msg: Vec<u8> = (0..len).map(|_| rng.random()).collect();
             let sig = sk.sign(&msg, &mut rng).expect("sign");
             assert!(epk.verify(&msg, &sig), "{} len {len}", params.name());
             assert!(cpk.verify(&msg, &sig));
@@ -55,7 +55,7 @@ fn every_tampered_byte_is_refused() {
 
 #[test]
 fn other_messages_salts_and_keys_are_refused() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, epk) = fixture(params, 5);
         let (_, other_cpk, other_epk) = fixture(params, 6);
         let mut rng = StdRng::seed_from_u64(7);
@@ -84,7 +84,7 @@ fn other_messages_salts_and_keys_are_refused() {
 
 #[test]
 fn deterministic_signatures_with_a_zero_randomizer() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, _, epk) = fixture(params, 8);
         let zero = vec![0u8; params.salt_bytes()];
         let one = sk.sign_with_randomness(b"msg", &zero).expect("sign");
@@ -101,7 +101,7 @@ fn deterministic_signatures_with_a_zero_randomizer() {
 
 #[test]
 fn wrong_lengths_are_refused() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, epk) = fixture(params, 9);
         let esk = sk.expand();
         let sig = sk
@@ -182,7 +182,7 @@ fn signatures_of_another_set_are_refused() {
 
 #[test]
 fn expanded_keys_round_trip_and_check_consistency() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, epk) = fixture(params, 12);
         let esk = sk.expand();
         let bytes = esk.to_bytes();
