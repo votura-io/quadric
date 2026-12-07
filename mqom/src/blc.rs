@@ -20,8 +20,14 @@ use crate::xof::{Xof, domain};
 /// leaf is not).
 struct Leaves<'a> {
     seeds: &'a [u8],
-    hidden: Option<usize>,
+    /// The hidden leaf, or [`NO_LEAF`]: a plain index, so that the loops over the leaves compare
+    /// initialized words (an `Option`'s payload is undefined when `None`, which Memcheck flags
+    /// in the branch-free comparison that LLVM emits for AArch64).
+    hidden: usize,
 }
+
+/// No hidden leaf: the signer's call.
+const NO_LEAF: usize = usize::MAX;
 
 /// The outputs of one repetition's leaves: the hash state of `com1[e]` after the leaf
 /// commitments, and the folded shares.
@@ -63,7 +69,7 @@ fn process_leaves(
     com1.update(&[e as u8]);
     com1.update(salt);
     for i in 0..n_leaves {
-        if Some(i) == leaves.hidden {
+        if i == leaves.hidden {
             com1.update(hidden_com.expect("the hidden leaf's commitment"));
         } else {
             com1.update(&com_left[i * lambda..(i + 1) * lambda]);
@@ -80,7 +86,7 @@ fn process_leaves(
     let mut acc = wipe::Secret::new(vec![0u8; raw_bytes]);
     let mut fd = wipe::Secret::new(vec![0u8; log2_n * raw_bytes]);
     for i in 0..n_leaves {
-        if Some(i) != leaves.hidden {
+        if i != leaves.hidden {
             for (a, r) in acc.iter_mut().zip(&raw[i * raw_bytes..(i + 1) * raw_bytes]) {
                 *a ^= r;
             }
@@ -117,7 +123,7 @@ fn process_leaves(
         acc,
         x_fold,
         u_fold,
-        hidden_slot: leaves.hidden.unwrap_or(usize::MAX),
+        hidden_slot: leaves.hidden,
     }
 }
 
@@ -237,7 +243,7 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
             e,
             &Leaves {
                 seeds: &seeds,
-                hidden: None,
+                hidden: NO_LEAF,
             },
             None,
         );
@@ -422,7 +428,7 @@ fn evaluate(
         e,
         &Leaves {
             seeds,
-            hidden: Some(i_star),
+            hidden: i_star,
         },
         Some(hidden_com),
     );
