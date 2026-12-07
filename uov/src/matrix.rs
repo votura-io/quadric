@@ -7,13 +7,15 @@
 //! The oil matrix `O` (`v × m`, one element per entry) is stored column by column: `O[k][j]` is
 //! byte `j·v + k`.
 
+use alloc::{vec, vec::Vec};
+
 use side_channel_toolkit::{
     ctgrind,
     wipe::{Scratch, Secret},
 };
 
 use crate::{
-    gf256::{self, MulTable, Rows, madd_table},
+    gf256::{self, Backend, MulTable, Rows},
     params::Params,
 };
 
@@ -24,44 +26,56 @@ pub(crate) const fn tri_offset(i: usize, j: usize, dim: usize, width: usize) -> 
     width * (i * dim - i * (i + 1) / 2 + j)
 }
 
-/// The multiplication tables of the elements of `values`.
-pub(crate) fn tables(values: &[u8]) -> Vec<MulTable> {
-    values.iter().map(|&c| MulTable::new(c)).collect()
-}
-
-/// `S = P2 + (P1 + P1ᵀ) O`, and with `p3` also `P3 = Upper(Oᵀ (P1 O + P2))`, in the order of
-/// `calculate_F2_P3`: `S ← P2 + P1 O`, then `P3`, then `S ← S + P1ᵀ O`. The diagonal of `P1`
-/// enters `S` twice and cancels, as `(P1 + P1ᵀ)` has a zero diagonal in characteristic 2.
+/// `S = P2 + (P1 + P1ᵀ) O`, computed in place in `p2`, and with `p3` also
+/// `P3 = Upper(Oᵀ (P1 O + P2))`. Each entry of `S` is a sum of products of entries of `P1` by
+/// elements of `O`, taken whole in registers ([`Backend::dot`]), as the package's optimized builds
+/// do. With `p3`, in the order of `calculate_F2_P3`: `S ← P2 + P1 O`
+/// (`batch_trimat_madd_multab`), then `P3`, then `S ← S + P1ᵀ O` (`batch_trimatTr_madd_multab`),
+/// the diagonal of `P1` entering `S` twice and cancelling, as `(P1 + P1ᵀ)` has a zero diagonal in
+/// characteristic 2. Without, in one pass over the rows of `P1 + P1ᵀ`
+/// (`batch_2trimat_madd_multab`).
 pub(crate) fn s_and_p3(
+    b: Backend,
     params: &Params,
     p1: &[u8],
-    p2: &[u8],
+    p2: Vec<u8>,
     o: &[u8],
     p3: Option<&mut [u8]>,
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    let o_tables = Secret::new(tables(o));
-    let mut s = p2.to_vec();
-    // S += P1 O: S[i][j] += Σ_{k ≥ i} P1[i][k] O[k][j]
-    for i in 0..v {
-        for k in i..v {
-            let entry = &p1[tri_offset(i, k, v, m)..][..m];
-            let row = &mut s[i * m * m..][..m * m];
-            for (j, dst) in row.chunks_exact_mut(m).enumerate() {
-                madd_table(dst, entry, &o_tables[j * v + k]);
+    // O[k][j] is byte j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v]
+    let o_tables = Secret::new(b.tables(o));
+    let mut s = p2;
+    // the entries (k, i) of P1, k ≤ i, or every entry of row i of P1 + P1ᵀ, one after another
+    let mut row = vec![0u8; v * m];
+    match p3 {
+        Some(p3) => {
+            // S[i][j] += Σ_{k ≥ i} P1[i][k] O[k][j], for every j at once
+            for i in 0..v {
+                let p1_row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
+                let s_row = &mut s[i * m * m..][..m * m];
+                b.dot_multi(s_row, m, p1_row, m, &o_tables[i..], v, v - i);
+            }
+            upper_ot_times(b, params, p3, &o_tables, &s);
+            // S[i][j] += Σ_{k ≤ i} P1[k][i] O[k][j]
+            for i in 0..v {
+                for k in 0..=i {
+                    row[k * m..][..m].copy_from_slice(&p1[tri_offset(k, i, v, m)..][..m]);
+                }
+                let s_row = &mut s[i * m * m..][..m * m];
+                b.dot_multi(s_row, m, &row[..(i + 1) * m], m, &o_tables, v, i + 1);
             }
         }
-    }
-    if let Some(p3) = p3 {
-        upper_ot_times(params, p3, &o_tables, &s);
-    }
-    // S += P1ᵀ O: S[i][j] += Σ_{k ≤ i} P1[k][i] O[k][j]
-    for k in 0..v {
-        for i in k..v {
-            let entry = &p1[tri_offset(k, i, v, m)..][..m];
-            let row = &mut s[i * m * m..][..m * m];
-            for (j, dst) in row.chunks_exact_mut(m).enumerate() {
-                madd_table(dst, entry, &o_tables[j * v + k]);
+        None => {
+            // S[i][j] += Σ_k (P1 + P1ᵀ)[i][k] O[k][j]
+            for i in 0..v {
+                for k in 0..i {
+                    row[k * m..][..m].copy_from_slice(&p1[tri_offset(k, i, v, m)..][..m]);
+                }
+                row[i * m..][..m].fill(0);
+                row[(i + 1) * m..]
+                    .copy_from_slice(&p1[tri_offset(i, i, v, m) + m..][..(v - i - 1) * m]);
+                b.dot_multi(&mut s[i * m * m..][..m * m], m, &row, m, &o_tables, v, v);
             }
         }
     }
@@ -70,33 +84,37 @@ pub(crate) fn s_and_p3(
 
 /// `P3 = Upper(M)` for `M = Oᵀ T`, where `T` is a batched `v × m` matrix:
 /// `P3[i][j] = M[i][j] + M[j][i]` above the diagonal and `P3[i][i] = M[i][i]`
-/// (`batch_upper_matTr_x_mat`). Rows are processed in order, so every entry above the diagonal
-/// is written before the transposed contribution is added to it.
-fn upper_ot_times(params: &Params, p3: &mut [u8], o_tables: &[MulTable], t: &[u8]) {
+/// (`batch_upper_matTr_x_mat_multab`). Row `i` of `M` is the sum of the rows of `T` times the
+/// elements of column `i` of `O` ([`Backend::dot_multi`] with the stride of a row, four rows of
+/// `M` at a time). Rows are processed in order, so every entry above the diagonal is written
+/// before the transposed contribution is added to it.
+fn upper_ot_times(b: Backend, params: &Params, p3: &mut [u8], o_tables: &[MulTable], t: &[u8]) {
+    const ROWS: usize = 4;
     let (v, m) = (params.v(), params.m());
-    let mut row = Scratch::zeroed(m * m);
-    for i in 0..m {
-        row.fill(0);
-        for k in 0..v {
-            madd_table(&mut row, &t[k * m * m..][..m * m], &o_tables[i * v + k]);
-        }
-        for j in 0..i {
-            gf256::add(&mut p3[tri_offset(j, i, m, m)..][..m], &row[j * m..][..m]);
-        }
-        for j in i..m {
-            p3[tri_offset(i, j, m, m)..][..m].copy_from_slice(&row[j * m..][..m]);
+    let mut rows = Scratch::zeroed(ROWS * m * m);
+    for first in (0..m).step_by(ROWS) {
+        let n = ROWS.min(m - first);
+        let rows = &mut rows[..n * m * m];
+        rows.fill(0);
+        b.dot_multi(rows, m * m, t, m * m, &o_tables[first * v..], v, v);
+        for (i, row) in (first..).zip(rows.chunks_exact(m * m)) {
+            for j in 0..i {
+                gf256::add(&mut p3[tri_offset(j, i, m, m)..][..m], &row[j * m..][..m]);
+            }
+            for j in i..m {
+                p3[tri_offset(i, j, m, m)..][..m].copy_from_slice(&row[j * m..][..m]);
+            }
         }
     }
 }
 
 /// `L = vᵀ S` as `m` columns of `m` bytes: byte `j·m + e` is `(vᵀ S_e)_j`, the coefficient of
-/// oil variable `j` in equation `e` (`gfmat_prod(mat_l1, S, …, vinegar)`).
-pub(crate) fn linear_part(params: &Params, s: &[u8], vinegar: &[u8]) -> Vec<u8> {
+/// oil variable `j` in equation `e` (`gfmat_prod(mat_l1, S, …, vinegar)`), for the tables `vt`
+/// of the vinegar values: the sum of the rows of `S` times them.
+pub(crate) fn linear_part(b: Backend, params: &Params, s: &[u8], vt: &[MulTable]) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
     let mut l = vec![0u8; m * m];
-    for (i, &c) in vinegar.iter().enumerate().take(v) {
-        gf256::madd(&mut l, &s[i * m * m..][..m * m], c);
-    }
+    b.dot(&mut l, s, m * m, &vt[..v]);
     l
 }
 
@@ -106,71 +124,60 @@ pub(crate) fn linear_part(params: &Params, s: &[u8], vinegar: &[u8]) -> Vec<u8> 
 /// `v² + 2vm` products of entries, where forming `S` takes about `v²m`. The result is that of
 /// [`linear_part`] on `S`.
 pub(crate) fn linear_part_implicit(
+    b: Backend,
     params: &Params,
     p1: &[u8],
     p2: &[u8],
     o: &[u8],
-    vinegar: &[u8],
+    vt: &[MulTable],
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    let mut l = linear_part(params, p2, vinegar);
-    let vt = Secret::new(tables(vinegar));
+    let mut l = linear_part(b, params, p2, vt);
     // p_j = Σ_{k > j} P1[j][k] v_k + Σ_{k < j} P1[k][j] v_k: row j of P1 above the diagonal both
     // gives p_j (times v_k) and adds v_j times its entries to the p_k with k > j
     let mut p = Scratch::zeroed(v * m);
     for j in 0..v {
         let above = &p1[tri_offset(j, j, v, m) + m..][..(v - j - 1) * m];
-        gf256::dot_entries(&mut p[j * m..][..m], above, &vt[j + 1..]);
-        madd_table(&mut p[(j + 1) * m..], above, &vt[j]);
+        b.dot(&mut p[j * m..][..m], above, m, &vt[j + 1..v]);
+        b.madd_table(&mut p[(j + 1) * m..], above, &vt[j]);
     }
-    // O[k][j] is byte j·v + k
+    // O[k][j] is byte j·v + k: each element enters one sum, its table built in registers
     for (j, column) in l.chunks_exact_mut(m).enumerate() {
-        for (k, pk) in p.chunks_exact(m).enumerate() {
-            gf256::madd(column, pk, o[j * v + k]);
-        }
+        b.dot_scalars(column, &p, m, &o[j * v..(j + 1) * v]);
     }
     l
 }
 
-/// `(vᵀ P1_e v)_e`, the vinegar part of the public map (`batch_quad_trimat_eval`).
-pub(crate) fn vinegar_part(params: &Params, p1: &[u8], vinegar: &[u8]) -> Vec<u8> {
+/// `(vᵀ P1_e v)_e`, the vinegar part of the public map (`batch_quad_trimat_eval`), for the tables
+/// `vt` of the vinegar values.
+pub(crate) fn vinegar_part(b: Backend, params: &Params, p1: &[u8], vt: &[MulTable]) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    let vt = Secret::new(tables(vinegar));
     let mut y = vec![0u8; m];
     let mut tmp = Scratch::zeroed(m);
     for i in 0..v {
         tmp.fill(0);
         let row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
-        gf256::dot_entries(&mut tmp, row, &vt[i..v]);
-        madd_table(&mut y, &tmp, &vt[i]);
+        b.dot(&mut tmp, row, m, &vt[i..v]);
+        b.madd_table(&mut y, &tmp, &vt[i]);
     }
     y
 }
 
-/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]`: constant time but for the
-/// result, which is `None` exactly when `A` is singular. When `A` is invertible the solution is
-/// unique, so the signatures do not depend on how the system is solved. With NEON, or SSSE3
-/// where the processor has it, the elimination of the package's optimized builds
-/// ([`solve_rows`]), elsewhere that of the reference ([`solve_scalar`]).
-pub(crate) fn solve(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        solve_rows(gf256::Neon, m, l, b)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        match gf256::Ssse3::detect() {
-            // SAFETY: the token says that the processor has SSSE3.
-            Some(token) => unsafe { solve_ssse3(token, m, l, b) },
-            None => solve_scalar(m, l, b),
-        }
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    )))]
-    {
-        solve_scalar(m, l, b)
+/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]` and `b = rhs`: constant time
+/// but for the result, which is `None` exactly when `A` is singular. When `A` is invertible the
+/// solution is unique, so the signatures do not depend on how the system is solved. With NEON,
+/// AVX2 or SSSE3, the elimination of the package's optimized builds ([`solve_rows`]), with the
+/// portable backend that of the reference ([`solve_scalar`]).
+pub(crate) fn solve(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+    match b {
+        Backend::Portable => solve_scalar(m, l, rhs),
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        Backend::Neon => solve_rows(gf256::Neon, m, l, rhs),
+        // SAFETY (of both): the token says that the processor has the instructions.
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Backend::Ssse3(token) => unsafe { solve_ssse3(token, m, l, rhs) },
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Backend::Avx2(token) => unsafe { solve_avx2(token, m, l, rhs) },
     }
 }
 
@@ -178,10 +185,21 @@ pub(crate) fn solve(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
 ///
 /// # Safety
 /// The processor has SSSE3 (the token's own guarantee, repeated for the attribute).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "ssse3")]
 #[inline(never)]
 unsafe fn solve_ssse3(token: gf256::Ssse3, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    solve_rows(token, m, l, b)
+}
+
+/// [`solve_rows`] compiled with AVX2, so that its row operations inline.
+///
+/// # Safety
+/// The processor has AVX2 (the token's own guarantee, repeated for the attribute).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn solve_avx2(token: gf256::Avx2, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     solve_rows(token, m, l, b)
 }
 
@@ -198,7 +216,7 @@ unsafe fn solve_ssse3(token: gf256::Ssse3, m: usize, l: &[u8], b: &[u8]) -> Opti
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(target_arch = "x86_64", target_feature = "sse2")
     )),
     allow(dead_code)
 )]
@@ -274,10 +292,6 @@ fn solve_rows<R: Rows>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>>
 /// The Gaussian elimination of the reference (`gf256mat_gaussian_elim_ref`, then
 /// `gf256mat_back_substitute_ref`), for the targets without a vector backend and as the
 /// reference of the tests. The augmented matrix is wiped on return.
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    allow(dead_code)
-)]
 pub(crate) fn solve_scalar(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     // The matrix lives in a buffer wiped on drop, also on unwind, and the elimination works on it
     // as a plain slice: through `Scratch`'s `DerefMut` in its loops, signing took 8 % longer.
@@ -305,7 +319,12 @@ fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
             let row_j = &lower[j * w..(j + 1) * w];
             #[cfg(feature = "constant-time")]
             {
-                let mask = 0u8.wrapping_sub(1 ^ gf256::is_nonzero(row_i[i]));
+                // the mask through an optimization barrier: without it LLVM knew it to be 0 or
+                // all ones and skipped the loop by a branch when it was 0, that is when the pivot
+                // was not zero (x86-64, rustc 1.100, found by `tests/ctgrind.rs` on the portable
+                // path, which no CI job had run before 0.2.0)
+                let zero_pivot = 1 ^ gf256::is_nonzero(row_i[i]);
+                let mask = core::hint::black_box(0u8.wrapping_sub(zero_pivot));
                 for c in i..w {
                     row_i[c] ^= row_j[c] & mask;
                 }
@@ -346,7 +365,7 @@ fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
 
@@ -367,22 +386,51 @@ mod tests {
     #[test]
     fn implicit_s_gives_the_same_linear_part() {
         let mut rng = StdRng::seed_from_u64(0x6c31_6d61);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let (v, m) = (p.v(), p.m());
-            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.r#gen()).collect();
-            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.r#gen()).collect();
-            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.r#gen()).collect();
-            let s = s_and_p3(&p, &p1, &p2, &o, None);
+            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.random()).collect();
+            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.random()).collect();
+            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.random()).collect();
+            let b = Backend::detect();
+            let s = s_and_p3(b, &p, &p1, p2.clone(), &o, None);
             for _ in 0..3 {
-                let vinegar: Vec<u8> = (0..v).map(|_| rng.r#gen()).collect();
-                let expected = linear_part(&p, &s, &vinegar);
+                let vinegar: Vec<u8> = (0..v).map(|_| rng.random()).collect();
+                let vt = b.tables(&vinegar);
+                let expected = linear_part(b, &p, &s, &vt);
                 assert_eq!(expected.len(), m * m);
                 assert_eq!(
-                    linear_part_implicit(&p, &p1, &p2, &o, &vinegar),
+                    linear_part_implicit(b, &p, &p1, &p2, &o, &vt),
                     expected,
                     "{}",
                     p.name()
                 );
+            }
+        }
+    }
+
+    /// Every backend of the processor gives the bytes of the portable one for `S` (with and
+    /// without `P3`, which give the same `S`), `P3`, both linear parts and the vinegar part, for
+    /// the three sets.
+    #[test]
+    fn backends_agree_on_the_matrix_operations() {
+        let mut rng = StdRng::seed_from_u64(0x6261_636b);
+        for &p in Params::ALL {
+            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.random()).collect();
+            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.random()).collect();
+            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.random()).collect();
+            let vinegar: Vec<u8> = (0..p.v()).map(|_| rng.random()).collect();
+            let vt = Backend::Portable.tables(&vinegar);
+            let run = |b: Backend| {
+                let mut p3 = vec![0u8; p.p3_bytes()];
+                let s = s_and_p3(b, &p, &p1, p2.clone(), &o, Some(&mut p3));
+                assert_eq!(s, s_and_p3(b, &p, &p1, p2.clone(), &o, None), "{b:?}");
+                let l = linear_part(b, &p, &s, &vt);
+                let implicit = linear_part_implicit(b, &p, &p1, &p2, &o, &vt);
+                (s, p3, l, implicit, vinegar_part(b, &p, &p1, &vt))
+            };
+            let expected = run(Backend::Portable);
+            for b in Backend::all() {
+                assert!(run(b) == expected, "{} with {b:?}", p.name());
             }
         }
     }
@@ -396,7 +444,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x7665_6373);
         for m in [1usize, 2, 3, 15, 16, 17, 31, 44, 72, 96] {
             for trial in 0..60 {
-                let mut l: Vec<u8> = (0..m * m).map(|_| rng.r#gen()).collect();
+                let mut l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
                 match trial % 4 {
                     // the first few columns of every row zero but in the last rows: the pivot
                     // search adds rows below
@@ -415,19 +463,21 @@ mod tests {
                     // sparse
                     3 => {
                         for v in l.iter_mut() {
-                            if rng.gen_range(0..4) != 0 {
+                            if rng.random_range(0..4) != 0 {
                                 *v = 0;
                             }
                         }
                     }
                     _ => {}
                 }
-                let b: Vec<u8> = (0..m).map(|_| rng.r#gen()).collect();
-                assert_eq!(
-                    solve(m, &l, &b),
-                    solve_scalar(m, &l, &b),
-                    "m = {m}, trial {trial}"
-                );
+                let b: Vec<u8> = (0..m).map(|_| rng.random()).collect();
+                for backend in Backend::all() {
+                    assert_eq!(
+                        solve(backend, m, &l, &b),
+                        solve_scalar(m, &l, &b),
+                        "m = {m}, trial {trial}, {backend:?}"
+                    );
+                }
             }
         }
     }
@@ -439,13 +489,13 @@ mod tests {
         let m = 45;
         let mut solved = 0;
         for _ in 0..50 {
-            let l: Vec<u8> = (0..m * m).map(|_| rng.r#gen()).collect();
-            let x: Vec<u8> = (0..m).map(|_| rng.r#gen()).collect();
+            let l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
+            let x: Vec<u8> = (0..m).map(|_| rng.random()).collect();
             // b = A x with A[e][j] = l[j m + e]
             let b: Vec<u8> = (0..m)
                 .map(|e| (0..m).fold(0u8, |acc, j| acc ^ gf256::mul(l[j * m + e], x[j])))
                 .collect();
-            if let Some(found) = solve(m, &l, &b) {
+            if let Some(found) = solve(Backend::detect(), m, &l, &b) {
                 assert_eq!(found, x);
                 solved += 1;
             }
@@ -453,14 +503,14 @@ mod tests {
         // a uniform 45 × 45 matrix over GF(256) is singular with probability about 1/255
         assert!(solved >= 45, "{solved}");
         // two equal columns: singular, whatever b is
-        let mut l: Vec<u8> = (0..m * m).map(|_| rng.r#gen()).collect();
+        let mut l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
         let (first, rest) = l.split_at_mut(m);
         rest[..m].copy_from_slice(first);
-        assert_eq!(solve(m, &l, &vec![1u8; m]), None);
+        assert_eq!(solve(Backend::detect(), m, &l, &vec![1u8; m]), None);
         // a zero first pivot that a later row repairs
         let mut l = vec![0u8; 4];
         l[1] = 1; // A[1][0] = 1
         l[2] = 1; // A[0][1] = 1
-        assert_eq!(solve(2, &l, &[5, 7]), Some(vec![7, 5]));
+        assert_eq!(solve(Backend::detect(), 2, &l, &[5, 7]), Some(vec![7, 5]));
     }
 }

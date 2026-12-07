@@ -13,6 +13,8 @@
 //! a `u64` (`swar`). The paths compute the same bytes (tested). [`MulTable::mul`] itself reads the
 //! table in memory and is for public operands only.
 
+use alloc::vec::Vec;
+
 /// $`a \cdot x`$ (multiplication by the generator $`x`$, "xtime").
 #[inline(always)]
 pub const fn xtime(a: u8) -> u8 {
@@ -137,85 +139,257 @@ pub fn add(acc: &mut [u8], x: &[u8]) {
 }
 
 /// `acc += c · x` for the scalar of `table` (both slices of the same length): NEON on AArch64,
-/// SSSE3 on x86-64 where the processor has it, the portable path elsewhere.
+/// AVX2 or SSSE3 on x86-64 where the processor has them, the portable path elsewhere.
 #[inline]
 pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
     debug_assert_eq!(acc.len(), x.len());
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON is part of the target (checked by the cfg above).
-        unsafe { neon::madd_table(acc, x, table) }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if x86::available() {
-            // SAFETY: SSSE3 was detected.
-            unsafe { x86::madd_table(acc, x, table) }
-        } else {
-            portable::madd_table(acc, x, table)
-        }
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    )))]
-    {
-        portable::madd_table(acc, x, table)
-    }
+    Backend::detect().madd_table(acc, x, table);
 }
 
-/// `acc += c · x`. On NEON and SSSE3 the table of `c` is built in registers, as the vector
+/// `acc += c · x`. On NEON, AVX2 and SSSE3 the table of `c` is built in registers, as the vector
 /// elimination of signing builds it, so that many products by different scalars do not each
 /// store a table and load it back.
 #[inline]
 pub fn madd(acc: &mut [u8], x: &[u8], c: u8) {
     debug_assert_eq!(acc.len(), x.len());
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON is part of the target (checked by the cfg above).
-        unsafe { neon::madd_scalar(acc, x, c) }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if x86::available() {
-            // SAFETY: SSSE3 was detected.
-            unsafe { x86::madd_scalar(acc, x, c) }
-        } else {
-            portable::madd_table(acc, x, &MulTable::new(c))
-        }
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
-    )))]
-    {
-        portable::madd_table(acc, x, &MulTable::new(c))
-    }
+    Backend::detect().madd(acc, x, c);
 }
 
-/// `acc += Σ_i c_i · e_i` for the consecutive entries `e_i = entries[i·m..(i + 1)·m]`,
-/// `m = acc.len()`, and the scalars `c_i` of `tables[i]` (`entries.len() = m · tables.len()`).
-/// The row-times-vector product of the public map.
-#[inline]
-pub fn dot_entries(acc: &mut [u8], entries: &[u8], tables: &[MulTable]) {
-    debug_assert_eq!(entries.len(), acc.len() * tables.len());
+/// The vector backend of the products, chosen once per operation ([`Backend::detect`]) and
+/// passed down, so that the loops of an operation call kernels that run with the widest table
+/// lookups of the processor: NEON on AArch64 (part of the target), AVX2 (32 bytes per lookup) or
+/// else SSSE3 (16 bytes) on x86-64, detected at run time with the feature `std`, and the portable
+/// code otherwise. Each
+/// kernel takes a whole sum of products, as the `gf256mat_prod_multab` functions of the package's
+/// optimized builds, with its accumulators in registers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Backend {
+    /// The portable code ([`portable`]).
+    Portable,
+    /// NEON, part of every AArch64 target this variant is compiled for.
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        if acc.len() <= neon::MAX_DOT {
-            // SAFETY: NEON is part of the target (checked by the cfg above).
-            unsafe { neon::dot_entries(acc, entries, tables) };
-            return;
+    Neon,
+    /// SSSE3, detected.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Ssse3(x86::Ssse3),
+    /// AVX2, detected.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Avx2(x86::Avx2),
+}
+
+impl Backend {
+    /// The backend of this processor (`has_x86_feature!`), at most the
+    /// one that `--cfg quadric_uov_backend` allows: `"portable"` forces the portable code
+    /// everywhere, `"ssse3"` keeps x86-64 from AVX2.
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            if cfg!(quadric_uov_backend = "portable") {
+                Self::Portable
+            } else {
+                Self::Neon
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            let avx2 = !cfg!(any(
+                quadric_uov_backend = "portable",
+                quadric_uov_backend = "ssse3"
+            ));
+            let ssse3 = !cfg!(quadric_uov_backend = "portable");
+            if let Some(token) = x86::Avx2::detect().filter(|_| avx2) {
+                Self::Avx2(token)
+            } else if let Some(token) = x86::Ssse3::detect().filter(|_| ssse3) {
+                Self::Ssse3(token)
+            } else {
+                Self::Portable
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            Self::Portable
         }
     }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if acc.len() <= x86::MAX_DOT && x86::available() {
-            // SAFETY: SSSE3 was detected.
-            unsafe { x86::dot_entries(acc, entries, tables) };
+
+    /// Every backend of this processor, the portable one first, for the tests.
+    #[cfg(test)]
+    pub(crate) fn all() -> Vec<Self> {
+        let mut all = vec![Self::Portable];
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        all.push(Self::Neon);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            all.extend(x86::Ssse3::detect().map(Self::Ssse3));
+            all.extend(x86::Avx2::detect().map(Self::Avx2));
+        }
+        all
+    }
+
+    /// `acc += Σ_i c_i · x_i` for `x_i = src[i·stride..][..acc.len()]` and the scalars `c_i` of
+    /// `tables[i]`, `i < tables.len()`: a row of entries times a vector (`stride = acc.len()`),
+    /// or rows of a batched matrix times a vector (`stride` the length of a row).
+    ///
+    /// # Panics
+    /// If `src` is shorter than `(tables.len() − 1)·stride + acc.len()`.
+    #[inline]
+    pub(crate) fn dot(self, acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
+        let count = tables.len();
+        if count == 0 || acc.is_empty() {
             return;
         }
+        assert!(
+            src.len() >= (count - 1) * stride + acc.len(),
+            "entries past the source"
+        );
+        match self {
+            Self::Portable => portable::dot(acc, src, stride, tables),
+            // SAFETY (of each call): the token or the target says that the processor has the
+            // backend's instructions, and the length of `src` was checked above.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe { neon::k::dot::<true>(acc, src, stride, tables, &[]) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) => unsafe { x86::k128::dot::<true>(acc, src, stride, tables, &[]) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(_) => unsafe { x86::k256::dot::<true>(acc, src, stride, tables, &[]) },
+        }
     }
-    portable::dot_entries(acc, entries, tables);
+
+    /// [`Self::dot`] with scalars instead of tables: the table of each scalar is built in
+    /// registers, for scalars that each enter one sum only.
+    ///
+    /// # Panics
+    /// If `src` is shorter than `(scalars.len() − 1)·stride + acc.len()`.
+    #[inline]
+    pub(crate) fn dot_scalars(self, acc: &mut [u8], src: &[u8], stride: usize, scalars: &[u8]) {
+        let count = scalars.len();
+        if count == 0 || acc.is_empty() {
+            return;
+        }
+        assert!(
+            src.len() >= (count - 1) * stride + acc.len(),
+            "entries past the source"
+        );
+        match self {
+            Self::Portable => portable::dot_scalars(acc, src, stride, scalars),
+            // SAFETY: as in `dot`.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe { neon::k::dot::<false>(acc, src, stride, &[], scalars) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) => unsafe { x86::k128::dot::<false>(acc, src, stride, &[], scalars) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(_) => unsafe { x86::k256::dot::<false>(acc, src, stride, &[], scalars) },
+        }
+    }
+
+    /// [`Self::dot`] for several outputs over the same entries: `accs` holds outputs of `len`
+    /// bytes, and output `o` gains `Σ_i c_{o,i} · src[i·stride..][..len]` for the scalar
+    /// `c_{o,i}` of `tables[o·tstride + i]`, `i < count`. The vector backends sum two or four
+    /// outputs together, so that each entry is loaded and split into nibbles once for them (the
+    /// products of `P1` and `O`, and of `Oᵀ` and `S`, in key generation).
+    ///
+    /// # Panics
+    /// If `accs.len()` is not a multiple of `len`, or `src` or `tables` is too short.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dot_multi(
+        self,
+        accs: &mut [u8],
+        len: usize,
+        src: &[u8],
+        stride: usize,
+        tables: &[MulTable],
+        tstride: usize,
+        count: usize,
+    ) {
+        if count == 0 || len == 0 || accs.is_empty() {
+            return;
+        }
+        assert!(accs.len().is_multiple_of(len), "whole outputs");
+        let outputs = accs.len() / len;
+        assert!(
+            src.len() >= (count - 1) * stride + len,
+            "entries past the source"
+        );
+        assert!(
+            tables.len() >= (outputs - 1) * tstride + count,
+            "tables past the end"
+        );
+        match self {
+            Self::Portable => {
+                for (o, acc) in accs.chunks_exact_mut(len).enumerate() {
+                    portable::dot(acc, src, stride, &tables[o * tstride..][..count]);
+                }
+            }
+            // SAFETY (of each call): the token or the target says that the processor has the
+            // backend's instructions, and the lengths were checked above.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe {
+                neon::k::dot_multi(accs, len, src, stride, tables, tstride, count)
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) => unsafe {
+                x86::k128::dot_multi(accs, len, src, stride, tables, tstride, count)
+            },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(_) => unsafe {
+                x86::k256::dot_multi(accs, len, src, stride, tables, tstride, count)
+            },
+        }
+    }
+
+    /// The tables of `values`, built in vector registers where the backend has them (as
+    /// [`MulTable::new`], without loads at addresses that depend on a value).
+    pub(crate) fn tables(self, values: &[u8]) -> Vec<MulTable> {
+        match self {
+            Self::Portable => values.iter().map(|&c| MulTable::new(c)).collect(),
+            // SAFETY (of each call): the token or the target says that the processor has the
+            // instructions (AVX2 has SSSE3's).
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe { neon::tables(values) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) | Self::Avx2(_) => unsafe { x86::tables(values) },
+        }
+    }
+
+    /// `acc += c · x` for the scalar of `table` (both of the same length).
+    #[inline]
+    pub(crate) fn madd_table(self, acc: &mut [u8], x: &[u8], table: &MulTable) {
+        match self {
+            Self::Portable => portable::madd_table(acc, x, table),
+            // SAFETY (of each call): the token or the target says that the processor has the
+            // backend's instructions.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe { neon::k::madd::<true>(acc, x, table, 0) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) => unsafe { x86::k128::madd::<true>(acc, x, table, 0) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(_) => unsafe { x86::k256::madd::<true>(acc, x, table, 0) },
+        }
+    }
+
+    /// `acc += c · x` (both of the same length), the table of `c` built in registers.
+    #[inline]
+    pub(crate) fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        ))]
+        const NONE: MulTable = MulTable::new(0);
+        match self {
+            Self::Portable => portable::madd_table(acc, x, &MulTable::new(c)),
+            // SAFETY: as in `madd_table`.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            Self::Neon => unsafe { neon::k::madd::<false>(acc, x, &NONE, c) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Ssse3(_) => unsafe { x86::k128::madd::<false>(acc, x, &NONE, c) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx2(_) => unsafe { x86::k256::madd::<false>(acc, x, &NONE, c) },
+        }
+    }
 }
 
 /// `x = c · x`: constant time without tables (the private module `swar`), or by table lookups at
@@ -245,7 +419,7 @@ pub const fn is_nonzero(a: u8) -> u8 {
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(target_arch = "x86_64", target_feature = "sse2")
     )),
     allow(dead_code)
 )]
@@ -260,15 +434,15 @@ pub(crate) trait Rows: Copy {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) use neon::Neon;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use x86::Ssse3;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) use x86::{Avx2, Ssse3};
 
 /// `REDUCE[k] = k·x⁸`, `k < 16`: the reduction of the bits `x⁸` to `x¹¹` of a product (the
 /// package's `__gf256_bit8_11_reduce`).
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
-        target_arch = "x86_64"
+        all(target_arch = "x86_64", target_feature = "sse2")
     )),
     allow(dead_code)
 )]
@@ -389,19 +563,390 @@ pub mod portable {
             madd_table(acc, entry, table);
         }
     }
+
+    /// [`super::Backend::dot`], product by product.
+    pub(crate) fn dot(acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
+        let n = acc.len();
+        for (i, table) in tables.iter().enumerate() {
+            madd_table(acc, &src[i * stride..][..n], table);
+        }
+    }
+
+    /// [`super::Backend::dot_scalars`], product by product.
+    pub(crate) fn dot_scalars(acc: &mut [u8], src: &[u8], stride: usize, scalars: &[u8]) {
+        let n = acc.len();
+        for (i, &c) in scalars.iter().enumerate() {
+            madd_table(acc, &src[i * stride..][..n], &MulTable::new(c));
+        }
+    }
+}
+
+/// The arguments of one block of sums (`dot_kernels!`): the outputs of `len` bytes, of which
+/// the bytes `off..off + bl`, the entries `src[i·stride..]`, `i < count`, and the scalars of
+/// `tables[g·tstride + i]` for output `g`, or `scalars[i]`.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "sse2")
+))]
+#[derive(Clone, Copy)]
+struct Job<'a> {
+    len: usize,
+    off: usize,
+    bl: usize,
+    src: &'a [u8],
+    stride: usize,
+    tables: &'a [MulTable],
+    tstride: usize,
+    scalars: &'a [u8],
+    count: usize,
+}
+
+/// The products of a vector backend, the same code for each ([`Backend::dot`],
+/// [`Backend::dot_scalars`], [`Backend::dot_multi`], [`Backend::madd_table`], [`Backend::madd`]).
+/// The module that invokes it, with the target feature of its backend, defines the vector type
+/// `Vector`, its width `W` in bytes, the register plan (`MAX_VECTORS`, the most vectors of one
+/// sum, and `plan`, the outputs that a group sums together and the vectors of its blocks), and
+/// `#[inline]` functions with that target feature: `zero`, `load`, `store`, `xor`, `and`,
+/// `nibbles` (the low and the high nibble of each byte), `lookup` (the products of the bytes whose
+/// nibbles are given, by a table), `table` (a [`MulTable`] in registers) and `multab` (the table
+/// of a scalar built in registers).
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "sse2")
+))]
+macro_rules! dot_kernels {
+    ($feature:literal) => {
+        /// `acc += Σ_i c_i · src[i·stride..][..acc.len()]` with the scalars of `tables`
+        /// (`TABLES`) or `scalars` (without, their tables built in registers): the accumulator in
+        /// blocks of up to `MAX_VECTORS` vectors, each block the sum over every product in
+        /// registers.
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions, and `src.len() ≥ (count − 1)·stride +
+        /// acc.len()` for the count of the scalars, at least one.
+        #[target_feature(enable = $feature)]
+        pub(in crate::gf256) unsafe fn dot<const TABLES: bool>(
+            acc: &mut [u8],
+            src: &[u8],
+            stride: usize,
+            tables: &[MulTable],
+            scalars: &[u8],
+        ) {
+            let len = acc.len();
+            let count = if TABLES { tables.len() } else { scalars.len() };
+            let mut job = Job {
+                len,
+                off: 0,
+                bl: 0,
+                src,
+                stride,
+                tables,
+                tstride: 0,
+                scalars,
+                count,
+            };
+            while job.off < len {
+                job.bl = (len - job.off).min(W * MAX_VECTORS);
+                // SAFETY: the instructions, `src` from `off` holds every entry of the block (the
+                // condition on `src` shifted by `off`), and each kernel gets its own number of
+                // vectors.
+                unsafe {
+                    match job.bl.div_ceil(W) {
+                        1 => block::<1, 1, TABLES>(acc, &job),
+                        2 => block::<2, 1, TABLES>(acc, &job),
+                        3 => block::<3, 1, TABLES>(acc, &job),
+                        4 => block::<4, 1, TABLES>(acc, &job),
+                        5 => block::<5, 1, TABLES>(acc, &job),
+                        6 => block::<6, 1, TABLES>(acc, &job),
+                        7 => block::<7, 1, TABLES>(acc, &job),
+                        _ => block::<8, 1, TABLES>(acc, &job),
+                    }
+                }
+                job.off += job.bl;
+            }
+        }
+
+        /// `accs[o·len..][..len] += Σ_i c_{o,i} · src[i·stride..][..len]` for every output `o`,
+        /// with the scalar `c_{o,i}` of `tables[o·tstride + i]`, `i < count`: groups of outputs
+        /// that `plan` allows, which load each entry and split its nibbles once for the group, in
+        /// blocks of its vectors, and the last outputs one by one ([`dot`]).
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions, `accs.len()` is a multiple of `len`,
+        /// `src.len() ≥ (count − 1)·stride + len`, and `tables.len() ≥ (outputs − 1)·tstride +
+        /// count`, with `count ≥ 1`.
+        #[target_feature(enable = $feature)]
+        pub(in crate::gf256) unsafe fn dot_multi(
+            accs: &mut [u8],
+            len: usize,
+            src: &[u8],
+            stride: usize,
+            tables: &[MulTable],
+            tstride: usize,
+            count: usize,
+        ) {
+            let outputs = accs.len() / len;
+            let (group, vectors) = plan(len.div_ceil(W));
+            let mut o = 0;
+            while o < outputs {
+                let n = if outputs - o >= group {
+                    group
+                } else if outputs - o >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let acc = &mut accs[o * len..(o + n) * len];
+                let t = &tables[o * tstride..];
+                if n == 1 {
+                    // SAFETY: the caller's conditions, for one output.
+                    unsafe { dot::<true>(acc, src, stride, &t[..count], &[]) };
+                    o += 1;
+                    continue;
+                }
+                let mut job = Job {
+                    len,
+                    off: 0,
+                    bl: 0,
+                    src,
+                    stride,
+                    tables: t,
+                    tstride,
+                    scalars: &[],
+                    count,
+                };
+                while job.off < len {
+                    job.bl = (len - job.off).min(W * vectors);
+                    // SAFETY: the caller's conditions, for the outputs of the group and the
+                    // block from `off`, and each kernel gets its own numbers of vectors and
+                    // outputs (`plan` keeps four outputs to at most four vectors and two to at
+                    // most six).
+                    unsafe {
+                        match (job.bl.div_ceil(W), n) {
+                            (1, 2) => block::<1, 2, true>(acc, &job),
+                            (1, _) => block::<1, 4, true>(acc, &job),
+                            (2, 2) => block::<2, 2, true>(acc, &job),
+                            (2, _) => block::<2, 4, true>(acc, &job),
+                            (3, 2) => block::<3, 2, true>(acc, &job),
+                            (3, _) => block::<3, 4, true>(acc, &job),
+                            (4, 2) => block::<4, 2, true>(acc, &job),
+                            (4, _) => block::<4, 4, true>(acc, &job),
+                            (5, _) => block::<5, 2, true>(acc, &job),
+                            (_, _) => block::<6, 2, true>(acc, &job),
+                        }
+                    }
+                    job.off += job.bl;
+                }
+                o += n;
+            }
+        }
+
+        /// One block of `G` sums of `V = ⌈bl/W⌉` vectors known at compile time, so that the
+        /// sums stay in registers ([`Job`]): bytes `off..off + bl` of each output `g` of `acc`
+        /// (outputs of `len` bytes), over the entries `src[i·stride + off..][..bl]`,
+        /// `i < count`, by the scalars of `tables[g·tstride + i]` (`TABLES`) or `scalars[i]`
+        /// (without, and `G = 1`). An entry is read in place if its `V` loads stay inside `src`,
+        /// from a zero-padded copy otherwise, and only the first `bl` bytes of each sum are
+        /// added to `acc`.
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions, `W·(V − 1) < bl ≤ W·V ≤
+        /// W·MAX_VECTORS`, and the slices hold what the indices above reach.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        unsafe fn block<const V: usize, const G: usize, const TABLES: bool>(
+            acc: &mut [u8],
+            job: &Job<'_>,
+        ) {
+            let Job {
+                len,
+                off,
+                bl,
+                src,
+                stride,
+                tables,
+                tstride,
+                scalars,
+                count,
+            } = *job;
+            debug_assert_eq!(bl.div_ceil(W), V);
+            debug_assert!(TABLES || G == 1);
+            let src = &src[off..];
+            // the entries i with i·stride + W·V ≤ src.len(), whose loads stay inside `src`
+            let direct = src
+                .len()
+                .checked_sub(W * V)
+                .map_or(0, |r| (r / stride + 1).min(count));
+            let tab: [&[MulTable]; G] = core::array::from_fn(|g| {
+                if TABLES {
+                    &tables[g * tstride..][..count]
+                } else {
+                    &[][..]
+                }
+            });
+            let sc = if TABLES { &[][..] } else { &scalars[..count] };
+            let mut sum = [[zero(); V]; G];
+            let mut ptr = src.as_ptr();
+            for i in 0..direct {
+                // SAFETY: the loads of entry i < direct read src[i·stride..][..W·V], inside
+                // `src` by the choice of `direct`.
+                unsafe { step::<V, G, TABLES>(&mut sum, ptr, &tab, sc, i) };
+                ptr = ptr.wrapping_add(stride);
+            }
+            let mut padded = [0u8; W * MAX_VECTORS];
+            for i in direct..count {
+                padded[..bl].copy_from_slice(&src[i * stride..][..bl]);
+                // SAFETY: `padded` holds W·MAX_VECTORS ≥ W·V bytes.
+                unsafe { step::<V, G, TABLES>(&mut sum, padded.as_ptr(), &tab, sc, i) };
+            }
+            for (g, s) in sum.iter().enumerate() {
+                let a = &mut acc[g * len + off..][..bl];
+                for (v, x) in s.iter().enumerate() {
+                    if W * (v + 1) <= bl {
+                        // SAFETY: a whole vector inside `a`.
+                        unsafe {
+                            let p = a.as_mut_ptr().add(W * v);
+                            store(p, xor(load(p), *x));
+                        }
+                    } else {
+                        let mut out = [0u8; W];
+                        // SAFETY: `out` has W bytes.
+                        unsafe { store(out.as_mut_ptr(), *x) };
+                        for (b, o) in a[W * v..].iter_mut().zip(&out) {
+                            *b ^= o;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// `acc += c · x` in place (over the common length), for the scalar of `t` (`TABLES`) or
+        /// `c` (without, the table built in registers): whole vectors, then the last vector of a
+        /// longer input once more with its product masked to the lanes not yet added, and an
+        /// input shorter than a vector through zero-padded copies.
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions.
+        #[target_feature(enable = $feature)]
+        pub(in crate::gf256) unsafe fn madd<const TABLES: bool>(
+            acc: &mut [u8],
+            x: &[u8],
+            t: &MulTable,
+            c: u8,
+        ) {
+            let n = acc.len().min(x.len());
+            let (tl, th) = if TABLES { table(t) } else { multab(c) };
+            if n >= W {
+                for v in 0..n / W {
+                    // SAFETY: W·v + W ≤ n, inside both slices.
+                    unsafe {
+                        let p = acc.as_mut_ptr().add(W * v);
+                        let (lo, hi) = nibbles(load(x.as_ptr().add(W * v)));
+                        store(p, xor(load(p), lookup(tl, th, lo, hi)));
+                    }
+                }
+                let tail = n % W;
+                if tail != 0 {
+                    let start = n - W;
+                    // SAFETY: the last W bytes of both slices (n ≥ W), and the W bytes of
+                    // `TAIL_MASKS` from tail < W.
+                    unsafe {
+                        let mask = load(TAIL_MASKS.as_ptr().add(tail));
+                        let (lo, hi) = nibbles(load(x.as_ptr().add(start)));
+                        let p = acc.as_mut_ptr().add(start);
+                        store(p, xor(load(p), and(lookup(tl, th, lo, hi), mask)));
+                    }
+                }
+            } else if n > 0 {
+                let (mut xs, mut a) = ([0u8; W], [0u8; W]);
+                xs[..n].copy_from_slice(&x[..n]);
+                a[..n].copy_from_slice(&acc[..n]);
+                // SAFETY: the two buffers of W bytes.
+                unsafe {
+                    let (lo, hi) = nibbles(load(xs.as_ptr()));
+                    store(
+                        a.as_mut_ptr(),
+                        xor(load(a.as_ptr()), lookup(tl, th, lo, hi)),
+                    );
+                }
+                acc[..n].copy_from_slice(&a[..n]);
+            }
+        }
+
+        /// `W` zero bytes, then `W` bytes `0xff`: the `W` bytes from `t < W` select the last `t`
+        /// lanes of a vector.
+        static TAIL_MASKS: [u8; 2 * W] = {
+            let mut m = [0u8; 2 * W];
+            let mut i = W;
+            while i < 2 * W {
+                m[i] = 0xff;
+                i += 1;
+            }
+            m
+        };
+
+        /// The products of one entry at `ptr` (`V` vectors) added to the `G` sums: with one sum,
+        /// vector by vector, and with several, the nibbles of every vector first, shared by the
+        /// sums.
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions, `ptr` is valid for reads of `W·V`
+        /// bytes, and `i` is below the lengths of the slices of `tab` (`TABLES`) or of `sc`.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        unsafe fn step<const V: usize, const G: usize, const TABLES: bool>(
+            sum: &mut [[Vector; V]; G],
+            ptr: *const u8,
+            tab: &[&[MulTable]; G],
+            sc: &[u8],
+            i: usize,
+        ) {
+            if G == 1 {
+                let (tl, th) = if TABLES {
+                    table(&tab[0][i])
+                } else {
+                    multab(sc[i])
+                };
+                for (v, s) in sum[0].iter_mut().enumerate() {
+                    // SAFETY: W·v + W ≤ W·V, inside what `ptr` is valid for.
+                    let (lo, hi) = nibbles(unsafe { load(ptr.add(W * v)) });
+                    *s = xor(*s, lookup(tl, th, lo, hi));
+                }
+            } else {
+                let mut lo = [zero(); V];
+                let mut hi = [zero(); V];
+                for v in 0..V {
+                    // SAFETY: as above.
+                    (lo[v], hi[v]) = nibbles(unsafe { load(ptr.add(W * v)) });
+                }
+                for (s, t) in sum.iter_mut().zip(tab) {
+                    let (tl, th) = table(&t[i]);
+                    for v in 0..V {
+                        s[v] = xor(s[v], lookup(tl, th, lo[v], hi[v]));
+                    }
+                }
+            }
+        }
+    };
 }
 
 /// The vector operations with SSSE3 on x86-64, as those of `neon` with `PSHUFB` for `TBL`: two
 /// lookups in registers per sixteen bytes, by the low and the high nibble of each byte, so that
 /// no branch and no memory address depends on the data. SSSE3 is in every x86-64 processor since
-/// 2006 but not in the baseline target, so it is detected at run time unless the target has it.
-#[cfg(target_arch = "x86_64")]
+/// 2006 but not in the baseline target, so it is detected at run time (with the feature `std`)
+/// unless the target has it. The module needs SSE2 in the target, which `x86_64-unknown-none`
+/// lacks.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::{
-        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
-        _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_storeu_si128,
-        _mm_xor_si128,
+        __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128,
+        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+        _mm256_loadu_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
+        _mm256_storeu_si256, _mm256_xor_si256,
     };
+
+    use alloc::vec::Vec;
 
     use super::{MulTable, REDUCE, Rows};
 
@@ -553,6 +1098,30 @@ mod x86 {
         }
     }
 
+    /// [`super::Backend::tables`] with SSSE3.
+    ///
+    /// # Safety
+    /// SSSE3 must be available.
+    #[target_feature(enable = "ssse3")]
+    pub(super) unsafe fn tables(values: &[u8]) -> Vec<MulTable> {
+        values
+            .iter()
+            .map(|&c| {
+                let (lo, hi) = multab(c);
+                let mut t = MulTable {
+                    lo: [0; 16],
+                    hi: [0; 16],
+                };
+                // SAFETY: two stores of sixteen bytes into the halves of the table.
+                unsafe {
+                    _mm_storeu_si128(t.lo.as_mut_ptr().cast(), lo);
+                    _mm_storeu_si128(t.hi.as_mut_ptr().cast(), hi);
+                }
+                t
+            })
+            .collect()
+    }
+
     /// The table of `c` as [`multab`] builds it, for the tests.
     #[cfg(test)]
     pub(super) fn multab_bytes(_: Ssse3, c: u8) -> ([u8; 16], [u8; 16]) {
@@ -566,23 +1135,23 @@ mod x86 {
         (l, h)
     }
 
-    /// Whether SSSE3 is available (std caches the detection).
+    /// Whether SSSE3 is available (`has_x86_feature!`).
     #[inline]
     pub(super) fn available() -> bool {
-        cfg!(target_feature = "ssse3") || std::arch::is_x86_feature_detected!("ssse3")
+        has_x86_feature!("ssse3")
     }
 
-    /// Sixteen zero bytes then sixteen `0xff`: the 16 bytes at offset `t` select the last `t`
-    /// lanes of a vector.
-    static TAIL_MASKS: [u8; 32] = {
-        let mut m = [0u8; 32];
-        let mut i = 16;
-        while i < 32 {
-            m[i] = 0xff;
-            i += 1;
+    /// A token that AVX2 is available: only [`Avx2::detect`] makes one.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Avx2(());
+
+    impl Avx2 {
+        /// The token, where the processor has AVX2 (`has_x86_feature!`).
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            has_x86_feature!("avx2").then_some(Self(()))
         }
-        m
-    };
+    }
 
     /// `c · x` for the sixteen bytes of `x` and the halves `lo`, `hi` of the table of `c`.
     #[inline]
@@ -593,154 +1162,321 @@ mod x86 {
         _mm_xor_si128(_mm_shuffle_epi8(lo, low), _mm_shuffle_epi8(hi, high))
     }
 
-    /// `acc += c · x`, sixteen bytes per step. A tail of `t < 16` bytes after at least one full
-    /// step is one more step on the LAST sixteen bytes, its product masked to its last `t` lanes,
-    /// so that no byte is added twice. Shorter inputs take the portable path.
-    ///
-    /// # Safety
-    /// SSSE3 must be available.
+    /// `c · x` for the 32 bytes of `x` and the table `(lo, hi)` of `c` in both 128-bit lanes
+    /// (`VPSHUFB` looks up within each lane).
     #[inline]
-    #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
-        let n = acc.len().min(x.len());
-        if n < 16 {
-            super::portable::madd_table(&mut acc[..n], &x[..n], table);
-            return;
-        }
-        // SAFETY: the table has two halves of 16 bytes, and n ≥ 16.
-        unsafe {
-            let lo = _mm_loadu_si128(table.lo.as_ptr().cast());
-            let hi = _mm_loadu_si128(table.hi.as_ptr().cast());
-            madd_regs(&mut acc[..n], &x[..n], lo, hi);
-        }
+    #[target_feature(enable = "avx2")]
+    fn product256(lo: __m256i, hi: __m256i, nibble: __m256i, x: __m256i) -> __m256i {
+        let low = _mm256_and_si256(x, nibble);
+        let high = _mm256_and_si256(_mm256_srli_epi16::<4>(x), nibble);
+        _mm256_xor_si256(_mm256_shuffle_epi8(lo, low), _mm256_shuffle_epi8(hi, high))
     }
 
-    /// `acc += c · x` as [`madd_table`], with the table of `c` built in registers.
-    ///
-    /// # Safety
-    /// SSSE3 must be available.
-    #[inline]
-    #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn madd_scalar(acc: &mut [u8], x: &[u8], c: u8) {
-        let n = acc.len().min(x.len());
-        if n < 16 {
-            super::portable::madd_table(&mut acc[..n], &x[..n], &MulTable::new(c));
-            return;
+    /// The sums of products with SSSE3 (`dot_kernels!`), sixteen bytes per vector.
+    pub(super) mod k128 {
+        use core::arch::x86_64::{
+            __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_setzero_si128,
+            _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_xor_si128,
+        };
+
+        use super::multab;
+        use crate::gf256::{Job, MulTable};
+
+        type Vector = __m128i;
+        const W: usize = 16;
+        /// One sum of eight vectors, with the vector, its nibbles, the table and the mask, in the
+        /// sixteen vector registers.
+        const MAX_VECTORS: usize = 8;
+
+        /// The outputs that a group sums together and the vectors of its blocks, for entries of
+        /// `v` vectors: the sums of the group, the nibbles of one block of the entry, the table
+        /// and the mask in the sixteen registers.
+        const fn plan(v: usize) -> (usize, usize) {
+            match v {
+                3 => (2, 3),
+                _ => (4, 2),
+            }
         }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn zero() -> Vector {
+            _mm_setzero_si128()
+        }
+
+        /// # Safety
+        /// `p` is valid for reads of sixteen bytes.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn load(p: *const u8) -> Vector {
+            // SAFETY: the caller's.
+            unsafe { _mm_loadu_si128(p.cast()) }
+        }
+
+        /// # Safety
+        /// `p` is valid for writes of sixteen bytes.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn store(p: *mut u8, x: Vector) {
+            // SAFETY: the caller's.
+            unsafe { _mm_storeu_si128(p.cast(), x) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn xor(a: Vector, b: Vector) -> Vector {
+            _mm_xor_si128(a, b)
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn and(a: Vector, b: Vector) -> Vector {
+            _mm_and_si128(a, b)
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn nibbles(x: Vector) -> (Vector, Vector) {
+            let mask = _mm_set1_epi8(0x0f);
+            (
+                _mm_and_si128(x, mask),
+                _mm_and_si128(_mm_srli_epi16::<4>(x), mask),
+            )
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn lookup(tl: Vector, th: Vector, lo: Vector, hi: Vector) -> Vector {
+            _mm_xor_si128(_mm_shuffle_epi8(tl, lo), _mm_shuffle_epi8(th, hi))
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn table(t: &MulTable) -> (Vector, Vector) {
+            // SAFETY: the two halves of sixteen bytes of the table.
+            unsafe {
+                (
+                    _mm_loadu_si128(t.lo.as_ptr().cast()),
+                    _mm_loadu_si128(t.hi.as_ptr().cast()),
+                )
+            }
+        }
+
+        dot_kernels!("ssse3");
+    }
+
+    /// The sums of products with AVX2 (`dot_kernels!`), 32 bytes per vector, the tables in
+    /// both 128-bit lanes (`VPSHUFB` looks up within each lane).
+    pub(super) mod k256 {
+        use core::arch::x86_64::{
+            __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+            _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
+            _mm256_srli_epi16, _mm256_storeu_si256, _mm256_xor_si256,
+        };
+
+        use crate::gf256::{Job, MulTable};
+
+        type Vector = __m256i;
+        const W: usize = 32;
+        /// As for SSSE3, in the sixteen 256-bit registers.
+        const MAX_VECTORS: usize = 8;
+
+        /// As for SSSE3.
+        const fn plan(v: usize) -> (usize, usize) {
+            match v {
+                3 => (2, 3),
+                _ => (4, 2),
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn zero() -> Vector {
+            _mm256_setzero_si256()
+        }
+
+        /// # Safety
+        /// `p` is valid for reads of 32 bytes.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn load(p: *const u8) -> Vector {
+            // SAFETY: the caller's.
+            unsafe { _mm256_loadu_si256(p.cast()) }
+        }
+
+        /// # Safety
+        /// `p` is valid for writes of 32 bytes.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn store(p: *mut u8, x: Vector) {
+            // SAFETY: the caller's.
+            unsafe { _mm256_storeu_si256(p.cast(), x) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn xor(a: Vector, b: Vector) -> Vector {
+            _mm256_xor_si256(a, b)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn and(a: Vector, b: Vector) -> Vector {
+            _mm256_and_si256(a, b)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn nibbles(x: Vector) -> (Vector, Vector) {
+            let mask = _mm256_set1_epi8(0x0f);
+            (
+                _mm256_and_si256(x, mask),
+                _mm256_and_si256(_mm256_srli_epi16::<4>(x), mask),
+            )
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn lookup(tl: Vector, th: Vector, lo: Vector, hi: Vector) -> Vector {
+            _mm256_xor_si256(_mm256_shuffle_epi8(tl, lo), _mm256_shuffle_epi8(th, hi))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn table(t: &MulTable) -> (Vector, Vector) {
+            // SAFETY: the two halves of sixteen bytes of the table.
+            unsafe {
+                (
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(t.lo.as_ptr().cast())),
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(t.hi.as_ptr().cast())),
+                )
+            }
+        }
+
+        /// The table of `c` built in registers (SSSE3's), in both lanes.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn multab(c: u8) -> (Vector, Vector) {
+            let (lo, hi) = super::multab(c);
+            (
+                _mm256_broadcastsi128_si256(lo),
+                _mm256_broadcastsi128_si256(hi),
+            )
+        }
+
+        dot_kernels!("avx2");
+    }
+
+    /// [`Rows::xor_masked`] with AVX2, 32 bytes per step and a last step of sixteen.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn xor_masked256(dst: &mut [u8], src: &[u8], mask: u8) {
+        debug_assert!(dst.len() == src.len() && dst.len().is_multiple_of(16));
+        let (d32, d16) = dst.as_chunks_mut::<32>();
+        let (s32, s16) = src.as_chunks::<32>();
+        let m = _mm256_set1_epi8(mask as i8);
+        for (d, s) in d32.iter_mut().zip(s32) {
+            // SAFETY: one chunk of 32 bytes each.
+            unsafe {
+                let v = _mm256_xor_si256(
+                    _mm256_loadu_si256(d.as_ptr().cast()),
+                    _mm256_and_si256(_mm256_loadu_si256(s.as_ptr().cast()), m),
+                );
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
+            }
+        }
+        xor_masked(d16, s16, mask);
+    }
+
+    /// [`Rows::scale`] with AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn scale256(x: &mut [u8], c: u8) {
+        debug_assert!(x.len().is_multiple_of(16));
         let (lo, hi) = multab(c);
-        // SAFETY: n ≥ 16.
-        unsafe { madd_regs(&mut acc[..n], &x[..n], lo, hi) };
-    }
-
-    /// `acc += c · x` for the table `(lo, hi)` of `c`, sixteen bytes per step, the tail as in
-    /// [`madd_table`].
-    ///
-    /// # Safety
-    /// SSSE3 must be available, and `acc` and `x` have the same length, at least 16.
-    #[inline]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn madd_regs(acc: &mut [u8], x: &[u8], lo: __m128i, hi: __m128i) {
-        let n = acc.len();
-        debug_assert!(n >= 16 && x.len() == n);
-        let chunks = n / 16;
-        let tail = n % 16;
-        // SAFETY: every load and store stays inside `acc` and `x` (n ≥ 16), and
-        // `TAIL_MASKS[tail..tail + 16]` is in bounds for tail < 16. Unaligned loads and stores
-        // have no alignment requirement.
-        unsafe {
-            let nibble = _mm_set1_epi8(0x0f);
-            for i in 0..chunks {
-                let xv = _mm_loadu_si128(x.as_ptr().add(16 * i).cast());
-                let av = _mm_loadu_si128(acc.as_ptr().add(16 * i).cast());
-                let r = _mm_xor_si128(av, product(lo, hi, nibble, xv));
-                _mm_storeu_si128(acc.as_mut_ptr().add(16 * i).cast(), r);
+        let (lo2, hi2) = (
+            _mm256_broadcastsi128_si256(lo),
+            _mm256_broadcastsi128_si256(hi),
+        );
+        let nibble = _mm256_set1_epi8(0x0f);
+        let (x32, x16) = x.as_chunks_mut::<32>();
+        for d in x32 {
+            // SAFETY: one chunk of 32 bytes.
+            unsafe {
+                let v = product256(lo2, hi2, nibble, _mm256_loadu_si256(d.as_ptr().cast()));
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
-            if tail != 0 {
-                let start = n - 16;
-                let mask = _mm_loadu_si128(TAIL_MASKS.as_ptr().add(tail).cast());
-                let xv = _mm_loadu_si128(x.as_ptr().add(start).cast());
-                let av = _mm_loadu_si128(acc.as_ptr().add(start).cast());
-                let p = _mm_and_si128(product(lo, hi, nibble, xv), mask);
-                _mm_storeu_si128(acc.as_mut_ptr().add(start).cast(), _mm_xor_si128(av, p));
+        }
+        for d in x16.as_chunks_mut::<16>().0 {
+            // SAFETY: one chunk of sixteen bytes.
+            unsafe {
+                let v = product(
+                    lo,
+                    hi,
+                    _mm_set1_epi8(0x0f),
+                    _mm_loadu_si128(d.as_ptr().cast()),
+                );
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
             }
         }
     }
 
-    /// The largest entry width of [`dot_entries`] (uov-V has m = 96).
-    pub(super) const MAX_DOT: usize = 96;
-
-    /// `acc += Σ_i c_i · e_i` with the accumulator in up to six vector registers, as
-    /// `neon::dot_entries`: an entry is read in place only if its loads stay inside `entries`,
-    /// and from a zero-padded copy otherwise.
-    ///
-    /// # Safety
-    /// SSSE3 must be available, and `acc.len() ≤ MAX_DOT`.
+    /// [`Rows::madd`] with AVX2.
     #[inline]
-    #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn dot_entries(acc: &mut [u8], entries: &[u8], tables: &[MulTable]) {
-        // SAFETY (of each call): SSSE3 is available, and each kernel gets its own ⌈m/16⌉
-        unsafe {
-            match acc.len().div_ceil(16) {
-                0 => {}
-                1 => dot_entries_in::<1>(acc, entries, tables),
-                2 => dot_entries_in::<2>(acc, entries, tables),
-                3 => dot_entries_in::<3>(acc, entries, tables),
-                4 => dot_entries_in::<4>(acc, entries, tables),
-                5 => dot_entries_in::<5>(acc, entries, tables),
-                6 => dot_entries_in::<6>(acc, entries, tables),
-                _ => super::portable::dot_entries(acc, entries, tables),
+    #[target_feature(enable = "avx2")]
+    fn madd256(acc: &mut [u8], x: &[u8], c: u8) {
+        debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
+        let (lo, hi) = multab(c);
+        let (lo2, hi2) = (
+            _mm256_broadcastsi128_si256(lo),
+            _mm256_broadcastsi128_si256(hi),
+        );
+        let nibble = _mm256_set1_epi8(0x0f);
+        let (a32, a16) = acc.as_chunks_mut::<32>();
+        let (x32, x16) = x.as_chunks::<32>();
+        for (d, s) in a32.iter_mut().zip(x32) {
+            // SAFETY: one chunk of 32 bytes each.
+            unsafe {
+                let p = product256(lo2, hi2, nibble, _mm256_loadu_si256(s.as_ptr().cast()));
+                let v = _mm256_xor_si256(_mm256_loadu_si256(d.as_ptr().cast()), p);
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
+            }
+        }
+        for (d, s) in a16
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(x16.as_chunks::<16>().0)
+        {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let p = product(
+                    lo,
+                    hi,
+                    _mm_set1_epi8(0x0f),
+                    _mm_loadu_si128(s.as_ptr().cast()),
+                );
+                let v = _mm_xor_si128(_mm_loadu_si128(d.as_ptr().cast()), p);
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
             }
         }
     }
 
-    /// [`dot_entries`] with its `V = ⌈m/16⌉` vectors known at compile time, so that the
-    /// accumulators stay in registers (as `neon::dot_entries_in`).
-    ///
-    /// # Safety
-    /// SSSE3 must be available, and `V = ⌈acc.len()/16⌉ ≥ 1`.
-    #[inline]
-    #[target_feature(enable = "ssse3")]
-    unsafe fn dot_entries_in<const V: usize>(acc: &mut [u8], entries: &[u8], tables: &[MulTable]) {
-        let m = acc.len();
-        debug_assert_eq!(m.div_ceil(16), V);
-        let count = tables.len().min(entries.len() / m);
-        if count == 0 {
-            return;
+    // SAFETY (of each call below): an `Avx2` token exists only where the processor has AVX2.
+    impl Rows for Avx2 {
+        #[inline(always)]
+        fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
+            unsafe { xor_masked256(dst, src, mask) }
         }
-        // the entries i with i·m + 16·V ≤ entries.len(), whose loads stay inside `entries`
-        let direct = entries
-            .len()
-            .checked_sub(16 * V)
-            .map_or(0, |r| (r / m + 1).min(count));
-        // SAFETY: the loads of entry i < direct read entries[i·m .. i·m + 16·V], inside `entries`
-        // by the choice of `direct`. The other entries are read from `padded`, which has room for
-        // V loads (16·V ≤ MAX_DOT as V ≤ 6), and `out` has room for their stores. Unaligned loads
-        // and stores have no alignment requirement.
-        unsafe {
-            let nibble = _mm_set1_epi8(0x0f);
-            let mut sum = [_mm_setzero_si128(); V];
-            let mut padded = [0u8; MAX_DOT];
-            for (i, table) in tables.iter().enumerate().take(count) {
-                let ptr = if i < direct {
-                    entries.as_ptr().add(i * m)
-                } else {
-                    padded[..m].copy_from_slice(&entries[i * m..(i + 1) * m]);
-                    padded.as_ptr()
-                };
-                let lo = _mm_loadu_si128(table.lo.as_ptr().cast());
-                let hi = _mm_loadu_si128(table.hi.as_ptr().cast());
-                for (v, s) in sum.iter_mut().enumerate() {
-                    let xv = _mm_loadu_si128(ptr.add(16 * v).cast());
-                    *s = _mm_xor_si128(*s, product(lo, hi, nibble, xv));
-                }
-            }
-            let mut out = [0u8; MAX_DOT];
-            for (v, s) in sum.iter().enumerate() {
-                _mm_storeu_si128(out.as_mut_ptr().add(16 * v).cast(), *s);
-            }
-            for (a, o) in acc.iter_mut().zip(&out[..m]) {
-                *a ^= o;
-            }
+
+        #[inline(always)]
+        fn scale(self, x: &mut [u8], c: u8) {
+            unsafe { scale256(x, c) }
+        }
+
+        #[inline(always)]
+        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd256(acc, x, c) }
         }
     }
 }
@@ -751,6 +1487,8 @@ mod neon {
         uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmulq_p8, vqtbl1q_u8,
         vreinterpretq_p8_u8, vreinterpretq_u8_p8, vshlq_n_u8, vshrq_n_u8, vst1q_u8,
     };
+
+    use alloc::vec::Vec;
 
     use super::{MulTable, REDUCE, Rows};
 
@@ -868,6 +1606,30 @@ mod neon {
         }
     }
 
+    /// [`super::Backend::tables`] with NEON.
+    ///
+    /// # Safety
+    /// NEON must be available.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn tables(values: &[u8]) -> Vec<MulTable> {
+        values
+            .iter()
+            .map(|&c| {
+                let (lo, hi) = multab(c);
+                let mut t = MulTable {
+                    lo: [0; 16],
+                    hi: [0; 16],
+                };
+                // SAFETY: two stores of sixteen bytes into the halves of the table.
+                unsafe {
+                    vst1q_u8(t.lo.as_mut_ptr(), lo);
+                    vst1q_u8(t.hi.as_mut_ptr(), hi);
+                }
+                t
+            })
+            .collect()
+    }
+
     /// The table of `c` as [`multab`] builds it, for the tests.
     #[cfg(test)]
     pub(super) fn multab_bytes(c: u8) -> ([u8; 16], [u8; 16]) {
@@ -882,187 +1644,92 @@ mod neon {
         (l, h)
     }
 
-    /// Sixteen zero bytes then sixteen `0xff`: the 16 bytes at offset `t` select the last `t`
-    /// lanes of a vector.
-    static TAIL_MASKS: [u8; 32] = {
-        let mut m = [0u8; 32];
-        let mut i = 16;
-        while i < 32 {
-            m[i] = 0xff;
-            i += 1;
-        }
-        m
-    };
+    /// The sums of products with NEON (`dot_kernels!`), sixteen bytes per vector.
+    pub(super) mod k {
+        use core::arch::aarch64::{
+            uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+        };
 
-    /// `acc += c · x`, sixteen bytes per step with two `TBL` lookups. A tail of `t < 16` bytes
-    /// after at least one full step is handled by one more step on the LAST sixteen bytes, whose
-    /// product is masked to its last `t` lanes, so that no byte is added twice. Shorter inputs take
-    /// the portable path.
-    ///
-    /// # Safety
-    /// NEON must be available (it is part of every AArch64 target this module is compiled for).
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
-        let n = acc.len().min(x.len());
-        if n < 16 {
-            // too short for one vector: the portable product (without tables, with the feature
-            // `constant-time`)
-            super::portable::madd_table(&mut acc[..n], &x[..n], table);
-            return;
-        }
-        // SAFETY: the table is 32 aligned bytes, and n ≥ 16.
-        unsafe {
-            let lo = vld1q_u8(table.lo.as_ptr());
-            let hi = vld1q_u8(table.hi.as_ptr());
-            madd_regs(&mut acc[..n], &x[..n], lo, hi);
-        }
-    }
+        use super::multab;
+        use crate::gf256::{Job, MulTable};
 
-    /// `acc += c · x` as [`madd_table`], with the table of `c` built in registers.
-    ///
-    /// # Safety
-    /// NEON must be available.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn madd_scalar(acc: &mut [u8], x: &[u8], c: u8) {
-        let n = acc.len().min(x.len());
-        if n < 16 {
-            super::portable::madd_table(&mut acc[..n], &x[..n], &MulTable::new(c));
-            return;
-        }
-        let (lo, hi) = multab(c);
-        // SAFETY: n ≥ 16.
-        unsafe { madd_regs(&mut acc[..n], &x[..n], lo, hi) };
-    }
+        type Vector = uint8x16_t;
+        const W: usize = 16;
+        /// One sum of eight vectors, well inside the 32 vector registers.
+        const MAX_VECTORS: usize = 8;
 
-    /// `acc += c · x` for the table `(lo, hi)` of `c`, sixteen bytes per step, the tail as in
-    /// [`madd_table`].
-    ///
-    /// # Safety
-    /// NEON must be available, and `acc` and `x` have the same length, at least 16.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    unsafe fn madd_regs(acc: &mut [u8], x: &[u8], lo: uint8x16_t, hi: uint8x16_t) {
-        let n = acc.len();
-        debug_assert!(n >= 16 && x.len() == n);
-        let chunks = n / 16;
-        let tail = n % 16;
-        // SAFETY: every pointer below stays inside `acc` and `x` (n ≥ 16), and
-        // `TAIL_MASKS[tail..tail + 16]` is in bounds for tail < 16.
-        unsafe {
-            let nibble = vdupq_n_u8(0x0f);
-            let product = |xv| {
-                veorq_u8(
-                    vqtbl1q_u8(lo, vandq_u8(xv, nibble)),
-                    vqtbl1q_u8(hi, vshrq_n_u8::<4>(xv)),
-                )
-            };
-            for i in 0..chunks {
-                let xv = vld1q_u8(x.as_ptr().add(16 * i));
-                let av = vld1q_u8(acc.as_ptr().add(16 * i));
-                vst1q_u8(acc.as_mut_ptr().add(16 * i), veorq_u8(av, product(xv)));
-            }
-            if tail != 0 {
-                let start = n - 16;
-                let mask = vld1q_u8(TAIL_MASKS.as_ptr().add(tail));
-                let xv = vld1q_u8(x.as_ptr().add(start));
-                let av = vld1q_u8(acc.as_ptr().add(start));
-                let p = vandq_u8(product(xv), mask);
-                vst1q_u8(acc.as_mut_ptr().add(start), veorq_u8(av, p));
+        /// The outputs that a group sums together and the vectors of its blocks, for entries of
+        /// `v` vectors: the sums of the group, the nibbles of one block of the entry, the table
+        /// and the mask in the 32 registers.
+        const fn plan(v: usize) -> (usize, usize) {
+            match v {
+                5 | 6 => (2, 6),
+                _ => (4, 4),
             }
         }
-    }
 
-    /// The largest entry width of [`dot_entries`] (uov-V has m = 96).
-    pub(super) const MAX_DOT: usize = 96;
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn zero() -> Vector {
+            vdupq_n_u8(0)
+        }
 
-    /// `acc += Σ_i c_i · e_i` with the accumulator in up to six vector registers. The last load
-    /// of an entry may read up to 15 bytes past it, into the entries after it, whose lanes only
-    /// reach accumulator lanes that are never stored. An entry is read in place only if its
-    /// loads stay inside `entries`, and from a zero-padded copy otherwise (the last entry for
-    /// m ≥ 15, up to the last ⌈15/m⌉ + 1 for smaller m).
-    ///
-    /// # Safety
-    /// NEON must be available, and `acc.len() ≤ MAX_DOT`.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn dot_entries(acc: &mut [u8], entries: &[u8], tables: &[MulTable]) {
-        // SAFETY (of each call): NEON is available, and each kernel gets its own ⌈m/16⌉
-        unsafe {
-            match acc.len().div_ceil(16) {
-                0 => {}
-                1 => dot_entries_in::<1>(acc, entries, tables),
-                2 => dot_entries_in::<2>(acc, entries, tables),
-                3 => dot_entries_in::<3>(acc, entries, tables),
-                4 => dot_entries_in::<4>(acc, entries, tables),
-                5 => dot_entries_in::<5>(acc, entries, tables),
-                6 => dot_entries_in::<6>(acc, entries, tables),
-                _ => super::portable::dot_entries(acc, entries, tables),
-            }
+        /// # Safety
+        /// `p` is valid for reads of sixteen bytes.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        unsafe fn load(p: *const u8) -> Vector {
+            // SAFETY: the caller's.
+            unsafe { vld1q_u8(p) }
         }
-    }
 
-    /// [`dot_entries`] with its `V = ⌈m/16⌉` vectors known at compile time, so that the
-    /// accumulators stay in registers. With a run-time count LLVM kept them on the stack, so that
-    /// every entry stored and reloaded them, which DIT made 2.4 times slower on the M4.
-    ///
-    /// # Safety
-    /// NEON must be available, and `V = ⌈acc.len()/16⌉ ≥ 1`.
-    #[inline]
-    #[target_feature(enable = "neon")]
-    unsafe fn dot_entries_in<const V: usize>(acc: &mut [u8], entries: &[u8], tables: &[MulTable]) {
-        let m = acc.len();
-        debug_assert_eq!(m.div_ceil(16), V);
-        let count = tables.len().min(entries.len() / m);
-        if count == 0 {
-            return;
+        /// # Safety
+        /// `p` is valid for writes of sixteen bytes.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        unsafe fn store(p: *mut u8, x: Vector) {
+            // SAFETY: the caller's.
+            unsafe { vst1q_u8(p, x) }
         }
-        // the entries i with i·m + 16·V ≤ entries.len(), whose loads stay inside `entries`
-        let direct = entries
-            .len()
-            .checked_sub(16 * V)
-            .map_or(0, |r| (r / m + 1).min(count));
-        // SAFETY: the loads of entry i < direct read entries[i·m .. i·m + 16·V], inside `entries`
-        // by the choice of `direct`. The other entries are read from `padded`, which has room for
-        // V loads (16·V ≤ MAX_DOT as V ≤ 6), and `out` has room for their stores. The tables are
-        // 32 aligned bytes.
-        unsafe {
-            let nibble = vdupq_n_u8(0x0f);
-            let mut sum = [vdupq_n_u8(0); V];
-            let mut padded = [0u8; MAX_DOT];
-            for (i, table) in tables.iter().enumerate().take(count) {
-                let ptr = if i < direct {
-                    entries.as_ptr().add(i * m)
-                } else {
-                    padded[..m].copy_from_slice(&entries[i * m..(i + 1) * m]);
-                    padded.as_ptr()
-                };
-                let lo = vld1q_u8(table.lo.as_ptr());
-                let hi = vld1q_u8(table.hi.as_ptr());
-                for (v, s) in sum.iter_mut().enumerate() {
-                    let xv = vld1q_u8(ptr.add(16 * v));
-                    let p = veorq_u8(
-                        vqtbl1q_u8(lo, vandq_u8(xv, nibble)),
-                        vqtbl1q_u8(hi, vshrq_n_u8::<4>(xv)),
-                    );
-                    *s = veorq_u8(*s, p);
-                }
-            }
-            let mut out = [0u8; MAX_DOT];
-            for (v, s) in sum.iter().enumerate() {
-                vst1q_u8(out.as_mut_ptr().add(16 * v), *s);
-            }
-            for (a, o) in acc.iter_mut().zip(&out[..m]) {
-                *a ^= o;
-            }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn xor(a: Vector, b: Vector) -> Vector {
+            veorq_u8(a, b)
         }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn and(a: Vector, b: Vector) -> Vector {
+            vandq_u8(a, b)
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn nibbles(x: Vector) -> (Vector, Vector) {
+            (vandq_u8(x, vdupq_n_u8(0x0f)), vshrq_n_u8::<4>(x))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn lookup(tl: Vector, th: Vector, lo: Vector, hi: Vector) -> Vector {
+            veorq_u8(vqtbl1q_u8(tl, lo), vqtbl1q_u8(th, hi))
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn table(t: &MulTable) -> (Vector, Vector) {
+            // SAFETY: the two halves of sixteen bytes of the table.
+            unsafe { (vld1q_u8(t.lo.as_ptr()), vld1q_u8(t.hi.as_ptr())) }
+        }
+
+        dot_kernels!("neon");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
 
@@ -1106,7 +1773,7 @@ mod tests {
                 (table.lo, table.hi),
                 "NEON table of {a}"
             );
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             if let Some(token) = x86::Ssse3::detect() {
                 assert_eq!(
                     x86::multab_bytes(token, a),
@@ -1115,6 +1782,11 @@ mod tests {
                 );
             }
             let _ = table;
+        }
+        let all: Vec<u8> = (0..=255).collect();
+        let expected: Vec<MulTable> = all.iter().map(|&a| MulTable::new(a)).collect();
+        for b in Backend::all() {
+            assert_eq!(b.tables(&all), expected, "{b:?}");
         }
     }
 
@@ -1135,49 +1807,79 @@ mod tests {
         assert!((1..=255u8).all(|a| is_nonzero(a) == 1));
     }
 
-    /// The dot product of entries agrees between the paths for every width up to 96 (with
-    /// AddressSanitizer, also that no load leaves the entries, as 0.2.0 and 0.2.1 read up to 14
-    /// bytes past them for m < 15).
+    /// The sums of products of every backend agree with the portable ones, with tables and with
+    /// scalars, for every width up to 300 (every block size and tail of the vector backends, and
+    /// several blocks), rows of entries (`stride` the width) and rows of longer rows, and
+    /// several counts (with AddressSanitizer, also that no load leaves the source, as 0.2.0 and
+    /// 0.2.1 read up to 14 bytes past the entries for m < 15).
     #[test]
     fn dot_paths_agree() {
         let mut rng = StdRng::seed_from_u64(0x646f_7400);
-        for m in 1..=96 {
+        for len in 1..=300 {
             for count in [1, 2, 3, 7, 20] {
-                let tables: Vec<MulTable> =
-                    (0..count).map(|_| MulTable::new(rng.r#gen())).collect();
-                let entries: Vec<u8> = (0..m * count).map(|_| rng.r#gen()).collect();
-                let acc: Vec<u8> = (0..m).map(|_| rng.r#gen()).collect();
-                let mut a = acc.clone();
-                let mut b = acc.clone();
-                dot_entries(&mut a, &entries, &tables);
-                portable::dot_entries(&mut b, &entries, &tables);
-                assert_eq!(a, b, "m = {m}, count = {count}");
+                for extra in [0, 5, 64] {
+                    let stride = len + extra;
+                    let tables: Vec<MulTable> =
+                        (0..count).map(|_| MulTable::new(rng.random())).collect();
+                    let scalars: Vec<u8> = tables.iter().map(MulTable::scalar).collect();
+                    let src: Vec<u8> = (0..(count - 1) * stride + len)
+                        .map(|_| rng.random())
+                        .collect();
+                    let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                    let mut expected = acc.clone();
+                    for (i, &c) in scalars.iter().enumerate() {
+                        for (e, &x) in expected.iter_mut().zip(&src[i * stride..][..len]) {
+                            *e ^= mul_reference(c, x);
+                        }
+                    }
+                    for b in Backend::all() {
+                        let mut a = acc.clone();
+                        b.dot(&mut a, &src, stride, &tables);
+                        assert_eq!(
+                            a, expected,
+                            "{b:?}, len {len}, count {count}, stride {stride}"
+                        );
+                        let mut a = acc.clone();
+                        b.dot_scalars(&mut a, &src, stride, &scalars);
+                        assert_eq!(a, expected, "{b:?} scalars, len {len}, count {count}");
+                    }
+                }
             }
         }
     }
 
-    /// The dispatched path (NEON on AArch64, SSSE3 on x86-64) equals the portable one at every
-    /// length up to 70, which covers the full chunks and every tail.
+    /// The public products, which run on the backend of the processor, equal the schoolbook
+    /// product at every length up to 70, as every backend does.
     #[test]
     fn vector_paths_agree() {
         let mut rng = StdRng::seed_from_u64(0x6766_3235);
         for len in 0..70 {
             for _ in 0..20 {
-                let c: u8 = rng.r#gen();
-                let x: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
-                let acc: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+                let c: u8 = rng.random();
+                let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
                 let table = MulTable::new(c);
-                let mut a = acc.clone();
-                let mut b = acc.clone();
-                madd_table(&mut a, &x, &table);
-                portable::madd_table(&mut b, &x, &table);
-                assert_eq!(a, b);
                 let expected: Vec<u8> = acc
                     .iter()
                     .zip(&x)
                     .map(|(&s, &t)| s ^ mul_reference(c, t))
                     .collect();
+                let mut a = acc.clone();
+                madd_table(&mut a, &x, &table);
                 assert_eq!(a, expected);
+                let mut a = acc.clone();
+                portable::madd_table(&mut a, &x, &table);
+                assert_eq!(a, expected);
+                if len > 0 {
+                    let mut d = acc.clone();
+                    portable::dot_entries(&mut d, &x, core::slice::from_ref(&table));
+                    assert_eq!(d, expected);
+                }
+                for b in Backend::all() {
+                    let mut a = acc.clone();
+                    b.madd_table(&mut a, &x, &table);
+                    assert_eq!(a, expected, "{b:?}");
+                }
             }
         }
     }
@@ -1189,13 +1891,59 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x6d61_6464);
         for len in 0..70 {
             for c in 0..=255u8 {
-                let x: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
-                let acc: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+                let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                let mut expected = acc.clone();
+                portable::madd_table(&mut expected, &x, &MulTable::new(c));
                 let mut a = acc.clone();
-                let mut b = acc.clone();
                 madd(&mut a, &x, c);
-                portable::madd_table(&mut b, &x, &MulTable::new(c));
-                assert_eq!(a, b, "len = {len}, c = {c}");
+                assert_eq!(a, expected, "len = {len}, c = {c}");
+                for b in Backend::all() {
+                    let mut a = acc.clone();
+                    b.madd(&mut a, &x, c);
+                    assert_eq!(a, expected, "{b:?}, len = {len}, c = {c}");
+                }
+            }
+        }
+    }
+
+    /// The row operations of the vector elimination on every backend that has them, against the
+    /// portable products, for rows of one to eight vectors of sixteen bytes and every scalar.
+    #[test]
+    fn row_operations_agree() {
+        fn check<R: Rows>(rows: R, name: &str) {
+            let mut rng = StdRng::seed_from_u64(0x726f_7773);
+            for len in (16..=128).step_by(16) {
+                for c in 0..=255u8 {
+                    let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                    let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                    let mut expected = acc.clone();
+                    portable::madd_table(&mut expected, &x, &MulTable::new(c));
+                    let mut a = acc.clone();
+                    rows.madd(&mut a, &x, c);
+                    assert_eq!(a, expected, "{name} madd, len {len}, c {c}");
+                    let mut y = x.clone();
+                    rows.scale(&mut y, c);
+                    let scaled: Vec<u8> = x.iter().map(|&t| mul_reference(c, t)).collect();
+                    assert_eq!(y, scaled, "{name} scale, len {len}, c {c}");
+                    let mut d = acc.clone();
+                    rows.xor_masked(&mut d, &x, 0);
+                    assert_eq!(d, acc, "{name} xor_masked 0");
+                    rows.xor_masked(&mut d, &x, 0xff);
+                    let xored: Vec<u8> = acc.iter().zip(&x).map(|(a, b)| a ^ b).collect();
+                    assert_eq!(d, xored, "{name} xor_masked 0xff");
+                }
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        check(neon::Neon, "NEON");
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            if let Some(token) = x86::Ssse3::detect() {
+                check(token, "SSSE3");
+            }
+            if let Some(token) = x86::Avx2::detect() {
+                check(token, "AVX2");
             }
         }
     }
@@ -1208,12 +1956,12 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x7377_6172);
         for c in 0..=255u8 {
             assert_eq!(MulTable::new(c).scalar(), c);
-            let v: u64 = rng.r#gen();
+            let v: u64 = rng.random();
             let expected = u64::from_le_bytes(v.to_le_bytes().map(|b| mul_reference(c, b)));
             assert_eq!(swar::mul8(v, &swar::masks(c)), expected, "c = {c}");
             for len in 0..=40 {
-                let x: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
-                let acc: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+                let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
                 let mut a = acc.clone();
                 swar::madd(&mut a, &x, c);
                 let expected: Vec<u8> = acc

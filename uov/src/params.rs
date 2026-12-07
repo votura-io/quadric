@@ -44,8 +44,10 @@ impl Params {
         m: 96,
     };
 
-    /// Every parameter set, in the order of the specification.
-    pub const ALL: [Self; 3] = [Self::IP, Self::III, Self::V];
+    /// Every parameter set of this version, in the order of the specification. A minor version
+    /// may add sets, uov-Is over GF(16) among them, at any position, so code should rely neither
+    /// on the length nor on the position of a set.
+    pub const ALL: &'static [Self] = &[Self::IP, Self::III, Self::V];
 
     /// The name of the set, as in the specification (`uov-Ip`, …).
     pub const fn name(&self) -> &'static str {

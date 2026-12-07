@@ -1,6 +1,6 @@
 [package]
 name = "quadric-uov"
-version = "0.1.4"
+version = "0.2.0"
 description = "The UOV signature scheme of the NIST round-3 specification (uov-Ip, uov-III, uov-V in the classic, pkc and pkc-skc formats), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-uov"
 readme = "README.md"
@@ -34,22 +34,27 @@ aes = { version = "0.9", default-features = false }
 shake = { version = "0.1", default-features = false }
 # Equality without an early exit, for secret keys and the check of a signature (`ConstantTimeEq`).
 subtle = { version = "2.6", default-features = false }
-# The random number generator traits of rand 0.8.
-rand_core = { version = "0.6", default-features = false }
+# The random number generator traits of rand 0.10 (`CryptoRng`), in the API and re-exported.
+rand_core = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
-side-channel-toolkit = { version = "0.1.1", default-features = false, features = ["std"] }
+side-channel-toolkit = { version = "0.1.1", default-features = false, features = ["alloc"] }
 
 [features]
-default = ["zeroize"]
+default = ["std", "zeroize"]
+# The standard library, which detects the processor's features at run time: AVX2, SSSE3, AES-NI
+# and VAES on x86-64, the AES instructions on AArch64, and DIT (side-channel-toolkit's `std`).
+# Without it the crate is `no_std` with `alloc`, and only the features that the target enables at
+# compile time count.
+std = ["side-channel-toolkit/std"]
 # Off by default. The measures against timing side channels that cost time: Arm's DIT around
 # the computations on secrets, the Gaussian elimination's search for a pivot without a branch,
 # the comparison of secret keys without an early exit, and the products without lookup tables of
-# the portable path (inputs shorter than 16 bytes, the scaling of a pivot row, and every product
-# on targets with neither NEON nor SSSE3). Without it these run in variable time, and signing
-# takes 16 to 24 % less time. The measures that cost nothing (the vector products, the barrier on
-# the masks of the products, the constant-time comparison of a signature) stay.
+# the portable path (targets with neither NEON nor SSSE3, and `field::scale`). Without it these
+# run in variable time, and signing takes 16 to 24 % less time. The measures that cost nothing
+# (the vector products, the barrier on the masks of the products, the constant-time comparison of
+# a signature) stay.
 constant-time = []
 # The hooks of side-channel-toolkit's `ctgrind` as Valgrind's client requests, for the check of
 # `tests/ctgrind.rs`.
@@ -61,7 +66,7 @@ ctgrind = ["side-channel-toolkit/ctgrind"]
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
 
 [dev-dependencies]
-rand = { version = "0.8", features = ["std", "std_rng"] }
+rand = { version = "0.10", features = ["std", "std_rng"] }
 sha2 = "0.10"
 criterion = "0.8"
 
@@ -73,6 +78,13 @@ harness = false
 [[test]]
 name = "ctgrind"
 harness = false
+
+# `--cfg quadric_uov_backend="portable"` (in RUSTFLAGS) forces the portable products and the `aes`
+# crate, `"ssse3"` the SSSE3 products and AES-NI without VAES on x86-64: for the tests and the
+# constant-time check of these paths on processors that have more.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(quadric_uov_backend, values("portable", "ssse3"))']
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

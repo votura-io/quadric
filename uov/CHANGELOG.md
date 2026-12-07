@@ -3,6 +3,76 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- Key generation and signing take a `CryptoRng` of `rand_core` 0.10, the version of `rand` 0.10
+  and of the `signature` crate 3.0, instead of `RngCore + CryptoRng` of `rand_core` 0.6 (`rand`
+  0.8). The crate re-exports it as `quadric_uov::rand_core`. `rand::rng()` fits as it is. The
+  operating system's generator is fallible in `rand_core` 0.10 (`rand::rngs::SysRng`,
+  `getrandom::SysRng`) and goes in wrapped: `UnwrapErr(SysRng)` panics if it fails, as `OsRng` of
+  `rand_core` 0.6 did. Each function still makes one request of the same length, so the same
+  random bytes give the same keys and signatures.
+- `Params::ALL` is a slice, `&'static [Params]`, instead of `[Params; 3]`, and `Error` is
+  `#[non_exhaustive]`, so that a minor version can add uov-Is (GF(16)) and new errors. `for p in
+  Params::ALL` now yields `&Params`.
+- The crate is `no_std` with `alloc`, as quadric-mayo. The standard library comes with the new
+  feature `std`, on by default, which detects AVX2, SSSE3, AES-NI and VAES on x86-64, the AES
+  instructions on AArch64 and DIT at run time, as before. A build with `default-features = false`
+  now has no `std` and uses only what the target enables at compile time: add `features =
+  ["std"]` (or `-C target-feature=+avx2,+aes`) to keep the detection. The x86-64 vector code needs
+  SSE2 in the target, so that the crate builds for `x86_64-unknown-none` (the portable path).
+  `Error` implements `core::error::Error`, the trait that `std::error::Error` names.
+
+### Added
+
+- An AVX2 backend on x86-64, detected at run time ahead of SSSE3: the products look up 32 bytes
+  per `VPSHUFB`, with the tables in both 128-bit lanes, and the Gaussian elimination works on 32
+  bytes per step. Processors with VAES (and AVX2) expand `P1 ‖ P2` two AES blocks per instruction,
+  sixteen in flight. The outputs are unchanged (the 900 known answers).
+- `--cfg quadric_uov_backend="portable"` (in `RUSTFLAGS`) forces the portable products and the
+  `aes` crate on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration of
+  the final build, not a feature that a dependency could turn on, for testing these paths on
+  processors that have more. CI runs the tests, the known answers, clippy and the constant-time
+  check under Valgrind with each, on x86-64 and arm64 Linux.
+
+### Changed
+
+- The products run as whole sums in registers, the backend chosen once per operation, as the
+  package's optimized builds (`gf256mat_prod_multab`), instead of one call per product of two
+  entries. Key generation and the expansion of a secret key take each entry of `S`, and each row
+  of `Oᵀ S`, as one sum, two or four of them together over the same entries of `P1` or `S`, which
+  each load and split into nibbles once for them, and `S` is formed in the buffer of `P2`. The
+  expansion of a secret key adds `P1 + P1ᵀ` in one pass (`batch_2trimat_madd_multab`), and the
+  tables of the scalars are built in vector registers.
+- On x86-64 (AMD EPYC Milan, a shared machine at a load average of 76 to 91), against 0.1.4: key
+  generation takes 3.2 to 5.4 times less time, the expansion of a secret key 4.3 to 8.7 times less,
+  the expansion of the public key 1.6 to 1.8, signing 1.26 to 1.44, signing from the seed 1.76 to
+  1.90, and verification 1.38 to 1.88 with either key. Every operation now takes less time than in
+  the package's AVX2 build, by 1.11 to 1.88 times (the README's table). Key generation and the
+  expansion of a secret key took up to 935 page faults a call on Linux (uov-V, in a loop of calls)
+  and now take none, but key generation of uov-Ip (45 instead of 79).
+- On the Apple M4 (NEON), against 0.1.4: key generation takes 1.44 to 1.64 times less time, the
+  expansion of a secret key 1.41 to 1.70, signing from the seed 1.08 to 1.25. Key generation now
+  takes 1.34 times less time than the package's NEON build for uov-Ip (1.2 times more in 0.1.4).
+  Signing, verification and the expansion of the public key are unchanged within the spread of the
+  runs: 0.1.4's time over this version's is 0.92 to 1.04 for them, across the three runs and a
+  rerun of verification.
+- The stack peaks measured 2,592 bytes on AArch64 and 2,760 on x86-64 (0.1.4: 2,528 and 2,464),
+  inside the 8 KiB wipe.
+- The rest of the API and the minimum Rust version (1.95) are those of 0.1.4.
+
+### Fixed
+
+- With the feature `constant-time`, the pivot search of the reference's elimination, which the
+  portable path runs (targets with neither NEON nor SSSE3), branched on the secret pivot on x86-64,
+  as Memcheck reported and the assembly showed: LLVM knew the mask of the masked row additions to be
+  0 or all ones and skipped them by a branch when it was 0 (rustc 1.100). Other targets were not
+  checked. The mask now passes through an optimization barrier, as those of the portable products
+  did. Found by the constant-time check on the portable path, which no CI job had run before. The
+  NEON, AVX2 and SSSE3 paths were not affected.
+
 ## [0.1.4] - 2026-12-06
 
 ### Changed

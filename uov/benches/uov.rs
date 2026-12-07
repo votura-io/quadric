@@ -28,7 +28,7 @@ use quadric_uov::{
     field::{MulTable, madd_table, portable},
     keygen,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use side_channel_toolkit::dit::{DitGuard, with_dit};
 
 fn bench(c: &mut Criterion, params: Params) {
@@ -48,14 +48,14 @@ fn bench(c: &mut Criterion, params: Params) {
     });
     group.bench_function("sign", |b| {
         b.iter(|| {
-            let salt: [u8; SALT_BYTES] = rng.r#gen();
+            let salt: [u8; SALT_BYTES] = rng.random();
             pair.secret.sign_with_salt(black_box(&msg), &salt)
         })
     });
     let compressed = CompressedSecretKey::new(&params, &seed);
     group.bench_function("sign_seed", |b| {
         b.iter(|| {
-            let salt: [u8; SALT_BYTES] = rng.r#gen();
+            let salt: [u8; SALT_BYTES] = rng.random();
             compressed.sign_with_salt(black_box(&msg), &salt)
         })
     });
@@ -73,8 +73,8 @@ fn bench(c: &mut Criterion, params: Params) {
 /// used before, for comparison.
 fn field(c: &mut Criterion) {
     let mut rng = StdRng::seed_from_u64(0x6766_0045);
-    let x: [u8; 45] = core::array::from_fn(|_| rng.r#gen());
-    let table = MulTable::new(rng.r#gen());
+    let x: [u8; 45] = core::array::from_fn(|_| rng.random());
+    let table = MulTable::new(rng.random());
     let mut acc = [0u8; 45];
     let mut group = c.benchmark_group("gf256");
     group.bench_function("madd/45", |b| {
@@ -110,7 +110,7 @@ fn main() {
     let mut c = Criterion::default().configure_from_args();
     dit(&mut c);
     field(&mut c);
-    for params in Params::ALL {
+    for &params in Params::ALL {
         bench(&mut c, params);
     }
     c.final_summary();

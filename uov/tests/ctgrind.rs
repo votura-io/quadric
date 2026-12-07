@@ -23,37 +23,36 @@ use quadric_uov::{
     CompressedPublicKey, CompressedSecretKey, Params, SALT_BYTES, SK_SEED_BYTES, SecretKey,
     keygen_from_seed,
 };
-use rand::{CryptoRng, RngCore, SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};
+use rand_core::Infallible;
 use side_channel_toolkit::ctgrind::{declassify, public, running_on_valgrind, secret};
 
 /// A random number generator whose every output is secret.
 struct SecretRng(StdRng);
 
-impl RngCore for SecretRng {
-    fn next_u32(&mut self) -> u32 {
+impl TryRng for SecretRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut x = self.0.next_u32();
         secret(&mut x);
-        x
+        Ok(x)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut x = self.0.next_u64();
         secret(&mut x);
-        x
+        Ok(x)
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
         self.0.fill_bytes(dest);
         secret(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
-        self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl CryptoRng for SecretRng {}
+impl TryCryptoRng for SecretRng {}
 
 /// Runs `f`, its name printed first, so that Memcheck's reports can be placed.
 fn step<T>(name: &str, f: impl FnOnce() -> T) -> T {
@@ -75,10 +74,41 @@ fn main() {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);
     }
+    // The products that the crate picks (`gf256::Backend::detect`), so that the log names the path
+    // that was checked: detected at run time with the feature `std`, otherwise as the target is
+    // compiled.
     #[cfg(target_arch = "x86_64")]
+    {
+        let std = cfg!(feature = "std");
+        let avx2 = if std {
+            std::arch::is_x86_feature_detected!("avx2")
+        } else {
+            cfg!(target_feature = "avx2")
+        };
+        let ssse3 = if std {
+            std::arch::is_x86_feature_detected!("ssse3")
+        } else {
+            cfg!(target_feature = "ssse3")
+        };
+        let path = if cfg!(quadric_uov_backend = "portable") {
+            "portable products, forced by the cfg"
+        } else if avx2 && !cfg!(quadric_uov_backend = "ssse3") {
+            "AVX2 products"
+        } else if ssse3 {
+            "SSSE3 products"
+        } else {
+            "portable products"
+        };
+        eprintln!("ctgrind: x86-64 with AVX2 {avx2}, SSSE3 {ssse3}: the {path}");
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     eprintln!(
-        "ctgrind: x86-64 with SSSE3 {} (the vector path, else the portable one)",
-        std::arch::is_x86_feature_detected!("ssse3"),
+        "ctgrind: AArch64: the {}",
+        if cfg!(quadric_uov_backend = "portable") {
+            "portable products, forced by the cfg"
+        } else {
+            "NEON products"
+        },
     );
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6374_7667));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_else(|_| "Ip,III,V".into());

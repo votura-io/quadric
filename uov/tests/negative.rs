@@ -6,7 +6,7 @@ use quadric_uov::{
     CompressedPublicKey, CompressedSecretKey, Error, Params, PublicKey, SALT_BYTES, SK_SEED_BYTES,
     SecretKey, Signature, keygen, keygen_from_seed, target,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 fn fixture(params: Params, seed: u64) -> (SecretKey, CompressedPublicKey, PublicKey) {
     let mut rng = StdRng::seed_from_u64(seed);
@@ -17,11 +17,11 @@ fn fixture(params: Params, seed: u64) -> (SecretKey, CompressedPublicKey, Public
 
 #[test]
 fn honest_signatures_verify_under_both_key_forms() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, pk) = fixture(params, 1);
         let mut rng = StdRng::seed_from_u64(2);
         for len in [0, 1, 32, 1000] {
-            let msg: Vec<u8> = (0..len).map(|_| rng.r#gen()).collect();
+            let msg: Vec<u8> = (0..len).map(|_| rng.random()).collect();
             let sig = sk.sign(&msg, &mut rng).expect("sign");
             assert!(pk.verify(&msg, &sig), "{} len {len}", params.name());
             assert!(cpk.verify(&msg, &sig));
@@ -117,7 +117,7 @@ fn encodings_of_the_wrong_length_are_refused() {
 
 #[test]
 fn round_trips_of_the_encodings() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, pk) = fixture(params, 9);
         assert_eq!(PublicKey::from_bytes(&params, &pk.to_bytes()).unwrap(), pk);
         assert_eq!(
@@ -178,7 +178,7 @@ fn signing_fails_after_256_singular_systems() {
 /// set, and they verify.
 #[test]
 fn signing_from_the_seed_gives_the_same_signatures() {
-    for params in Params::ALL {
+    for &params in Params::ALL {
         let (sk, cpk, _) = fixture(params, 12);
         let csk = sk.compressed();
         for salt in [[0u8; SALT_BYTES], [7; SALT_BYTES], [0xff; SALT_BYTES]] {

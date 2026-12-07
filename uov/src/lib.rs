@@ -17,11 +17,12 @@
 //! generated from the reference code (`tools/kat/`).
 //!
 //! ```
-//! use quadric_uov::{Params, keygen};
-//! use rand::rngs::OsRng;
+//! use quadric_uov::{Params, keygen, rand_core::UnwrapErr};
+//! use rand::rngs::SysRng;
 //!
-//! let pair = keygen(&Params::IP, &mut OsRng); // one 32-byte request for the seed
-//! let sig = pair.secret.sign(b"message", &mut OsRng)?; // one 16-byte request for the salt
+//! let mut rng = UnwrapErr(SysRng); // the operating system's generator, which panics if it fails
+//! let pair = keygen(&Params::IP, &mut rng); // one 32-byte request for the seed
+//! let sig = pair.secret.sign(b"message", &mut rng)?; // one 16-byte request for the salt
 //! let pk = pair.public.expand(); // P1 and P2 from the seed, then P3
 //! assert!(pk.verify(b"message", &sig));
 //! # Ok::<(), quadric_uov::Error>(())
@@ -44,19 +45,25 @@
 //!
 //! Beyond the standard API, [`PublicKey::row`] exposes the coefficients of $`P`$ for proof
 //! systems that constrain the map, [`PublicKey::eval`] evaluates it, and every randomized function
-//! takes the caller's generator (`rand_core` 0.6 traits).
+//! takes the caller's generator, a [`rand_core::CryptoRng`] of `rand_core` 0.10, the version of
+//! `rand` 0.10.
 //!
 //! # Side channels
 //!
 //! With the feature `constant-time`, no branch and no memory address depends on a secret. The
 //! scalar field arithmetic is that of the reference, and the Gaussian elimination that of the
 //! package's NEON build: whole vectors of padded rows, with the pivot search under masks. Vector
-//! products use table lookups in registers, not memory: NEON's `TBL` on AArch64 and SSSE3's
-//! `PSHUFB` on x86-64, detected at run time, and the elimination builds the table of each
-//! multiplier in registers too (`PMUL` and `TBL` with NEON, masks and `PSHUFB` with SSSE3).
-//! Everything else multiplies without tables, eight bytes at a time: short inputs and the portable
-//! path of other targets, whose elimination is the reference's. Their masks pass through an
-//! optimization barrier, without which LLVM made the mask of the top bit a branch on x86-64.
+//! products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and on x86-64
+//! AVX2's `VPSHUFB` or else SSSE3's `PSHUFB`, detected at run time with the feature `std` (see
+//! `no_std` below), and the elimination builds
+//! the table of each multiplier in registers too (`PMUL` and `TBL` with NEON, masks and `PSHUFB`
+//! on x86-64). The portable path of other targets multiplies without tables, eight bytes at a
+//! time, and its elimination is the reference's. Its masks pass through an optimization barrier,
+//! without which LLVM made the mask of the top bit a branch on x86-64. Building with
+//! `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces the portable path and the `aes`
+//! crate on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration of the
+//! final build, for the tests and the constant-time check of these paths on processors that have
+//! more. All paths compute the same bytes.
 //! Secret keys compare without an early exit. Key generation, the expansion of a seed, signing and
 //! the comparison of secret keys run with Arm's DIT set where the processor has it
 //! ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of every
@@ -74,6 +81,57 @@
 //! generation, signing and the public map at a secret point under Valgrind's Memcheck with every
 //! secret marked undefined ([`ctgrind`], the feature `ctgrind`),
 //! which then reports each branch and each memory address that depends on a secret.
+//!
+//! # `no_std`
+//!
+//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
+//! which detects AVX2, SSSE3, AES-NI, VAES, the AES instructions of AArch64 and DIT at run time.
+//! Without `std` the crate is `no_std` and uses only what the target enables at compile time, for
+//! example with `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+#[cfg(all(feature = "std", not(test)))]
+extern crate std;
+
+use alloc::{vec, vec::Vec};
+
+/// Whether the processor has the x86 feature `$f`: detected at run time with the feature `std`
+/// (the standard library caches the detection), otherwise only if the target enables it at
+/// compile time.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! has_x86_feature {
+    ($f:tt) => {{
+        #[cfg(feature = "std")]
+        {
+            std::arch::is_x86_feature_detected!($f)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = $f)
+        }
+    }};
+}
+
+/// Whether the processor has the AArch64 feature `$f`, as `has_x86_feature!` for x86-64.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+macro_rules! has_aarch64_feature {
+    ($f:tt) => {{
+        #[cfg(feature = "std")]
+        {
+            std::arch::is_aarch64_feature_detected!($f)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = $f)
+        }
+    }};
+}
 
 mod gf256;
 mod matrix;
@@ -82,7 +140,9 @@ mod prng;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
-use rand_core::{CryptoRng, RngCore};
+use crate::gf256::Backend;
+
+use rand_core::CryptoRng;
 use shake::{
     Shake256,
     digest::{ExtendableOutput, Update, XofReader},
@@ -93,6 +153,9 @@ use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SALT_BYTES, SK_SEED_BYTES, triangle};
+/// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
+/// re-exported so that callers can name its traits and wrappers without depending on it.
+pub use rand_core;
 
 /// The field arithmetic, for proof systems that evaluate the public map (GF(256) with the AES
 /// polynomial `0x11b`).
@@ -100,8 +163,9 @@ pub mod field {
     pub use crate::gf256::{MulTable, add, inv, madd, madd_table, mul, portable, scale, xtime};
 }
 
-/// The errors of this crate.
+/// The errors of this crate. More may come in a minor version, so a `match` needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Error {
     /// An encoding of the wrong length.
     InvalidLength {
@@ -128,7 +192,7 @@ impl core::fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
 
 fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
     if bytes.len() == expected {
@@ -183,7 +247,7 @@ pub struct KeyPair {
 
 /// Key generation (`crypto_sign_keypair`): ONE call of `rng.fill_bytes` for the 32-byte secret
 /// seed, as the reference's `randombytes`, then [`keygen_from_seed`].
-pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
+pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
     let mut seed = wipe::Secret::new([0u8; SK_SEED_BYTES]);
     rng.fill_bytes(seed.as_mut());
     keygen_from_seed(params, &seed)
@@ -191,10 +255,10 @@ pub fn keygen<R: RngCore + CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> 
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
 /// they return ([`wipe::wipe_stack`]): about three times what they use in an optimized build,
-/// which was at most 2,528 bytes on AArch64 macOS and 2,464 on x86-64 Linux, both signing from the
-/// seed (rustc 1.100, 2026-12-04, the deepest word changed below the caller's frame, which a probe
-/// had filled with a pattern). A larger wipe would only cost stack: a thread that runs these needs
-/// about this much more.
+/// which was at most 2,592 bytes on AArch64 macOS (signing from the seed) and 2,760 on x86-64 Linux
+/// with AVX2 (key generation): rustc 1.100, 2026-12-05, the deepest word changed below the
+/// caller's frame, which a probe had filled with a pattern, over eight probes on AArch64. A larger
+/// wipe would only cost stack: a thread that runs these needs about this much more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -213,7 +277,7 @@ fn keygen_inner(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
     ctgrind::public(&mut pk_seed);
     let (p1, p2) = expand_p1_p2(params, &pk_seed);
     let mut p3 = vec![0u8; params.p3_bytes()];
-    let s = matrix::s_and_p3(params, &p1, &p2, &o, Some(&mut p3));
+    let s = matrix::s_and_p3(Backend::detect(), params, &p1, p2, &o, Some(&mut p3));
     ctgrind::public(&mut p3[..]);
     KeyPair {
         secret: SecretKey {
@@ -318,7 +382,7 @@ impl SecretKey {
         let (mut pk_seed, o) = expand_seed(params, seed);
         ctgrind::public(&mut pk_seed);
         let (p1, p2) = expand_p1_p2(params, &pk_seed);
-        let s = matrix::s_and_p3(params, &p1, &p2, &o, None);
+        let s = matrix::s_and_p3(Backend::detect(), params, &p1, p2, &o, None);
         Self {
             params: *params,
             seed: *seed,
@@ -383,11 +447,7 @@ impl SecretKey {
     ///
     /// # Errors
     /// [`Error::SigningFailed`] if every vinegar vector gives a singular system.
-    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Signature, Error> {
+    pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
         let mut salt = [0u8; SALT_BYTES];
         rng.fill_bytes(&mut salt);
         self.sign_with_salt(msg, &salt)
@@ -409,8 +469,8 @@ impl SecretKey {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let p = &self.params;
-        sign_core(p, &self.seed, &self.p1, &self.o, msg, salt, |vinegar| {
-            matrix::linear_part(p, &self.s, vinegar)
+        sign_core(p, &self.seed, &self.p1, &self.o, msg, salt, |b, vt| {
+            matrix::linear_part(b, p, &self.s, vt)
         })
     }
 
@@ -420,8 +480,9 @@ impl SecretKey {
     }
 }
 
-/// The signing loop of `ov_sign_core`, for a key whose linear part `linear(vinegar)` is the
-/// matrix `vinegarᵀ S` of the linear system. Called with DIT set.
+/// The signing loop of `ov_sign_core`, for a key whose linear part `linear(backend, tables)` is
+/// the matrix `vinegarᵀ S` of the linear system, given the tables of the vinegar values. Called
+/// with DIT set.
 fn sign_core(
     p: &Params,
     seed: &[u8; SK_SEED_BYTES],
@@ -429,9 +490,10 @@ fn sign_core(
     o: &[u8],
     msg: &[u8],
     salt: &[u8; SALT_BYTES],
-    linear: impl Fn(&[u8]) -> Vec<u8>,
+    linear: impl Fn(Backend, &[gf256::MulTable]) -> Vec<u8>,
 ) -> Result<Signature, Error> {
     let (v, m) = (p.v(), p.m());
+    let b = Backend::detect();
     let mut h = Shake256::default();
     h.update(msg);
     h.update(salt);
@@ -445,17 +507,17 @@ fn sign_core(
         // MAX_ATTEMPTS = 256: the counter is one byte
         hv.update(&[attempt as u8]);
         hv.finalize_xof().read(&mut vinegar);
-        let l = wipe::Scratch::from_vec(linear(&vinegar));
-        let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part(p, p1, &vinegar));
+        let vt = wipe::Secret::new(b.tables(&vinegar));
+        let l = wipe::Scratch::from_vec(linear(b, &vt));
+        let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part(b, p, p1, &vt));
         field::add(&mut rhs, &t);
-        let Some(x) = matrix::solve(m, &l, &rhs) else {
+        let Some(x) = matrix::solve(b, m, &l, &rhs) else {
             continue;
         };
         let x = wipe::Secret::new(x);
+        // s = vinegar + O x, column j of O being o[j·v..(j + 1)·v]
         let mut s = vinegar.to_vec();
-        for (j, &xj) in x.iter().enumerate() {
-            field::madd(&mut s, &o[j * v..][..v], xj);
-        }
+        b.dot_scalars(&mut s, o, v, &x);
         s.extend_from_slice(&x);
         return Ok(Signature { s, salt: *salt });
     }
@@ -566,11 +628,7 @@ impl CompressedSecretKey {
     ///
     /// # Errors
     /// [`Error::SigningFailed`] if every vinegar vector gives a singular system.
-    pub fn sign<R: RngCore + CryptoRng + ?Sized>(
-        &self,
-        msg: &[u8],
-        rng: &mut R,
-    ) -> Result<Signature, Error> {
+    pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
         let mut salt = [0u8; SALT_BYTES];
         rng.fill_bytes(&mut salt);
         self.sign_with_salt(msg, &salt)
@@ -597,8 +655,8 @@ impl CompressedSecretKey {
         // P1 and P2 come from the public seed: public, like the public key (`ctgrind`)
         ctgrind::public(&mut pk_seed);
         let (p1, p2) = expand_p1_p2(p, &pk_seed);
-        sign_core(p, &self.seed, &p1, &o, msg, salt, |vinegar| {
-            matrix::linear_part_implicit(p, &p1, &p2, &o, vinegar)
+        sign_core(p, &self.seed, &p1, &o, msg, salt, |b, vt| {
+            matrix::linear_part_implicit(b, p, &p1, &p2, &o, vt)
         })
     }
 }
@@ -718,6 +776,7 @@ impl CompressedPublicKey {
 /// row of the upper triangle. It uses no memory address that depends on `x`, which may be secret
 /// (crate docs, "Side channels"): the point's tables and the partial sums are wiped.
 struct Evaluation {
+    b: Backend,
     xt: wipe::Secret<Vec<gf256::MulTable>>,
     y: Vec<u8>,
     tmp: wipe::Scratch,
@@ -727,8 +786,10 @@ impl Evaluation {
     /// The sum over no rows at `x`, a point of `n` elements.
     fn new(params: &Params, x: &[u8]) -> Self {
         let m = params.m();
+        let b = Backend::detect();
         Self {
-            xt: wipe::Secret::new(matrix::tables(x)),
+            b,
+            xt: wipe::Secret::new(b.tables(x)),
             y: vec![0u8; m],
             tmp: wipe::Scratch::zeroed(m),
         }
@@ -737,8 +798,8 @@ impl Evaluation {
     /// Adds row `j`: the entries `(j, k)`, `k = j, …, n − 1`, each `m` bytes.
     fn add_row(&mut self, j: usize, row: &[u8]) {
         self.tmp.fill(0);
-        gf256::dot_entries(&mut self.tmp, row, &self.xt[j..]);
-        field::madd_table(&mut self.y, &self.tmp, &self.xt[j]);
+        self.b.dot(&mut self.tmp, row, self.y.len(), &self.xt[j..]);
+        self.b.madd_table(&mut self.y, &self.tmp, &self.xt[j]);
     }
 
     /// `P(x)`, once every row is added.
@@ -919,7 +980,7 @@ impl Signature {
 
 #[cfg(test)]
 mod tests {
-    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
     use crate::field::mul;
@@ -1047,7 +1108,7 @@ mod tests {
         let key = pair.public.expand();
         let mut rng = StdRng::seed_from_u64(0x6f69_6c00);
         for _ in 0..10 {
-            let y: Vec<u8> = (0..m).map(|_| rng.r#gen()).collect();
+            let y: Vec<u8> = (0..m).map(|_| rng.random()).collect();
             let mut x = vec![0u8; n];
             for (k, xk) in x.iter_mut().enumerate().take(v) {
                 *xk = (0..m).fold(0u8, |acc, j| acc ^ mul(o.at(k, j), y[j]));
@@ -1063,7 +1124,7 @@ mod tests {
         let p = Params::IP;
         let key = keygen_from_seed(&p, &[9u8; 32]).public.expand();
         let mut rng = StdRng::seed_from_u64(0x6576_616c);
-        let x: Vec<u8> = (0..p.n()).map(|_| rng.r#gen()).collect();
+        let x: Vec<u8> = (0..p.n()).map(|_| rng.random()).collect();
         let mut expected = vec![0u8; p.m()];
         for j in 0..p.n() {
             for k in j..p.n() {
@@ -1081,11 +1142,11 @@ mod tests {
     #[test]
     fn rows_expanded_one_at_a_time_give_the_public_map() {
         let mut rng = StdRng::seed_from_u64(0x726f_7773);
-        for p in Params::ALL {
+        for &p in Params::ALL {
             let key = keygen_from_seed(&p, &[3u8; 32]).public;
             let expanded = key.expand();
             for _ in 0..3 {
-                let x: Vec<u8> = (0..p.n()).map(|_| rng.r#gen()).collect();
+                let x: Vec<u8> = (0..p.n()).map(|_| rng.random()).collect();
                 assert_eq!(key.eval(&x), expanded.eval(&x), "{}", p.name());
             }
         }
