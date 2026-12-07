@@ -1,0 +1,74 @@
+[package]
+name = "quadric-mqom"
+version = "0.1.0"
+description = "The MQOM signature scheme of the NIST round-3 specification (version 3.0, the 18 instances), byte compatible with the reference implementation"
+documentation = "https://docs.rs/quadric-mqom"
+readme = "README.md"
+keywords = ["cryptography", "signatures", "post-quantum", "mqom", "multivariate"]
+categories = ["cryptography"]
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+include = [
+    "/src",
+    "/tests",
+    "/benches",
+    "/tools",
+    "/docs/katex-header.html",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
+
+[dependencies]
+# SHAKE128 and SHAKE256: the hashes and the XOF of the scheme. With the feature `zeroize`
+# (below), its own feature `zeroize` wipes the sponge on drop.
+shake = { version = "0.1", default-features = false }
+# Equality without an early exit, for secret keys (`ConstantTimeEq`), with the feature
+# `constant-time`.
+subtle = { version = "2.6", default-features = false, optional = true }
+# The random number generator traits of rand 0.10 (`CryptoRng`), in the API and re-exported.
+rand_core = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
+# Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
+# Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
+side-channel-toolkit = { version = "0.1.1", default-features = false, features = ["alloc"] }
+
+[features]
+default = ["std", "zeroize"]
+# The standard library, which detects DIT at run time (side-channel-toolkit's `std`). Without it
+# the crate is `no_std` with `alloc`, and only what the target enables at compile time counts.
+std = ["side-channel-toolkit/std"]
+# Off by default. The measures against timing side channels that cost time: Arm's DIT around the
+# computations on secrets, and the comparison of secret keys without an early exit. The block
+# cipher and the field arithmetic on secrets are branch-free in every build.
+constant-time = ["dep:subtle"]
+# The hooks of side-channel-toolkit's `ctgrind` as Valgrind's client requests, for the check of
+# `tests/ctgrind.rs`.
+ctgrind = ["side-channel-toolkit/ctgrind"]
+# The wiping of secrets that happens by itself: on drop (the secret key and the temporaries of
+# key generation and signing), and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and
+# the `Zeroizing` buffers that the API returns wipe either way.
+zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
+
+[dev-dependencies]
+# AES-256 for the NIST DRBG of the known-answer tests.
+aes = "0.9"
+rand = { version = "0.10", features = ["std", "std_rng"] }
+sha2 = "0.10"
+criterion = "0.8"
+
+[[bench]]
+name = "mqom"
+harness = false
+
+# The constant-time check under Valgrind's Memcheck, a program of its own (see the file).
+[[test]]
+name = "ctgrind"
+harness = false
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

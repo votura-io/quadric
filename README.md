@@ -6,9 +6,10 @@ quadratic polynomials, quadrics, over a finite field. One crate per scheme:
 | Crate | Scheme | Status |
 |---|---|---|
 | [`quadric-mayo`](mayo) | MAYO of round 3 of NIST's call for additional signatures: MAYO_1, MAYO_2, MAYO_3 and MAYO_5, in the compact and expanded key formats | 0.2, byte compatible with the reference implementation |
+| [`quadric-mqom`](mqom) | MQOM of round 3 of NIST's call for additional signatures (version 3.0): the 18 instances of categories I, III and V, `shorter`, `short` and `fast`, with correlated trees or one tree | 0.1 (not yet released), byte compatible with the implementation of the round-3 package |
 | [`quadric-uov`](uov) | UOV of round 3 of NIST's call for additional signatures: uov-Ip, uov-III and uov-V in the classic, pkc and pkc-skc formats | 0.2, byte compatible with the reference implementation |
 
-QR-UOV and MQOM are planned, as `quadric-qruov` and `quadric-mqom`.
+QR-UOV is planned, as `quadric-qruov`.
 
 Every crate follows the same rules:
 
