@@ -52,10 +52,14 @@
 //!
 //! # Side channels
 //!
-//! The block cipher encrypts secret seeds, so it is bitsliced (the "ct64" representation of
-//! BearSSL, after the package's `rijndael_ct64`), with no table and no branch on the data. Its
-//! keys are public (the salt with a tweak, and the seeds of the equations), so the key schedule
-//! reads the S-box. The products of the public matrices by secret vectors form, for each secret
+//! The block cipher encrypts secret seeds. It runs on the AES instructions where the processor
+//! has them (`AESE` and `AESMC` on AArch64, data-independent-time instructions under DIT, and
+//! AES-NI on x86-64, detected at run time with the feature `std`), Rijndael-256 as two halves
+//! with a fixed byte permutation per round. Elsewhere, and with
+//! `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced (the "ct64"
+//! representation of BearSSL, after the package's `rijndael_ct64`). Neither reads a table or
+//! branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
+//! equations), so the key schedule reads the S-box. The products of the public matrices by secret vectors form, for each secret
 //! vector, its 256 multiples, from which each public entry selects one: the addresses depend on
 //! the public matrices only. Every other product of secrets is branch-free shift and add. With
 //! the feature `constant-time`, key generation and signing run with Arm's DIT set where the
@@ -72,8 +76,9 @@
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
-//! which detects DIT at run time. Without `std` the crate is `no_std` and uses only what the
-//! target enables at compile time.
+//! which detects the AES instructions and DIT at run time. Without `std` the crate is `no_std`
+//! and uses only what the target enables at compile time, for example with
+//! `-C target-feature=+aes` or `-C target-cpu=native`.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -83,6 +88,42 @@ extern crate std;
 
 use alloc::vec;
 use alloc::vec::Vec;
+
+/// Whether the processor has the x86 feature `$f`: detected at run time with the feature `std`
+/// (the standard library caches the detection), otherwise only if the target enables it at
+/// compile time.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! has_x86_feature {
+    ($f:tt) => {{
+        #[cfg(feature = "std")]
+        {
+            std::arch::is_x86_feature_detected!($f)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = $f)
+        }
+    }};
+}
+
+/// Whether the processor has the AArch64 feature `$f`, as `has_x86_feature!` for x86-64.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+macro_rules! has_aarch64_feature {
+    ($f:tt) => {{
+        #[cfg(feature = "std")]
+        {
+            std::arch::is_aarch64_feature_detected!($f)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            cfg!(target_feature = $f)
+        }
+    }};
+}
 
 use rand_core::CryptoRng;
 use side_channel_toolkit::{ctgrind, wipe};
@@ -578,7 +619,7 @@ pub fn keygen_from_randomness(
 
 /// The bytes of stack that key generation and signing overwrite below their frames once they
 /// return, with the feature `zeroize` ([`wipe::wipe_stack`]).
-const STACK_WIPE: usize = 16 * 1024;
+const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]
 fn keygen_inner(params: &Params, x: &[u8], mseed_eq: &[u8]) -> KeyPair {

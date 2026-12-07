@@ -11,7 +11,9 @@
 //! CTGRIND_REQUIRED=1 valgrind --error-exitcode=1 --track-origins=yes <the binary that cargo names>
 //! ```
 //!
-//! For each instance it runs key generation, signing, and the comparison of two secret keys.
+//! For each instance it runs key generation, signing, and the comparison of two secret keys, on
+//! the block cipher of the processor (the AES instructions, or the bitsliced code, which
+//! `--cfg quadric_mqom_backend="portable"` forces).
 //! `CTGRIND_PARAMS` names the instances (comma-separated labels, all 18 by default). Without the
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
@@ -68,6 +70,28 @@ fn main() {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);
     }
+    // the block cipher that the crate picks (`rijndael::Backend::detect`), so that the log names
+    // the path that was checked
+    let hardware = if cfg!(quadric_mqom_backend = "portable") {
+        false
+    } else {
+        #[cfg(target_arch = "aarch64")]
+        let aes = std::arch::is_aarch64_feature_detected!("aes");
+        #[cfg(target_arch = "x86_64")]
+        let aes = std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("ssse3");
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let aes = false;
+        aes && cfg!(feature = "std")
+    };
+    eprintln!(
+        "ctgrind: block cipher: {}",
+        if hardware {
+            "the AES instructions"
+        } else {
+            "bitsliced"
+        }
+    );
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6d71_6f6d));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_default();
     let selected: Vec<Params> = if names.trim().is_empty() {

@@ -57,9 +57,13 @@ for tests and known answers. Every randomized function takes the caller's genera
   byte of the header and of the 200 bytes after it, then every seventh byte, flipped three
   ways (with correlated trees and with one tree), another message, key or instance, encodings and
   random inputs of the wrong length, the round trips of the encodings, deterministic signing.
-* **The block cipher** (unit tests): AES-128, Rijndael-256-256 and its truncation to 192 bits,
-  bitsliced, against a byte-wise implementation of the Rijndael reference for 1 to 9 blocks, and
-  the FIPS 197 block.
+* **The block cipher** (unit tests): AES-128, Rijndael-256-256 and its truncation to 192 bits on
+  every backend of the processor (the AES instructions and the bitsliced code) against a
+  byte-wise implementation of the Rijndael reference for 1 to 19 blocks, the FIPS 197 block, and
+  one key per block (the derivations of the big tree) against one cipher per key, with distinct
+  keys in the lanes of the bitsliced state too. The AES-NI path also runs as x86-64 code under
+  Rosetta 2. CI runs the tests, the known answers and the constant-time check also with the
+  bitsliced code forced (`--cfg quadric_mqom_backend="portable"`) on x86-64 and arm64 Linux.
 * **Fields**: every product of GF(256) against schoolbook multiplication, the lift of GF(16) into
   GF(256) against the reference's table and as a morphism, and GF(2¹⁶) checked for the field
   axioms and inverses on samples.
@@ -90,11 +94,17 @@ opened ones, the shares that the leaves expand into, and the lines they define. 
 `constant-time`, no branch and no memory address depends on them:
 
 * **The block cipher**, which encrypts secret seeds (the derivation, commitment and expansion of
-  the tree nodes), is bitsliced: the "ct64" representation of BearSSL (Thomas Pornin), as the
-  package's `rijndael_ct64_enc.h` extends it to Rijndael-256, with the S-box computed by the
-  circuit of Boyar and Peralta. Its keys are the salt with a tweak, the seeds of the equations
-  and the grinding keys, all public (specification, section 3.4.3), so the key schedule reads the
-  S-box table.
+  the tree nodes), runs on the AES instructions where the processor has them: `AESE` and `AESMC`
+  on AArch64, which Arm lists as data-independent-time instructions (DDI 0487 M.d, C7.2.8 and
+  C7.2.10), and AES-NI on x86-64, detected at run time with the feature `std`. Rijndael-256 runs
+  on them as two 128-bit halves, a fixed byte permutation (`TBL` or `PSHUFB` on public indexes)
+  before each round turning the AES row shifts of the halves into those of Rijndael-256, as the
+  package's `rijndael_arm_aes.c` and `rijndael_aes_ni.c` do. Elsewhere, and with
+  `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced: the "ct64" representation
+  of BearSSL (Thomas Pornin), as the package's `rijndael_ct64_enc.h` extends it to Rijndael-256,
+  with the S-box computed by the circuit of Boyar and Peralta. Its keys are the salt with a
+  tweak, the seeds of the equations and the grinding keys, all public (specification, section
+  3.4.3), so the key schedule reads the S-box table.
 * **The products of the public equations by secret vectors** (the coefficients of the lines over
   the τ repetitions, and x) form, for each secret vector, its 256 multiples by shifts and XORs,
   and each public entry of a matrix selects one: the addresses depend on the public matrices only.
@@ -110,7 +120,7 @@ data-independent-time instruction not to depend on its data, and secret keys com
 early exit. Without the feature, no guard sets DIT and keys compare with an early exit. The rest
 is constant time in every build.
 
-The secrets are wiped on drop, and key generation and signing overwrite 16 KiB of the stack below
+The secrets are wiped on drop, and key generation and signing overwrite 32 KiB of the stack below
 their frames, with the feature `zeroize`, on by default. Wiping is best effort: the compiler may
 copy a secret where no wiped object reaches.
 
@@ -118,9 +128,11 @@ copy a secret where no wiped object reaches.
 
 `std` and `zeroize` are on by default, and `constant-time` is off since it costs time:
 
-* `std`: the standard library, which detects DIT at run time (side-channel-toolkit's `std`).
-  Without it the crate is `no_std` and needs only `alloc`. CI builds it for
-  `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
+* `std`: the standard library, which detects the AES instructions (AArch64, AES-NI) and DIT at
+  run time (side-channel-toolkit's `std`). Without it the crate is `no_std` and needs only
+  `alloc`, and it uses what the target enables at compile time, for example with
+  `-C target-feature=+aes`. CI builds it for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
+  `x86_64-unknown-none`.
 * `constant-time`: Arm's DIT around key generation and signing, and the comparison of secret keys
   without an early exit (`subtle`).
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
@@ -135,27 +147,47 @@ compiler stable for at least six months.
 
 ## Performance
 
-Version 0.1 is the portable code on every target: the bitsliced block cipher and the products by
-shifts and XORs. The AES instructions of AArch64 and x86-64 and the NEON and AVX2 field arithmetic
-are the next versions. On the Apple M4 (macOS, rustc 1.100.1, load average 2.7 to 10), against
-the package's optimized build (the AES and SHA-3 instructions and NEON, `-O3
--march=armv8-a+crypto+sha3` as Table 13 of the specification, Apple clang 21), in milliseconds,
-from the quieter of two alternated runs (criterion's estimate, the package's mean):
+Version 0.1.1 runs the block cipher on the AES instructions, where 0.1.0 ran the bitsliced code
+on every target. On the Apple M4 (macOS, rustc 1.100.1), in milliseconds, the mean of two runs of
+each version alternated per instance (0.1.0, 0.1.1, 0.1.1, 0.1.0, criterion's estimates, load
+average 3.2 to 13.2, measured on 2026-12-07):
 
-| instance | keygen | sign | verify | package: sign, verify |
+| instance | keygen | sign | verify | speed-up over 0.1.0: keygen, sign, verify |
 |---|---|---|---|---|
-| L1-gf16-fast-ct | 0.34 | 2.57 | 2.81 | 0.38, 0.27 |
-| L1-gf2-shorter-ct | 1.43 | 30.2 | 21.7 | 2.50, 2.04 |
-| L3-gf16-short-ct | 1.90 | 44.8 | 46.2 | 4.94, 4.38 |
-| L5-gf2-shorter-ot | 15.6 | 192 | 186 | 20.2, 18.0 |
+| L1-gf2-shorter-ct | 0.74 | 6.57 | 4.65 | 1.92, 4.28, 4.66 |
+| L1-gf2-shorter-ot | 0.74 | 11.2 | 10.2 | 1.94, 5.53, 5.85 |
+| L1-gf16-short-ct | 0.23 | 3.08 | 2.77 | 1.80, 3.24, 4.67 |
+| L1-gf16-short-ot | 0.23 | 3.57 | 3.28 | 1.80, 5.12, 5.53 |
+| L1-gf16-fast-ct | 0.15 | 1.10 | 0.87 | 2.23, 2.34, 3.21 |
+| L1-gf16-fast-ot | 0.15 | 1.19 | 0.98 | 2.22, 3.37, 3.78 |
+| L3-gf2-shorter-ct | 2.23 | 16.0 | 14.0 | 2.82, 4.49, 5.01 |
+| L3-gf2-shorter-ot | 2.23 | 21.8 | 18.9 | 2.82, 4.89, 5.43 |
+| L3-gf16-short-ct | 0.64 | 8.09 | 7.29 | 2.65, 4.33, 5.23 |
+| L3-gf16-short-ot | 0.66 | 11.4 | 10.3 | 2.60, 5.02, 5.46 |
+| L3-gf16-fast-ct | 0.48 | 3.31 | 2.63 | 3.24, 2.79, 3.44 |
+| L3-gf16-fast-ot | 0.48 | 3.57 | 3.02 | 3.21, 3.52, 3.88 |
+| L5-gf2-shorter-ct | 4.87 | 30.3 | 25.5 | 2.49, 3.44, 4.22 |
+| L5-gf2-shorter-ot | 4.82 | 36.1 | 31.0 | 2.50, 4.35, 4.62 |
+| L5-gf16-short-ct | 1.36 | 15.1 | 13.7 | 2.38, 3.54, 4.16 |
+| L5-gf16-short-ot | 1.35 | 18.6 | 16.8 | 2.40, 4.29, 4.70 |
+| L5-gf16-fast-ct | 1.02 | 6.72 | 5.46 | 2.85, 2.29, 2.69 |
+| L5-gf16-fast-ot | 1.02 | 7.65 | 6.11 | 2.87, 2.70, 3.07 |
 
-So 0.1 signs and verifies 7 to 12 times slower than the package's optimized build. The package's
-default `make` (`-march=native -mcpu=native -mtune=native`) built a variant of L1-gf16-fast-ct
-that signed in 2.07 ms on the same machine, 7 times its time with the flags of the specification.
+The speed-ups of the two pairs agree within 2 % for 45 of the 54 ratios and within 6.7 % for all. The package's
+optimized build (the AES and SHA-3 instructions and NEON, `-O3 -march=armv8-a+crypto+sha3` as
+Table 13 of the specification, Apple clang 21) signed and verified in 0.38 and 0.27 ms for
+L1-gf16-fast-ct, 2.50 and 2.04 for L1-gf2-shorter-ct, 4.94 and 4.38 for L3-gf16-short-ct and
+20.2 and 18.0 for L5-gf2-shorter-ot on the same machine (an earlier run that day): 0.1.1 takes
+1.6 to 3.2 times as long, 0.1.0 7 to 12 times. What remains is mostly the field arithmetic (the
+products of the equations by the lines, scalar here, vector in the package) and SHAKE over the
+leaf commitments, for the next versions. The package's default `make` (`-march=native
+-mcpu=native -mtune=native`) built a variant of L1-gf16-fast-ct that signed in 2.07 ms, 7 times
+its time with the flags of the specification.
 
-Signing uses at most 10,127 bytes of stack on AArch64 and key generation 4,527, in every
-instance (the probe's maximum over eight cold threads, without `zeroize`), since the large
-buffers are on the heap. The 16 KiB wipe is about 1.6 times that.
+Signing uses at most 10,135 bytes of stack on AArch64 with correlated trees and 14,527 with one
+tree (the key schedules of eight nodes side by side), key generation 4,503, in every instance
+(the probe's maximum over eight cold threads, without `zeroize`), since the large buffers are on
+the heap. The 32 KiB wipe is about 2.2 times the largest.
 
 ## License
 

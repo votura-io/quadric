@@ -47,6 +47,17 @@ pub(crate) fn tweak_salt(params: &Params, salt: &[u8], sel: usize, v: usize) -> 
     out
 }
 
+/// `TweakSalt(salt, sel, v)` written into `out` (λ bytes), without an allocation.
+fn tweak_salt_into(params: &Params, salt: &[u8], sel: usize, v: usize, out: &mut [u8]) {
+    let n_sep = match params.variant() {
+        Variant::Ct => 2,
+        Variant::Ot { .. } => 3,
+    };
+    let lambda = salt.len();
+    out[..lambda - n_sep].copy_from_slice(&salt[..lambda - n_sep]);
+    out[lambda - n_sep..].copy_from_slice(&((sel + 4 * v) as u32).to_le_bytes()[..n_sep]);
+}
+
 /// The cipher of `TweakSalt(salt, sel, v)`.
 pub(crate) fn tweaked_cipher(params: &Params, salt: &[u8], sel: usize, v: usize) -> Cipher {
     Cipher::new(&tweak_salt(params, salt, sel, v))
@@ -55,12 +66,22 @@ pub(crate) fn tweaked_cipher(params: &Params, salt: &[u8], sel: usize, v: usize)
 /// XORs `ψ(seed)` into `out` for the orthomorphism `ψ(l ‖ r) = (l ⊕ r) ‖ l` (Equation 9), seed
 /// by seed of λ bytes.
 fn xor_psi(out: &mut [u8], seeds: &[u8], lambda: usize) {
-    let half = lambda / 2;
-    for (o, s) in out.chunks_mut(lambda).zip(seeds.chunks(lambda)) {
-        let (l, r) = s.split_at(half);
-        for i in 0..half {
-            o[i] ^= l[i] ^ r[i];
-            o[half + i] ^= l[i];
+    match lambda {
+        16 => xor_psi_halves::<8>(out, seeds),
+        24 => xor_psi_halves::<12>(out, seeds),
+        32 => xor_psi_halves::<16>(out, seeds),
+        _ => unreachable!("λ of 16, 24 or 32 bytes"),
+    }
+}
+
+/// [`xor_psi`] with halves of `H` bytes, unrolled.
+fn xor_psi_halves<const H: usize>(out: &mut [u8], seeds: &[u8]) {
+    let out = out.as_chunks_mut::<H>().0.as_chunks_mut::<2>().0;
+    let seeds = seeds.as_chunks::<H>().0.as_chunks::<2>().0;
+    for (o, [l, r]) in out.iter_mut().zip(seeds) {
+        for i in 0..H {
+            o[0][i] ^= l[i] ^ r[i];
+            o[1][i] ^= l[i];
         }
     }
 }
@@ -205,6 +226,40 @@ fn derive_node(cipher: &Cipher, tree: &mut [u8], k: usize, lambda: usize) {
     }
 }
 
+/// Nodes of the big tree derived per batch: their keys and seeds stay in the caches.
+const BIG_BATCH: usize = 512;
+
+/// The children of the nodes `ks` of the big tree, each under its own key `TweakSalt(salt, 2, k)`
+/// ([`rijndael::encrypt_each`](crate::rijndael::encrypt_each)).
+fn derive_big(params: &Params, salt: &[u8], nodes: &mut [u8], ks: &[usize], lambda: usize) {
+    let mut keys = vec![0u8; ks.len() * lambda];
+    let mut parents = vec![0u8; ks.len() * lambda];
+    for (i, &k) in ks.iter().enumerate() {
+        tweak_salt_into(
+            params,
+            salt,
+            sel::DERIVE,
+            k,
+            &mut keys[i * lambda..(i + 1) * lambda],
+        );
+        parents[i * lambda..(i + 1) * lambda].copy_from_slice(&nodes[k * lambda..(k + 1) * lambda]);
+    }
+    let mut left = parents.clone();
+    crate::rijndael::encrypt_each(lambda, &keys, &mut left);
+    xor_psi(&mut left, &parents, lambda);
+    for (i, &k) in ks.iter().enumerate() {
+        let l = &left[i * lambda..(i + 1) * lambda];
+        let p = &parents[i * lambda..(i + 1) * lambda];
+        let children = &mut nodes[2 * k * lambda..(2 * k + 2) * lambda];
+        children[..lambda].copy_from_slice(l);
+        for b in 0..lambda {
+            children[lambda + b] = l[b] ^ p[b];
+        }
+    }
+    side_channel_toolkit::wipe::wipe(&mut left);
+    side_channel_toolkit::wipe::wipe(&mut parents);
+}
+
 /// The big tree of the one-tree variant (`OT.BigGGMTree`, Algorithms 24 to 29): τ·N leaves, a
 /// complete binary tree of height `h_B`, node `k < τN` deriving with the tweak `k`.
 pub(crate) struct BigTree {
@@ -235,9 +290,14 @@ impl BigTree {
         let (leaves, height, t_open) = Self::shape(params);
         let mut nodes = vec![0u8; 2 * leaves * lambda];
         nodes[lambda..2 * lambda].copy_from_slice(mseed);
-        for k in 1..leaves {
-            let cipher = tweaked_cipher(params, salt, sel::DERIVE, k);
-            derive_node(&cipher, &mut nodes, k, lambda);
+        // level by level, so that every parent of a batch is known
+        let mut level = 1;
+        while level < leaves {
+            let ks: Vec<usize> = (level..(2 * level).min(leaves)).collect();
+            for batch in ks.chunks(BIG_BATCH) {
+                derive_big(params, salt, &mut nodes, batch, lambda);
+            }
+            level *= 2;
         }
         Self {
             lambda,
@@ -376,13 +436,19 @@ impl BigTree {
                 .copy_from_slice(&path[pos * lambda..(pos + 1) * lambda]);
             known[k] = true;
         }
-        for k in 1..leaves {
-            if known[k] {
-                let cipher = tweaked_cipher(params, salt, sel::DERIVE, k);
-                derive_node(&cipher, &mut tree.nodes, k, lambda);
+        let mut level = 1;
+        while level < leaves {
+            let ks: Vec<usize> = (level..(2 * level).min(leaves))
+                .filter(|&k| known[k])
+                .collect();
+            for batch in ks.chunks(BIG_BATCH) {
+                derive_big(params, salt, &mut tree.nodes, batch, lambda);
+            }
+            for k in ks {
                 known[2 * k] = true;
                 known[2 * k + 1] = true;
             }
+            level *= 2;
         }
         let leaf_known = (0..leaves).map(|i| known[tree.leaf_position(i)]).collect();
         (tree, leaf_known)

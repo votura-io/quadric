@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mqom"
-version = "0.1.0"
+version = "0.1.1"
 description = "The MQOM signature scheme of the NIST round-3 specification (version 3.0, the 18 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mqom"
 readme = "README.md"
@@ -69,6 +69,13 @@ harness = false
 [[test]]
 name = "ctgrind"
 harness = false
+
+# `--cfg quadric_mqom_backend="portable"` (in RUSTFLAGS) forces the bitsliced block cipher on
+# every target: for the tests and the constant-time check of that path on processors that have
+# the AES instructions.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(quadric_mqom_backend, values("portable"))']
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

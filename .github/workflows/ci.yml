@@ -175,6 +175,37 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
+  # quadric-mqom with the bitsliced block cipher forced (`--cfg quadric_mqom_backend="portable"`)
+  # on processors that have the AES instructions: the tests and known answers, and the
+  # constant-time check.
+  mqom-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: '--cfg quadric_mqom_backend="portable"'
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo clippy --locked -p quadric-mqom --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p quadric-mqom
+      - run: cargo test --locked --release -p quadric-mqom --features constant-time,ctgrind --test ctgrind --no-run
+      - name: valgrind --tool=memcheck
+        env:
+          CTGRIND_REQUIRED: "1"
+        run: |
+          bin=$(cargo test --locked --release -p quadric-mqom --features constant-time,ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+
   # quadric-mayo without the standard library: NEON on bare-metal AArch64, the portable products on
   # 32-bit Arm and on soft-float x86-64. Release builds: the debug build for x86_64-unknown-none
   # stops in LLVM ("Do not know how to split the result of this operator", rustc 1.100.1).

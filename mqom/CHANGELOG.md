@@ -3,6 +3,36 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The block cipher runs on the AES instructions where the processor has them: `AESE` and `AESMC`
+  on AArch64 (data-independent-time instructions under DIT), AES-NI with SSSE3 on x86-64,
+  detected at run time with the feature `std`. AES-128 keeps eight blocks in flight, Rijndael-256
+  four, as two 128-bit halves with a fixed byte permutation before each round (the package's
+  `rijndael_arm_aes.c`, `rijndael_aes_ni.c`). The bitsliced code serves elsewhere. The outputs
+  are unchanged (the 1,800 known answers).
+- The big tree of the one-tree variant derives a level at a time, each node under its own key
+  with the key schedules of eight AES-128 or four Rijndael-256 keys run side by side, and on the
+  bitsliced path up to four keys share a state, instead of one schedule and one state per node.
+  The orthomorphism ψ works on halves of fixed size.
+- On the Apple M4, against 0.1.0 (two runs of each alternated per instance): key generation takes
+  1.8 to 3.2 times less time, signing 2.3 to 5.5 times less, verification 2.7 to 5.9 times less,
+  the one-tree instances gaining most. The package's optimized build now takes 1.6 to 3.2 times
+  less time than this version (7 to 12 times than 0.1.0).
+- Key generation and signing overwrite 32 KiB of the stack below their frames (16 KiB before):
+  signing with one tree reaches 14,527 bytes on AArch64, the key schedules of eight nodes being
+  side by side.
+
+### Added
+
+- `--cfg quadric_mqom_backend="portable"` (in `RUSTFLAGS`) forces the bitsliced block cipher on
+  every target: a configuration of the final build, not a feature that a dependency could turn
+  on, for testing that path on processors that have the AES instructions. CI runs the tests, the
+  known answers, clippy and the constant-time check under Valgrind with it on x86-64 and arm64
+  Linux.
+
 ## [0.1.0] - 2026-12-07
 
 First release.
