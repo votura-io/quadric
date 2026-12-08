@@ -53,6 +53,15 @@ impl Field {
         Self::below_q(x - t * self.q, self.q)
     }
 
+    /// [`Field::reduce`] with its last step as side-channel-toolkit's constant-time comparison and
+    /// selection, for scalar code on secrets (see [`Field::reduce16_opaque`]).
+    #[inline(always)]
+    pub(crate) fn reduce_opaque(&self, x: u32) -> u8 {
+        let t = ((u64::from(x) * self.m32) >> 32) as u32;
+        let r = x - t * self.q;
+        side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q)) as u8
+    }
+
     /// `x mod q` for `x < 2^16`, in 32-bit arithmetic (vectorizable).
     #[inline(always)]
     pub(crate) fn reduce16(&self, x: u32) -> u8 {
@@ -247,7 +256,7 @@ impl Field {
 
 /// [`dot`] of `a` with each of the N slices of `b`, which have its length.
 #[inline(always)]
-fn dot_n<const N: usize>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
+pub(crate) fn dot_n<const N: usize>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         neon::dot_n(a, b)
@@ -273,8 +282,8 @@ pub(crate) fn dot(a: &[u8], b: &[u8]) -> u32 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use core::arch::aarch64::{
-        uint32x4_t, vdupq_n_u32, vget_low_u8, vld1_u8, vld1q_u8, vmull_high_u8, vmull_u8,
-        vpadalq_u16,
+        uint32x4_t, vaddq_u32, vdupq_n_u32, vget_low_u8, vld1_u8, vld1q_u8, vmull_high_u8,
+        vmull_u8, vpadalq_u16,
     };
 
     /// The sum of the four lanes of `v`.
@@ -304,14 +313,17 @@ mod neon {
         // SAFETY: NEON is in the target (the cfg), and every load reads 16 or 8 bytes below
         // `len` of slices of length `len`.
         unsafe {
+            // the low and the high halves accumulate apart, two independent chains of `UADALP`
+            // a sum rather than one, which its latency would bound
             let mut acc = [vdupq_n_u32(0); N];
+            let mut acc_hi = [vdupq_n_u32(0); N];
             let mut at = 0;
             while at + 16 <= len {
                 let x = vld1q_u8(a.as_ptr().add(at));
-                for (acc_i, b_i) in acc.iter_mut().zip(&b) {
+                for ((lo, hi), b_i) in acc.iter_mut().zip(acc_hi.iter_mut()).zip(&b) {
                     let y = vld1q_u8(b_i.as_ptr().add(at));
-                    *acc_i = vpadalq_u16(*acc_i, vmull_u8(vget_low_u8(x), vget_low_u8(y)));
-                    *acc_i = vpadalq_u16(*acc_i, vmull_high_u8(x, y));
+                    *lo = vpadalq_u16(*lo, vmull_u8(vget_low_u8(x), vget_low_u8(y)));
+                    *hi = vpadalq_u16(*hi, vmull_high_u8(x, y));
                 }
                 at += 16;
             }
@@ -324,7 +336,7 @@ mod neon {
                 at += 8;
             }
             core::array::from_fn(|i| {
-                let mut sum = sum_lanes(acc[i]);
+                let mut sum = sum_lanes(vaddq_u32(acc[i], acc_hi[i]));
                 // at most seven products, kept scalar: vectorized, this loop would end in `FMOV`
                 for (&x, &y) in a[at..].iter().zip(&b[i][at..]) {
                     sum = core::hint::black_box(sum + u32::from(x) * u32::from(y));

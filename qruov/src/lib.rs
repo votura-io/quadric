@@ -68,7 +68,11 @@
 //! candidate row and uses masked row operations and inverses by exponentiation, so the pivot
 //! columns stay secret. Rejection sampling of secret bytes (S', the vinegar variables, the free
 //! variables and the hashes of the salts tried) runs as data-parallel compactions without
-//! branches. The reductions modulo q are multiplications. P1 and P2 are public, so the AES
+//! branches. The reductions modulo q are multiplications. Key generation computes P3 by the
+//! evaluation and interpolation transform of the package's optimized code (EMI): LL products of
+//! matrices over F_q in place of the products over the ring, the transform sums of products and
+//! masked folds, the products dot products whose sums end with side-channel-toolkit's
+//! constant-time selection. P1 and P2 are public, so the AES
 //! instances expand them with the AES instructions where the processor has them (`AESE` on
 //! AArch64, AES-NI on x86-64, detected at run time with the feature `std`), and with the `aes`
 //! crate elsewhere. With the feature `constant-time`, key generation and signing run with Arm's
@@ -151,6 +155,7 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
+mod emi;
 mod field;
 mod pack;
 mod params;
@@ -603,7 +608,7 @@ fn keygen_inner(params: &Params, seed_sk: &[u8]) -> KeyPair {
     #[cfg(feature = "constant-time")]
     let _dit = side_channel_toolkit::dit::DitGuard::new();
     let (seed_pk, s) = expand_sk(params, seed_sk);
-    let mut p3 = qr::public_p3(params, &seed_pk, &s);
+    let mut p3 = emi::public_p3(params, &seed_pk, &s);
     // P3 is the public key (`ctgrind`)
     ctgrind::public(&mut p3[..]);
     let mut bytes = Vec::with_capacity(params.pk_bytes());

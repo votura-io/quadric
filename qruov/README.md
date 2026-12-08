@@ -78,6 +78,14 @@ for example `qruov1q127l3v156m54aes`.
   one on streams that draw the rejected value often, and the linear solver against a Gaussian
   elimination with branches, on random systems of every rank from m down to m − ∆ − 2, consistent
   and not: the rank, the refusal below m − ∆, the consistency and the solution.
+* **The transform of key generation** (unit tests): its tables against the multiplication of the
+  ring, for sums of products of random elements of each q and ℓ, `reeval` against `eval` after
+  `interp`; its sums against the direct ones at the largest inputs, reduced below q or only below
+  256; the products of planes against dot products; and P3 against that of the dot products of
+  the coefficients (0.1.0) for random secret matrices of one instance of each q and ℓ.
+* **Rejection sampling of public bytes** (unit test): against the rule of the specification,
+  byte by byte, for the three q, on streams with few and with many values to reject, tails that
+  run out and lengths around the words.
 * **AES-128 in counter mode** (unit tests): every backend of the processor against the `aes`
   crate for streams of 0 to 1,000 bytes and several stream numbers, and the FIPS 197 block. CI runs
   the tests and the known answers also with the `aes` crate forced
@@ -125,12 +133,20 @@ nothing else that is secret decides a branch or a memory address:
   (q = 2^k − 1), never by division. Products of the public matrices by secret vectors are F_q dot
   products of the public rows with matrices formed from the secrets, on NEON on AArch64 and in
   portable code, which the compiler vectorizes, elsewhere.
+* **Key generation** computes P3 by the evaluation and interpolation transform of the package's
+  optimized code (EMI): each ring element becomes LL values in F_q (5 for ℓ = 3, 19 or 23 for
+  ℓ = 10), a product of matrices over the ring becomes LL products of matrices over F_q, and the
+  interpolation folds the reduction modulo f in. The matrices of the transform are public, the
+  values of S' and of the products secret: the transform is sums of products and masked folds in
+  16-bit lanes (`UMLAL`, `USHL`, `UMIN`, `UZP1` on NEON), and the products are F_q dot products
+  whose sums end with side-channel-toolkit's constant-time selection.
 * **The signature** s is brought to its canonical sign (the smaller of s and −s) without a branch,
   then published.
 * **The public matrices** P1 and P2 are public, and so are their streams, so the AES instances
   expand them on the AES instructions where the processor has them (`AESE` and `AESMC` on
   AArch64, AES-NI and VAES on x86-64, detected at run time with the feature `std`) and with the
-  `aes` crate elsewhere, and their rejection sampling branches.
+  `aes` crate elsewhere, and their rejection sampling branches: eight bytes at a time for q = 31
+  and 127, by prefix counts for q = 7, which rejects one byte in eight.
 
 Key generation and signing run with Arm's DIT set where the processor has it
 ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time of every
@@ -141,13 +157,16 @@ is constant time in every build.
 Every instruction that the AArch64 release builds for macOS and Linux apply to secrets is a
 data-independent-time instruction of the Arm Architecture Reference Manual (DDI 0487 M.d, section
 B1.5.6 and the operational information of each instruction), the SHA-3 instructions of the
-`keccak` crate's SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included. That took three changes, seen in
+`keccak` crate's SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included. That took four changes, seen in
 the assembly (rustc 1.100.1, checked on 2026-12-08):
 
 * The dot products over F_q are NEON code on AArch64 (`UMULL` and `UADALP`), whose sums leave
   the vector registers by `ADDV` and `UMOV` written as assembly, with their last few products
   kept scalar, and the multiplier and the masks of the row operations enter the vector registers
   from memory: LLVM used `FMOV` (general) in all three places, which is not on Arm's list.
+* The transform of key generation runs on NEON intrinsics, eight lanes of 16 bits at a time:
+  written as plain Rust, LLVM split its sums into pieces of every width and moved one of them out
+  with `FMOV` (general).
 * The masks of the echelon form and of the canonical sign pass through optimization barriers
   (`core::hint::black_box`). Without them LLVM turned the masked selections on the pivot count
   into branches, in the AArch64 assembly and under Valgrind on x86-64.
@@ -255,9 +274,9 @@ AVX2 build (`Optimized_Implementation/avx2`) is 3.8 to 16 times faster than this
 generation, 1.9 to 6.7 at signing and 1.4 to 6.8 at verification there: this version has no AVX2
 code, which is planned.
 
-Key generation uses at most 3,583 bytes of stack on AArch64 and signing 4,671, in every instance
-(the probe's maximum over eight cold threads, without `zeroize`), since the matrices are on the
-heap. The 16 KiB wipe is about 3.5 times the larger.
+Key generation uses at most 3,304 bytes of stack on AArch64 and signing 3,832, in every instance
+(side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`),
+since the matrices are on the heap. The 16 KiB wipe is about 4.3 times the larger.
 
 ## License
 

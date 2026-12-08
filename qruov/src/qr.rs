@@ -127,7 +127,10 @@ pub(crate) fn column_phis(field: &Field, params: &Params, s: &[u8]) -> wipe::Sec
 }
 
 /// The upper triangles of `P_i,3 = −S'ᵀ·P_i,1·S' + P_i,2ᵀ·S' + S'ᵀ·P_i,2` for every equation, as
-/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2).
+/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2), by F_q dot products of the
+/// coefficients (0.1.0): the oracle of the tests for the transform of key generation
+/// ([`crate::emi::public_p3`]).
+#[cfg(test)]
 pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]) -> Vec<u8> {
     let field = Field::new(params);
     let (ell, v, m) = (params.ell(), params.big_v(), params.big_m());

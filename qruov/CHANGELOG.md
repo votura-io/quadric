@@ -3,6 +3,31 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- Key generation computes P3 by the evaluation and interpolation transform (EMI) of the package's
+  optimized code: the products of matrices over the ring become LL products of matrices over F_q
+  (5 planes for ℓ = 3, 19 for q = 31 and 127 with ℓ = 10, 23 for q = 7), their rows padded to 16
+  bytes, the reductions lazy where a product comes next. The transform runs on NEON on AArch64 and
+  in portable code elsewhere. The same keys, byte for byte.
+- Rejection sampling of the public matrices and of the hash of verification reads eight bytes at
+  a time and replaces only the rejected ones for q = 31 and 127, and places the replacements by
+  prefix counts without a branch for q = 7.
+- The dot products of NEON keep the low and the high halves of each step in accumulators of their
+  own, which halves the chain of dependent additions.
+- The sums of the products of key generation and of the linear system of signing end with
+  side-channel-toolkit's constant-time selection (`ct::Mask`), as the reductions of 0.1.0's last
+  fix did.
+- On the Apple M4, against 0.1.0 (two runs of each alternated per instance): key generation takes
+  1.11 to 3.53 times less time (q = 7 the most), signing 1.07 to 1.58 times less, verification
+  1.07 to 2.28 times less. On an AMD EPYC (Zen 3), where the transform runs as portable code: key
+  generation takes 1.07 to 2.21 times less time, except for the smallest instance (1q127L3), up
+  to 7 % more. For q = 31 and q = 127, verification takes 1.02 to 1.80 times less time, signing
+  from about as long as before to 1.25 times less. For q = 7, signing and verification take up to
+  10 % more time (5 to 10 % with both builds run from the same directory).
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
