@@ -3,6 +3,14 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- side-channel-toolkit 0.1.8 at least, the latest release (was 0.1.1). Its stack wipe is always
+  inlined into the function that calls it now, so the area it overwrites after key generation and
+  signing starts right below that function's frame.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed
