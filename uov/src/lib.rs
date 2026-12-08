@@ -82,6 +82,13 @@
 //! secret marked undefined ([`ctgrind`], the feature `ctgrind`),
 //! which then reports each branch and each memory address that depends on a secret.
 //!
+//! # Backends
+//!
+//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 or
+//! else SSSE3 on x86-64 processors that have them, and the portable products elsewhere. All give
+//! the same outputs. AES-128-CTR, whose inputs are all public, uses the AES instructions where the
+//! processor has them (FEAT_AES, AES-NI, VAES) and the `aes` crate elsewhere.
+//!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
@@ -140,8 +147,6 @@ mod prng;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
-use crate::gf256::Backend;
-
 use rand_core::CryptoRng;
 use shake::{
     Shake256,
@@ -194,6 +199,63 @@ impl core::fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// The code that multiplies on this processor ([`Backend::selected`]): the products of vectors by
+/// field elements in key generation, the expansion of a secret seed, signing and verification,
+/// and the Gaussian elimination of signing. Every backend gives the same outputs. With the feature
+/// `constant-time`, each runs on secrets without a branch or a memory address that depends on
+/// them (see the side channels above).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Backend {
+    /// NEON on AArch64: table lookups in registers (`TBL`).
+    Neon,
+    /// AVX2 on x86-64 processors that have it: table lookups in registers (`VPSHUFB`), 32 bytes at
+    /// a time.
+    Avx2,
+    /// SSSE3 on x86-64 processors that have it but not AVX2: table lookups in registers
+    /// (`PSHUFB`), 16 bytes at a time.
+    Ssse3,
+    /// The portable products, eight bytes at a time in a `u64`.
+    Portable,
+}
+
+impl Backend {
+    /// The backend of this build on this processor: NEON on AArch64 targets with NEON, on x86-64
+    /// AVX2 or else SSSE3 where the processor has them (detected at run time with the feature
+    /// `std`, otherwise only if the target enables them), and the portable products elsewhere.
+    /// `--cfg quadric_uov_backend="portable"` forces the portable products everywhere, and
+    /// `"ssse3"` keeps x86-64 from AVX2.
+    #[must_use]
+    pub fn selected() -> Self {
+        match gf256::Backend::detect() {
+            gf256::Backend::Portable => Self::Portable,
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            gf256::Backend::Neon => Self::Neon,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            gf256::Backend::Ssse3(_) => Self::Ssse3,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            gf256::Backend::Avx2(_) => Self::Avx2,
+        }
+    }
+
+    /// The name of the backend: `"neon"`, `"avx2"`, `"ssse3"` or `"portable"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Neon => "neon",
+            Self::Avx2 => "avx2",
+            Self::Ssse3 => "ssse3",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+impl core::fmt::Display for Backend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
     if bytes.len() == expected {
         Ok(())
@@ -238,6 +300,7 @@ fn expand_p1_p2(params: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Vec<u8>, Vec
 }
 
 /// A key pair: the expanded secret key and the compressed public key.
+#[derive(Clone, Debug)]
 pub struct KeyPair {
     /// The secret key.
     pub secret: SecretKey,
@@ -277,7 +340,7 @@ fn keygen_inner(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
     ctgrind::public(&mut pk_seed);
     let (p1, p2) = expand_p1_p2(params, &pk_seed);
     let mut p3 = vec![0u8; params.p3_bytes()];
-    let s = matrix::s_and_p3(Backend::detect(), params, &p1, p2, &o, Some(&mut p3));
+    let s = matrix::s_and_p3(gf256::Backend::detect(), params, &p1, p2, &o, Some(&mut p3));
     ctgrind::public(&mut p3[..]);
     KeyPair {
         secret: SecretKey {
@@ -382,7 +445,7 @@ impl SecretKey {
         let (mut pk_seed, o) = expand_seed(params, seed);
         ctgrind::public(&mut pk_seed);
         let (p1, p2) = expand_p1_p2(params, &pk_seed);
-        let s = matrix::s_and_p3(Backend::detect(), params, &p1, p2, &o, None);
+        let s = matrix::s_and_p3(gf256::Backend::detect(), params, &p1, p2, &o, None);
         Self {
             params: *params,
             seed: *seed,
@@ -490,10 +553,10 @@ fn sign_core(
     o: &[u8],
     msg: &[u8],
     salt: &[u8; SALT_BYTES],
-    linear: impl Fn(Backend, &[gf256::MulTable]) -> Vec<u8>,
+    linear: impl Fn(gf256::Backend, &[gf256::MulTable]) -> Vec<u8>,
 ) -> Result<Signature, Error> {
     let (v, m) = (p.v(), p.m());
-    let b = Backend::detect();
+    let b = gf256::Backend::detect();
     let mut h = Shake256::default();
     h.update(msg);
     h.update(salt);
@@ -776,7 +839,7 @@ impl CompressedPublicKey {
 /// row of the upper triangle. It uses no memory address that depends on `x`, which may be secret
 /// (crate docs, "Side channels"): the point's tables and the partial sums are wiped.
 struct Evaluation {
-    b: Backend,
+    b: gf256::Backend,
     xt: wipe::Secret<Vec<gf256::MulTable>>,
     y: Vec<u8>,
     tmp: wipe::Scratch,
@@ -786,7 +849,7 @@ impl Evaluation {
     /// The sum over no rows at `x`, a point of `n` elements.
     fn new(params: &Params, x: &[u8]) -> Self {
         let m = params.m();
-        let b = Backend::detect();
+        let b = gf256::Backend::detect();
         Self {
             b,
             xt: wipe::Secret::new(b.tables(x)),
@@ -990,6 +1053,68 @@ mod tests {
     #[test]
     fn zeroize_takes_effect_in_side_channel_toolkit() {
         assert_eq!(wipe::ENABLED, cfg!(feature = "zeroize"));
+    }
+
+    /// The report names the backend that the dispatch takes: NEON wherever the target has it, on
+    /// x86-64 AVX2 or else SSSE3 where the processor has them (or the target enables them, without
+    /// `std`), the portable products otherwise, and always with
+    /// `--cfg quadric_uov_backend="portable"`. `"ssse3"` keeps x86-64 from AVX2.
+    #[test]
+    fn backend_report_follows_the_dispatch() {
+        let selected = Backend::selected();
+        let forced = cfg!(quadric_uov_backend = "portable");
+        let expected = if forced {
+            Backend::Portable
+        } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+            Backend::Neon
+        } else {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let (avx2, ssse3) = (
+                has_x86_feature!("avx2") && !cfg!(quadric_uov_backend = "ssse3"),
+                has_x86_feature!("ssse3"),
+            );
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let (avx2, ssse3) = (false, false);
+            if avx2 {
+                Backend::Avx2
+            } else if ssse3 {
+                Backend::Ssse3
+            } else {
+                Backend::Portable
+            }
+        };
+        assert_eq!(selected, expected);
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if !forced && !cfg!(quadric_uov_backend = "ssse3") {
+            assert_eq!(
+                selected == Backend::Avx2,
+                std::arch::is_x86_feature_detected!("avx2")
+            );
+        }
+        assert_eq!(format!("{selected}"), selected.name());
+        assert_eq!(
+            [
+                Backend::Neon,
+                Backend::Avx2,
+                Backend::Ssse3,
+                Backend::Portable
+            ]
+            .map(Backend::name),
+            ["neon", "avx2", "ssse3", "portable"]
+        );
+        eprintln!("backend: {selected}");
+    }
+
+    /// A key pair clones and prints without its secrets: the secret key's `Debug` is redacted.
+    #[test]
+    fn key_pair_clones_and_prints_without_secrets() {
+        let pair = keygen_from_seed(&Params::IP, &[7u8; SK_SEED_BYTES]);
+        let copy = pair.clone();
+        assert!(copy.secret == pair.secret);
+        assert_eq!(copy.public, pair.public);
+        let shown = format!("{pair:?}");
+        assert!(shown.contains("KeyPair"));
+        assert!(!shown.contains("[7, 7, 7"));
     }
 
     /// A dense matrix over GF(256), row major.

@@ -5,6 +5,16 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ## [Unreleased]
 
+### Added
+
+- `Backend` and `Backend::selected`, which tell which code multiplies on the running processor
+  (`Neon`, `Avx2`, `Ssse3`, `Portable`), with `Backend::name` and `Display`, as quadric-mayo's.
+  `tests/ctgrind.rs` prints it.
+- `KeyPair` is `Clone` and `Debug`. Its `Debug` shows the parameter set and the public seed, not
+  the secret key.
+- The README states the minimum Rust version policy: a new minimum comes only in a minor release,
+  and only to a compiler stable for at least six months.
+
 ### Changed
 
 - side-channel-toolkit 0.1.8 at least, the latest release (was 0.1.1). Its stack wipe is always

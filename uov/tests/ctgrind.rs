@@ -20,8 +20,8 @@
 //! checks nothing, and fails if `CTGRIND_REQUIRED=1`.
 
 use quadric_uov::{
-    CompressedPublicKey, CompressedSecretKey, Params, SALT_BYTES, SK_SEED_BYTES, SecretKey,
-    keygen_from_seed,
+    Backend, CompressedPublicKey, CompressedSecretKey, Params, SALT_BYTES, SK_SEED_BYTES,
+    SecretKey, keygen_from_seed,
 };
 use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};
 use rand_core::Infallible;
@@ -74,42 +74,7 @@ fn main() {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);
     }
-    // The products that the crate picks (`gf256::Backend::detect`), so that the log names the path
-    // that was checked: detected at run time with the feature `std`, otherwise as the target is
-    // compiled.
-    #[cfg(target_arch = "x86_64")]
-    {
-        let std = cfg!(feature = "std");
-        let avx2 = if std {
-            std::arch::is_x86_feature_detected!("avx2")
-        } else {
-            cfg!(target_feature = "avx2")
-        };
-        let ssse3 = if std {
-            std::arch::is_x86_feature_detected!("ssse3")
-        } else {
-            cfg!(target_feature = "ssse3")
-        };
-        let path = if cfg!(quadric_uov_backend = "portable") {
-            "portable products, forced by the cfg"
-        } else if avx2 && !cfg!(quadric_uov_backend = "ssse3") {
-            "AVX2 products"
-        } else if ssse3 {
-            "SSSE3 products"
-        } else {
-            "portable products"
-        };
-        eprintln!("ctgrind: x86-64 with AVX2 {avx2}, SSSE3 {ssse3}: the {path}");
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    eprintln!(
-        "ctgrind: AArch64: the {}",
-        if cfg!(quadric_uov_backend = "portable") {
-            "portable products, forced by the cfg"
-        } else {
-            "NEON products"
-        },
-    );
+    eprintln!("ctgrind: backend {}", Backend::selected());
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6374_7667));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_else(|_| "Ip,III,V".into());
     for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {

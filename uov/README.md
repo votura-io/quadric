@@ -82,6 +82,8 @@ takes the caller's generator, a `CryptoRng` of `rand_core` 0.10 (re-exported as
   the portable path), and Memcheck must report nothing. CI also runs the tests and the known
   answers on each of these paths, and builds the crate without `std` for `aarch64-unknown-none`,
   `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
+* **Backends** (unit test): `Backend::selected` against the dispatch of the products, with each
+  `--cfg quadric_uov_backend`. A key pair clones and prints without its secrets.
 
 ## Provenance of the known answers
 
@@ -172,6 +174,20 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
   feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
+
+`Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx2`, `Ssse3`
+or `Portable`. To force the portable products, and the `aes` crate in place of the AES
+instructions, build with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'`, and `"ssse3"` keeps
+x86-64 from AVX2 and VAES. It is a configuration of the final build, as the `aes` crate's
+`--cfg aes_backend="soft"`, not a feature, so that no dependency can slow down every user of the
+crate. The outputs are the same, and CI runs the known answers and the constant-time check with
+each.
+
+## Minimum Rust version
+
+Rust 1.95 (`rust-version`), which CI tests next to the latest stable compiler. A new minimum is a
+minor release (0.2 to 0.3 before 1.0), never a patch release, and only to a compiler that has been
+stable for at least six months.
 
 ## Performance
 
