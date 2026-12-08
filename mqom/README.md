@@ -115,13 +115,14 @@ opened ones, the shares that the leaves expand into, and the lines they define. 
 * **The products of the PIOP** (the lines' coefficients times their opening points, over the τ
   repetitions) run lane by lane, sixteen GF(256) products a step: on NEON by `PMULL` of eight
   lanes, the sums kept unreduced (16-bit polynomials, the reduction being linear) and reduced once
-  a sum by `SHRN`, `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory; elsewhere
-  by shift and add on eight lanes in a word. A product of GF(2¹⁶) is three of GF(256) (Karatsuba).
+  a sum by `SHRN`, `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory. Elsewhere
+  they run by shift and add on eight lanes in a word. A product of GF(2¹⁶) is three of GF(256)
+  (Karatsuba).
 * **Every other product of secrets** (the batching by Γ, the folding of the shares along the Gray
   code, the lift of GF(16) into GF(256)) is branch-free: on AArch64 a carry-less product in
   assembly whose instructions are all data-independent-time ones (`INS`, `PMULL`, `PMUL`, `UMOV`,
   among others), since the compiler moved the operands of the shift-and-add product into vector
-  registers with `FMOV` (general), which DIT does not cover; elsewhere shift and add.
+  registers with `FMOV` (general), which DIT does not cover. Elsewhere it is shift and add.
 * **The grinding** and the choice of the opened leaves work on public values. The number of
   grinding trials varies, but depends only on `sig_id`, which the signature shows (specification,
   section 4.5).
