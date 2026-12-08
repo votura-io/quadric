@@ -79,13 +79,13 @@ for example `qruov1q127l3v156m54aes`.
   elimination with branches, on random systems of every rank from m down to m − ∆ − 2, consistent
   and not: the rank, the refusal below m − ∆, the consistency and the solution.
 * **The transform of key generation** (unit tests): its tables against the multiplication of the
-  ring, for sums of products of random elements of each q and ℓ, `reeval` against `eval` after
-  `interp`; its sums against the direct ones at the largest inputs, reduced below q or only below
-  256; the products of planes against dot products; and P3 against that of the dot products of
+  ring, for sums of products of random elements of each q and ℓ, and `reeval` against `eval`
+  after `interp`. Its sums against the direct ones at the largest inputs, reduced below q or only
+  below 256. The products of planes against dot products. P3 against that of the dot products of
   the coefficients (0.1.0) for random secret matrices of one instance of each q and ℓ.
 * **Rejection sampling of public bytes** (unit test): against the rule of the specification,
   byte by byte, for the three q, on streams with few and with many values to reject, tails that
-  run out and lengths around the words.
+  run out, and heads and tails around the words of eight bytes and the blocks of 64.
 * **AES-128 in counter mode** (unit tests): every backend of the processor against the `aes`
   crate for streams of 0 to 1,000 bytes and several stream numbers, and the FIPS 197 block. CI runs
   the tests and the known answers also with the `aes` crate forced
@@ -145,8 +145,9 @@ nothing else that is secret decides a branch or a memory address:
 * **The public matrices** P1 and P2 are public, and so are their streams, so the AES instances
   expand them on the AES instructions where the processor has them (`AESE` and `AESMC` on
   AArch64, AES-NI and VAES on x86-64, detected at run time with the feature `std`) and with the
-  `aes` crate elsewhere, and their rejection sampling branches: eight bytes at a time for q = 31
-  and 127, by prefix counts for q = 7, which rejects one byte in eight.
+  `aes` crate elsewhere, and their rejection sampling branches: it finds the rejected bytes of
+  each block of 64 as the bits of a mask, eight bytes at a time, and replaces each by the next
+  accepted byte of the tail, which it reads only as far as needed.
 
 Key generation and signing run with Arm's DIT set where the processor has it
 ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time of every
@@ -217,62 +218,60 @@ compiler stable for at least six months.
 Against the package's optimized implementation (`Optimized_Implementation/opt`, portable C,
 built with `-O3` as its makefile does, Apple clang 21, OpenSSL 3.5.10 for AES and SHAKE, and
 `-mcpu=native` made no difference) on the Apple M4, in milliseconds: the median of 21 runs of key
-generation, signing of 32 bytes and verification, the mean of two such runs of each side
-alternated per instance (C, this crate, this crate, C), rustc 1.100.1, default features, measured
-on 2026-12-08 with a load average of 2.9 to 8.9. A ratio above 1 means this crate is faster. The
-two runs of a side agree within 5.7 % everywhere (the two instances with q = 7 at level 5 ran
-again after the load rose during their first run).
+generation, signing of 32 bytes and verification, the mean of four such runs of each side from
+two passes that alternate the sides per instance (C, this crate, this crate, C), rustc 1.100.1,
+default features, measured on 2026-12-08 with a load average of 2.5 to 3.8. A ratio above 1 means
+this crate is faster. The runs of a side differ by up to 16 %.
 
 | instance | keygen, C / this crate (ms) | sign | verify | C ÷ this crate: keygen, sign, verify |
 |---|---|---|---|---|
-| qruov1q127l3v156m54aes | 1.42 / 1.17 | 0.323 / 0.334 | 0.178 / 0.181 | 1.21, 0.97, 0.98 |
-| qruov1q127l3v156m54shake | 1.72 / 1.45 | 0.615 / 0.625 | 0.468 / 0.468 | 1.18, 0.98, 1.00 |
-| qruov1q127l10v540m60aes | 5.13 / 4.18 | 9.23 / 1.13 | 0.532 / 0.404 | 1.23, 8.18, 1.32 |
-| qruov1q127l10v540m60shake | 5.94 / 4.98 | 10 / 1.94 | 1.35 / 1.21 | 1.19, 5.17, 1.12 |
-| qruov1q31l3v165m60aes | 2.03 / 1.76 | 0.480 / 0.546 | 0.269 / 0.343 | 1.15, 0.88, 0.79 |
-| qruov1q31l3v165m60shake | 2.42 / 2.2 | 0.863 / 0.937 | 0.661 / 0.723 | 1.10, 0.92, 0.91 |
-| qruov1q31l10v600m70aes | 7.07 / 7.43 | 13.6 / 2.06 | 0.992 / 0.956 | 0.95, 6.61, 1.04 |
-| qruov1q31l10v600m70shake | 8.28 / 8.59 | 14.8 / 3.24 | 2.16 / 2.15 | 0.96, 4.57, 1.01 |
-| qruov1q7l10v740m100aes | 35.6 / 24.5 | 32.7 / 5.13 | 4.52 / 2.44 | 1.45, 6.38, 1.86 |
-| qruov1q7l10v740m100shake | 38.6 / 27.8 | 35.7 / 8.08 | 7.44 / 5.5 | 1.39, 4.42, 1.35 |
-| qruov3q127l3v228m78aes | 10.2 / 4.51 | 1.2 / 0.928 | 0.520 / 0.533 | 2.27, 1.29, 0.98 |
-| qruov3q127l3v228m78shake | 11.1 / 5.5 | 2.06 / 1.79 | 1.37 / 1.39 | 2.03, 1.15, 0.99 |
-| qruov3q127l10v820m90aes | 18.2 / 21.9 | 31.4 / 3.9 | 1.77 / 1.3 | 0.83, 8.04, 1.36 |
-| qruov3q127l10v820m90shake | 20.9 / 24.5 | 34.4 / 6.63 | 4.4 / 4.04 | 0.85, 5.18, 1.09 |
-| qruov3q31l3v246m87aes | 7.87 / 7.47 | 1.44 / 1.63 | 0.893 / 1.03 | 1.05, 0.89, 0.87 |
-| qruov3q31l3v246m87shake | 9 / 8.57 | 2.59 / 2.78 | 2.03 / 2.18 | 1.05, 0.93, 0.93 |
-| qruov3q31l10v890m100aes | 35.7 / 33 | 41.6 / 6.3 | 3.01 / 2.87 | 1.08, 6.61, 1.05 |
-| qruov3q31l10v890m100shake | 39.9 / 36.5 | 45.6 / 9.95 | 6.61 / 6.55 | 1.09, 4.58, 1.01 |
-| qruov3q7l10v1100m140aes | 126 / 98.8 | 96.9 / 15 | 14.1 / 7.28 | 1.27, 6.47, 1.94 |
-| qruov3q7l10v1100m140shake | 135 / 108 | 106 / 23.9 | 22.7 / 16.2 | 1.25, 4.44, 1.40 |
-| qruov5q127l3v306m105aes | 15.8 / 13.4 | 2.37 / 2.13 | 1.24 / 1.25 | 1.18, 1.11, 1.00 |
-| qruov5q127l3v306m105shake | 17.8 / 15.4 | 4.38 / 4.18 | 3.25 / 3.3 | 1.16, 1.05, 0.99 |
-| qruov5q127l10v1040m110aes | 55.9 / 48.1 | 59.4 / 7.21 | 3.39 / 2.46 | 1.16, 8.24, 1.38 |
-| qruov5q127l10v1040m110shake | 60.9 / 53.3 | 65.1 / 12.5 | 8.51 / 7.74 | 1.14, 5.21, 1.10 |
-| qruov5q31l3v324m114aes | 43.9 / 19.6 | 3.39 / 3.48 | 2.04 / 2.26 | 2.24, 0.97, 0.90 |
-| qruov5q31l3v324m114shake | 46.4 / 22.3 | 5.94 / 6.1 | 4.6 / 4.87 | 2.08, 0.97, 0.95 |
-| qruov5q31l10v1120m120aes | 50.1 / 68.3 | 76.5 / 11.4 | 5.76 / 5.32 | 0.73, 6.71, 1.08 |
-| qruov5q31l10v1120m120shake | 56.9 / 75.2 | 86.3 / 18.3 | 12.6 / 12.2 | 0.76, 4.73, 1.03 |
-| qruov5q7l10v1490m190aes | 251 / 340 | 241 / 38.8 | 34.6 / 17.9 | 0.74, 6.22, 1.93 |
-| qruov5q7l10v1490m190shake | 273 / 364 | 267 / 60.8 | 56.9 / 40.2 | 0.75, 4.39, 1.42 |
+| qruov1q127l3v156m54aes | 1.39 / 1.03 | 0.319 / 0.286 | 0.177 / 0.104 | 1.36, 1.11, 1.70 |
+| qruov1q127l3v156m54shake | 1.7 / 1.31 | 0.613 / 0.571 | 0.469 / 0.383 | 1.30, 1.07, 1.22 |
+| qruov1q127l10v540m60aes | 5.12 / 2.62 | 8.61 / 0.770 | 0.531 / 0.242 | 1.96, 11.18, 2.19 |
+| qruov1q127l10v540m60shake | 5.98 / 3.41 | 9.48 / 1.56 | 1.34 / 1.03 | 1.75, 6.09, 1.31 |
+| qruov1q31l3v165m60aes | 1.99 / 1.32 | 0.465 / 0.370 | 0.270 / 0.135 | 1.51, 1.26, 2.00 |
+| qruov1q31l3v165m60shake | 2.39 / 1.69 | 0.854 / 0.746 | 0.647 / 0.503 | 1.41, 1.15, 1.29 |
+| qruov1q31l10v600m70aes | 7.05 / 3.53 | 13 / 1.21 | 0.979 / 0.425 | 2.00, 10.73, 2.31 |
+| qruov1q31l10v600m70shake | 8.28 / 4.7 | 14.2 / 2.39 | 2.16 / 1.58 | 1.76, 5.96, 1.37 |
+| qruov1q7l10v740m100aes | 35.6 / 10.6 | 31.5 / 3.25 | 4.54 / 1.33 | 3.37, 9.69, 3.42 |
+| qruov1q7l10v740m100shake | 38.7 / 13.4 | 34.3 / 6.21 | 7.45 / 4.25 | 2.90, 5.52, 1.75 |
+| qruov3q127l3v228m78aes | 10.3 / 3.15 | 1.21 / 0.758 | 0.525 / 0.282 | 3.26, 1.59, 1.86 |
+| qruov3q127l3v228m78shake | 11.2 / 4.14 | 2.08 / 1.63 | 1.39 / 1.14 | 2.71, 1.27, 1.22 |
+| qruov3q127l10v820m90aes | 18.4 / 9.24 | 31.1 / 2.7 | 1.78 / 0.873 | 2.00, 11.52, 2.04 |
+| qruov3q127l10v820m90shake | 21.1 / 12 | 34.1 / 5.46 | 4.45 / 3.59 | 1.76, 6.24, 1.24 |
+| qruov3q31l3v246m87aes | 7.91 / 4.61 | 1.45 / 1.13 | 0.895 / 0.461 | 1.72, 1.28, 1.94 |
+| qruov3q31l3v246m87shake | 9.06 / 5.76 | 2.63 / 2.28 | 2.08 / 1.61 | 1.57, 1.16, 1.29 |
+| qruov3q31l10v890m100aes | 36.5 / 11.3 | 41.8 / 4.12 | 3.06 / 1.5 | 3.21, 10.15, 2.05 |
+| qruov3q31l10v890m100shake | 40.2 / 15 | 45 / 7.61 | 6.74 / 5.12 | 2.68, 5.92, 1.31 |
+| qruov3q7l10v1100m140aes | 127 / 32.2 | 99 / 9.46 | 14.3 / 3.99 | 3.95, 10.47, 3.58 |
+| qruov3q7l10v1100m140shake | 136 / 41.1 | 109 / 18.3 | 23 / 12.9 | 3.31, 5.93, 1.78 |
+| qruov5q127l3v306m105aes | 16.1 / 8.7 | 2.4 / 1.78 | 1.27 / 0.703 | 1.85, 1.35, 1.80 |
+| qruov5q127l3v306m105shake | 18 / 10.8 | 4.44 / 3.85 | 3.31 / 2.8 | 1.67, 1.15, 1.18 |
+| qruov5q127l10v1040m110aes | 56.5 / 17.9 | 61.4 / 5.04 | 3.44 / 1.73 | 3.16, 12.18, 1.98 |
+| qruov5q127l10v1040m110shake | 61.8 / 23.1 | 67.6 / 10.3 | 8.7 / 7.02 | 2.68, 6.55, 1.24 |
+| qruov5q31l3v324m114aes | 44.9 / 10.9 | 3.47 / 2.45 | 2.09 / 1.09 | 4.11, 1.42, 1.92 |
+| qruov5q31l3v324m114shake | 47.2 / 13.5 | 6.03 / 5.1 | 4.68 / 3.72 | 3.50, 1.18, 1.26 |
+| qruov5q31l10v1120m120aes | 50.9 / 20.2 | 81.2 / 6.95 | 5.86 / 2.68 | 2.52, 11.69, 2.18 |
+| qruov5q31l10v1120m120shake | 58.1 / 27.4 | 87.4 / 13.9 | 12.5 / 9.66 | 2.12, 6.27, 1.30 |
+| qruov5q7l10v1490m190aes | 251 / 92.6 | 247 / 23.3 | 35 / 9.81 | 2.71, 10.59, 3.57 |
+| qruov5q7l10v1490m190shake | 274 / 115 | 269 / 45.9 | 56.7 / 32.2 | 2.37, 5.87, 1.76 |
 
-Signing with ℓ = 10 is 4.4 to 8.2 times faster. The package's signing (`qruov_common_sign_scalar`,
-the same in its reference and portable optimized code) multiplies ring elements in scalar loops
-over their coefficients (`fql_dot`), where this crate forms the products as vectorized F_q dot
-products, which is probably the difference. With ℓ = 3 signing is within 0.88 to 1.29. Key
-generation is faster in 22 instances and slower in 8, by up to 1.37 times, all with ℓ = 10 (q = 31
-at levels 1 and 5, q = 127 at level 3, q = 7 at level 5): the package's key generation multiplies
-in the evaluation domain (its `emi_transform`), which needs fewer products for ℓ = 10, and is the
-algorithm of the next version. Verification is within 0.79 to 1.94, slower for q = 31 with ℓ = 3
-and faster for q = 7. The SHAKE instances spend much of their time in SHAKE128, which both sides
-compute one state at a time.
+This crate is faster everywhere. Signing with ℓ = 10 is 5.5 to 12.2 times faster: the package's
+signing (`qruov_common_sign_scalar`, the same in its reference and portable optimized code)
+multiplies ring elements in scalar loops over their coefficients (`fql_dot`), where this crate
+forms the products as vectorized F_q dot products, which is probably the difference. With ℓ = 3
+signing is 1.07 to 1.59 times faster. Key generation is 1.30 to 4.11 times faster, both sides
+multiplying in the evaluation domain (the package's `emi_transform`, this crate's since 0.1.1).
+Verification is 1.18 to 3.58 times faster, the most for q = 7 with AES (3.4 to 3.6). The SHAKE
+instances spend much of their time in SHAKE128, which both sides compute one state at a time.
 
-On x86-64 (AMD EPYC Milan, a shared machine at a load average of 82 to 107, medians of 11 runs,
-gcc 13.3, OpenSSL 3.0.13), against the same portable build, this crate signs 1.1 to 3.0 times
-faster, generates keys at 0.63 to 1.09 times its speed and verifies at 0.76 to 1.57. The package's
-AVX2 build (`Optimized_Implementation/avx2`) is 3.8 to 16 times faster than this crate at key
-generation, 1.9 to 6.7 at signing and 1.4 to 6.8 at verification there: this version has no AVX2
-code, which is planned.
+On x86-64 (AMD EPYC Milan, a shared machine at a load average of 112 to 145, medians of 11 runs,
+the mean of two runs of each side, gcc 13.3, OpenSSL 3.0.13, measured on 2026-12-08), against the
+same portable build, this crate signs 1.16 to 3.2 times faster, generates keys at 0.90 to 1.77
+times its speed and verifies at 0.92 to 2.48. The package's AVX2 build
+(`Optimized_Implementation/avx2`) is 3.3 to 8.3 times faster than this crate at key generation,
+1.8 to 5.3 at signing and 1.3 to 3.7 at verification there: this version has no AVX2 code, which
+is planned.
 
 Key generation uses at most 3,304 bytes of stack on AArch64 and signing 3,832, in every instance
 (side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`),

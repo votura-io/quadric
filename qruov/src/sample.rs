@@ -14,110 +14,107 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
-/// Rejection sampling on public bytes: the first `n` bytes of `buf` become the elements. For
-/// q = 31 and 127 the head is masked eight bytes at a time, and a word test finds the bytes equal
-/// to q: a word without one, the common case, costs a few instructions, and each rejected byte
-/// takes the next accepted byte of the tail, read only as far as needed. For q = 7 one byte in
-/// eight is rejected, which would mispredict that loop often, so the selections are branch-free
-/// ([`public_dense`]).
+/// Rejection sampling on public bytes: the first `n` bytes of `buf` become the elements. The head
+/// goes by blocks of 64 bytes: the bytes equal to q found by [`mask_word`] as the bits of a mask,
+/// then each of them replaced, in order, by the next accepted byte of the tail ([`Accepted`]).
+/// The loops branch on the masks, so a block costs about one mispredicted branch whatever the q
+/// (q = 7 rejects one byte in eight, q = 127 one in 128), and the tail is read only as far as the
+/// replacements need.
 pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
-    if q == 7 {
-        return public_dense(buf, n, q);
-    }
-    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    const HIGH: u64 = 0x8080_8080_8080_8080;
+    debug_assert!(q < 128, "the word test of `mask_word` needs q below 128");
     let (head, aux) = buf.split_at_mut(n);
-    let mut tail = aux.iter().map(|&x| x & q).filter(|&x| x != q);
-    let qs = u64::from_le_bytes([q; 8]);
-    let (words, rest) = head.as_chunks_mut::<8>();
-    for w in words {
-        let v = u64::from_le_bytes(*w) & qs;
-        // t has a zero byte exactly where v holds q, and every byte of t is below 128, so
-        // `t + 0x7f` sets the top bit of a byte exactly where that byte of t is not zero
-        let t = v ^ qs;
-        let mut rejected = !(t + LOW) & HIGH;
-        let mut bytes = v.to_le_bytes();
+    let mut tail = Accepted {
+        aux,
+        q,
+        pos: 0,
+        base: 0,
+        mask: 0,
+    };
+    let (blocks, rest) = head.as_chunks_mut::<64>();
+    for block in blocks {
+        let mut rejected = 0u64;
+        let (words, _) = block.as_chunks_mut::<8>();
+        for (k, w) in words.iter_mut().enumerate() {
+            let (v, flags) = mask_word(*w, q);
+            *w = v.to_le_bytes();
+            rejected |= flags << (8 * k);
+        }
         while rejected != 0 {
-            let i = (rejected.trailing_zeros() / 8) as usize;
-            bytes[i] = tail.next().unwrap_or(0);
+            block[rejected.trailing_zeros() as usize] = tail.next();
             rejected &= rejected - 1;
         }
-        *w = bytes;
     }
     for x in rest {
         let v = *x & q;
-        *x = if v == q { tail.next().unwrap_or(0) } else { v };
+        *x = if v == q { tail.next() } else { v };
     }
 }
 
-/// [`public`] for a q that rejects often: the accepted bytes of the tail move to its front, zeros
-/// after them, then each rejected byte of the head takes the next of them without a branch.
-#[inline(never)]
-fn public_dense(buf: &mut [u8], n: usize, q: u8) {
-    let (head, aux) = buf.split_at_mut(n);
-    let mut accepted = 0;
-    for i in 0..aux.len() {
-        let x = aux[i] & q;
-        aux[accepted] = x;
-        accepted += usize::from(x != q);
-    }
-    // the tail, read 16 bytes past its last accepted byte: zeros, the value once they run out
-    let mut tail = vec![0u8; accepted + 32];
-    tail[..accepted].copy_from_slice(&aux[..accepted]);
-    let mut next = 0;
-    let (chunks, rest) = head.as_chunks_mut::<16>();
-    for chunk in chunks {
-        next = fill_rejected(chunk, q, &tail, next.min(accepted));
-    }
-    for x in rest.iter_mut() {
-        let v = *x & q;
-        let rejected = v == q;
-        *x = if rejected {
-            tail[next.min(accepted)]
-        } else {
-            v
-        };
-        next += usize::from(rejected);
-    }
-}
-
-/// Masks the 16 bytes of `chunk`, replaces the bytes equal to q by `tail[next..]` in order, and
-/// returns the new `next`: the place of each among the rejected ones is a prefix count, eight
-/// bytes at a time by a multiplication by `0x0101…01` (each count below 256), and the values come
-/// from a window of 16 bytes of the tail.
+/// Eight bytes masked to the bits of q (as a little-endian word), and the flags of those equal to
+/// q as the bits of a byte, bit i for byte i. `v ^ q` has a zero byte exactly where v holds q, and
+/// every byte of it is below 128 (q is), so adding `0x7f` to each sets the top bit of a byte
+/// exactly where that byte is not zero, without a carry into the next. A multiplication gathers
+/// the eight flags, bits 8i, into the top byte: the factor has the bits 7k + 7 for k below 8, so
+/// flag i lands on bit 8i + 7k + 7, which is 56 + i for k = 7 − i and outside the top byte for
+/// every other k, and no two of these bits coincide, so nothing carries.
 #[inline(always)]
-fn fill_rejected(chunk: &mut [u8; 16], q: u8, tail: &[u8], next: usize) -> usize {
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    let window = tail[next..].first_chunk::<16>().unwrap();
-    let mut v = [0u8; 16];
-    let mut rejected = [0u64; 2];
-    for (half, r) in rejected.iter_mut().enumerate() {
-        let mut flags = 0u64;
-        for i in 0..8 {
-            let x = chunk[8 * half + i] & q;
-            v[8 * half + i] = x;
-            flags |= u64::from(x == q) << (8 * i);
+fn mask_word(w: [u8; 8], q: u8) -> (u64, u64) {
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    const GATHER: u64 = 0x0102_0408_1020_4080;
+    let qs = u64::from_le_bytes([q; 8]);
+    let v = u64::from_le_bytes(w) & qs;
+    let zero = !((v ^ qs) + LOW) & HIGH;
+    (v, (zero >> 7).wrapping_mul(GATHER) >> 56)
+}
+
+/// The accepted bytes of the tail of [`public`] (masked, other than q) in order, then zeros. The
+/// tail is scanned 64 bytes at a time, as the head, and only as far as needed.
+struct Accepted<'a> {
+    aux: &'a [u8],
+    q: u8,
+    /// The start of the next block to scan.
+    pos: usize,
+    /// The start of the block scanned last.
+    base: usize,
+    /// Its accepted bytes not taken yet, bit i for byte `base + i`.
+    mask: u64,
+}
+
+impl Accepted<'_> {
+    /// The next accepted byte, or 0 once the tail runs out.
+    #[inline(always)]
+    fn next(&mut self) -> u8 {
+        while self.mask == 0 {
+            if self.pos == self.aux.len() {
+                return 0;
+            }
+            self.scan();
         }
-        *r = flags;
+        let i = self.base + self.mask.trailing_zeros() as usize;
+        self.mask &= self.mask - 1;
+        self.aux[i] & self.q
     }
-    let [lo, hi] = rejected;
-    let before = lo.wrapping_mul(ONES);
-    let count_lo = (before >> 56) as usize;
-    let after = hi
-        .wrapping_mul(ONES)
-        .wrapping_add(ONES.wrapping_mul(count_lo as u64));
-    let count = count_lo + (hi.wrapping_mul(ONES) >> 56) as usize;
-    let places = [before.to_le_bytes(), after.to_le_bytes()];
-    for (half, (p, f)) in places.iter().zip([lo, hi]).enumerate() {
-        for i in 0..8 {
-            let x = v[8 * half + i];
-            let take = (f >> (8 * i)) & 1 == 1;
-            // the inclusive count less one is the place of this byte among the rejected ones
-            let from = window[usize::from(p[i].wrapping_sub(1)) & 15];
-            chunk[8 * half + i] = if take { from } else { x };
+
+    /// The accepted bytes of the next block of the tail, up to 64 bytes.
+    #[inline(never)]
+    fn scan(&mut self) {
+        let end = self.aux.len().min(self.pos + 64);
+        let block = &self.aux[self.pos..end];
+        let (words, rest) = block.as_chunks::<8>();
+        let mut rejected = 0u64;
+        for (k, w) in words.iter().enumerate() {
+            rejected |= mask_word(*w, self.q).1 << (8 * k);
         }
+        for (j, &x) in rest.iter().enumerate() {
+            rejected |= u64::from(x & self.q == self.q) << (8 * words.len() + j);
+        }
+        // at least one byte: `next` scans only while bytes remain
+        let all = u64::MAX >> (64 - block.len());
+        self.base = self.pos;
+        self.pos = end;
+        self.mask = !rejected & all;
     }
-    next + count
 }
 
 /// The flag of an element in a compaction: it holds a value that still has to move.
@@ -255,7 +252,8 @@ mod tests {
     }
 
     /// The public sampler against the rule, for the three q, on streams with few and with many
-    /// values to reject, tails that run out and lengths around the words of eight bytes.
+    /// values to reject, tails that run out, and heads and tails around the words of eight bytes
+    /// and the blocks of 64.
     #[test]
     fn public_sampling_follows_the_rule() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -268,16 +266,23 @@ mod tests {
         for q in [7u8, 31, 127] {
             for (n, extra) in [
                 (0, 0),
+                (0, 70),
                 (1, 0),
                 (7, 3),
                 (8, 1),
                 (9, 40),
                 (63, 5),
                 (64, 0),
+                (64, 1),
+                (65, 64),
+                (127, 65),
+                (128, 130),
+                (129, 0),
                 (300, 30),
                 (4134, 133),
+                (27_750, 4_879),
             ] {
-                for heavy in [false, true] {
+                for heavy in [false, true, false, true] {
                     let buf: Vec<u8> = (0..n + extra)
                         .map(|_| {
                             let r = next();

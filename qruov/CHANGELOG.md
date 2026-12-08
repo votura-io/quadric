@@ -12,21 +12,22 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   (5 planes for ℓ = 3, 19 for q = 31 and 127 with ℓ = 10, 23 for q = 7), their rows padded to 16
   bytes, the reductions lazy where a product comes next. The transform runs on NEON on AArch64 and
   in portable code elsewhere. The same keys, byte for byte.
-- Rejection sampling of the public matrices and of the hash of verification reads eight bytes at
-  a time and replaces only the rejected ones for q = 31 and 127, and places the replacements by
-  prefix counts without a branch for q = 7.
+- Rejection sampling of the public matrices and of the hash of verification goes by blocks of 64
+  bytes: the rejected bytes found eight at a time, as the bits of a mask, and each replaced by the
+  next accepted byte of the tail, which is read only as far as needed. For P1 and P2 it takes 2.4
+  to 6.5 times less time than in 0.1.0 on the Apple M4 and 2.5 to 3.0 times less on an AMD EPYC
+  (Zen 3). In 0.1.0 it took about four fifths of the evaluation of verification for q = 7 with AES.
 - The dot products of NEON keep the low and the high halves of each step in accumulators of their
   own, which halves the chain of dependent additions.
 - The sums of the products of key generation and of the linear system of signing end with
   side-channel-toolkit's constant-time selection (`ct::Mask`), as the reductions of 0.1.0's last
   fix did.
-- On the Apple M4, against 0.1.0 (two runs of each alternated per instance): key generation takes
-  1.11 to 3.53 times less time (q = 7 the most), signing 1.07 to 1.58 times less, verification
-  1.07 to 2.28 times less. On an AMD EPYC (Zen 3), where the transform runs as portable code: key
-  generation takes 1.07 to 2.21 times less time, except for the smallest instance (1q127L3), up
-  to 7 % more. For q = 31 and q = 127, verification takes 1.02 to 1.80 times less time, signing
-  from about as long as before to 1.25 times less. For q = 7, signing and verification take up to
-  10 % more time (5 to 10 % with both builds run from the same directory).
+- On the Apple M4, against 0.1.0 (two runs of each alternated per instance, both builds run from
+  one directory): key generation takes 1.08 to 3.60 times less time (q = 7 the most), signing
+  1.08 to 1.74 times less, verification 1.12 to 2.51 times less. On an AMD EPYC (Zen 3), where the
+  transform runs as portable code: key generation takes 1.02 to 2.25 times less time, except for
+  the smallest instance (1q127L3), 3 to 6 % more, signing 1.02 to 1.28 times less, verification
+  1.05 to 2.21 times less (three pairs that the load disturbed measured again, six runs of each).
 
 ## [0.1.0] - 2026-12-08
 
