@@ -66,7 +66,11 @@ for tests and known answers. Every randomized function takes the caller's genera
   bitsliced code forced (`--cfg quadric_mqom_backend="portable"`) on x86-64 and arm64 Linux.
 * **Fields**: every product of GF(256) against schoolbook multiplication, the lift of GF(16) into
   GF(256) against the reference's table and as a morphism, and GF(2¹⁶) checked for the field
-  axioms and inverses on samples.
+  axioms and inverses on samples. The products of the processor (the assembly product of AArch64
+  for every pair of GF(256) and 100,000 pairs of GF(2¹⁶), the eight products of a word for every
+  pair of bytes in every lane) against these, and the sums of lane products (NEON or portable)
+  against sums of single products, over both fields, for one to six words and up to 130 terms.
+  The portable products also run as x86-64 code under Rosetta 2.
 * **Sizes**: the key and signature sizes of every instance (Table 9 of the specification).
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing and the comparison of secret keys
   for the 18 instances under Valgrind's Memcheck with every secret marked undefined. CI runs it
@@ -108,8 +112,16 @@ opened ones, the shares that the leaves expand into, and the lines they define. 
 * **The products of the public equations by secret vectors** (the coefficients of the lines over
   the τ repetitions, and x) form, for each secret vector, its 256 multiples by shifts and XORs,
   and each public entry of a matrix selects one: the addresses depend on the public matrices only.
-* **Every other product of secrets** (the dot products of the PIOP, the folding of the shares
-  along the Gray code, the lift of GF(16) into GF(256)) is branch-free shift and add.
+* **The products of the PIOP** (the lines' coefficients times their opening points, over the τ
+  repetitions) run lane by lane, sixteen GF(256) products a step: on NEON by `PMULL` of eight
+  lanes, the sums kept unreduced (16-bit polynomials, the reduction being linear) and reduced once
+  a sum by `SHRN`, `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory; elsewhere
+  by shift and add on eight lanes in a word. A product of GF(2¹⁶) is three of GF(256) (Karatsuba).
+* **Every other product of secrets** (the batching by Γ, the folding of the shares along the Gray
+  code, the lift of GF(16) into GF(256)) is branch-free: on AArch64 a carry-less product in
+  assembly whose instructions are all data-independent-time ones (`INS`, `PMULL`, `PMUL`, `UMOV`,
+  among others), since the compiler moved the operands of the shift-and-add product into vector
+  registers with `FMOV` (general), which DIT does not cover; elsewhere shift and add.
 * **The grinding** and the choice of the opened leaves work on public values. The number of
   grinding trials varies, but depends only on `sig_id`, which the signature shows (specification,
   section 4.5).
@@ -120,9 +132,15 @@ data-independent-time instruction not to depend on its data, and secret keys com
 early exit. Without the feature, no guard sets DIT and keys compare with an early exit. The rest
 is constant time in every build.
 
-The secrets are wiped on drop, and key generation and signing overwrite 32 KiB of the stack below
-their frames, with the feature `zeroize`, on by default. Wiping is best effort: the compiler may
-copy a secret where no wiped object reaches.
+The secrets are wiped on drop, eight bytes at a time for the buffers of the leaves (the byte by
+byte wiping of a `Vec` took a quarter of signing), and key generation and signing overwrite
+32 KiB of the stack below their frames, with the feature `zeroize`, on by default. Wiping is best
+effort: the compiler may copy a secret where no wiped object reaches.
+
+One gap is known: the bitsliced block cipher, which runs only on processors without the AES
+instructions, moves secrets with `FMOV` (general) on AArch64. Processors that have Arm's DIT
+(Armv8.4 and later) have the AES instructions in practice, so DIT and this path do not meet
+there, but nothing in the architecture guarantees it.
 
 ## Features
 
@@ -184,10 +202,10 @@ leaf commitments, for the next versions. The package's default `make` (`-march=n
 -mcpu=native -mtune=native`) built a variant of L1-gf16-fast-ct that signed in 2.07 ms, 7 times
 its time with the flags of the specification.
 
-Signing uses at most 10,135 bytes of stack on AArch64 with correlated trees and 14,527 with one
-tree (the key schedules of eight nodes side by side), key generation 4,503, in every instance
-(the probe's maximum over eight cold threads, without `zeroize`), since the large buffers are on
-the heap. The 32 KiB wipe is about 2.2 times the largest.
+Signing uses at most 9,872 bytes of stack on AArch64 with correlated trees and 14,120 with one
+tree (the key schedules of eight nodes side by side), key generation 4,096, in every instance
+(side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`),
+since the large buffers are on the heap. The 32 KiB wipe is about 2.3 times the largest.
 
 ## License
 

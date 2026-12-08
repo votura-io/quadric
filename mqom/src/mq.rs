@@ -115,39 +115,53 @@ impl Equations {
 
     /// `Σ_{k ≤ j} Â_i[j][k]·X_k` for every equation `i` and row `j`, for the lanes of `x`.
     pub(crate) fn rows(&self, x: &Lanes) -> Lanes {
+        assert_eq!(x.vectors, self.n);
+        match x.words {
+            1 => self.rows_of::<1>(x),
+            2 => self.rows_of::<2>(x),
+            3 => self.rows_of::<3>(x),
+            4 => self.rows_of::<4>(x),
+            5 => self.rows_of::<5>(x),
+            6 => self.rows_of::<6>(x),
+            _ => unreachable!("at most 48 lanes"),
+        }
+    }
+
+    /// [`Equations::rows`] for `W` words of lanes, so that the sums of the multiples run on arrays
+    /// of a size known at compile time.
+    fn rows_of<const W: usize>(&self, x: &Lanes) -> Lanes {
         let (n, m_hat) = (self.n, self.m_hat);
-        assert_eq!(x.vectors, n);
-        let words = x.words;
         let tri = triangle(n);
         let mut out = Lanes::zeroed(self.ext, m_hat * n, x.lanes);
-        let mut mul = wipe::Secret::new(vec![0u64; 256 * words]);
+        let mut mul = wipe::Secret::new(vec![[0u64; W]; 256]);
+        let word = |v: &[u64], k: usize| *v[k * W..].first_chunk::<W>().unwrap();
         match self.ext {
             Ext::Gf256 => {
+                let (out_lo, _) = out.lo.as_chunks_mut::<W>();
                 for k in 0..n {
-                    multiples(x.lo(k), &mut mul);
+                    multiples::<W>(&word(&x.lo, k), &mut mul);
                     for i in 0..m_hat {
                         let column = &self.a_lo[i * tri + column_start(n, k)..][..n - k];
-                        for (j, &a) in (k..n).zip(column) {
-                            let t = out.lo_mut(i * n + j);
-                            let m = &mul[usize::from(a) * words..][..words];
-                            for (t, m) in t.iter_mut().zip(m) {
-                                *t ^= m;
+                        for (t, &a) in out_lo[i * n + k..i * n + n].iter_mut().zip(column) {
+                            let m = &mul[usize::from(a)];
+                            for w in 0..W {
+                                t[w] ^= m[w];
                             }
                         }
                     }
                 }
             }
             Ext::Gf65536 => {
-                let mut mul_hi = wipe::Secret::new(vec![0u64; 256 * words]);
-                let mut mul_sum = wipe::Secret::new(vec![0u64; 256 * words]);
-                let mut sum = wipe::Secret::new(vec![0u64; words]);
+                let mut mul_hi = wipe::Secret::new(vec![[0u64; W]; 256]);
+                let mut mul_sum = wipe::Secret::new(vec![[0u64; W]; 256]);
+                let (out_lo, _) = out.lo.as_chunks_mut::<W>();
+                let (out_hi, _) = out.hi.as_chunks_mut::<W>();
                 for k in 0..n {
-                    for ((s, lo), hi) in sum.iter_mut().zip(x.lo(k)).zip(x.hi(k)) {
-                        *s = lo ^ hi;
-                    }
-                    multiples(x.lo(k), &mut mul);
-                    multiples(x.hi(k), &mut mul_hi);
-                    multiples(&sum, &mut mul_sum);
+                    let (lo, hi) = (word(&x.lo, k), word(&x.hi, k));
+                    let sum: [u64; W] = core::array::from_fn(|w| lo[w] ^ hi[w]);
+                    multiples::<W>(&lo, &mut mul);
+                    multiples::<W>(&hi, &mut mul_hi);
+                    multiples::<W>(&sum, &mut mul_sum);
                     for i in 0..m_hat {
                         let at = i * tri + column_start(n, k);
                         let (lo, hi, hi5) = (
@@ -155,17 +169,20 @@ impl Equations {
                             &self.a_hi[at..][..n - k],
                             &self.a_hi5[at..][..n - k],
                         );
-                        for (r, j) in (k..n).enumerate() {
+                        let rows = i * n + k..i * n + n;
+                        for (r, (t_lo, t_hi)) in out_lo[rows.clone()]
+                            .iter_mut()
+                            .zip(&mut out_hi[rows])
+                            .enumerate()
+                        {
                             // (a0 + a1ν)(c0 + c1ν) = a0c0 + (ξ⁵a1)c1 + (a0c1 + a1(c0 + c1))ν
-                            let (a0, a1, a15) = (
-                                usize::from(lo[r]) * words,
-                                usize::from(hi[r]) * words,
-                                usize::from(hi5[r]) * words,
-                            );
-                            let (t_lo, t_hi) = out.both_mut(i * n + j);
-                            for w in 0..words {
-                                t_lo[w] ^= mul[a0 + w] ^ mul_hi[a15 + w];
-                                t_hi[w] ^= mul_hi[a0 + w] ^ mul_sum[a1 + w];
+                            let (m0, m15) =
+                                (&mul[usize::from(lo[r])], &mul_hi[usize::from(hi5[r])]);
+                            let (h0, s1) =
+                                (&mul_hi[usize::from(lo[r])], &mul_sum[usize::from(hi[r])]);
+                            for w in 0..W {
+                                t_lo[w] ^= m0[w] ^ m15[w];
+                                t_hi[w] ^= h0[w] ^ s1[w];
                             }
                         }
                     }
@@ -176,32 +193,22 @@ impl Equations {
     }
 }
 
-/// `v·X` for every byte `v`, into `out` (256 rows of `x.len()` words): the multiples by the
-/// powers of ξ by doubling, the others as sums of those.
-fn multiples(x: &[u64], out: &mut [u64]) {
-    let words = x.len();
-    out[..words].fill(0);
-    out[words..2 * words].copy_from_slice(x);
+/// `v·X` for every byte `v`, into `out` (256 rows of W words): the multiples by the powers of ξ
+/// by doubling, the others as sums of those.
+fn multiples<const W: usize>(x: &[u64; W], out: &mut [[u64; W]]) {
+    out[0] = [0; W];
+    out[1] = *x;
     for b in 1..8 {
-        let (done, rest) = out.split_at_mut((1 << b) * words);
-        let prev = &done[(1 << (b - 1)) * words..][..words];
-        for (o, p) in rest[..words].iter_mut().zip(prev) {
-            *o = xtime_word(*p);
-        }
+        let prev = out[1 << (b - 1)];
+        out[1 << b] = prev.map(xtime_word);
     }
     for v in 3..256usize {
         if v.is_power_of_two() {
             continue;
         }
         let low = v & v.wrapping_neg();
-        let (done, rest) = out.split_at_mut(v * words);
-        let (a, b) = (
-            &done[(v ^ low) * words..][..words],
-            &done[low * words..][..words],
-        );
-        for ((o, a), b) in rest[..words].iter_mut().zip(a).zip(b) {
-            *o = a ^ b;
-        }
+        let (a, b) = (out[v ^ low], out[low]);
+        out[v] = core::array::from_fn(|w| a[w] ^ b[w]);
     }
 }
 
@@ -242,15 +249,46 @@ impl Lanes {
         &self.hi[v * self.words..][..self.words]
     }
 
-    fn lo_mut(&mut self, v: usize) -> &mut [u64] {
-        &mut self.lo[v * self.words..][..self.words]
+    /// The words of a vector.
+    pub(crate) const fn words(&self) -> usize {
+        self.words
     }
 
-    fn both_mut(&mut self, v: usize) -> (&mut [u64], &mut [u64]) {
-        (
-            &mut self.lo[v * self.words..][..self.words],
-            &mut self.hi[v * self.words..][..self.words],
-        )
+    /// A batch whose every lane of vector `v` holds `values[v]`: the products of
+    /// [`crate::field::LaneDot`] by a scalar.
+    pub(crate) fn broadcast(ext: Ext, values: &[u16], lanes: usize) -> Self {
+        const ONES: u64 = 0x0101_0101_0101_0101;
+        let mut out = Self::zeroed(ext, values.len(), lanes);
+        for (v, &x) in values.iter().enumerate() {
+            let (lo, hi) = out.both_mut_any(v);
+            lo.fill(u64::from(x as u8) * ONES);
+            hi.fill(u64::from((x >> 8) as u8) * ONES);
+        }
+        out
+    }
+
+    /// The low words of vector `v` and its high words (none for GF(256)).
+    pub(crate) fn vector(&self, v: usize) -> (&[u64], &[u64]) {
+        let hi: &[u64] = match self.ext {
+            Ext::Gf256 => &[],
+            Ext::Gf65536 => self.hi(v),
+        };
+        (self.lo(v), hi)
+    }
+
+    /// [`Lanes::vector`], mutable.
+    pub(crate) fn vector_mut(&mut self, v: usize) -> (&mut [u64], &mut [u64]) {
+        self.both_mut_any(v)
+    }
+
+    fn both_mut_any(&mut self, v: usize) -> (&mut [u64], &mut [u64]) {
+        let words = self.words;
+        let lo = &mut self.lo[v * words..][..words];
+        let hi: &mut [u64] = match self.ext {
+            Ext::Gf256 => &mut [],
+            Ext::Gf65536 => &mut self.hi[v * words..][..words],
+        };
+        (lo, hi)
     }
 
     /// Element `v` in lane `lane`.

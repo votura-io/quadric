@@ -34,7 +34,7 @@ const NO_LEAF: usize = usize::MAX;
 struct Folded {
     com1: Xof,
     /// `Σ_i raw_i`, `|x| + |u|` bytes: `x̄_Acc ‖ ū_Acc`.
-    acc: wipe::Secret<Vec<u8>>,
+    acc: wipe::Scratch,
     /// `x̄_Fold ∈ K^n` and `ū_Fold ∈ K^η`.
     x_fold: wipe::Secret<Vec<u16>>,
     u_fold: wipe::Secret<Vec<u16>>,
@@ -61,8 +61,8 @@ fn process_leaves(
     // the seed commitments, two blocks per leaf
     let left = tweaked_cipher(params, salt, sel::COMMIT_LEFT, e);
     let right = tweaked_cipher(params, salt, sel::COMMIT_RIGHT, e);
-    let mut com_left = wipe::Secret::new(vec![0u8; n_leaves * lambda]);
-    let mut com_right = wipe::Secret::new(vec![0u8; n_leaves * lambda]);
+    let mut com_left = wipe::Scratch::zeroed(n_leaves * lambda);
+    let mut com_right = wipe::Scratch::zeroed(n_leaves * lambda);
     ggm::encrypt_ff(&left, leaves.seeds, &mut com_left);
     ggm::encrypt_ff(&right, leaves.seeds, &mut com_right);
     let mut com1 = Xof::new(lambda, domain::COM1);
@@ -83,8 +83,8 @@ fn process_leaves(
 
     // the folding (Algorithm 37), the hidden leaf's tape being zero
     let log2_n = params.log2_n() as usize;
-    let mut acc = wipe::Secret::new(vec![0u8; raw_bytes]);
-    let mut fd = wipe::Secret::new(vec![0u8; log2_n * raw_bytes]);
+    let mut acc = wipe::Scratch::zeroed(raw_bytes);
+    let mut fd = wipe::Scratch::zeroed(log2_n * raw_bytes);
     for i in 0..n_leaves {
         if i != leaves.hidden {
             for (a, r) in acc.iter_mut().zip(&raw[i * raw_bytes..(i + 1) * raw_bytes]) {
@@ -135,15 +135,15 @@ fn expand_leaves(
     e: usize,
     seeds: &[u8],
     raw_bytes: usize,
-) -> wipe::Secret<Vec<u8>> {
+) -> wipe::Scratch {
     let lambda = params.lambda();
     let n_leaves = seeds.len() / lambda;
     let blocks = raw_bytes.div_ceil(lambda);
-    let mut raw = wipe::Secret::new(vec![0u8; n_leaves * raw_bytes]);
-    let mut enc = wipe::Secret::new(vec![0u8; seeds.len()]);
-    let mut first = wipe::Secret::new(vec![0u8; seeds.len()]);
+    let mut raw = wipe::Scratch::zeroed(n_leaves * raw_bytes);
+    let mut enc = wipe::Scratch::zeroed(seeds.len());
+    let mut first = wipe::Scratch::zeroed(seeds.len());
     let correlated = params.variant() == Variant::Ct;
-    let mut psi = wipe::Secret::new(vec![0u8; if correlated { 0 } else { seeds.len() }]);
+    let mut psi = wipe::Scratch::zeroed(if correlated { 0 } else { seeds.len() });
     if !correlated {
         ggm::psi(seeds, &mut psi, lambda);
     }
@@ -227,10 +227,10 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
                 let mut t = ggm::ct_expand(params, salt, mseed, e, &delta);
                 let leaves = t.split_off(n_leaves * lambda);
                 wipe::wipe_vec(&mut t);
-                wipe::Secret::new(leaves)
+                wipe::Scratch::from_vec(leaves)
             }
             Some(tree) => {
-                let mut leaves = wipe::Secret::new(vec![0u8; n_leaves * lambda]);
+                let mut leaves = wipe::Scratch::zeroed(n_leaves * lambda);
                 for i in 0..n_leaves {
                     leaves[i * lambda..(i + 1) * lambda].copy_from_slice(tree.leaf(tau * i + e));
                 }

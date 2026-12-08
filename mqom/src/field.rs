@@ -31,7 +31,12 @@ pub(crate) const fn mul8(a: u8, b: u8) -> u8 {
 }
 
 /// `a·b` in GF(2¹⁶): `(a0 + a1ν)(b0 + b1ν) = a0b0 + ξ⁵a1b1 + (a0b1 + a1b0 + a1b1)ν`, with three
-/// products of GF(256) (`F2to16.__mul__`).
+/// products of GF(256) (`F2to16.__mul__`). On AArch64 [`Ext::mul`] takes the assembly product, and
+/// this one checks it in the tests.
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
 #[inline]
 pub(crate) const fn mul16(a: u16, b: u16) -> u16 {
     let (a0, a1) = (a as u8, (a >> 8) as u8);
@@ -58,9 +63,27 @@ pub(crate) const fn lift16(v: u8) -> u8 {
 }
 
 impl Ext {
-    /// `a·b` in K.
+    /// `a·b` in K. On AArch64 by [`clmul_bytes`]: LLVM vectorizes the masks of [`mul8`] and
+    /// moves the operands into vector registers by `FMOV` (general), which Arm's DIT does not
+    /// cover, and the products of signing and of the folding take secrets.
     #[inline]
     pub(crate) fn mul(self, a: u16, b: u16) -> u16 {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        match self {
+            Ext::Gf256 => u16::from(clmul_bytes(u64::from(a as u8), u64::from(b as u8)) as u8),
+            Ext::Gf65536 => {
+                // the three products of [`mul16`] at once: a0b0, a1b1 and (a0 + a1)(b0 + b1)
+                let pack = |x: u16| {
+                    let (x0, x1) = (u64::from(x as u8), u64::from((x >> 8) as u8));
+                    x0 | (x1 << 8) | ((x0 ^ x1) << 16)
+                };
+                let p = clmul_bytes(pack(a), pack(b));
+                let (cnst, lead, mid) = (p as u8, (p >> 8) as u8, (p >> 16) as u8);
+                let lead5 = xtime(xtime(xtime(xtime(xtime(lead)))));
+                u16::from(cnst ^ lead5) | (u16::from(cnst ^ mid) << 8)
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         match self {
             Ext::Gf256 => u16::from(mul8(a as u8, b as u8)),
             Ext::Gf65536 => mul16(a, b),
@@ -121,6 +144,275 @@ pub(crate) const fn xtime_word(x: u64) -> u64 {
     ((x & LOW7) << 1) ^ (((x >> 7) & HIGH) * 0x1b)
 }
 
+/// The eight GF(256) products of the bytes of `a` and `b`, in assembly whose every instruction is
+/// a data-independent-time instruction of Arm's DIT (DDI 0487 M.d): `INS` (general) into the
+/// vector registers (C7.2.203), `PMULL` (C7.2.258), the reduction by `XTN`, `SHRN`, `PMULL` and
+/// `PMUL` (C7.2.461, C7.2.300, C7.2.257), `EOR` (C7.2.43), and `UMOV` back (C7.2.430). Each
+/// product of degree at most 14 reduces modulo ξ⁸ + ξ⁴ + ξ³ + ξ + 1 as in [`LaneDot`].
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn clmul_bytes(a: u64, b: u64) -> u64 {
+    let r: u64;
+    // SAFETY: register-only instructions of NEON, which the target has, no memory, no flags.
+    unsafe {
+        core::arch::asm!(
+            "ins {va:v}.d[0], {a:x}",
+            "ins {vb:v}.d[0], {b:x}",
+            "pmull {p:v}.8h, {va:v}.8b, {vb:v}.8b",
+            "movi {c:v}.8b, #0x1b",
+            "xtn {va:v}.8b, {p:v}.8h",
+            "shrn {vb:v}.8b, {p:v}.8h, #8",
+            "pmull {p:v}.8h, {vb:v}.8b, {c:v}.8b",
+            "xtn {vb:v}.8b, {p:v}.8h",
+            "eor {va:v}.8b, {va:v}.8b, {vb:v}.8b",
+            "shrn {vb:v}.8b, {p:v}.8h, #8",
+            "pmul {vb:v}.8b, {vb:v}.8b, {c:v}.8b",
+            "eor {va:v}.8b, {va:v}.8b, {vb:v}.8b",
+            "umov {r:x}, {va:v}.d[0]",
+            a = in(reg) a,
+            b = in(reg) b,
+            r = lateout(reg) r,
+            va = out(vreg) _,
+            vb = out(vreg) _,
+            p = out(vreg) _,
+            c = out(vreg) _,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    r
+}
+
+/// Eight GF(256) products in a word, byte by byte: shift and add under the masks of the bits of
+/// `b`, `a` doubled each time (no branch, no table).
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) const fn mul_word(a: u64, b: u64) -> u64 {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let mut r = 0u64;
+    let mut a = a;
+    let mut i = 0;
+    while i < 8 {
+        // each byte all ones where bit i of b is set: bytes of 0 or 1 times 0xff, no carry
+        r ^= a & (((b >> i) & LOW) * 0xff);
+        a = xtime_word(a);
+        i += 1;
+    }
+    r
+}
+
+/// Eight GF(256) elements times ξ⁵ in a word.
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+#[inline(always)]
+const fn times_xi5_word(x: u64) -> u64 {
+    xtime_word(xtime_word(xtime_word(xtime_word(xtime_word(x)))))
+}
+
+/// Sums of lane-by-lane products over the extension field K, `Σ a_k ⊙ b_k` for vectors of
+/// lanes packed eight bytes a word (`mq::Lanes`), `W` words a vector: the low bytes `e0` and,
+/// for GF(2¹⁶), the high bytes `e1` in words of their own. A product of GF(2¹⁶) is three of
+/// GF(256) (`a0b0`, `a1b1` and `(a0 + a1)(b0 + b1)`, as [`mul16`]), and each sum keeps the three
+/// apart, so that `ξ⁵·Σ a1b1` comes once at the end. On NEON each product is `PMULL` of eight
+/// lanes, the sums stay unreduced (16-bit polynomials, the reduction being linear), and the
+/// reduction comes once a sum by `SHRN`, `XTN`, `PMULL` and `PMUL`: data-independent-time
+/// instructions (DDI 0487 M.d, C7.2.258, C7.2.300, C7.2.461, C7.2.257), the lanes loaded from and
+/// stored to memory, never moved from a general register (`FMOV`). The portable sums are of
+/// [`mul_word`].
+pub(crate) struct LaneDot<const W: usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    acc: [[core::arch::aarch64::uint16x8_t; W]; 3],
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    acc: [[u64; W]; 3],
+}
+
+impl<const W: usize> LaneDot<W> {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target.
+        let zero = unsafe { core::arch::aarch64::vdupq_n_u16(0) };
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let zero = 0u64;
+        Self {
+            acc: [[zero; W]; 3],
+        }
+    }
+
+    /// Adds the products of GF(256) of the low words of `a` and `b` (W words each).
+    #[inline(always)]
+    pub(crate) fn add256(&mut self, a: &[u64], b: &[u64]) {
+        let (a, b) = (a.first_chunk::<W>().unwrap(), b.first_chunk::<W>().unwrap());
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, and every load reads one of the W words.
+        unsafe {
+            for w in 0..W {
+                self.acc[0][w] = neon::mul_add(self.acc[0][w], &a[w], &b[w]);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        for w in 0..W {
+            self.acc[0][w] ^= mul_word(a[w], b[w]);
+        }
+    }
+
+    /// Adds the products of GF(2¹⁶) of `(a_lo, a_hi)` and `(b_lo, b_hi)` (W words each).
+    #[inline(always)]
+    pub(crate) fn add65536(&mut self, a_lo: &[u64], a_hi: &[u64], b_lo: &[u64], b_hi: &[u64]) {
+        let (a0, a1) = (
+            a_lo.first_chunk::<W>().unwrap(),
+            a_hi.first_chunk::<W>().unwrap(),
+        );
+        let (b0, b1) = (
+            b_lo.first_chunk::<W>().unwrap(),
+            b_hi.first_chunk::<W>().unwrap(),
+        );
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, and every load reads one of the W words.
+        unsafe {
+            for w in 0..W {
+                let [c, l, m] = &mut self.acc;
+                (c[w], l[w], m[w]) =
+                    neon::mul_add16((c[w], l[w], m[w]), &a0[w], &a1[w], &b0[w], &b1[w]);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        for w in 0..W {
+            self.acc[0][w] ^= mul_word(a0[w], b0[w]);
+            self.acc[1][w] ^= mul_word(a1[w], b1[w]);
+            self.acc[2][w] ^= mul_word(a0[w] ^ a1[w], b0[w] ^ b1[w]);
+        }
+    }
+
+    /// The sums of GF(256), into the W words of `out`.
+    #[inline(always)]
+    pub(crate) fn finish256(&self, out: &mut [u64]) {
+        let out = out.first_chunk_mut::<W>().unwrap();
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, and every store writes one of the W words.
+        unsafe {
+            for w in 0..W {
+                neon::store(&mut out[w], neon::reduce(self.acc[0][w]));
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        out.copy_from_slice(&self.acc[0]);
+    }
+
+    /// The sums of GF(2¹⁶): `Σ a0b0 + ξ⁵·Σ a1b1` into `out_lo`, `Σ a0b0 + Σ (a0 + a1)(b0 + b1)`
+    /// into `out_hi`.
+    #[inline(always)]
+    pub(crate) fn finish65536(&self, out_lo: &mut [u64], out_hi: &mut [u64]) {
+        let out_lo = out_lo.first_chunk_mut::<W>().unwrap();
+        let out_hi = out_hi.first_chunk_mut::<W>().unwrap();
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, and every store writes one of the W words.
+        unsafe {
+            for w in 0..W {
+                let c = neon::reduce(self.acc[0][w]);
+                let l = neon::times_xi5(neon::reduce(self.acc[1][w]));
+                let m = neon::reduce(self.acc[2][w]);
+                neon::store(&mut out_lo[w], core::arch::aarch64::veor_u8(c, l));
+                neon::store(&mut out_hi[w], core::arch::aarch64::veor_u8(c, m));
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        for w in 0..W {
+            out_lo[w] = self.acc[0][w] ^ times_xi5_word(self.acc[1][w]);
+            out_hi[w] = self.acc[0][w] ^ self.acc[2][w];
+        }
+    }
+}
+
+/// The NEON steps of [`LaneDot`].
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon {
+    use core::arch::aarch64::{
+        uint8x8_t, uint16x8_t, vdup_n_p8, veor_u8, veorq_u16, vld1_u8, vmovn_u16, vmul_p8,
+        vmull_p8, vreinterpret_p8_u8, vreinterpret_u8_p8, vreinterpretq_u16_p16, vshrn_n_u16,
+        vst1_u8,
+    };
+
+    use super::XI5;
+
+    /// The eight bytes of a word of lanes, loaded from memory.
+    #[inline(always)]
+    unsafe fn load(word: &u64) -> uint8x8_t {
+        // SAFETY: eight readable bytes (the caller's NEON).
+        unsafe { vld1_u8((word as *const u64).cast::<u8>()) }
+    }
+
+    /// Stores eight lanes into a word.
+    #[inline(always)]
+    pub(super) unsafe fn store(word: &mut u64, v: uint8x8_t) {
+        // SAFETY: eight writable bytes (the caller's NEON).
+        unsafe { vst1_u8((word as *mut u64).cast::<u8>(), v) }
+    }
+
+    /// The carry-less products of the lanes of `a` and `b`, 16-bit polynomials.
+    #[inline(always)]
+    unsafe fn clmul(a: uint8x8_t, b: uint8x8_t) -> uint16x8_t {
+        // SAFETY: the caller's NEON.
+        unsafe { vreinterpretq_u16_p16(vmull_p8(vreinterpret_p8_u8(a), vreinterpret_p8_u8(b))) }
+    }
+
+    /// `acc + a ⊙ b`, unreduced.
+    #[inline(always)]
+    pub(super) unsafe fn mul_add(acc: uint16x8_t, a: &u64, b: &u64) -> uint16x8_t {
+        // SAFETY: the caller's NEON.
+        unsafe { veorq_u16(acc, clmul(load(a), load(b))) }
+    }
+
+    /// The three unreduced sums of a GF(2¹⁶) product added: `a0b0`, `a1b1`, `(a0 + a1)(b0 + b1)`.
+    #[inline(always)]
+    pub(super) unsafe fn mul_add16(
+        (c, l, m): (uint16x8_t, uint16x8_t, uint16x8_t),
+        a0: &u64,
+        a1: &u64,
+        b0: &u64,
+        b1: &u64,
+    ) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
+        // SAFETY: the caller's NEON.
+        unsafe {
+            let (x0, x1, y0, y1) = (load(a0), load(a1), load(b0), load(b1));
+            (
+                veorq_u16(c, clmul(x0, y0)),
+                veorq_u16(l, clmul(x1, y1)),
+                veorq_u16(m, clmul(veor_u8(x0, x1), veor_u8(y0, y1))),
+            )
+        }
+    }
+
+    /// A sum of products of degree at most 14 reduced modulo ξ⁸ + ξ⁴ + ξ³ + ξ + 1: the high byte
+    /// h times ξ⁸ = 0x1b gives at most 11 bits, whose high bits times 0x1b again fit a byte.
+    #[inline(always)]
+    pub(super) unsafe fn reduce(p: uint16x8_t) -> uint8x8_t {
+        // SAFETY: the caller's NEON.
+        unsafe {
+            let poly = vdup_n_p8(0x1b);
+            let low = vmovn_u16(p);
+            let high = vshrn_n_u16::<8>(p);
+            let q = vreinterpretq_u16_p16(vmull_p8(vreinterpret_p8_u8(high), poly));
+            let top = vmul_p8(vreinterpret_p8_u8(vshrn_n_u16::<8>(q)), poly);
+            veor_u8(veor_u8(low, vmovn_u16(q)), vreinterpret_u8_p8(top))
+        }
+    }
+
+    /// Eight GF(256) elements times ξ⁵.
+    #[inline(always)]
+    pub(super) unsafe fn times_xi5(x: uint8x8_t) -> uint8x8_t {
+        // SAFETY: the caller's NEON.
+        unsafe {
+            let p = vreinterpretq_u16_p16(vmull_p8(vreinterpret_p8_u8(x), vdup_n_p8(XI5)));
+            reduce(p)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +464,116 @@ mod tests {
                 assert_eq!(lift16(p), mul8(lift16(a), lift16(b)));
             }
         }
+    }
+
+    /// `Ext::mul` (on AArch64 by `clmul_bytes`) against the products of the specification's
+    /// arithmetic: every pair of GF(256), pairs of GF(2¹⁶) along a walk through the field.
+    #[test]
+    fn ext_mul_is_the_field_product() {
+        for a in 0..=255u16 {
+            for b in 0..=255u16 {
+                assert_eq!(Ext::Gf256.mul(a, b), u16::from(mul8(a as u8, b as u8)));
+            }
+        }
+        let (mut a, mut b) = (1u16, 0xffffu16);
+        for _ in 0..100_000 {
+            assert_eq!(Ext::Gf65536.mul(a, b), mul16(a, b), "{a:#06x} {b:#06x}");
+            a = a.wrapping_mul(0x9e37).wrapping_add(0x79b9);
+            b = b.rotate_left(5) ^ a;
+        }
+    }
+
+    /// The eight products of a word are those of [`mul8`], for every pair of bytes in every lane.
+    #[test]
+    fn word_products_are_the_field_products() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                let lane = (u32::from(a) * 7 + u32::from(b)) % 8;
+                let (wa, wb) = (u64::from(a) << (8 * lane), u64::from(b) << (8 * lane));
+                assert_eq!(mul_word(wa, wb), u64::from(mul8(a, b)) << (8 * lane));
+            }
+        }
+        let x = 0x0123_4567_89ab_cdefu64;
+        let bytes = times_xi5_word(x).to_le_bytes();
+        for (k, &v) in x.to_le_bytes().iter().enumerate() {
+            assert_eq!(bytes[k], mul8(XI5, v));
+        }
+    }
+
+    /// The sums of lane products of [`LaneDot`] (NEON or portable, as compiled) against the
+    /// scalar products, over GF(256) and GF(2¹⁶), for one to six words and sums of up to 130
+    /// terms.
+    #[test]
+    fn lane_sums_are_sums_of_products() {
+        fn check<const W: usize>(seed: u64) {
+            let mut state = seed | 1;
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for terms in [1usize, 2, 17, 130] {
+                let words = |next: &mut dyn FnMut() -> u64| -> Vec<u64> {
+                    (0..terms * W).map(|_| next()).collect()
+                };
+                let (a_lo, a_hi, b_lo, b_hi) = (
+                    words(&mut next),
+                    words(&mut next),
+                    words(&mut next),
+                    words(&mut next),
+                );
+                let byte =
+                    |v: &[u64], t: usize, lane: usize| v[t * W + lane / 8].to_le_bytes()[lane % 8];
+                // GF(256)
+                let mut acc = LaneDot::<W>::new();
+                for t in 0..terms {
+                    acc.add256(&a_lo[t * W..], &b_lo[t * W..]);
+                }
+                let mut out = [0u64; W];
+                acc.finish256(&mut out);
+                for lane in 0..8 * W {
+                    let want = (0..terms).fold(0u8, |s, t| {
+                        s ^ mul8(byte(&a_lo, t, lane), byte(&b_lo, t, lane))
+                    });
+                    assert_eq!(
+                        out[lane / 8].to_le_bytes()[lane % 8],
+                        want,
+                        "GF(256), W {W}, {terms} terms"
+                    );
+                }
+                // GF(2¹⁶)
+                let mut acc = LaneDot::<W>::new();
+                for t in 0..terms {
+                    acc.add65536(
+                        &a_lo[t * W..],
+                        &a_hi[t * W..],
+                        &b_lo[t * W..],
+                        &b_hi[t * W..],
+                    );
+                }
+                let (mut lo, mut hi) = ([0u64; W], [0u64; W]);
+                acc.finish65536(&mut lo, &mut hi);
+                for lane in 0..8 * W {
+                    let want = (0..terms).fold(0u16, |s, t| {
+                        let x = u16::from_le_bytes([byte(&a_lo, t, lane), byte(&a_hi, t, lane)]);
+                        let y = u16::from_le_bytes([byte(&b_lo, t, lane), byte(&b_hi, t, lane)]);
+                        s ^ mul16(x, y)
+                    });
+                    let got = u16::from_le_bytes([
+                        lo[lane / 8].to_le_bytes()[lane % 8],
+                        hi[lane / 8].to_le_bytes()[lane % 8],
+                    ]);
+                    assert_eq!(got, want, "GF(2¹⁶), W {W}, {terms} terms");
+                }
+            }
+        }
+        check::<1>(1);
+        check::<2>(2);
+        check::<3>(3);
+        check::<4>(4);
+        check::<5>(5);
+        check::<6>(6);
     }
 
     #[test]

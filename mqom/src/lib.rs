@@ -61,7 +61,11 @@
 //! branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
 //! equations), so the key schedule reads the S-box. The products of the public matrices by secret vectors form, for each secret
 //! vector, its 256 multiples, from which each public entry selects one: the addresses depend on
-//! the public matrices only. Every other product of secrets is branch-free shift and add. With
+//! the public matrices only. The products of the PIOP run lane by lane over the τ repetitions,
+//! on NEON by `PMULL` with the sums reduced once, elsewhere by shift and add on eight lanes in a
+//! word. Every other product of secrets is branch-free, on AArch64 a carry-less product in
+//! assembly whose instructions are all data-independent-time ones (the compiler's form of shift
+//! and add moved operands with `FMOV` (general), which DIT does not cover). With
 //! the feature `constant-time`, key generation and signing run with Arm's DIT set where the
 //! processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys compare without an
 //! early exit. The grinding works on public values: its number of trials, which the signature
@@ -342,20 +346,29 @@ impl Grinding {
 
     /// `c0` and `c1` for the nonces `first, first + 1, …`, as many as `blocks` holds.
     fn encrypt(&self, first: u32, out0: &mut [u8], out1: &mut [u8]) {
-        let lambda = self.c0.lambda();
-        for (t, (b0, b1)) in out0
-            .chunks_mut(lambda)
-            .zip(out1.chunks_mut(lambda))
-            .enumerate()
-        {
-            let nonce = first.wrapping_add(t as u32).to_le_bytes();
-            b0[..lambda - 4].copy_from_slice(&self.g0);
-            b0[lambda - 4..].copy_from_slice(&nonce);
-            b1[..lambda - 4].copy_from_slice(&self.g1);
-            b1[lambda - 4..].copy_from_slice(&nonce);
+        match self.c0.lambda() {
+            16 => self.fill::<16>(first, out0, out1),
+            24 => self.fill::<24>(first, out0, out1),
+            32 => self.fill::<32>(first, out0, out1),
+            _ => unreachable!("λ is 16, 24 or 32 bytes"),
         }
         self.c0.encrypt_blocks(out0);
         self.c1.encrypt_blocks(out1);
+    }
+
+    /// The blocks `g ‖ nonce` of [`Grinding::encrypt`], of a size known at compile time, so that
+    /// each copy is a few moves rather than a call of `memcpy` (four calls a nonce were 7 % of
+    /// signing).
+    fn fill<const L: usize>(&self, first: u32, out0: &mut [u8], out1: &mut [u8]) {
+        let (b0s, _) = out0.as_chunks_mut::<L>();
+        let (b1s, _) = out1.as_chunks_mut::<L>();
+        for (t, (b0, b1)) in b0s.iter_mut().zip(b1s).enumerate() {
+            let nonce = first.wrapping_add(t as u32).to_le_bytes();
+            b0[..L - 4].copy_from_slice(&self.g0[..L - 4]);
+            b0[L - 4..].copy_from_slice(&nonce);
+            b1[..L - 4].copy_from_slice(&self.g1[..L - 4]);
+            b1[L - 4..].copy_from_slice(&nonce);
+        }
     }
 }
 

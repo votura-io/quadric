@@ -7,9 +7,27 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ### Changed
 
+- The products of the PIOP run over the τ repetitions at once, lane by lane: on NEON by `PMULL`,
+  sums kept unreduced and reduced once, elsewhere by shift and add on eight lanes in a word. A
+  product of GF(2¹⁶) is three of GF(256).
+- The products of the public equations by secret vectors run on arrays of a size known at compile
+  time (the words of the τ lanes), and the grinding builds its blocks by copies of a known size.
+- The buffers of the leaves (the seeds, their commitments and expansions, the shares) are wiped
+  eight bytes at a time (`wipe::Scratch`) rather than byte by byte, a quarter of signing before.
+- On the Apple M4, against 0.1.1 (two runs of each alternated per instance): key generation takes
+  1.48 to 1.90 times less time, signing 1.33 to 1.74 times less, verification 1.26 to 1.67 times
+  less. On an AMD EPYC (Zen 3): key generation 1.61 to 1.95 times less, signing 1.24 to 1.73,
+  verification 1.15 to 1.56.
 - side-channel-toolkit 0.1.8 at least, the latest release (was 0.1.1). Its stack wipe is always
   inlined into the function that calls it now, so the area it overwrites after key generation and
   signing starts right below that function's frame.
+
+### Fixed
+
+- On AArch64, the scalar products of the extension field (the batching by Γ, the folding of the
+  shares, the public key) moved secret operands into vector registers with `FMOV` (general), which
+  Arm's DIT does not cover: LLVM had vectorized the masks of the shift-and-add product. They are a
+  carry-less product in assembly now, every instruction a data-independent-time one.
 
 ## [0.1.1] - 2026-12-08
 

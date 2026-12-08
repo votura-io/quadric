@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mqom"
-version = "0.1.1"
+version = "0.1.2"
 description = "The MQOM signature scheme of the NIST round-3 specification (version 3.0, the 18 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mqom"
 readme = "README.md"
