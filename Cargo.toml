@@ -1,6 +1,6 @@
 [workspace]
 # One crate per signature scheme, published as quadric-<scheme>.
-members = ["mayo", "mqom", "uov"]
+members = ["mayo", "mqom", "qruov", "uov"]
 resolver = "3"
 
 [workspace.package]

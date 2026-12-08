@@ -5,3 +5,5 @@ docs-mayo = ["rustdoc", "-p", "quadric-mayo", "--lib", "--", "--html-in-header",
 docs-uov = ["rustdoc", "-p", "quadric-uov", "--lib", "--", "--html-in-header", "uov/docs/katex-header.html"]
 # The API documentation of quadric-mqom with KaTeX formulas, as on docs.rs.
 docs-mqom = ["rustdoc", "-p", "quadric-mqom", "--lib", "--", "--html-in-header", "mqom/docs/katex-header.html"]
+# The API documentation of quadric-qruov with KaTeX formulas, as on docs.rs.
+docs-qruov = ["rustdoc", "-p", "quadric-qruov", "--lib", "--", "--html-in-header", "qruov/docs/katex-header.html"]

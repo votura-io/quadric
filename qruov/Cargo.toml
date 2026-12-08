@@ -1,0 +1,87 @@
+[package]
+name = "quadric-qruov"
+version = "0.1.0"
+description = "The QR-UOV signature scheme of the NIST round-3 specification (version 3.0, the 30 instances), byte compatible with the reference implementation"
+documentation = "https://docs.rs/quadric-qruov"
+readme = "README.md"
+keywords = ["cryptography", "signatures", "post-quantum", "qr-uov", "multivariate"]
+categories = ["cryptography"]
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+include = [
+    "/src",
+    "/tests",
+    "/benches",
+    "/tools",
+    "/docs/katex-header.html",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/NOTICE",
+]
+
+[dependencies]
+# AES-128 in counter mode expands P1 and P2 from the public seed in the AES instances, as the
+# package does with OpenSSL (`prim.c`). This crate uses the AES instructions of AArch64 and
+# AES-NI directly where it detects them at run time (`src/prg.rs`), and the `aes` crate elsewhere.
+aes = { version = "0.9", default-features = false }
+# SHAKE128 (the public seed of the SHAKE instances) and SHAKE256 (the secret seed, the message,
+# the salts and the randomness of signing). With the feature `zeroize` (below), its own feature
+# `zeroize` wipes the sponge on drop.
+shake = { version = "0.1", default-features = false }
+# Equality without an early exit, for secret keys (`ConstantTimeEq`), with the feature
+# `constant-time`.
+subtle = { version = "2.6", default-features = false, optional = true }
+# The random number generator traits of rand 0.10 (`CryptoRng`), in the API and re-exported.
+rand_core = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
+# Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
+# Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
+side-channel-toolkit = { version = "0.1.1", default-features = false, features = ["alloc"] }
+
+[features]
+default = ["std", "zeroize"]
+# The standard library, which detects the AES instructions and DIT at run time
+# (side-channel-toolkit's `std`). Without it the crate is `no_std` with `alloc`, and only what the
+# target enables at compile time counts.
+std = ["side-channel-toolkit/std"]
+# Off by default. The measures against timing side channels that cost time: Arm's DIT around the
+# computations on secrets, and the comparison of secret keys without an early exit. The
+# arithmetic, the sampling and the linear algebra on secrets are branch-free in every build.
+constant-time = ["dep:subtle"]
+# The hooks of side-channel-toolkit's `ctgrind` as Valgrind's client requests, for the check of
+# `tests/ctgrind.rs`.
+ctgrind = ["side-channel-toolkit/ctgrind"]
+# The wiping of secrets that happens by itself: on drop (the secret key and the temporaries of
+# key generation and signing), and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and
+# the `Zeroizing` buffers that the API returns wipe either way.
+zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
+
+[dev-dependencies]
+# AES-256 for the NIST DRBG of the known-answer tests.
+aes = "0.9"
+rand = { version = "0.10", features = ["std", "std_rng"] }
+sha2 = "0.10"
+criterion = "0.8"
+
+[[bench]]
+name = "qruov"
+harness = false
+
+# The constant-time check under Valgrind's Memcheck, a program of its own (see the file).
+[[test]]
+name = "ctgrind"
+harness = false
+
+# `--cfg quadric_qruov_backend="portable"` (in RUSTFLAGS) expands the AES instances with the
+# `aes` crate on every target, for the tests of that path on processors with the AES
+# instructions.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(quadric_qruov_backend, values("portable"))']
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

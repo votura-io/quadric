@@ -1,0 +1,15 @@
+quadric-qruov
+Copyright 2026 Votura
+
+This crate contains code ported from, or derived from, the following works.
+
+The QR-UOV signature scheme is ported from the round-3 submission package of the QR-UOV team
+(QR_UOV-Round3, Reference_Implementation/ref and Optimized_Implementation/opt, with the
+specification qruov_Spec-v3.0.pdf of August 31, 2026). The port follows the specification's
+algorithms and the package's data layouts, encodings and expansion of the random seeds of
+signing (qruov.h, qruov_param.h, qruov_tau.h, qrop.c, qruov_common.c, linsys.c, fastop.h, prg.c).
+The NIST AES-256 CTR DRBG of rng.c (NIST public-domain notice) is re-implemented in the tests
+only. tests/kat/ holds digests of the package's KAT files (tools/kat/compact.py).
+
+src/prg.rs takes the AES-128 counter mode on the AES instructions of AArch64 and x86-64 from
+quadric-uov (src/prng.rs, in this repository, Copyright 2026 Votura, Apache-2.0).
