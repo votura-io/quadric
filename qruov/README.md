@@ -138,11 +138,11 @@ data-independent-time instruction not to depend on its data, and secret keys com
 early exit. Without the feature, no guard sets DIT and keys compare with an early exit. The rest
 is constant time in every build.
 
-Every instruction that the AArch64 release build applies to secrets is a data-independent-time
-instruction of the Arm Architecture Reference Manual (DDI 0487 M.d, section B1.5.6 and the
-operational information of each instruction), the SHA-3 instructions of the `keccak` crate's
-SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included. That took two changes, seen in the assembly
-(rustc 1.100.1, checked on 2026-12-08):
+Every instruction that the AArch64 release builds for macOS and Linux apply to secrets is a
+data-independent-time instruction of the Arm Architecture Reference Manual (DDI 0487 M.d, section
+B1.5.6 and the operational information of each instruction), the SHA-3 instructions of the
+`keccak` crate's SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included. That took three changes, seen in
+the assembly (rustc 1.100.1, checked on 2026-12-08):
 
 * The dot products over F_q are NEON code on AArch64 (`UMULL` and `UADALP`), whose sums leave
   the vector registers by `ADDV` and `UMOV` written as assembly, with their last few products
@@ -151,11 +151,17 @@ SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included. That took two changes, seen in t
 * The masks of the echelon form and of the canonical sign pass through optimization barriers
   (`core::hint::black_box`). Without them LLVM turned the masked selections on the pivot count
   into branches, in the AArch64 assembly and under Valgrind on x86-64.
+* Two scalar loops, the sums of P3 in key generation and the linear part of the system in
+  signing, end their reduction modulo q with side-channel-toolkit's constant-time comparison and
+  selection (`ct::Mask`, inline assembly: `CMP`, `CSETM`, `TST` and `CSEL`). In the Linux build
+  LLVM turned the mask of the plain reduction into a branch on its sign bit (`TBNZ`), which
+  Valgrind on arm64 Linux reported. The macOS build had no such branch.
 
-The other `FMOV` instructions move public values (the key schedule of the public seed, the
-constant ⌊2^16/q⌋ of the reductions), every `UDIV` divides public lengths, and the branches left
-in the code on secrets test public lengths or the declassified rank and consistency. A new
-compiler can change this, so CI runs the check under Valgrind every week.
+The other `FMOV` instructions move public values (the key schedule of the public seed, the AES
+counter blocks, the constant ⌊2^16/q⌋ of the reductions, verification), every `UDIV` divides
+public values (lengths, q), and the branches left in the code on secrets test public lengths or
+the declassified rank and consistency. A new compiler can change this, so CI runs the check under
+Valgrind every week.
 
 The secrets are wiped on drop, and key generation and signing overwrite 16 KiB of the stack below
 their frames, with the feature `zeroize`, on by default. Wiping is best effort: the compiler may

@@ -61,6 +61,20 @@ impl Field {
         Self::below_q(x - t * self.q, self.q)
     }
 
+    /// [`Field::reduce16`] with its last step as side-channel-toolkit's constant-time comparison
+    /// and selection ([`ct::Mask`](side_channel_toolkit::ct::Mask), inline assembly on AArch64
+    /// and x86-64), for scalar loops on secrets: in some of them LLVM turns the mask of
+    /// [`Field::below_q`] into a branch on its sign bit (`TBNZ` for aarch64-unknown-linux-gnu,
+    /// rustc 1.100.1). The assembly keeps a loop from vectorizing, so the vectorized loops keep
+    /// [`Field::reduce16`].
+    #[inline(always)]
+    pub(crate) fn reduce16_opaque(&self, x: u32) -> u8 {
+        debug_assert!(x < 1 << 16);
+        let t = (x * self.m16) >> 16;
+        let r = x - t * self.q;
+        side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q)) as u8
+    }
+
     /// `x mod q` for `x < q²`, in 16-bit arithmetic that vectorizes eight lanes wide: q is the
     /// Mersenne number 2^k − 1, so two folds of the high bits onto the low ones leave at most
     /// q + 1, and a masked subtraction ends below q.
@@ -380,6 +394,7 @@ mod tests {
             }
             for x in 0..1u32 << 16 {
                 assert_eq!(u32::from(f.reduce16(x)), x % q, "{x} mod {q}");
+                assert_eq!(u32::from(f.reduce16_opaque(x)), x % q, "{x} mod {q}");
             }
             for x in 0..q * q {
                 assert_eq!(u32::from(f.reduce_small(x as u16)), x % q, "{x} mod {q}");

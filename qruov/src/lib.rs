@@ -76,8 +76,9 @@
 //! without an early exit. Every instruction that the AArch64 release build applies to secrets is
 //! one that DIT covers (DDI 0487 M.d): the dot products are NEON code whose sums leave the vector
 //! registers by `UMOV` (assembly) and the multipliers of the row operations enter them from
-//! memory, rather than by `FMOV`, and the masks of the echelon form pass through optimization
-//! barriers, which keep the compiler from turning them into branches.
+//! memory, rather than by `FMOV`, the masks of the echelon form pass through optimization
+//! barriers, and two scalar reductions end with [`ct::Mask`](side_channel_toolkit::ct::Mask), both
+//! of which keep the compiler from turning them into branches.
 //!
 //! The secrets (the seed, S', the system, the solution) are wiped on drop, and key generation and
 //! signing overwrite the stack below their frames, with the feature `zeroize`, on by default

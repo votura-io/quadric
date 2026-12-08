@@ -162,10 +162,11 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
             field.mul_rows(&a[..(j + 1) * row_v], z, &mut col[..(j + 1) * ell]);
             for i in 0..=j {
                 for t in 0..ell {
-                    let sum = u32::from(field.neg(col[i * ell + t]))
+                    // −(A·S') + X + Xᵀ, below 3q, so one reduction
+                    let sum = (field.q() - u32::from(col[i * ell + t]))
                         + u32::from(x[i * row_m + j * ell + t])
                         + u32::from(x[j * row_m + i * ell + t]);
-                    upper[i * row_m + j * ell + t] = field.reduce16(sum);
+                    upper[i * row_m + j * ell + t] = field.reduce16_opaque(sum);
                 }
             }
         }
@@ -217,8 +218,8 @@ pub(crate) fn sign_system(
         }
         field.mul_rows(&p2t, &zy, &mut t2);
         for ((f, &a), &b) in f2.iter_mut().zip(t2.iter()).zip(t1.iter()) {
-            let d = u32::from(field.sub(a, b));
-            *f = field.reduce16(2 * d);
+            // 2·(a − b) as 2·(a + q − b), below 4q, so one reduction
+            *f = field.reduce16_opaque(2 * (u32::from(a) + field.q() - u32::from(b)));
         }
         field.permute(&f2, &mut l_out[eq * params.m()..][..params.m()]);
     }
