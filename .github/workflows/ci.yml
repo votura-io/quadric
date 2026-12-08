@@ -63,6 +63,9 @@ jobs:
       - run: cargo test --locked -p ${{ matrix.crate }}
       - run: cargo test --locked -p ${{ matrix.crate }} --features constant-time
       - run: cargo test --locked -p ${{ matrix.crate }} --no-default-features
+      # The traits of the `signature` crate, behind the feature of that name.
+      - if: matrix.crate == 'quadric-mayo'
+        run: cargo test --locked -p ${{ matrix.crate }} --features signature --lib --test signature
 
   # 32-bit x86, where the vector paths are compiled out: the portable arithmetic against the known
   # answers.
@@ -243,7 +246,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-mayo --no-default-features --target ${{ matrix.target }}
-      - run: cargo build --locked --release -p quadric-mayo --no-default-features --features zeroize,constant-time --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-mayo --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
 
   # quadric-mqom without the standard library: the portable code on bare-metal AArch64, 32-bit Arm
   # and soft-float x86-64.

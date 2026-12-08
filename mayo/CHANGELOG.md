@@ -5,6 +5,17 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ## [Unreleased]
 
+### Added
+
+- The feature `signature`, off by default: the traits of the `signature` crate 3.0, re-exported
+  as `quadric_mayo::signature`. `Verifier` for `PublicKey` and `ExpandedPublicKey`.
+  `RandomizedSigner` for `SecretKey`, `ExpandedSecretKey` and `KeyPair`, with the inherent
+  `sign`'s one request to the generator, made through `TryCryptoRng`, so that a failure of the
+  generator is an error. The inherent `sign` is unchanged. `Signer` for the same three,
+  deterministic with the randomizer all zeros, which the specification allows. `Keypair` for
+  `KeyPair`. `SignatureEncoding` for `Signature`, with `TryFrom<&[u8]>`, which takes the
+  parameter set of the signature's length, and `From<Signature> for Vec<u8>`.
+
 ### Changed
 
 - side-channel-toolkit 0.1.8 at least, the latest release (was 0.1.1). Its stack wipe is always

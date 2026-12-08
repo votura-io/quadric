@@ -96,6 +96,12 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   known answers and the constant-time check also with the portable products forced
   (`--cfg quadric_mayo_backend="portable"`) on x86-64 and arm64 Linux, and builds the crate without
   `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
+* **The `signature` traits** (`tests/signature.rs`, the feature `signature`): randomized signing
+  through the trait gives the inherent `sign`'s signature for the same generator, deterministic
+  signing the one of the randomizer all zeros, with both forms of the secret key and the key pair,
+  in every parameter set. The verifier accepts these and refuses a flipped byte, another message
+  and the signatures of other sets, with both forms of the public key. The encoding round trips
+  without a parameter set and refuses lengths of none, and a failing generator gives an error.
 
 ## Provenance of the known answers
 
@@ -187,7 +193,8 @@ a secret where no wiped object reaches.
 
 ## Features
 
-`std` and `zeroize` are on by default, and `constant-time` is off since it costs time:
+`std` and `zeroize` are on by default, `constant-time` is off since it costs time, and `signature`
+is off since it adds a dependency:
 
 * `std`: the standard library, which detects at run time AVX2 and AES-NI on x86-64, the AES
   instructions on AArch64, and DIT (side-channel-toolkit's `std`). Without it the crate is
@@ -205,6 +212,15 @@ a secret where no wiped object reaches.
   the API returns wipe either way, so that no type depends on the feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
+* `signature`: the traits of the `signature` crate 3.0, re-exported as `quadric_mayo::signature`.
+  `Verifier` for both forms of the public key. `RandomizedSigner` for both forms of the secret key
+  and for `KeyPair`, with the inherent `sign`'s one request to the generator, so the same
+  generator gives the same signature. `Signer` for the same three: deterministic signing with the
+  randomizer `R` all zeros, which the specification allows (Algorithm 7, line 9). Randomized
+  signing protects better against fault attacks. `Keypair` for `KeyPair`. `SignatureEncoding` for
+  `Signature`, whose decoding from bytes alone takes the parameter set of that signature length,
+  each set having its own. The inherent `sign`, `verify` and `to_bytes` keep their names, so the
+  trait methods of those names are called through the trait (`Signer::sign(&key, msg)`).
 
 `Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx2` or
 `Portable`. To force the portable products, and the `aes` crate in place of the AES instructions,

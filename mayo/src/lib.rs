@@ -109,6 +109,17 @@
 //! crate on every target, as the `aes` crate's own `--cfg aes_backend="soft"` does for it: a
 //! configuration of the final build, not a feature that a dependency could turn on for everyone.
 //!
+//! # The `signature` crate
+//!
+//! With the feature `signature`, the keys and signatures implement the traits of the `signature`
+//! crate 3.0, re-exported as `quadric_mayo::signature`: `Verifier` for [`PublicKey`] and
+//! [`ExpandedPublicKey`], `RandomizedSigner` and the deterministic `Signer` (the randomizer all
+//! zeros, which the specification allows) for [`SecretKey`], [`ExpandedSecretKey`] and
+//! [`KeyPair`], `Keypair` for [`KeyPair`], and `SignatureEncoding` for [`Signature`]. Randomized
+//! signing makes the inherent `sign`'s one request to the generator, so the same generator gives
+//! the same signature. The inherent `sign`, `verify` and `to_bytes` keep their names, so the trait
+//! methods of those names are called through the trait, as `Signer::sign(&key, msg)`.
+//!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
@@ -151,6 +162,8 @@ mod neon;
 mod params;
 mod prng;
 mod solve;
+#[cfg(feature = "signature")]
+mod traits;
 #[cfg(any(
     all(
         target_arch = "aarch64",
@@ -181,6 +194,11 @@ pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, 
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
 /// re-exported so that callers can name its traits and wrappers without depending on it.
 pub use rand_core;
+/// The `signature` crate 3.0, whose traits the keys and signatures implement with the feature
+/// `signature` (`Signer`, `RandomizedSigner`, `Verifier`, `Keypair`, `SignatureEncoding`),
+/// re-exported so that callers can name them without depending on it.
+#[cfg(feature = "signature")]
+pub use signature;
 
 /// The errors of this crate. More may come in a minor version, so a `match` needs a wildcard arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

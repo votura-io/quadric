@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mayo"
-version = "0.2.0"
+version = "0.2.1"
 description = "The MAYO signature scheme of the NIST round-3 submission (MAYO_1, MAYO_2, MAYO_3, MAYO_5), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mayo"
 readme = "README.md"
@@ -40,6 +40,9 @@ zeroize = { version = "1", default-features = false, features = ["alloc", "deriv
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
 side-channel-toolkit = { version = "0.1.8", default-features = false, features = ["alloc"] }
+# The traits of the `signature` crate 3.0 (`Signer`, `RandomizedSigner`, `Verifier`, `Keypair`,
+# `SignatureEncoding`), with the feature `signature`.
+signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
 
 [features]
 default = ["std", "zeroize"]
@@ -60,6 +63,9 @@ ctgrind = ["side-channel-toolkit/ctgrind"]
 # signing, and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the `Zeroizing`
 # buffers that the API returns wipe either way.
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
+# Off by default. The traits of the `signature` crate 3.0 for the keys and signatures, re-exported
+# as `quadric_mayo::signature`.
+signature = ["dep:signature"]
 
 [dev-dependencies]
 rand = { version = "0.10", features = ["std", "std_rng"] }
@@ -75,6 +81,11 @@ harness = false
 name = "ctgrind"
 harness = false
 
+# The traits of the `signature` crate, with the feature of that name.
+[[test]]
+name = "signature"
+required-features = ["signature"]
+
 # `--cfg quadric_mayo_backend="portable"` (in RUSTFLAGS) forces the portable products and the
 # `aes` crate (`Backend::selected`).
 [lints.rust.unexpected_cfgs]
@@ -82,4 +93,5 @@ level = "warn"
 check-cfg = ['cfg(quadric_mayo_backend, values("portable"))']
 
 [package.metadata.docs.rs]
+features = ["signature"]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

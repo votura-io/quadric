@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "quadric-mayo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes",
  "criterion",
@@ -513,6 +513,7 @@ dependencies = [
  "sha2",
  "shake",
  "side-channel-toolkit",
+ "signature",
  "subtle",
  "zeroize",
 ]
@@ -736,6 +737,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51bdb9c172a5591da6a94b378ba886d94a596269b3842c670f3c64109b7347dc"
 dependencies = [
  "zeroize",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "rand_core",
 ]
 
 [[package]]
