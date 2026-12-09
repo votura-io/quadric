@@ -166,42 +166,45 @@ compiler stable for at least six months.
 
 ## Performance
 
-Version 0.1.1 runs the block cipher on the AES instructions, where 0.1.0 ran the bitsliced code
-on every target. On the Apple M4 (macOS, rustc 1.100.1), in milliseconds, the mean of two runs of
-each version alternated per instance (0.1.0, 0.1.1, 0.1.1, 0.1.0, criterion's estimates, load
-average 3.2 to 13.2, measured on 2026-12-07):
+Version 0.1.2 runs the products of the PIOP lane by lane, by `PMULL` on AArch64, and wipes the
+buffers of the leaves eight bytes at a time. On the Apple M4 (macOS, rustc 1.100.1), in
+milliseconds: this crate, criterion's estimates of its benchmark (`cargo bench -p quadric-mqom
+--bench mqom -- --warm-up-time 1 --measurement-time 3`), and the package's optimized build (the
+AES and SHA-3 instructions and NEON, `-O3 -march=armv8-a+crypto+sha3` as Table 13 of the
+specification, Apple clang 21.0.0), its `crypto_sign_keypair`, `crypto_sign_signature` and
+`crypto_sign_verify` timed by a small harness, the mean of their calls over at least 2 s each. Two
+runs of each, alternated per instance (C, Rust, Rust, C, both from one directory), load average 2.3
+to 4.4, measured on 2026-12-09. The speed-up over 0.1.1 comes from two runs of each version
+alternated on 2026-12-08.
 
-| instance | keygen | sign | verify | speed-up over 0.1.0: keygen, sign, verify |
-|---|---|---|---|---|
-| L1-gf2-shorter-ct | 0.74 | 6.57 | 4.65 | 1.92, 4.28, 4.66 |
-| L1-gf2-shorter-ot | 0.74 | 11.2 | 10.2 | 1.94, 5.53, 5.85 |
-| L1-gf16-short-ct | 0.23 | 3.08 | 2.77 | 1.80, 3.24, 4.67 |
-| L1-gf16-short-ot | 0.23 | 3.57 | 3.28 | 1.80, 5.12, 5.53 |
-| L1-gf16-fast-ct | 0.15 | 1.10 | 0.87 | 2.23, 2.34, 3.21 |
-| L1-gf16-fast-ot | 0.15 | 1.19 | 0.98 | 2.22, 3.37, 3.78 |
-| L3-gf2-shorter-ct | 2.23 | 16.0 | 14.0 | 2.82, 4.49, 5.01 |
-| L3-gf2-shorter-ot | 2.23 | 21.8 | 18.9 | 2.82, 4.89, 5.43 |
-| L3-gf16-short-ct | 0.64 | 8.09 | 7.29 | 2.65, 4.33, 5.23 |
-| L3-gf16-short-ot | 0.66 | 11.4 | 10.3 | 2.60, 5.02, 5.46 |
-| L3-gf16-fast-ct | 0.48 | 3.31 | 2.63 | 3.24, 2.79, 3.44 |
-| L3-gf16-fast-ot | 0.48 | 3.57 | 3.02 | 3.21, 3.52, 3.88 |
-| L5-gf2-shorter-ct | 4.87 | 30.3 | 25.5 | 2.49, 3.44, 4.22 |
-| L5-gf2-shorter-ot | 4.82 | 36.1 | 31.0 | 2.50, 4.35, 4.62 |
-| L5-gf16-short-ct | 1.36 | 15.1 | 13.7 | 2.38, 3.54, 4.16 |
-| L5-gf16-short-ot | 1.35 | 18.6 | 16.8 | 2.40, 4.29, 4.70 |
-| L5-gf16-fast-ct | 1.02 | 6.72 | 5.46 | 2.85, 2.29, 2.69 |
-| L5-gf16-fast-ot | 1.02 | 7.65 | 6.11 | 2.87, 2.70, 3.07 |
+| instance | keygen | sign | verify | speed-up over 0.1.1: keygen, sign, verify | the package's build: keygen, sign, verify | this crate's time over the package's |
+|---|---|---|---|---|---|---|
+| L1-gf2-shorter-ct | 0.47 | 4.17 | 3.29 | 1.90, 1.54, 1.40 | 0.037, 2.55, 1.99 | 12.54, 1.63, 1.65 |
+| L1-gf2-shorter-ot | 0.47 | 7.98 | 7.77 | 1.58, 1.41, 1.32 | 0.038, 4.77, 4.26 | 12.45, 1.67, 1.82 |
+| L1-gf16-short-ct | 0.15 | 1.98 | 1.81 | 1.81, 1.54, 1.44 | 0.015, 0.84, 0.79 | 9.67, 2.34, 2.28 |
+| L1-gf16-short-ot | 0.15 | 2.44 | 2.38 | 1.82, 1.48, 1.38 | 0.015, 1.21, 1.09 | 9.58, 2.01, 2.18 |
+| L1-gf16-fast-ct | 0.098 | 0.65 | 0.55 | 1.57, 1.68, 1.62 | 0.025, 0.30, 0.27 | 3.88, 2.20, 2.04 |
+| L1-gf16-fast-ot | 0.098 | 0.72 | 0.64 | 1.57, 1.64, 1.54 | 0.027, 0.36, 0.32 | 3.62, 2.03, 1.99 |
+| L3-gf2-shorter-ct | 1.49 | 11.0 | 10.3 | 1.49, 1.44, 1.34 | 0.33, 8.85, 8.31 | 4.48, 1.25, 1.23 |
+| L3-gf2-shorter-ot | 1.49 | 16.1 | 15.0 | 1.49, 1.33, 1.26 | 0.33, 12.1, 11.0 | 4.49, 1.33, 1.36 |
+| L3-gf16-short-ct | 0.43 | 5.33 | 5.20 | 1.76, 1.53, 1.39 | 0.10, 4.70, 4.19 | 4.20, 1.14, 1.24 |
+| L3-gf16-short-ot | 0.43 | 7.96 | 7.62 | 1.75, 1.40, 1.32 | 0.10, 6.41, 5.83 | 4.25, 1.24, 1.31 |
+| L3-gf16-fast-ct | 0.31 | 1.91 | 1.65 | 1.55, 1.68, 1.61 | 0.12, 1.34, 1.22 | 2.58, 1.43, 1.35 |
+| L3-gf16-fast-ot | 0.31 | 2.24 | 1.99 | 1.55, 1.59, 1.51 | 0.12, 1.54, 1.42 | 2.60, 1.45, 1.40 |
+| L5-gf2-shorter-ct | 3.27 | 19.3 | 18.3 | 1.48, 1.51, 1.39 | 0.57, 15.8, 14.8 | 5.79, 1.22, 1.23 |
+| L5-gf2-shorter-ot | 3.26 | 25.5 | 24.0 | 1.48, 1.43, 1.33 | 0.57, 19.5, 18.1 | 5.69, 1.31, 1.33 |
+| L5-gf16-short-ct | 0.91 | 9.59 | 9.38 | 1.48, 1.57, 1.45 | 0.17, 6.94, 6.53 | 5.34, 1.38, 1.44 |
+| L5-gf16-short-ot | 0.91 | 12.8 | 12.8 | 1.48, 1.46, 1.37 | 0.17, 8.61, 8.38 | 5.35, 1.49, 1.53 |
+| L5-gf16-fast-ct | 0.66 | 3.92 | 3.31 | 1.59, 1.74, 1.67 | 0.19, 2.61, 2.44 | 3.45, 1.50, 1.36 |
+| L5-gf16-fast-ot | 0.65 | 4.64 | 3.81 | 1.59, 1.66, 1.61 | 0.19, 3.13, 2.65 | 3.39, 1.48, 1.44 |
 
-The speed-ups of the two pairs agree within 2 % for 45 of the 54 ratios and within 6.7 % for all. The package's
-optimized build (the AES and SHA-3 instructions and NEON, `-O3 -march=armv8-a+crypto+sha3` as
-Table 13 of the specification, Apple clang 21) signed and verified in 0.38 and 0.27 ms for
-L1-gf16-fast-ct, 2.50 and 2.04 for L1-gf2-shorter-ct, 4.94 and 4.38 for L3-gf16-short-ct and
-20.2 and 18.0 for L5-gf2-shorter-ot on the same machine (an earlier run that day): 0.1.1 takes
-1.6 to 3.2 times as long, 0.1.0 7 to 12 times. What remains is mostly the field arithmetic (the
-products of the equations by the lines, scalar here, vector in the package) and SHAKE over the
-leaf commitments, for the next versions. The package's default `make` (`-march=native
--mcpu=native -mtune=native`) built a variant of L1-gf16-fast-ct that signed in 2.07 ms, 7 times
-its time with the flags of the specification.
+The two runs of each pair agree within 5 % in 52 of the 54 cells, the others being the C key
+generation of L1-gf16-fast-ot (15 %) and the verification of L5-gf16-short-ot (7 %). Four
+instances whose runs differed more were measured again, and for each of their cells the table takes
+the measurement whose two runs agree better. The package's build is faster everywhere. This crate
+takes 2.6 to 12.5 times as long to generate keys (the most for L1-gf2-shorter and L1-gf16-short),
+1.14 to 2.34 times as long to sign and 1.23 to 2.28 times as long to verify: 1.6 to 2.3 times at
+level 1, 1.14 to 1.53 times at levels 3 and 5.
 
 Signing uses at most 9,872 bytes of stack on AArch64 with correlated trees and 14,120 with one
 tree (the key schedules of eight nodes side by side), key generation 4,096, in every instance
