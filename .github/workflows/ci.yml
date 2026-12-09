@@ -64,8 +64,7 @@ jobs:
       - run: cargo test --locked -p ${{ matrix.crate }} --features constant-time
       - run: cargo test --locked -p ${{ matrix.crate }} --no-default-features
       # The traits of the `signature` crate, behind the feature of that name.
-      - if: matrix.crate == 'quadric-mayo'
-        run: cargo test --locked -p ${{ matrix.crate }} --features signature --lib --test signature
+      - run: cargo test --locked -p ${{ matrix.crate }} --features signature --lib --test signature
 
   # 32-bit x86, where the vector paths are compiled out: the portable arithmetic against the known
   # answers.
@@ -144,6 +143,22 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
+  # quadric-mayo with AES-128-CTR kept on AES-NI (`--cfg quadric_mayo_backend="aesni"`) on x86-64
+  # runners, which may have VAES: the tests and known answers of the AES-NI path. Valgrind reports
+  # no VAES, so the `valgrind` job checks this path for constant time.
+  mayo-aesni:
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: '--cfg quadric_mayo_backend="aesni"'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --locked -p quadric-mayo --all-targets --all-features -- -D warnings
+      - run: cargo test --locked -p quadric-mayo
+
   # quadric-uov with a smaller backend forced (`--cfg quadric_uov_backend`): SSSE3 on x86-64
   # runners, which have AVX2, and the portable products on both: the tests and known answers, and
   # the constant-time check.
@@ -178,8 +193,9 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
-  # quadric-mqom with the bitsliced block cipher forced (`--cfg quadric_mqom_backend="portable"`)
-  # on processors that have the AES instructions: the tests and known answers, and the
+  # quadric-mqom with the portable code forced (`--cfg quadric_mqom_backend="portable"`: the
+  # bitsliced block cipher, the portable lane products and one SHAKE at a time) on processors that
+  # have the AES instructions and a vector backend: the tests and known answers, and the
   # constant-time check.
   mqom-portable:
     strategy:
@@ -209,10 +225,11 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
-  # quadric-qruov with the `aes` crate forced for the public matrices of the AES instances
-  # (`--cfg quadric_qruov_backend="portable"`) on processors that have the AES instructions: the
-  # tests and known answers. The AES keys are public, so the constant-time check of the `valgrind`
-  # job covers everything on secrets.
+  # quadric-qruov with the portable code forced (`--cfg quadric_qruov_backend="portable"`: the
+  # `aes` crate for the public matrices of the AES instances, and the portable products, on arm64
+  # the NEON products without `UDOT`) on processors that have the AES instructions and a vector
+  # backend: the tests and known answers, and the constant-time check, since the products take
+  # secrets.
   qruov-portable:
     strategy:
       fail-fast: false
@@ -221,14 +238,25 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: '--cfg quadric_qruov_backend="portable"'
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
           components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
       - run: cargo clippy --locked -p quadric-qruov --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p quadric-qruov
+      - run: cargo test --locked --release -p quadric-qruov --features constant-time,ctgrind --test ctgrind --no-run
+      - name: valgrind --tool=memcheck
+        env:
+          CTGRIND_REQUIRED: "1"
+        run: |
+          bin=$(cargo test --locked --release -p quadric-qruov --features constant-time,ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
   # quadric-mayo without the standard library: NEON on bare-metal AArch64, the portable products on
   # 32-bit Arm and on soft-float x86-64. Release builds: the debug build for x86_64-unknown-none
@@ -263,7 +291,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-mqom --no-default-features --target ${{ matrix.target }}
-      - run: cargo build --locked --release -p quadric-mqom --no-default-features --features zeroize,constant-time --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-mqom --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
 
   # quadric-qruov without the standard library: bare-metal AArch64 (the AES instructions if the
   # target enables them), 32-bit Arm and soft-float x86-64.
@@ -280,7 +308,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-qruov --no-default-features --target ${{ matrix.target }}
-      - run: cargo build --locked --release -p quadric-qruov --no-default-features --features zeroize,constant-time --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-qruov --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
 
   # quadric-uov without the standard library: NEON on bare-metal AArch64, the portable products on
   # 32-bit Arm and on soft-float x86-64.
@@ -297,7 +325,7 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-uov --no-default-features --target ${{ matrix.target }}
-      - run: cargo build --locked --release -p quadric-uov --no-default-features --features zeroize,constant-time --target ${{ matrix.target }}
+      - run: cargo build --locked --release -p quadric-uov --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
 
   docs:
     runs-on: ubuntu-latest
