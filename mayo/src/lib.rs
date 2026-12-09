@@ -104,10 +104,12 @@
 //! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 on
 //! x86-64 processors that have it, and the portable products elsewhere. All give the same outputs.
 //! AES-128-CTR, whose inputs are all public, uses the AES instructions where the processor has
-//! them (FEAT_AES, AES-NI) and the `aes` crate elsewhere. Building with
-//! `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the portable products and the `aes`
-//! crate on every target, as the `aes` crate's own `--cfg aes_backend="soft"` does for it: a
-//! configuration of the final build, not a feature that a dependency could turn on for everyone.
+//! them (FEAT_AES, AES-NI, and VAES with AVX2 for two blocks a register) and the `aes` crate
+//! elsewhere. Building with `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the
+//! portable products and the `aes` crate on every target, as the `aes` crate's own
+//! `--cfg aes_backend="soft"` does for it: a configuration of the final build, not a feature that
+//! a dependency could turn on for everyone. `--cfg quadric_mayo_backend="aesni"` keeps
+//! AES-128-CTR on AES-NI where VAES is there too.
 //!
 //! # The `signature` crate
 //!
@@ -311,12 +313,13 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
-/// AArch64 and 1.6 times on x86-64, which was at most 4,208 bytes on AArch64 macOS and 5,208 bytes
-/// on x86-64 Linux with AVX2 (2026-12-05), and 5,192 without (2026-12-03), each for signing with a
-/// compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
-/// filled with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by
-/// up to 520 bytes, and less after a first call in the same thread. quadric-uov wipes about twice
-/// its use as well.
+/// AArch64 and 1.7 times on x86-64, which was at most 4,272 bytes on AArch64 macOS and 4,776 bytes
+/// on x86-64 Linux with AVX2 (2026-12-09, built without the feature `zeroize`, whose wipe a probe
+/// would see, and 5,208 on x86-64 before 0.2.2) and 5,192 without AVX2 (2026-12-03), each for
+/// signing with a compact key (rustc 1.100, the deepest word changed below the caller's frame,
+/// which a probe had filled with a pattern, in a new thread). On AArch64 macOS the depth changes
+/// from run to run, by up to 520 bytes, and less after a first call in the same thread.
+/// quadric-uov wipes about twice its use as well.
 /// A thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
 
@@ -372,7 +375,8 @@ fn expand_p1_p2<const L: usize, const MB: usize>(
 
 /// [`expand_p1_p2`] read sixteen m-vectors of `MB` bytes (`MB` blocks) at a time and unpacked as
 /// it comes, so that neither the stream nor the vectors need a zeroed buffer of their whole
-/// length.
+/// length. Thirty-two at a time, on the heap, took 2 to 9 % less time for MAYO_3 and MAYO_5 on an
+/// AMD EPYC (Zen 3) with VAES but 5 to 11 % more on the Apple M4 (2026-12-09), so sixteen stay.
 fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],

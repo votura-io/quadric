@@ -673,89 +673,133 @@ fn multab1_256(t: &Tables, b: u8) -> __m256i {
 
 /// The echelon form of [`crate::solve::echelon_form`] on rows of bytes, 32 elements a register, as
 /// the NEON backend's (MAYO-C's `AVX2/echelon_form_loop.h`): the same window, the same selections,
-/// so the same matrix, every register of a row taking part. The rows sit in one buffer, each
-/// padded to whole registers.
+/// so the same matrix. The rows sit in one buffer, each padded to whole registers and aligned to
+/// their end, as MAYO-C's (column `c` at byte `stride − ncols + c`). Only the registers from the
+/// pivot column's on take part: in the rows at and below the current one the columns before the
+/// pivot column are zero (they were eliminated, or held no pivot), the rows above it do not
+/// change, so the registers before the pivot column's would only add zeros. Which registers take
+/// part depends on the column alone, which is public. Each count of registers a row and each first
+/// register is a function of its own (MAYO-C's six loops over the pivot columns), so that the loops
+/// over registers have constant bounds and the pivot row stays in registers.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn echelon_form_in(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert!(ncols - nrows + 33 <= WINDOW_MAX);
-    let regs = ncols.div_ceil(32);
-    assert!(
-        regs <= ROW_REGS_MAX,
-        "a row of at most {ROW_REGS_MAX} registers"
-    );
-    let stride = 32 * regs;
+    match ncols.div_ceil(32) {
+        1 => echelon_form_regs::<1>(a, nrows, ncols),
+        2 => echelon_form_regs::<2>(a, nrows, ncols),
+        3 => echelon_form_regs::<3>(a, nrows, ncols),
+        4 => echelon_form_regs::<4>(a, nrows, ncols),
+        5 => echelon_form_regs::<5>(a, nrows, ncols),
+        _ => panic!("a row of at most {ROW_REGS_MAX} registers"),
+    }
+}
+
+/// [`echelon_form_in`] for rows of `REGS` registers.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn echelon_form_regs<const REGS: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
+    let stride = 32 * REGS;
+    let pad = stride - ncols;
     let t = Tables::load();
     let mut rows = Wiped(vec![0u8; nrows * stride]);
     for (row, src) in rows.chunks_exact_mut(stride).zip(a.chunks_exact(ncols)) {
-        row[..ncols].copy_from_slice(src);
+        row[pad..].copy_from_slice(src);
     }
-    let reg = |row: usize, j: usize| row * stride + 32 * j;
     let mut selected = [0u64; WINDOW_MAX];
     let mut current = 0usize;
     for pivot_col in 0..ncols {
-        let lower = (pivot_col + nrows).saturating_sub(ncols);
-        let upper = (nrows - 1).min(pivot_col);
-        let last = (nrows - 1).min(upper + 32);
-        // the current row, and the rows below it while the pivot so far is zero
-        let mut pivot = 0u8;
-        let mut still_zero = u64::MAX;
-        for row in lower..=last {
-            let value = rows[row * stride + pivot_col];
-            let (eq, gt) = (eq_mask(row, current), gt_mask(row, current));
-            let take = eq | (gt & still_zero);
-            selected[row - lower] = take;
-            pivot ^= take as u8 & value;
-            still_zero &= eq_mask(usize::from(value), 0) | !(eq | gt);
-        }
-        let pivot_is_zero = eq_mask(usize::from(pivot), 0);
-        let mut pivot_row = [_mm256_setzero_si256(); ROW_REGS_MAX];
-        for row in lower..=last {
-            let mask = _mm256_set1_epi8(selected[row - lower] as u8 as i8);
-            for (j, pr) in pivot_row.iter_mut().enumerate().take(regs) {
-                // SAFETY: register `j` of a row is inside the buffer.
-                let x = unsafe { _mm256_loadu_si256(rows.as_ptr().add(reg(row, j)).cast()) };
-                *pr = _mm256_xor_si256(*pr, _mm256_and_si256(mask, x));
-            }
-        }
-        let inverse = multab1_256(&t, gf16::inv(pivot));
-        for pr in pivot_row.iter_mut().take(regs) {
-            *pr = _mm256_shuffle_epi8(inverse, *pr);
-        }
-        // the rows that may be the current one: it becomes the scaled pivot row if the pivot is
-        // not zero, and the rows below it lose their element in the pivot column
-        for row in lower..=upper {
-            let below = gt_mask(row, current) as u8;
-            let tab = multab1_256(&t, below & rows[row * stride + pivot_col]);
-            let copy = _mm256_set1_epi8((eq_mask(row, current) & !pivot_is_zero) as u8 as i8);
-            for (j, &pr) in pivot_row.iter().enumerate().take(regs) {
-                // SAFETY: register `j` of a row is inside the buffer.
-                unsafe {
-                    let dst = rows.as_mut_ptr().add(reg(row, j)).cast::<__m256i>();
-                    let x = _mm256_blendv_epi8(_mm256_loadu_si256(dst), pr, copy);
-                    _mm256_storeu_si256(dst, _mm256_xor_si256(x, _mm256_shuffle_epi8(tab, pr)));
-                }
-            }
-        }
-        // the rows past `upper`, all below the current one but in the elimination's arithmetic
-        for row in upper + 1..nrows {
-            let below = gt_mask(row, current) as u8;
-            let tab = multab1_256(&t, below & rows[row * stride + pivot_col]);
-            for (j, &pr) in pivot_row.iter().enumerate().take(regs) {
-                // SAFETY: register `j` of a row is inside the buffer.
-                unsafe {
-                    let dst = rows.as_mut_ptr().add(reg(row, j)).cast::<__m256i>();
-                    let x = _mm256_xor_si256(_mm256_loadu_si256(dst), _mm256_shuffle_epi8(tab, pr));
-                    _mm256_storeu_si256(dst, x);
-                }
-            }
-        }
+        let (rows, s) = (&mut rows[..], &mut selected);
+        let pivot_is_zero = match (pad + pivot_col) / 32 {
+            0 => pivot_column::<REGS, 0>(&t, rows, s, current, nrows, ncols, pivot_col),
+            1 => pivot_column::<REGS, 1>(&t, rows, s, current, nrows, ncols, pivot_col),
+            2 => pivot_column::<REGS, 2>(&t, rows, s, current, nrows, ncols, pivot_col),
+            3 => pivot_column::<REGS, 3>(&t, rows, s, current, nrows, ncols, pivot_col),
+            _ => pivot_column::<REGS, 4>(&t, rows, s, current, nrows, ncols, pivot_col),
+        };
         current += (!pivot_is_zero & 1) as usize;
     }
     for (row, dst) in rows.chunks_exact(stride).zip(a.chunks_exact_mut(ncols)) {
-        dst.copy_from_slice(&row[..ncols]);
+        dst.copy_from_slice(&row[pad..]);
     }
     selected.zeroize();
+}
+
+/// One pivot column of [`echelon_form_regs`] on the registers from `FIRST` on, the first that
+/// holds the pivot column: the search for the pivot, its row scaled, the elimination. Returns the
+/// mask of a zero pivot.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pivot_column<const REGS: usize, const FIRST: usize>(
+    t: &Tables,
+    rows: &mut [u8],
+    selected: &mut [u64; WINDOW_MAX],
+    current: usize,
+    nrows: usize,
+    ncols: usize,
+    pivot_col: usize,
+) -> u64 {
+    let stride = 32 * REGS;
+    let col = stride - ncols + pivot_col;
+    debug_assert_eq!(col / 32, FIRST);
+    let reg = |row: usize, j: usize| row * stride + 32 * j;
+    let lower = (pivot_col + nrows).saturating_sub(ncols);
+    let upper = (nrows - 1).min(pivot_col);
+    let last = (nrows - 1).min(upper + 32);
+    // the current row, and the rows below it while the pivot so far is zero
+    let mut pivot = 0u8;
+    let mut still_zero = u64::MAX;
+    for row in lower..=last {
+        let value = rows[row * stride + col];
+        let (eq, gt) = (eq_mask(row, current), gt_mask(row, current));
+        let take = eq | (gt & still_zero);
+        selected[row - lower] = take;
+        pivot ^= take as u8 & value;
+        still_zero &= eq_mask(usize::from(value), 0) | !(eq | gt);
+    }
+    let pivot_is_zero = eq_mask(usize::from(pivot), 0);
+    let mut pivot_row = [_mm256_setzero_si256(); REGS];
+    for row in lower..=last {
+        let mask = _mm256_set1_epi8(selected[row - lower] as u8 as i8);
+        for (i, pr) in pivot_row[FIRST..].iter_mut().enumerate() {
+            // SAFETY: register `FIRST + i` of a row is inside the buffer.
+            let x = unsafe { _mm256_loadu_si256(rows.as_ptr().add(reg(row, FIRST + i)).cast()) };
+            *pr = _mm256_xor_si256(*pr, _mm256_and_si256(mask, x));
+        }
+    }
+    let inverse = multab1_256(t, gf16::inv(pivot));
+    for pr in &mut pivot_row[FIRST..] {
+        *pr = _mm256_shuffle_epi8(inverse, *pr);
+    }
+    // the rows that may be the current one: it becomes the scaled pivot row if the pivot is not
+    // zero, and the rows below it lose their element in the pivot column
+    for row in lower..=upper {
+        let below = gt_mask(row, current) as u8;
+        let tab = multab1_256(t, below & rows[row * stride + col]);
+        let copy = _mm256_set1_epi8((eq_mask(row, current) & !pivot_is_zero) as u8 as i8);
+        for (i, &pr) in pivot_row[FIRST..].iter().enumerate() {
+            // SAFETY: register `FIRST + i` of a row is inside the buffer.
+            unsafe {
+                let dst = rows.as_mut_ptr().add(reg(row, FIRST + i)).cast::<__m256i>();
+                let x = _mm256_blendv_epi8(_mm256_loadu_si256(dst), pr, copy);
+                _mm256_storeu_si256(dst, _mm256_xor_si256(x, _mm256_shuffle_epi8(tab, pr)));
+            }
+        }
+    }
+    // the rows past `upper`, all below the current one but in the elimination's arithmetic
+    for row in upper + 1..nrows {
+        let below = gt_mask(row, current) as u8;
+        let tab = multab1_256(t, below & rows[row * stride + col]);
+        for (i, &pr) in pivot_row[FIRST..].iter().enumerate() {
+            // SAFETY: register `FIRST + i` of a row is inside the buffer.
+            unsafe {
+                let dst = rows.as_mut_ptr().add(reg(row, FIRST + i)).cast::<__m256i>();
+                let x = _mm256_xor_si256(_mm256_loadu_si256(dst), _mm256_shuffle_epi8(tab, pr));
+                _mm256_storeu_si256(dst, x);
+            }
+        }
+    }
+    pivot_is_zero
 }
 
 /// `y − A r` into the last column of the `m` rows of `a` (`k·o + 1` elements one a byte), as

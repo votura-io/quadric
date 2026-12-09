@@ -298,10 +298,29 @@ pub(crate) fn unpack_m_vecs_into<const L: usize, const MB: usize>(
     bytes: &[u8],
     out: &mut Vec<[u64; L]>,
 ) {
+    const { assert!(8 * (L - 1) < MB && MB <= 8 * L) };
     let (vecs, rest) = bytes.as_chunks::<MB>();
     debug_assert!(rest.is_empty());
-    let mut buf = [[0u8; 8]; L];
-    out.extend(vecs.iter().map(|src| unpack_m_vec(src, &mut buf)));
+    out.reserve(vecs.len());
+    let start = out.len();
+    let spare = &mut out.spare_capacity_mut()[..vecs.len()];
+    // one copy a vector, written in place: the last limb zeroed, then the `MB` bytes over it,
+    // which leave its padding (the bytes from `MB` to `8 L`) zero
+    for (src, dst) in vecs.iter().zip(spare.iter_mut()) {
+        let limbs = dst.as_mut_ptr().cast::<u64>();
+        // SAFETY: `dst` is `L` limbs, `8 L ≥ MB` bytes, and `src` is `MB` bytes elsewhere.
+        unsafe {
+            limbs.add(L - 1).write(0);
+            core::ptr::copy_nonoverlapping(src.as_ptr(), limbs.cast::<u8>(), MB);
+        }
+    }
+    // SAFETY: every limb of the `vecs.len()` vectors past `start` was written.
+    unsafe { out.set_len(start + vecs.len()) };
+    if cfg!(target_endian = "big") {
+        for limb in out[start..].as_flattened_mut() {
+            *limb = u64::from_le(*limb);
+        }
+    }
 }
 
 /// The inverse of [`unpack_m_vecs`] (`pack_m_vecs`).
@@ -442,6 +461,12 @@ mod tests {
         let mut appended = Vec::new();
         unpack_m_vecs_into::<7, 54>(&packed, &mut appended);
         assert_eq!(appended, limbs);
+        // appended after what a vector holds already, its padding zero over old memory
+        let mut after = vec![[u64::MAX; 7]];
+        after.reserve(8);
+        unpack_m_vecs_into::<7, 54>(&packed, &mut after);
+        assert_eq!(after[0], [u64::MAX; 7]);
+        assert_eq!(&after[1..], &limbs[..]);
         let mut repacked = vec![0u8; 2 * 54];
         pack_m_vecs::<7, 54>(&limbs, &mut repacked);
         assert_eq!(repacked, packed);

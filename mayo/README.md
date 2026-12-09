@@ -185,7 +185,7 @@ among them `P1 O + P2`, the vinegar vectors and their factors, the matrices `M_i
 systems and their solutions, and the sponges that hold the secret seed. `P1` and `P2` are not
 wiped: the public key determines them. Key generation, the expansion of a secret key and signing
 then overwrite 8 KiB of stack below their frames, which held copies of secrets that no type owns.
-They used at most 4,208 bytes of it on AArch64 macOS and 5,208 bytes on x86-64 Linux with AVX2
+They used at most 4,272 bytes of it on AArch64 macOS and 4,776 bytes on x86-64 Linux with AVX2
 (signing with a compact key, rustc 1.100, measured in a new thread by filling the stack below the
 caller with a pattern, the most of eight runs: on macOS the depth changes from run to run by up to
 520 bytes, less after a first call in the same thread). Wiping is best effort: the compiler may copy
@@ -284,34 +284,48 @@ vector registers. Verification takes 3.3 to 9.2 times less time than in the C re
 expansion of the public key, which multiplies nothing, takes 1.80 to 3.70 times less time than in
 the C reference and 30 to 48 % less time than in the NEON build.
 
-On x86-64 the crate was measured on an AMD EPYC (Zen 3) virtual machine shared with other users,
-under a load average of 116 to 136, so the times are slower than on an idle machine and only their
-ratios carry over (2026-12-03, rustc 1.100.0, the median of three alternated runs of criterion,
-`--warm-up-time 2 --measurement-time 4`, in a benchmark crate outside this repository that calls
-the public API). The columns: this crate with AVX2 and AES-NI, the same with the detection of AVX2
-switched off (the portable products, with AES-NI), which processors without AVX2 run, and the `oqs`
-crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2 with AVX2 and AES through OpenSSL). Round 2 has
-other parameters for MAYO_1 and MAYO_2.
+On x86-64 the crate was measured on an AMD EPYC (Zen 3, with VAES, without AVX-512) virtual
+machine shared with other users, under a load average of 132 to 147, so the times are slower than
+on an idle machine and only their ratios carry over (2026-12-09, rustc 1.100.0, gcc 13.3, the mean
+of the medians of two alternated runs, the second in the reverse order, of the crate's own
+benchmark, `--warm-up-time 2 --measurement-time 4`, and for the nine cells whose two runs differed
+by more than 5 % the median of three more alternated runs). glibc's thresholds for `mmap` and for
+trimming the heap were raised (`MALLOC_MMAP_THRESHOLD_=16777216`,
+`MALLOC_TRIM_THRESHOLD_=67108864`): otherwise the large buffers of key generation and of the
+expansions may go back to the system between calls, and the page faults that bring them back cost
+there up to twice the time of an expansion of a public key, depending on the layout of the heap.
+The columns: this crate with AVX2
+and VAES, the same with the detection of AVX2 switched off (the portable products, with AES-NI),
+which processors without AVX2 run, the `oqs` crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2 with
+AVX2 and AES through OpenSSL), and the round-3 package's `avx2` build with its CMake defaults
+(`-march=native`, so VAES there too), the medians of 200 calls of each function
+(`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has other parameters for
+MAYO_1 and MAYO_2.
 
-| x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) |
-|---|---|---|---|
-| MAYO_1 key generation | 62.7 µs | 172.3 µs | 72.8 µs |
-| MAYO_1 signing | 132.3 µs | 456.8 µs | 213.3 µs |
-| MAYO_1 verification | 51.2 µs | 154.8 µs | 81.5 µs |
-| MAYO_2 key generation | 35.5 µs | 134.3 µs | 38.8 µs |
-| MAYO_2 signing | 66.9 µs | 186.1 µs | 104.7 µs |
-| MAYO_2 verification | 26.2 µs | 66.3 µs | 21.3 µs |
-| MAYO_3 key generation | 105.8 µs | 392.2 µs | 161.2 µs |
-| MAYO_3 signing | 269.8 µs | 1,006.5 µs | 395.5 µs |
-| MAYO_3 verification | 124.9 µs | 350.9 µs | 176.4 µs |
-| MAYO_5 key generation | 282.8 µs | 912.9 µs | 365.3 µs |
-| MAYO_5 signing | 573.6 µs | 2,200.7 µs | 994.2 µs |
-| MAYO_5 verification | 277.4 µs | 701.7 µs | 398.7 µs |
+| x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) | MAYO-C AVX2 (round 3) |
+|---|---|---|---|---|
+| MAYO_1 key generation | 31.5 µs | 136.4 µs | 74.1 µs | 32.7 µs |
+| MAYO_1 signing | 121.8 µs | 458.1 µs | 218.8 µs | 97.4 µs |
+| MAYO_1 verification | 43.9 µs | 160.7 µs | 82.3 µs | 42.2 µs |
+| MAYO_2 key generation | 30.0 µs | 131.5 µs | 39.0 µs | 25.6 µs |
+| MAYO_2 signing | 59.6 µs | 188.8 µs | 106.9 µs | 49.9 µs |
+| MAYO_2 verification | 20.9 µs | 66.4 µs | 21.9 µs | 15.9 µs |
+| MAYO_3 key generation | 87.0 µs | 387.0 µs | 164.3 µs | 81.1 µs |
+| MAYO_3 signing | 246.3 µs | 1,007.8 µs | 409.5 µs | 212.8 µs |
+| MAYO_3 verification | 106.8 µs | 360.0 µs | 178.2 µs | 91.6 µs |
+| MAYO_5 key generation | 243.7 µs | 908.9 µs | 367.0 µs | 208.0 µs |
+| MAYO_5 signing | 519.4 µs | 2,202.3 µs | 1,013.0 µs | 506.1 µs |
+| MAYO_5 verification | 242.1 µs | 704.8 µs | 397.9 µs | 214.3 µs |
 
-With AVX2 every operation takes 2.5 to 4.8 times less time than with AVX2 off, the ones with the
-expanded keys included. Against oqs, key generation takes 1.09 to 1.52 times less time, signing
-1.47 to 1.73 times less and verification 1.41 to 1.59 times less, but for MAYO_2, whose
-verification takes 1.23 times more: round 2's MAYO_2 has a smaller `v` and `k`.
+With AVX2 these operations take 2.91 to 4.45 times less time than with AVX2 off. Against oqs, key
+generation takes 1.30 to 2.35 times less time, signing 1.66 to 1.95 times less and verification
+1.05 to 1.87 times less. The package's AVX2 build of round 3 is the faster in most of the table:
+this crate takes 0.96 to 1.17 times its time for key generation, 1.03 to 1.25 for signing and
+1.04 to 1.32 for verification. With expanded keys it takes 0.99 to 1.28 times the package's time to
+sign and 0.92 to 1.29 to verify, the package ahead but for MAYO_5's signing and MAYO_3's and
+MAYO_5's verification. The largest gap is the expansion of a public key of MAYO_3 and MAYO_5, 1.74
+to 1.76 times the package's time: the package reads `P1` and `P2` in their packed layout, where this
+crate copies their m-vectors into whole limbs, as its kernels read them.
 
 ## License
 

@@ -3,6 +3,44 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- On x86-64 processors with VAES and AVX2, detected at run time with the feature `std`,
+  AES-128-CTR encrypts two blocks a 256-bit register, eight blocks in flight (after MAYO-C's
+  `aes_ctr_vaes_bulk`): the expansion of `P1` and `P2` from the public seed, which key generation,
+  the expansion of either key, signing with a compact key and verification with a compact key all
+  do, and the expansion of Λ. AES-NI stays for processors without VAES, and
+  `--cfg quadric_mayo_backend="aesni"` keeps it where VAES is there too. Every input and output of
+  AES-128-CTR is public (section 2.1.3 of the specification: the public seed, and a hash of the
+  message's digest and the salt), so this needs no care for constant time. Valgrind's processor
+  reports no VAES, so the constant-time check under Memcheck runs AES-NI.
+- On AES-NI and VAES the last blocks of a piece of the stream are encrypted as one whole group in
+  flight rather than one block after another.
+- Unpacking m-vectors into limbs (`P1` and `P2` of MAYO_3 and MAYO_5, whose m-vectors are not
+  whole limbs, and `P3` and Λ of every set) copies each once, in place, rather than through a
+  buffer.
+- On AVX2 the echelon form of signing keeps each row aligned to the end of its registers, as
+  MAYO-C does, and works on the registers from the pivot column's on only: the registers before it
+  are zero in every row that the elimination changes. Which registers take part depends on the
+  column alone, which is public. The same matrices, byte for byte.
+- The deepest stack use on x86-64 with AVX2 is 4,776 bytes, for signing with a compact key (5,256
+  for 0.2.1 with the same probe, built without the feature `zeroize`, whose wipe the probe would
+  see). On AArch64 it is 4,272 bytes, the NEON path unchanged.
+- On an AMD EPYC (Zen 3, with VAES), against 0.2.1 (the conditions of the README's x86-64 table):
+  the expansion of a public key takes 1.45 to 1.73 times less time, key generation 1.17 to 1.28,
+  the expansion of a secret key 1.12 to 1.18, signing with a compact key 1.08 to 1.14, verification
+  with a compact key 1.16 to 1.28 and signing with an expanded key 1.02 to 1.05. Verification with
+  an expanded key is unchanged (0.99 to 1.01). On the Apple M4 the expansion of MAYO_3 and MAYO_5
+  is within 1 % of 0.2.1.
+- The README's x86-64 table has the round-3 package's AVX2 build too, the faster there in most
+  operations (this crate takes 0.96 to 1.32 times its time through the NIST API), and its
+  conditions now name glibc's thresholds for `mmap` and for trimming the heap, raised for the
+  measurements. The table of 0.2.1 (2026-12-03) ran with glibc's defaults, under which the large
+  buffers of key generation and of the expansions sometimes went back to the system between calls:
+  its key generation of MAYO_1, 62.7 µs, was 40.2 µs for 0.2.1 with the thresholds raised.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
