@@ -54,18 +54,25 @@
 //!
 //! The block cipher encrypts secret seeds. It runs on the AES instructions where the processor
 //! has them (`AESE` and `AESMC` on AArch64, data-independent-time instructions under DIT, and
-//! AES-NI on x86-64, detected at run time with the feature `std`), Rijndael-256 as two halves
-//! with a fixed byte permutation per round. Elsewhere, and with
+//! AES-NI on x86-64, with VAES and AVX2 two AES blocks or one Rijndael-256 block a register,
+//! detected at run time with the feature `std`), Rijndael-256 as two halves with a fixed byte
+//! permutation per round. Elsewhere, and with
 //! `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced (the "ct64"
 //! representation of BearSSL, after the package's `rijndael_ct64`). Neither reads a table or
 //! branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
-//! equations), so the key schedule reads the S-box. The products of the public matrices by secret vectors form, for each secret
-//! vector, its 256 multiples, from which each public entry selects one: the addresses depend on
-//! the public matrices only. The products of the PIOP run lane by lane over the τ repetitions,
-//! on NEON by `PMULL` with the sums reduced once, elsewhere by shift and add on eight lanes in a
-//! word. Every other product of secrets is branch-free, on AArch64 a carry-less product in
-//! assembly whose instructions are all data-independent-time ones (the compiler's form of shift
-//! and add moved operands with `FMOV` (general), which DIT does not cover). With
+//! equations), so the key schedule reads the S-box. The products of the public matrices by
+//! secret vectors form, for each secret vector, its 256 multiples, from which each public entry
+//! selects one: the addresses depend on the public matrices only. For x, over the base field,
+//! the columns add under the masks of the bits (GF(2)) or the entries select from the multiples
+//! of a coordinate's lift, sixteen or 32 at a time from tables in registers (`TBL`, `VPSHUFB`).
+//! The products of the PIOP run lane by lane over the τ repetitions, on NEON by `PMULL` with the
+//! sums reduced once, with AVX2 32 lanes a register by shift and add, elsewhere by shift and add
+//! on eight lanes in a word. Where the processor has AVX2, SHAKE hashes the leaf commitments of
+//! four repetitions at once (Keccak-f\[1600\] on four states). The portable configuration above
+//! turns AVX2 and VAES off too. Every other product of secrets is branch-free, on AArch64 a
+//! carry-less product in assembly whose instructions are all data-independent-time ones (the
+//! compiler's form of shift and add moved operands with `FMOV` (general), which DIT does not
+//! cover). With
 //! the feature `constant-time`, key generation and signing run with Arm's DIT set where the
 //! processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys compare without an
 //! early exit. The grinding works on public values: its number of trials, which the signature
@@ -76,6 +83,20 @@
 //! ([`wipe`]). The test `tests/ctgrind.rs` runs key generation and signing under Valgrind's
 //! Memcheck with every secret marked undefined ([`ctgrind`], the feature `ctgrind`), which then
 //! reports each branch and each memory address that depends on a secret.
+//!
+//! # The `signature` crate
+//!
+//! With the feature `signature`, the keys and signatures implement the traits of the `signature`
+//! crate 3.0, re-exported as `quadric_mqom::signature`: `Verifier` for [`PublicKey`],
+//! `RandomizedSigner` for [`SecretKey`] and [`KeyPair`], `Keypair` for [`KeyPair`], and
+//! `SignatureEncoding` for [`Signature`]. Randomized signing makes the inherent `sign`'s two
+//! requests to the generator, so the same generator gives the same signature. There is no
+//! deterministic `Signer`: the specification draws the master seed and the salt at random and
+//! defines no deterministic signing. A signature decodes from bytes alone when its length belongs
+//! to one instance. A `ct` and an `ot` instance share four lengths, and those signatures decode
+//! with their instance only ([`Signature::from_bytes`]). The inherent `sign`, `verify` and
+//! `to_bytes` keep their names, so the trait methods of those names are called through the trait,
+//! as `Verifier::verify(&public, msg, &sig)`.
 //!
 //! # `no_std`
 //!
@@ -140,18 +161,27 @@ use zeroize::{Zeroize, Zeroizing};
 mod blc;
 mod field;
 mod ggm;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod keccak4;
 mod mq;
 mod params;
 mod piop;
 mod rijndael;
+#[cfg(feature = "signature")]
+mod traits;
 mod xof;
 
 pub use crate::params::Params;
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
 /// callers can name its traits and wrappers without depending on it.
 pub use rand_core;
+/// The `signature` crate 3.0, whose traits the keys and signatures implement with the feature
+/// `signature` (`RandomizedSigner`, `Verifier`, `Keypair`, `SignatureEncoding`), re-exported so
+/// that callers can name them without depending on it.
+#[cfg(feature = "signature")]
+pub use signature;
 
-use crate::mq::{Equations, Lanes};
+use crate::mq::Equations;
 use crate::rijndael::Cipher;
 use crate::xof::{domain, hash, xof};
 
@@ -414,11 +444,12 @@ fn derive_challenge(
 }
 
 /// `SampleChallenge(sig_id)` (Algorithm 10): the first nonce, from 0, with a valid challenge.
-/// The nonces are tried four (AES) or two (Rijndael-256) at a time, one bitsliced state each.
+/// The nonces are tried as many at a time as the block cipher encrypts together
+/// ([`Cipher::batch`]): one bitsliced state, or several groups on the AES instructions.
 fn sample_challenge(params: &Params, sig_id: &[u8]) -> Result<(Vec<usize>, u32), Error> {
     let lambda = params.lambda();
     let grinding = Grinding::new(params, sig_id);
-    let per = if lambda == 16 { 4 } else { 2 };
+    let per = grinding.c0.batch();
     let (mut c0, mut c1) = (vec![0u8; per * lambda], vec![0u8; per * lambda]);
     let mut first = 0u32;
     loop {
@@ -641,17 +672,13 @@ fn keygen_inner(params: &Params, x: &[u8], mseed_eq: &[u8]) -> KeyPair {
     let mut mseed_eq = mseed_eq.to_vec();
     // the seed of the equations goes into the public key (`ctgrind`)
     ctgrind::public(&mut mseed_eq[..]);
-    let eqs = Equations::expand(params, &mseed_eq);
-    let t1 = linear_rows(params, &eqs, x);
-    let (n, m_hat, ext) = (params.n(), params.m_hat(), params.ext());
+    let eqs = Equations::expand_linear(params, &mseed_eq);
+    let t1 = eqs.linear(params.base(), x);
+    let (m_hat, ext) = (params.m_hat(), params.ext());
     let mut y = vec![0u8; m_hat * params.ext_bytes()];
-    for i in 0..m_hat {
-        // y_i = xᵀÂ_i x + b̂_iᵀx = Σ_j x_j (Â_i x + b̂_i)_j
-        let mut acc = 0u16;
-        for j in 0..n {
-            acc ^= ext.mul(params.base().lift(params.base().get(x, j)), t1[i * n + j]);
-        }
-        ext.set(&mut y, i, acc);
+    // y_i = xᵀÂ_i x + b̂_iᵀx = Σ_j x_j (Â_i x + b̂_i)_j
+    for (i, v) in t1.dot(params.base(), x).into_iter().enumerate() {
+        ext.set(&mut y, i, v);
     }
     // ŷ is published
     ctgrind::public(&mut y[..]);
@@ -673,17 +700,5 @@ fn keygen_inner(params: &Params, x: &[u8], mseed_eq: &[u8]) -> KeyPair {
 
 /// `t1_i = Â_i x + b̂_i` for every equation, `m̂·n` elements, wiped on drop.
 fn linear_rows(params: &Params, eqs: &Equations, x: &[u8]) -> wipe::Secret<Vec<u16>> {
-    let (n, m_hat) = (params.n(), params.m_hat());
-    let mut lanes = Lanes::zeroed(params.ext(), n, 1);
-    for k in 0..n {
-        lanes.set(k, 0, params.base().lift(params.base().get(x, k)));
-    }
-    let rows = eqs.rows(&lanes);
-    let mut t1 = wipe::Secret::new(vec![0u16; m_hat * n]);
-    for i in 0..m_hat {
-        for j in 0..n {
-            t1[i * n + j] = rows.get(i * n + j, 0) ^ eqs.b(i, j);
-        }
-    }
-    t1
+    eqs.linear(params.base(), x).values()
 }

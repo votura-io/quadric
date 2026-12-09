@@ -3,6 +3,72 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- The feature `signature`: the traits of the `signature` crate 3.0, re-exported as
+  `quadric_mqom::signature`. `Verifier` for `PublicKey`. `RandomizedSigner` for `SecretKey` and
+  `KeyPair`, with the inherent `sign`'s two requests to the generator (the master seed, then the
+  salt), so the same generator gives the same signature. `Keypair` for `KeyPair`.
+  `SignatureEncoding` for `Signature`, whose representation is the signature's own encoding. There
+  is no deterministic `Signer`: the specification draws the master seed and the salt at random
+  (Algorithm 3) and defines no deterministic signing, and since the commitment does not depend on
+  the message, two signatures from one master seed and salt would open between them every leaf of
+  a repetition whose hidden leaves differ. A signature decodes from bytes alone (`TryFrom<&[u8]>`)
+  when one instance has its length. A `ct` and an `ot` instance share four lengths (2,492, 2,932,
+  3,316 and 6,556 bytes: L1-gf2-shorter, L1-gf16-short, L1-gf16-fast and L3-gf16-short), and
+  `TryFrom` refuses those, naming both instances. They decode with their instance only
+  (`Signature::from_bytes`).
+
+### Changed
+
+- On x86-64, detected at run time with the feature `std`, and turned off with
+  `--cfg quadric_mqom_backend="portable"`:
+  - SHAKE hashes the leaf commitments of four repetitions at once on AVX2 (Keccak-f\[1600\] on
+    four states, one 64-bit lane each), as the package's `BLC_Hash_com1_batch`. Signing and
+    verification write the whole input of each `com1[e]` and keep at most four of them.
+  - The lane products of the PIOP run on AVX2, 32 lanes a register, by shift and add with
+    `VPBLENDVB`.
+  - With VAES and AVX2, for four blocks and more, AES-128 takes two blocks a 256-bit register and
+    Rijndael-256 one, the permutation of its halves by `VPERM2I128`, `VPBLENDVB` and `VPSHUFB`, as
+    the package's `rijndael_vaes.c`.
+- The batching by Γ runs over the τ repetitions at once, lane by lane, on the same kernels (was a
+  scalar product per entry).
+- Key generation computes `Âx + b̂` by the base field: each column added under the mask of a bit
+  of x (GF(2)), or multiplied by the lift of a coordinate through two tables of sixteen of its
+  multiples looked up in registers (`TBL` on NEON, `VPSHUFB` on AVX2, GF(16)). ŷ comes from the
+  lane products, eight terms a word. It expands the equations without `ξ⁵·e1`, which only signing
+  and verification read.
+- The expansion of the equations computes `ξ⁵·e1` in one pass over the plane, eight bytes at a
+  time (was a product per entry), and the PRG runs into one buffer, its counter blocks written by
+  stores of a size known at compile time.
+- The grinding tries 32 AES or 16 Rijndael-256 nonces at a time on the AES instructions (one
+  bitsliced state otherwise), and the last blocks of a call to the AES instructions go through
+  together rather than one by one.
+- The verifier derives each level of a correlated tree whole, the hidden leaf's ancestors left
+  wrong and the sibling path put back (was node by node).
+- The buffers of the leaves (the tree, the commitments, the expansion, the tapes) are allocated
+  once per signature or verification (were per repetition), and the inputs of `com1` are reused.
+- The constant-time check (`tests/ctgrind.rs`) names the x86-64 paths it ran: the AVX2 products
+  and the four-way SHAKE run under Valgrind, VAES does not (Valgrind does not report it), so
+  AES-NI is checked in its place.
+- On the Apple M4 (load average 2.7 to 4.2), per instance the package's optimized build, 0.1.2,
+  this version, this version, 0.1.2 and the package's build: key generation takes 1.70 to 5.75
+  times less time than in 0.1.2 (the most for GF(2)), signing 1.11 to 1.38 times less,
+  verification 1.08 to 1.25 times less. The package's build (`-O3 -march=armv8-a+crypto+sha3`,
+  the flags of the specification's Table 13) takes 1.29 to 2.85 times less time for key
+  generation, and signing takes 0.95 to 1.86 times its time (less for L3-gf16-short-ct and
+  L5-gf2-shorter-ct), verification 1.02 to 1.96 times.
+- On an AMD EPYC (Zen 3, a shared virtual machine, load average 105 to 145), per instance the
+  package's AVX2 build, 0.1.2, this version, this version, 0.1.2 and the package's build: key
+  generation takes 1.65 to 2.73 times less time than in 0.1.2, signing 1.33 to 1.84 times less,
+  verification 1.37 to 1.83 times less. The package's build (gcc 13.3, `-O3 -maes -mvaes -mavx2`,
+  the flags of the specification's Table 10) takes 2.1 to 4.2 times less time for key generation,
+  and signing takes 0.85 to 1.71 times its time (less for L1-gf2-shorter-ct and L5-gf16-fast),
+  verification 0.91 to 1.76 times. Against 0.1.2 the package's build had taken 3.6 to 9.1, 1.36
+  to 3.06 and 1.51 to 2.68 times less time.
+
 ## [0.1.2] - 2026-12-09
 
 ### Changed

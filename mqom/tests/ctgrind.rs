@@ -92,6 +92,18 @@ fn main() {
             "bitsliced"
         }
     );
+    // on x86-64, the vector paths that the crate picks as well (the processor as Valgrind shows it)
+    #[cfg(target_arch = "x86_64")]
+    {
+        let vector = !cfg!(quadric_mqom_backend = "portable") && cfg!(feature = "std");
+        let avx2 = vector && std::arch::is_x86_feature_detected!("avx2");
+        let vaes = hardware && avx2 && std::arch::is_x86_feature_detected!("vaes");
+        eprintln!(
+            "ctgrind: AVX2 products and four-way Keccak: {}, VAES: {}",
+            if avx2 { "yes" } else { "no" },
+            if vaes { "yes" } else { "no" }
+        );
+    }
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6d71_6f6d));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_default();
     let selected: Vec<Params> = if names.trim().is_empty() {

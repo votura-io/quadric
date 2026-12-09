@@ -39,13 +39,18 @@ pub(crate) enum Xof {
 impl Xof {
     /// `XOF_domain` for λ bytes.
     pub(crate) fn new(lambda: usize, domain: u8) -> Self {
-        let mut xof = if lambda == 16 {
+        let mut xof = Self::raw(lambda);
+        xof.update(&[domain]);
+        xof
+    }
+
+    /// SHAKE-128 (λ = 16) or SHAKE-256, without a domain byte.
+    fn raw(lambda: usize) -> Self {
+        if lambda == 16 {
             Xof::Shake128(Shake128::default())
         } else {
             Xof::Shake256(Shake256::default())
-        };
-        xof.update(&[domain]);
-        xof
+        }
     }
 
     pub(crate) fn update(&mut self, data: &[u8]) {
@@ -83,4 +88,11 @@ pub(crate) fn xof(lambda: usize, domain: u8, parts: &[&[u8]], len: usize) -> Vec
 /// `Hash_domain(parts)`, 2λ bytes.
 pub(crate) fn hash(lambda: usize, domain: u8, parts: &[&[u8]]) -> Vec<u8> {
     xof(lambda, domain, parts, 2 * lambda)
+}
+
+/// The first `len` bytes of `XOF_i(…)` for its whole input `input`, the domain byte first.
+pub(crate) fn xof_of_input(lambda: usize, input: &[u8], len: usize) -> Vec<u8> {
+    let mut h = Xof::raw(lambda);
+    h.update(input);
+    h.finalize(len)
 }

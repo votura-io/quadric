@@ -100,18 +100,19 @@ pub(crate) fn encrypt_ff(cipher: &Cipher, seeds: &[u8], out: &mut [u8]) {
     xor_psi(out, seeds, cipher.lambda());
 }
 
-/// The correlated tree of repetition `e` (`CT.SmallGGMTree.Expand`, Algorithm 21): the nodes
-/// `1, …, 2N − 1`, λ bytes each, node 1 unused. The leaves are the last N nodes.
+/// The correlated tree of repetition `e` (`CT.SmallGGMTree.Expand`, Algorithm 21) into `tree`:
+/// the nodes `1, …, 2N − 1`, λ bytes each, nodes 0 and 1 unused (not written). The leaves are the
+/// last N nodes. `scratch` holds at least N/2 nodes.
 pub(crate) fn ct_expand(
     params: &Params,
     salt: &[u8],
     mseed: &[u8],
     e: usize,
     delta: &[u8],
-) -> Vec<u8> {
+    tree: &mut [u8],
+    scratch: &mut [u8],
+) {
     let lambda = params.lambda();
-    let n_leaves = params.n_evals();
-    let mut tree = vec![0u8; 2 * n_leaves * lambda];
     let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, 0));
     encrypt_ff(&cipher, mseed, &mut tree[2 * lambda..3 * lambda]);
     for b in 0..lambda {
@@ -119,19 +120,26 @@ pub(crate) fn ct_expand(
     }
     for j in 1..params.log2_n() as usize {
         let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
-        derive_level(&cipher, &mut tree, 1 << j, 1 << (j + 1), lambda);
+        derive_level(&cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
     }
-    tree
 }
 
 /// The children of the nodes `first..end` (all known): left `SeedDerive(node)`, right left ⊕ node.
-fn derive_level(cipher: &Cipher, tree: &mut [u8], first: usize, end: usize, lambda: usize) {
+/// `scratch` holds at least `end − first` nodes.
+fn derive_level(
+    cipher: &Cipher,
+    tree: &mut [u8],
+    first: usize,
+    end: usize,
+    lambda: usize,
+    scratch: &mut [u8],
+) {
     let (parents, children) = tree.split_at_mut(2 * first * lambda);
     let parents = &parents[first * lambda..end * lambda];
     let children = &mut children[..2 * (end - first) * lambda];
     // the left children first, packed, then spread with the right ones
-    let mut left = vec![0u8; parents.len()];
-    encrypt_ff(cipher, parents, &mut left);
+    let left = &mut scratch[..parents.len()];
+    encrypt_ff(cipher, parents, left);
     for (k, (l, p)) in left.chunks(lambda).zip(parents.chunks(lambda)).enumerate() {
         let pair = &mut children[2 * k * lambda..(2 * k + 2) * lambda];
         pair[..lambda].copy_from_slice(l);
@@ -139,7 +147,6 @@ fn derive_level(cipher: &Cipher, tree: &mut [u8], first: usize, end: usize, lamb
             pair[lambda + b] = l[b] ^ p[b];
         }
     }
-    side_channel_toolkit::wipe::wipe(&mut left);
 }
 
 /// The sibling path of leaf `i_star` of repetition `e` and that leaf, recomputed from the master
@@ -181,48 +188,35 @@ pub(crate) fn ct_open(
 }
 
 /// The leaves of repetition `e` but `i_star` from its sibling path
-/// (`CT.SmallGGMTree.PartiallyExpand`, Algorithm 23). Public data: the verifier's.
+/// (`CT.SmallGGMTree.PartiallyExpand`, Algorithm 23). Public data: the verifier's. Every node of
+/// a level but the hidden leaf's ancestor is known, so each level derives whole, as in
+/// [`ct_expand`]: the ancestor's children come out wrong, one of them the ancestor below and the
+/// other the node of the path, which is then put back. The hidden leaf itself comes out wrong,
+/// and no caller reads it. The tree goes into `tree` as in [`ct_expand`], the leaves the last N
+/// nodes, whatever the unknown ancestors held before. `scratch` holds at least N/2 nodes.
 pub(crate) fn ct_partially_expand(
     params: &Params,
     salt: &[u8],
     path: &[u8],
     e: usize,
     i_star: usize,
-) -> Vec<u8> {
+    tree: &mut [u8],
+    scratch: &mut [u8],
+) {
     let lambda = params.lambda();
     let n_leaves = params.n_evals();
     let log2_n = params.log2_n() as usize;
-    let mut tree = vec![0u8; 2 * n_leaves * lambda];
-    let mut known = vec![false; 2 * n_leaves];
-    let mut hidden = n_leaves + i_star;
-    for j in 0..log2_n {
-        let k = hidden ^ 1;
+    // the sibling of the hidden leaf's ancestor at depth d is path[log2 N − d]
+    let sibling = |d: usize| ((n_leaves + i_star) >> (log2_n - d)) ^ 1;
+    let put_back = |tree: &mut [u8], d: usize| {
+        let (k, j) = (sibling(d), log2_n - d);
         tree[k * lambda..(k + 1) * lambda].copy_from_slice(&path[j * lambda..(j + 1) * lambda]);
-        known[k] = true;
-        hidden /= 2;
-    }
+    };
+    put_back(tree, 1);
     for j in 1..log2_n {
         let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
-        for k in 1 << j..1 << (j + 1) {
-            if known[k] {
-                derive_node(&cipher, &mut tree, k, lambda);
-                known[2 * k] = true;
-                known[2 * k + 1] = true;
-            }
-        }
-    }
-    tree.drain(..n_leaves * lambda);
-    tree
-}
-
-/// The children of node `k`.
-fn derive_node(cipher: &Cipher, tree: &mut [u8], k: usize, lambda: usize) {
-    let (parents, children) = tree.split_at_mut(2 * k * lambda);
-    let parent = &parents[k * lambda..(k + 1) * lambda];
-    let (left, right) = children[..2 * lambda].split_at_mut(lambda);
-    encrypt_ff(cipher, parent, left);
-    for b in 0..lambda {
-        right[b] = left[b] ^ parent[b];
+        derive_level(&cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
+        put_back(tree, j + 1);
     }
 }
 
