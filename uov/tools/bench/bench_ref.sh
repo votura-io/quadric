@@ -1,9 +1,10 @@
 #!/bin/sh
 # Builds tools/bench/bench_ref.c against the reference and the NEON implementation of the UOV
 # round-3 package, in a copy under <scratch dir>, and runs it for uov-Ip in the classic, pkc and
-# pkc-skc formats.
+# pkc-skc formats, or for the sets that SETS (in the environment) names, for example
 #
 #   sh tools/bench/bench_ref.sh <UOV-R3 package dir> <scratch dir>
+#   SETS="Ip Is" sh tools/bench/bench_ref.sh <UOV-R3 package dir> <scratch dir>
 set -eu
 PKG=$1
 SCRATCH=$2
@@ -18,7 +19,7 @@ cp -R "$PKG/Reference_Implementation" "$SCRATCH/ref"
 cp -R "$PKG/Optimized_Implementation/neon" "$SCRATCH/neon"
 $CC --version | head -1
 for IMPL in ref neon; do
-    for V in Ip Ip_pkc Ip_pkc_skc; do
+    for V in $(for S in ${SETS:-Ip}; do echo "$S ${S}_pkc ${S}_pkc_skc"; done); do
         EXTRA=""
         if [ "$IMPL" = neon ]; then EXTRA="-flax-vector-conversions -D_APPLE_SILICON_"; fi
         # shellcheck disable=SC2086

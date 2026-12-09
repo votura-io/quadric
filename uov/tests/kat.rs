@@ -3,7 +3,9 @@
 //! `tests/kat/<variant>.kat` holds, for the 100 vectors of the NIST generator, the seed, the
 //! SHA-256 of the message, of the public key and of the secret key in the variant's format, and
 //! the signature, all produced by the reference code (`tools/kat/gen_kats.sh`, which also checks
-//! its driver against the package's own generator for uov-Ip). Each test replays the NIST DRBG:
+//! its driver against the package's own generator for uov-Ip and for uov-Is in the pkc-skc
+//! format). The twelve variants are the four parameter sets in the three formats, uov-Is over
+//! GF(16) with its encodings packed two elements a byte. Each test replays the NIST DRBG:
 //! the master generator gives the seeds and messages, and a generator seeded with the vector's
 //! seed gives the secret seed (one request of 32 bytes) and the salt (one request of 16 bytes).
 //! Every byte of every key and signature must agree.
@@ -124,6 +126,36 @@ fn uov_ip_pkc_skc() {
         Format::PkcSkc,
         include_str!("kat/Ip_pkc_skc.kat"),
         "OV(256,119,45)-pkc-skc",
+    );
+}
+
+#[test]
+fn uov_is_classic() {
+    run(
+        Params::IS,
+        Format::Classic,
+        include_str!("kat/Is.kat"),
+        "OV(16,160,64)-classic",
+    );
+}
+
+#[test]
+fn uov_is_pkc() {
+    run(
+        Params::IS,
+        Format::Pkc,
+        include_str!("kat/Is_pkc.kat"),
+        "OV(16,160,64)-pkc",
+    );
+}
+
+#[test]
+fn uov_is_pkc_skc() {
+    run(
+        Params::IS,
+        Format::PkcSkc,
+        include_str!("kat/Is_pkc_skc.kat"),
+        "OV(16,160,64)-pkc-skc",
     );
 }
 

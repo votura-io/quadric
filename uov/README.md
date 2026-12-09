@@ -1,11 +1,11 @@
 # quadric-uov
 
 The UOV (unbalanced oil and vinegar) signature scheme in the version of round 3 of NIST's call
-for additional digital signature schemes (the UOV specification, version 3.0), in Rust, for the
-GF(256) parameter sets uov-Ip $`(n, m) = (119, 45)`$, uov-III $`(193, 72)`$ and uov-V
-$`(259, 96)`$, in the classic, pkc and pkc-skc key formats. Signatures, keys and their encodings
-are byte for byte those of the reference implementation of the round-3 package
-(`UOV-R3/Reference_Implementation`). uov-Is (GF(16)) is not implemented.
+for additional digital signature schemes (the UOV specification, version 3.0), in Rust, for its
+four parameter sets: uov-Ip $`(n, m) = (119, 45)`$, uov-III $`(193, 72)`$ and uov-V
+$`(259, 96)`$ over GF(256), and uov-Is $`(160, 64)`$ over GF(16), in the classic, pkc and pkc-skc
+key formats. Signatures, keys and their encodings are byte for byte those of the reference
+implementation of the round-3 package (`UOV-R3/Reference_Implementation`).
 
 Part of [quadric](https://github.com/votura-io/quadric), Rust implementations of multivariate
 signature schemes. Version 0.2, not audited.
@@ -34,48 +34,71 @@ map, `PublicKey::eval` evaluates it, `SecretKey::sign_with_salt` signs determini
 `CompressedSecretKey` signs from the 32-byte seed of the pkc-skc format with `S` left implicit, as
 the package does, in far less time than expanding the key first, and every randomized function
 takes the caller's generator, a `CryptoRng` of `rand_core` 0.10 (re-exported as
-`quadric_uov::rand_core`), which `rand::rng()` of `rand` 0.10 is.
+`quadric_uov::rand_core`), which `rand::rng()` of `rand` 0.10 is. The arithmetic of the two fields
+is public too (`field` for GF(256), `field16` for GF(16)).
+
+The API takes and gives one field element a byte for every set: over GF(16), for uov-Is, an element
+is a byte below 16, in `PublicKey::row`, `entry` and `eval`, `target` and `Signature::s`, and
+`Signature::new` refuses a byte above 15 (`Error::InvalidElement`). Only the encodings pack two
+GF(16) elements a byte, the element of even index in the low nibble, as the reference.
+`Params::q()` tells the field, and code that iterates over `Params::ALL` should look at it: since
+0.2.2 the list holds uov-Is, second in the order of the specification.
+
+With the feature `signature`, the keys implement the traits of the `signature` crate 3.0
+(re-exported as `quadric_uov::signature`): `RandomizedSigner` for `SecretKey`, `CompressedSecretKey`
+and `KeyPair`, with the inherent `sign`'s one request of 16 bytes, `Verifier` for `PublicKey` and
+`CompressedPublicKey`, `Keypair` for `KeyPair` (its verifying key the compressed public key it
+holds), and `SignatureEncoding` for `Signature`, which decodes from its length alone since every
+set has a signature length of its own. There is no `Signer`: the specification draws the salt at
+random and defines no deterministic signing.
 
 ## What is tested
 
-* **Known answers** (`tests/kat.rs`): all 100 vectors of the NIST generator for each of the nine
-  variants, 900 in all. Every vector checks the SHA-256 of the public key and of the secret key in
-  the variant's format, the full signature, for pkc-skc also the signature from the seed
-  (`CompressedSecretKey`), its decoding and its verification. The tests replay the NIST AES-256 CTR
-  DRBG (`tests/support/mod.rs`). The vectors come from the reference code (`tools/kat/gen_kats.sh`,
-  below).
-* **The relations of key generation in dense form** (unit test): for a uov-Ip key,
+* **Known answers** (`tests/kat.rs`): all 100 vectors of the NIST generator for each of the twelve
+  variants (four sets in three formats), 1,200 in all. Every vector checks the SHA-256 of the
+  public key and of the secret key in the variant's format, the full signature, for pkc-skc also
+  the signature from the seed (`CompressedSecretKey`), its decoding and its verification. The tests
+  replay the NIST AES-256 CTR DRBG (`tests/support/mod.rs`). The vectors come from the reference
+  code (`tools/kat/gen_kats.sh`, below).
+* **The relations of key generation in dense form** (unit test): for a uov-Ip and a uov-Is key,
   $`P^{(3)}_e = \mathrm{Upper}(O^\top P^{(1)}_e O + O^\top P^{(2)}_e)`$ and
   $`S_e = (P^{(1)}_e + P^{(1)\top}_e)\, O + P^{(2)}_e`$ recomputed with dense matrices from the
-  encodings, and $`P`$ vanishing on the oil space.
-* **Refusals** (`tests/negative.rs`): every byte of a signature flipped (under both forms of the
-  public key), another message, salt or key, the zero vector, encodings of the wrong length, an
+  encodings, and $`P`$ vanishing on the oil space. The public map against its definition
+  $`x^\top P_e x`$ entry by entry, in both fields.
+* **Refusals** (`tests/negative.rs`, for uov-Ip and uov-Is): every byte of a signature flipped
+  (under both forms of the public key), another message, salt or key, the zero vector, encodings of
+  the wrong length, a byte above 15 in a vector over GF(16), a signature of another set, an
   inconsistent decoded secret key, and a secret key with $`S = 0`$, whose 256 systems are all
   singular (`Error::SigningFailed`).
+* **The traits of the `signature` crate** (`tests/signature.rs`, with the feature `signature`): the
+  signatures of the inherent API through `RandomizedSigner`, verification through `Verifier` with
+  both forms of the public key, refusals, the encoding without a parameter set, a generator that
+  fails, and generic code, for every set.
 * **The expansion of `P1 ‖ P2`** (unit tests): the AES instructions (AArch64, AES-NI, VAES)
   against the `aes` crate and single encryptions of the counter blocks, for 24 keys, lengths around
   groups of eight blocks, pieces of any length and any starting offset, and the FIPS 197 block. The public
   map of the compressed key, whose rows verification expands one at a time, equals that of the
   expanded key at random points of every set.
-* **Field arithmetic**: every product of GF(256) against schoolbook multiplication, every inverse
-  and square, the FIPS 197 products, the tables that the backends build in registers for every
-  scalar, and the sums of products of every backend of the processor (NEON, AVX2, SSSE3) equal to
-  the schoolbook ones for every width up to 300 bytes, rows of entries and rows of longer rows,
-  with tables and with scalars, and the row operations of the elimination for every scalar. The
-  SSSE3 path also runs as x86-64 code under Rosetta 2 on Apple silicon, the AVX2 path on an AMD
-  EPYC. Under AddressSanitizer
+* **Field arithmetic**: every product of GF(256) and of GF(16) against schoolbook multiplication,
+  every inverse and square, the FIPS 197 products, the tables that the backends build in registers
+  for every scalar of both fields, and the sums of products of every backend of the processor
+  (NEON, AVX2, SSSE3) equal to the schoolbook ones in both fields for every width up to 300 bytes,
+  rows of entries and rows of longer rows, with tables and with scalars, several outputs over the
+  same entries, and the row operations of the elimination for every scalar. The packing of GF(16)
+  elements both ways. The SSSE3 path also runs as x86-64 code under Rosetta 2 on Apple silicon, the
+  AVX2 path on an AMD EPYC. Under AddressSanitizer
   (`RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p quadric-uov --target aarch64-apple-darwin`)
   the vector paths stay inside their inputs.
 * **The matrix operations** (unit test): `S` with and without `P3`, `P3`, both linear parts of
   signing and the vinegar part, the same bytes on every backend as on the portable one, for the
-  three sets.
+  four sets.
 * **Linear systems** (unit test): the vector elimination against the reference's, for 1 to 96
-  unknowns (the three sets, one vector a row and more), on random systems, systems with zero pivots
-  that rows below repair, sparse ones and singular ones: both refuse the same systems and agree on
-  the solutions of the others.
+  unknowns over GF(256) and 1 to 64 over GF(16) (the sets, one vector a row and more), on random
+  systems, systems with zero pivots that rows below repair, sparse ones and singular ones: both
+  refuse the same systems and agree on the solutions of the others.
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing, signing from the seed, the
   public map at a secret point, the verification of a secret signature with both forms of the
-  public key, the expansion of a secret seed and the comparison of secret keys, for the three
+  public key, the expansion of a secret seed and the comparison of secret keys, for the four
   parameter sets, under Valgrind's Memcheck with every secret marked undefined. CI runs it with the
   feature `constant-time` on x86-64 Linux (the AVX2 path, and with
   `--cfg quadric_uov_backend="ssse3"` and `"portable"` the other two) and arm64 Linux (NEON, and
@@ -94,10 +117,12 @@ sh tools/kat/gen_kats.sh ~/Downloads/UOV-R3/Reference_Implementation <scratch di
 The script copies the reference code into the scratch directory and builds there, with clang and
 OpenSSL 3. For each variant it compiles `tools/kat/kat_digest.c`, which draws exactly the
 randomness of the package's `PQCgenKAT_sign.c` but prints digests of the keys (the full `.rsp`
-files of uov-III and uov-V would exceed a gigabyte). For the three uov-Ip variants it also runs
-`PQCgenKAT_sign` itself and checks that both agree on all 100 vectors (`tools/kat/check_rsp.py`).
-`tools/kat/compact.py` then replaces each message by its SHA-256 and keeps the signature of the
-signed message. Generated on 2026-11-24 with Apple clang 21.0.0 and OpenSSL 3 from Homebrew.
+files of uov-III and uov-V would exceed a gigabyte). For the three uov-Ip variants and uov-Is in the
+pkc-skc format it also runs `PQCgenKAT_sign` itself and checks that both agree on all 100 vectors
+(`tools/kat/check_rsp.py`). `tools/kat/compact.py` then replaces each message by its SHA-256 and
+keeps the signature of the signed message. `VARIANTS="Is Is_pkc Is_pkc_skc"` in the environment
+limits the run to some variants. Generated with Apple clang 21.0.0 and OpenSSL 3 from Homebrew on
+2026-11-24, the uov-Is variants on 2026-12-09.
 
 ## Side channels
 
@@ -112,7 +137,10 @@ are therefore detected at run time (with the feature `std`, otherwise used where
 them). Inputs that do not fill a vector are copied into a zeroed
 buffer first. The elimination and the tables of the products build the table of each scalar in
 registers too, with `PMUL` and `TBL` on AArch64 (as the package's NEON build) and with masks of
-the bits of each index and `PSHUFB` on x86-64. The portable path of other targets multiplies
+the bits of each index and `PSHUFB` on x86-64. Over GF(16) the crate keeps one element a byte, so
+the products of uov-Is look each byte up once, by itself, where those of GF(256) look up its two
+nibbles, and the table of a GF(16) scalar is built the same ways, its carry-less products reduced
+modulo x⁴ + x + 1 by one more `TBL` on AArch64. The portable path of other targets multiplies
 without tables, eight bytes at a time in a `u64`, and its elimination is the reference's.
 `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces that path, and the `aes` crate, on every
 target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration of the final build, for
@@ -146,9 +174,9 @@ multiplication table (side-channel-toolkit's `wipe`): the secret key over its wh
 compressed secret key and the `O` it expands to sign, the vinegar vector and its tables, the linear
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
-and signing then overwrite 8 KiB of stack below their frames, about three times what they use (at
-most 2,760 bytes, key generation on x86-64 with AVX2), which held copies of secrets that no type
-owns.
+and signing then overwrite 8 KiB of stack below their frames, two and a half to three times what
+they use (at most 3,064 bytes, signing uov-Is from the seed on x86-64 with AVX2, and 2,896 on
+AArch64), which held copies of secrets that no type owns.
 Wiping is best effort: the compiler may copy a secret where no wiped object reaches.
 
 ## Features
@@ -174,6 +202,8 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
   feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
+* `signature` (off by default): the traits of the `signature` crate 3.0 (see Usage), with the
+  crate re-exported as `quadric_uov::signature`. It needs `alloc` only, so it builds without `std`.
 
 `Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx2`, `Ssse3`
 or `Portable`. To force the portable products, and the `aes` crate in place of the AES
@@ -220,6 +250,25 @@ the expanded key takes about as long, with the NEON build's Gaussian elimination
 `constant-time` costs signing about 20 %, and the other operations differ by up to 8 % either way
 between the two builds, about the spread of the runs.
 
+uov-Is was measured the same way on 2026-12-09 (rustc 1.100.1, criterion `--warm-up-time 1
+--measurement-time 3`, three runs of each build and of the C builds, alternated with each other,
+load average 2.7 to 3.4). For every build and operation the three runs agree within 4.3 %, those
+of the C builds within 9.8 %.
+
+| uov-Is | this crate | with `constant-time` | C reference | C NEON |
+|---|---|---|---|---|
+| key generation | 586.6 µs | 590.4 µs | 7,289 µs | 794.0 µs |
+| signing (expanded key) | 18.6 µs | 25.9 µs | 76.8 µs | 21.4 µs |
+| signing from the seed (pkc-skc) | 65.7 µs | 73.5 µs | 2,472 µs | 71.2 µs |
+| verification (expanded key) | 10.2 µs | 10.2 µs | 19.6 µs | 12.4 µs |
+| verification (compressed key) | 31.6 µs | 31.9 µs | 2,256 µs | 30.5 µs |
+| expansion of the public key | 25.3 µs | 25.9 µs |  |  |
+
+Key generation takes 1.35 times less time than in the NEON build, signing 1.15 times less (1.08
+from the seed) and verification with the expanded key 1.22 times less. Verification with the
+compressed key takes 1.04 times as long, within the spread of the C runs. The feature
+`constant-time` costs signing 39 % here (12 % from the seed).
+
 On x86-64 the crate was measured on an AMD EPYC Milan (Zen 3) virtual machine shared with other
 users, under a load average of 76 to 91, so the times are slower than on an idle machine and only
 their ratios carry over (Ubuntu 24.04, rustc 1.100.0, 2026-12-05, the median of three
@@ -248,10 +297,18 @@ the runs of the crate.
 | uov-V verification (expanded key) | 85.0 µs | 115.3 µs | 140.7 µs |
 | uov-V verification (compressed key) | 257.6 µs | 485.4 µs | 582.0 µs |
 
-Every operation takes less time than in the C AVX2 build, by 1.11 to 1.88 times, and than in
-`oqs` but the key generation of uov-III, within 1 % of it. 0.1.4, with
+For these three sets every operation takes less time than in the C AVX2 build, by 1.11 to 1.88
+times, and than in `oqs` but the key generation of uov-III, within 1 % of it. 0.1.4, with
 SSSE3 and AES-NI, took 3.2 to 5.4 times as long for key generation there, 1.26 to 1.44 times as
 long for signing and 1.38 to 1.88 times as long for verification.
+
+uov-Is on the same machine (2026-12-09, load average 141 to 157, two runs of each, alternated C,
+this crate, this crate, C): key generation takes 1.28 times less time than in the C AVX2 build
+(873 against 1,114 µs), but signing takes 1.34 times as long (36.7 against 27.4 µs, 1.06 times
+from the seed), and verification 1.33 times as long with the expanded key (19.1 against 14.4 µs)
+and 1.02 times with the compressed key. The package keeps the elements of GF(16) two a byte, so
+its secret key takes half the memory of this crate's, which keeps them one a byte as its API
+does.
 
 ## License
 

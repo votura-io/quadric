@@ -15,9 +15,9 @@
 //! signing from the secret seed (`CompressedSecretKey`, `S` implicit), the public map at a secret
 //! point and the verification of a secret signature with both forms of the public key (as a holder
 //! who keeps the signature secret computes them), the expansion of a secret seed, and the
-//! comparison of two secret keys. `CTGRIND_PARAMS` names the sets (comma-separated: Ip, III, V, all three by
-//! default). Without the feature `ctgrind`, or outside Valgrind, it runs the same operations and
-//! checks nothing, and fails if `CTGRIND_REQUIRED=1`.
+//! comparison of two secret keys. `CTGRIND_PARAMS` names the sets (comma-separated: Ip, Is, III,
+//! V, all four by default, Is the one over GF(16)). Without the feature `ctgrind`, or outside
+//! Valgrind, it runs the same operations and checks nothing, and fails if `CTGRIND_REQUIRED=1`.
 
 use quadric_uov::{
     Backend, CompressedPublicKey, CompressedSecretKey, Params, SALT_BYTES, SK_SEED_BYTES,
@@ -76,13 +76,14 @@ fn main() {
     }
     eprintln!("ctgrind: backend {}", Backend::selected());
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6374_7667));
-    let names = std::env::var("CTGRIND_PARAMS").unwrap_or_else(|_| "Ip,III,V".into());
+    let names = std::env::var("CTGRIND_PARAMS").unwrap_or_else(|_| "Ip,Is,III,V".into());
     for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
         let params = match name {
             "Ip" => Params::IP,
+            "Is" => Params::IS,
             "III" => Params::III,
             "V" => Params::V,
-            other => panic!("unknown parameter set {other:?}: Ip, III or V"),
+            other => panic!("unknown parameter set {other:?}: Ip, Is, III or V"),
         };
         check(&params, &mut rng);
     }

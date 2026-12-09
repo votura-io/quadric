@@ -115,6 +115,11 @@ impl MulTable {
         Self { lo, hi }
     }
 
+    /// The table with these halves (the tables of GF(16), [`crate::gf16::table`]).
+    pub(crate) const fn from_halves(lo: [u8; 16], hi: [u8; 16]) -> Self {
+        Self { lo, hi }
+    }
+
     /// $`c \cdot x`$ by two lookups in memory, at addresses that depend on `x`: for public `x` only.
     /// The vector operations of this module use the table in NEON registers or not at all.
     #[inline(always)]
@@ -126,6 +131,91 @@ impl MulTable {
     #[inline(always)]
     pub const fn scalar(&self) -> u8 {
         self.lo[1]
+    }
+}
+
+/// The field of a parameter set, for the code that serves both: GF(256), or GF(16) with one element
+/// a byte ([`crate::gf16`]). The vector code takes the tables of either, and the GF(16) kernels
+/// look each byte up once, by itself, as an element is its own low nibble.
+pub(crate) trait Field: Copy + core::fmt::Debug + 'static {
+    /// Whether the field is GF(16).
+    const GF16: bool;
+    /// `"GF(256)"` or `"GF(16)"`, for the messages of the tests.
+    #[cfg(test)]
+    const NAME: &'static str;
+    /// $`a \cdot b`$, constant time.
+    fn mul(a: u8, b: u8) -> u8;
+    /// $`a^{-1}`$, with $`0^{-1} = 0`$, constant time.
+    fn inv(a: u8) -> u8;
+    /// The table of `c`.
+    fn table(c: u8) -> MulTable;
+}
+
+/// GF(256), the field of uov-Ip, uov-III and uov-V.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gf256;
+
+/// GF(16), the field of uov-Is, one element a byte.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gf16;
+
+impl Field for Gf256 {
+    const GF16: bool = false;
+    #[cfg(test)]
+    const NAME: &'static str = "GF(256)";
+
+    #[inline(always)]
+    fn mul(a: u8, b: u8) -> u8 {
+        mul(a, b)
+    }
+
+    #[inline(always)]
+    fn inv(a: u8) -> u8 {
+        inv(a)
+    }
+
+    #[inline(always)]
+    fn table(c: u8) -> MulTable {
+        MulTable::new(c)
+    }
+}
+
+impl Field for Gf16 {
+    const GF16: bool = true;
+    #[cfg(test)]
+    const NAME: &'static str = "GF(16)";
+
+    #[inline(always)]
+    fn mul(a: u8, b: u8) -> u8 {
+        crate::gf16::mul(a, b)
+    }
+
+    #[inline(always)]
+    fn inv(a: u8) -> u8 {
+        crate::gf16::inv(a)
+    }
+
+    #[inline(always)]
+    fn table(c: u8) -> MulTable {
+        crate::gf16::table(c)
+    }
+}
+
+/// `x = c · x` in the field `F`, as [`scale`] for GF(256).
+#[inline]
+pub(crate) fn scale_in<F: Field>(x: &mut [u8], c: u8) {
+    #[cfg(feature = "constant-time")]
+    if F::GF16 {
+        crate::gf16::swar::scale(x, c);
+    } else {
+        swar::scale(x, c);
+    }
+    #[cfg(not(feature = "constant-time"))]
+    {
+        let table = F::table(c);
+        for b in x.iter_mut() {
+            *b = table.mul(*b);
+        }
     }
 }
 
@@ -143,7 +233,7 @@ pub fn add(acc: &mut [u8], x: &[u8]) {
 #[inline]
 pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
     debug_assert_eq!(acc.len(), x.len());
-    Backend::detect().madd_table(acc, x, table);
+    Backend::detect().madd_table::<Gf256>(acc, x, table);
 }
 
 /// `acc += c · x`. On NEON, AVX2 and SSSE3 the table of `c` is built in registers, as the vector
@@ -152,7 +242,7 @@ pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
 #[inline]
 pub fn madd(acc: &mut [u8], x: &[u8], c: u8) {
     debug_assert_eq!(acc.len(), x.len());
-    Backend::detect().madd(acc, x, c);
+    Backend::detect().madd::<Gf256>(acc, x, c);
 }
 
 /// The vector backend of the products, chosen once per operation ([`Backend::detect`]) and
@@ -236,7 +326,13 @@ impl Backend {
     /// # Panics
     /// If `src` is shorter than `(tables.len() − 1)·stride + acc.len()`.
     #[inline]
-    pub(crate) fn dot(self, acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
+    pub(crate) fn dot<F: Field>(
+        self,
+        acc: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        tables: &[MulTable],
+    ) {
         let count = tables.len();
         if count == 0 || acc.is_empty() {
             return;
@@ -246,15 +342,15 @@ impl Backend {
             "entries past the source"
         );
         match self {
-            Self::Portable => portable::dot(acc, src, stride, tables),
+            Self::Portable => portable::dot_in::<F>(acc, src, stride, tables),
             // SAFETY (of each call): the token or the target says that the processor has the
             // backend's instructions, and the length of `src` was checked above.
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Self::Neon => unsafe { neon::k::dot::<true>(acc, src, stride, tables, &[]) },
+            Self::Neon => unsafe { neon::k::dot::<true, F>(acc, src, stride, tables, &[]) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Ssse3(_) => unsafe { x86::k128::dot::<true>(acc, src, stride, tables, &[]) },
+            Self::Ssse3(_) => unsafe { x86::k128::dot::<true, F>(acc, src, stride, tables, &[]) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2(_) => unsafe { x86::k256::dot::<true>(acc, src, stride, tables, &[]) },
+            Self::Avx2(_) => unsafe { x86::k256::dot::<true, F>(acc, src, stride, tables, &[]) },
         }
     }
 
@@ -264,7 +360,13 @@ impl Backend {
     /// # Panics
     /// If `src` is shorter than `(scalars.len() − 1)·stride + acc.len()`.
     #[inline]
-    pub(crate) fn dot_scalars(self, acc: &mut [u8], src: &[u8], stride: usize, scalars: &[u8]) {
+    pub(crate) fn dot_scalars<F: Field>(
+        self,
+        acc: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        scalars: &[u8],
+    ) {
         let count = scalars.len();
         if count == 0 || acc.is_empty() {
             return;
@@ -274,14 +376,14 @@ impl Backend {
             "entries past the source"
         );
         match self {
-            Self::Portable => portable::dot_scalars(acc, src, stride, scalars),
+            Self::Portable => portable::dot_scalars_in::<F>(acc, src, stride, scalars),
             // SAFETY: as in `dot`.
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Self::Neon => unsafe { neon::k::dot::<false>(acc, src, stride, &[], scalars) },
+            Self::Neon => unsafe { neon::k::dot::<false, F>(acc, src, stride, &[], scalars) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Ssse3(_) => unsafe { x86::k128::dot::<false>(acc, src, stride, &[], scalars) },
+            Self::Ssse3(_) => unsafe { x86::k128::dot::<false, F>(acc, src, stride, &[], scalars) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2(_) => unsafe { x86::k256::dot::<false>(acc, src, stride, &[], scalars) },
+            Self::Avx2(_) => unsafe { x86::k256::dot::<false, F>(acc, src, stride, &[], scalars) },
         }
     }
 
@@ -295,7 +397,7 @@ impl Backend {
     /// If `accs.len()` is not a multiple of `len`, or `src` or `tables` is too short.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dot_multi(
+    pub(crate) fn dot_multi<F: Field>(
         self,
         accs: &mut [u8],
         len: usize,
@@ -321,73 +423,73 @@ impl Backend {
         match self {
             Self::Portable => {
                 for (o, acc) in accs.chunks_exact_mut(len).enumerate() {
-                    portable::dot(acc, src, stride, &tables[o * tstride..][..count]);
+                    portable::dot_in::<F>(acc, src, stride, &tables[o * tstride..][..count]);
                 }
             }
             // SAFETY (of each call): the token or the target says that the processor has the
             // backend's instructions, and the lengths were checked above.
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             Self::Neon => unsafe {
-                neon::k::dot_multi(accs, len, src, stride, tables, tstride, count)
+                neon::k::dot_multi::<F>(accs, len, src, stride, tables, tstride, count)
             },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Ssse3(_) => unsafe {
-                x86::k128::dot_multi(accs, len, src, stride, tables, tstride, count)
+                x86::k128::dot_multi::<F>(accs, len, src, stride, tables, tstride, count)
             },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2(_) => unsafe {
-                x86::k256::dot_multi(accs, len, src, stride, tables, tstride, count)
+                x86::k256::dot_multi::<F>(accs, len, src, stride, tables, tstride, count)
             },
         }
     }
 
-    /// The tables of `values`, built in vector registers where the backend has them (as
-    /// [`MulTable::new`], without loads at addresses that depend on a value).
-    pub(crate) fn tables(self, values: &[u8]) -> Vec<MulTable> {
+    /// The tables of `values` in the field `F`, built in vector registers where the backend has
+    /// them (as [`Field::table`], without loads at addresses that depend on a value).
+    pub(crate) fn tables<F: Field>(self, values: &[u8]) -> Vec<MulTable> {
         match self {
-            Self::Portable => values.iter().map(|&c| MulTable::new(c)).collect(),
+            Self::Portable => values.iter().map(|&c| F::table(c)).collect(),
             // SAFETY (of each call): the token or the target says that the processor has the
             // instructions (AVX2 has SSSE3's).
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Self::Neon => unsafe { neon::tables(values) },
+            Self::Neon => unsafe { neon::tables::<F>(values) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Ssse3(_) | Self::Avx2(_) => unsafe { x86::tables(values) },
+            Self::Ssse3(_) | Self::Avx2(_) => unsafe { x86::tables::<F>(values) },
         }
     }
 
     /// `acc += c · x` for the scalar of `table` (both of the same length).
     #[inline]
-    pub(crate) fn madd_table(self, acc: &mut [u8], x: &[u8], table: &MulTable) {
+    pub(crate) fn madd_table<F: Field>(self, acc: &mut [u8], x: &[u8], table: &MulTable) {
         match self {
-            Self::Portable => portable::madd_table(acc, x, table),
+            Self::Portable => portable::madd_table_in::<F>(acc, x, table),
             // SAFETY (of each call): the token or the target says that the processor has the
             // backend's instructions.
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Self::Neon => unsafe { neon::k::madd::<true>(acc, x, table, 0) },
+            Self::Neon => unsafe { neon::k::madd::<true, F>(acc, x, table, 0) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Ssse3(_) => unsafe { x86::k128::madd::<true>(acc, x, table, 0) },
+            Self::Ssse3(_) => unsafe { x86::k128::madd::<true, F>(acc, x, table, 0) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2(_) => unsafe { x86::k256::madd::<true>(acc, x, table, 0) },
+            Self::Avx2(_) => unsafe { x86::k256::madd::<true, F>(acc, x, table, 0) },
         }
     }
 
     /// `acc += c · x` (both of the same length), the table of `c` built in registers.
     #[inline]
-    pub(crate) fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
+    pub(crate) fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
         #[cfg(any(
             all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "x86_64", target_feature = "sse2")
         ))]
         const NONE: MulTable = MulTable::new(0);
         match self {
-            Self::Portable => portable::madd_table(acc, x, &MulTable::new(c)),
+            Self::Portable => portable::madd_table_in::<F>(acc, x, &F::table(c)),
             // SAFETY: as in `madd_table`.
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            Self::Neon => unsafe { neon::k::madd::<false>(acc, x, &NONE, c) },
+            Self::Neon => unsafe { neon::k::madd::<false, F>(acc, x, &NONE, c) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Ssse3(_) => unsafe { x86::k128::madd::<false>(acc, x, &NONE, c) },
+            Self::Ssse3(_) => unsafe { x86::k128::madd::<false, F>(acc, x, &NONE, c) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2(_) => unsafe { x86::k256::madd::<false>(acc, x, &NONE, c) },
+            Self::Avx2(_) => unsafe { x86::k256::madd::<false, F>(acc, x, &NONE, c) },
         }
     }
 }
@@ -426,10 +528,10 @@ pub const fn is_nonzero(a: u8) -> u8 {
 pub(crate) trait Rows: Copy {
     /// `dst ^= src & mask` for a mask of `0` or `0xff`.
     fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8);
-    /// `x = c · x`.
-    fn scale(self, x: &mut [u8], c: u8);
-    /// `acc += c · x`.
-    fn madd(self, acc: &mut [u8], x: &[u8], c: u8);
+    /// `x = c · x` in the field `F`.
+    fn scale<F: Field>(self, x: &mut [u8], c: u8);
+    /// `acc += c · x` in the field `F`.
+    fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8);
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -542,13 +644,25 @@ mod swar {
 /// are tested. With the feature `constant-time` they multiply without lookup tables (the module
 /// `swar`), without it by lookups in the 32-byte tables, at addresses given by `x`.
 pub mod portable {
-    use super::MulTable;
+    use super::{Field, Gf256, MulTable};
 
     /// `acc += c · x`.
     #[inline]
     pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
+        madd_table_in::<Gf256>(acc, x, table);
+    }
+
+    /// [`madd_table`] in the field `F`: without tables with the feature `constant-time` (the
+    /// scalar of the table, `c · 1`, multiplied as `F` multiplies), by lookups in the table
+    /// without it, which serve both fields.
+    #[inline]
+    pub(crate) fn madd_table_in<F: Field>(acc: &mut [u8], x: &[u8], table: &MulTable) {
         #[cfg(feature = "constant-time")]
-        super::swar::madd(acc, x, table.scalar());
+        if F::GF16 {
+            crate::gf16::swar::madd(acc, x, table.scalar());
+        } else {
+            super::swar::madd(acc, x, table.scalar());
+        }
         #[cfg(not(feature = "constant-time"))]
         for (a, &b) in acc.iter_mut().zip(x) {
             *a ^= table.mul(b);
@@ -565,18 +679,23 @@ pub mod portable {
     }
 
     /// [`super::Backend::dot`], product by product.
-    pub(crate) fn dot(acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
+    pub(crate) fn dot_in<F: Field>(acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
         let n = acc.len();
         for (i, table) in tables.iter().enumerate() {
-            madd_table(acc, &src[i * stride..][..n], table);
+            madd_table_in::<F>(acc, &src[i * stride..][..n], table);
         }
     }
 
     /// [`super::Backend::dot_scalars`], product by product.
-    pub(crate) fn dot_scalars(acc: &mut [u8], src: &[u8], stride: usize, scalars: &[u8]) {
+    pub(crate) fn dot_scalars_in<F: Field>(
+        acc: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        scalars: &[u8],
+    ) {
         let n = acc.len();
         for (i, &c) in scalars.iter().enumerate() {
-            madd_table(acc, &src[i * stride..][..n], &MulTable::new(c));
+            madd_table_in::<F>(acc, &src[i * stride..][..n], &F::table(c));
         }
     }
 }
@@ -602,14 +721,15 @@ struct Job<'a> {
 }
 
 /// The products of a vector backend, the same code for each ([`Backend::dot`],
-/// [`Backend::dot_scalars`], [`Backend::dot_multi`], [`Backend::madd_table`], [`Backend::madd`]).
-/// The module that invokes it, with the target feature of its backend, defines the vector type
-/// `Vector`, its width `W` in bytes, the register plan (`MAX_VECTORS`, the most vectors of one
-/// sum, and `plan`, the outputs that a group sums together and the vectors of its blocks), and
-/// `#[inline]` functions with that target feature: `zero`, `load`, `store`, `xor`, `and`,
-/// `nibbles` (the low and the high nibble of each byte), `lookup` (the products of the bytes whose
-/// nibbles are given, by a table), `table` (a [`MulTable`] in registers) and `multab` (the table
-/// of a scalar built in registers).
+/// [`Backend::dot_scalars`], [`Backend::dot_multi`], [`Backend::madd_table`], [`Backend::madd`]),
+/// generic over the field `F`. The module that invokes it, with the target feature of its backend,
+/// defines the vector type `Vector`, its width `W` in bytes, the register plan (`MAX_VECTORS`, the
+/// most vectors of one sum, and `plan`, the outputs that a group sums together and the vectors of
+/// its blocks), and `#[inline]` functions with that target feature: `zero`, `load`, `store`,
+/// `xor`, `and`, `nibbles` (the low and the high nibble of each byte), `lookup` (the products of
+/// the bytes whose nibbles are given, by a table), `lookup1` (the products of bytes below 16, each
+/// its own low nibble, by the low half of a table: the GF(16) path), `table` (a [`MulTable`] in
+/// registers) and `multab_of` (the table of a scalar of `F` built in registers).
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "sse2")
@@ -625,7 +745,7 @@ macro_rules! dot_kernels {
         /// The processor has the backend's instructions, and `src.len() ≥ (count − 1)·stride +
         /// acc.len()` for the count of the scalars, at least one.
         #[target_feature(enable = $feature)]
-        pub(in crate::gf256) unsafe fn dot<const TABLES: bool>(
+        pub(in crate::gf256) unsafe fn dot<const TABLES: bool, F: Field>(
             acc: &mut [u8],
             src: &[u8],
             stride: usize,
@@ -652,14 +772,14 @@ macro_rules! dot_kernels {
                 // vectors.
                 unsafe {
                     match job.bl.div_ceil(W) {
-                        1 => block::<1, 1, TABLES>(acc, &job),
-                        2 => block::<2, 1, TABLES>(acc, &job),
-                        3 => block::<3, 1, TABLES>(acc, &job),
-                        4 => block::<4, 1, TABLES>(acc, &job),
-                        5 => block::<5, 1, TABLES>(acc, &job),
-                        6 => block::<6, 1, TABLES>(acc, &job),
-                        7 => block::<7, 1, TABLES>(acc, &job),
-                        _ => block::<8, 1, TABLES>(acc, &job),
+                        1 => block::<1, 1, TABLES, F>(acc, &job),
+                        2 => block::<2, 1, TABLES, F>(acc, &job),
+                        3 => block::<3, 1, TABLES, F>(acc, &job),
+                        4 => block::<4, 1, TABLES, F>(acc, &job),
+                        5 => block::<5, 1, TABLES, F>(acc, &job),
+                        6 => block::<6, 1, TABLES, F>(acc, &job),
+                        7 => block::<7, 1, TABLES, F>(acc, &job),
+                        _ => block::<8, 1, TABLES, F>(acc, &job),
                     }
                 }
                 job.off += job.bl;
@@ -676,7 +796,7 @@ macro_rules! dot_kernels {
         /// `src.len() ≥ (count − 1)·stride + len`, and `tables.len() ≥ (outputs − 1)·tstride +
         /// count`, with `count ≥ 1`.
         #[target_feature(enable = $feature)]
-        pub(in crate::gf256) unsafe fn dot_multi(
+        pub(in crate::gf256) unsafe fn dot_multi<F: Field>(
             accs: &mut [u8],
             len: usize,
             src: &[u8],
@@ -700,7 +820,7 @@ macro_rules! dot_kernels {
                 let t = &tables[o * tstride..];
                 if n == 1 {
                     // SAFETY: the caller's conditions, for one output.
-                    unsafe { dot::<true>(acc, src, stride, &t[..count], &[]) };
+                    unsafe { dot::<true, F>(acc, src, stride, &t[..count], &[]) };
                     o += 1;
                     continue;
                 }
@@ -723,16 +843,16 @@ macro_rules! dot_kernels {
                     // most six).
                     unsafe {
                         match (job.bl.div_ceil(W), n) {
-                            (1, 2) => block::<1, 2, true>(acc, &job),
-                            (1, _) => block::<1, 4, true>(acc, &job),
-                            (2, 2) => block::<2, 2, true>(acc, &job),
-                            (2, _) => block::<2, 4, true>(acc, &job),
-                            (3, 2) => block::<3, 2, true>(acc, &job),
-                            (3, _) => block::<3, 4, true>(acc, &job),
-                            (4, 2) => block::<4, 2, true>(acc, &job),
-                            (4, _) => block::<4, 4, true>(acc, &job),
-                            (5, _) => block::<5, 2, true>(acc, &job),
-                            (_, _) => block::<6, 2, true>(acc, &job),
+                            (1, 2) => block::<1, 2, true, F>(acc, &job),
+                            (1, _) => block::<1, 4, true, F>(acc, &job),
+                            (2, 2) => block::<2, 2, true, F>(acc, &job),
+                            (2, _) => block::<2, 4, true, F>(acc, &job),
+                            (3, 2) => block::<3, 2, true, F>(acc, &job),
+                            (3, _) => block::<3, 4, true, F>(acc, &job),
+                            (4, 2) => block::<4, 2, true, F>(acc, &job),
+                            (4, _) => block::<4, 4, true, F>(acc, &job),
+                            (5, _) => block::<5, 2, true, F>(acc, &job),
+                            (_, _) => block::<6, 2, true, F>(acc, &job),
                         }
                     }
                     job.off += job.bl;
@@ -754,7 +874,7 @@ macro_rules! dot_kernels {
         /// W·MAX_VECTORS`, and the slices hold what the indices above reach.
         #[inline]
         #[target_feature(enable = $feature)]
-        unsafe fn block<const V: usize, const G: usize, const TABLES: bool>(
+        unsafe fn block<const V: usize, const G: usize, const TABLES: bool, F: Field>(
             acc: &mut [u8],
             job: &Job<'_>,
         ) {
@@ -790,14 +910,14 @@ macro_rules! dot_kernels {
             for i in 0..direct {
                 // SAFETY: the loads of entry i < direct read src[i·stride..][..W·V], inside
                 // `src` by the choice of `direct`.
-                unsafe { step::<V, G, TABLES>(&mut sum, ptr, &tab, sc, i) };
+                unsafe { step::<V, G, TABLES, F>(&mut sum, ptr, &tab, sc, i) };
                 ptr = ptr.wrapping_add(stride);
             }
             let mut padded = [0u8; W * MAX_VECTORS];
             for i in direct..count {
                 padded[..bl].copy_from_slice(&src[i * stride..][..bl]);
                 // SAFETY: `padded` holds W·MAX_VECTORS ≥ W·V bytes.
-                unsafe { step::<V, G, TABLES>(&mut sum, padded.as_ptr(), &tab, sc, i) };
+                unsafe { step::<V, G, TABLES, F>(&mut sum, padded.as_ptr(), &tab, sc, i) };
             }
             for (g, s) in sum.iter().enumerate() {
                 let a = &mut acc[g * len + off..][..bl];
@@ -828,21 +948,21 @@ macro_rules! dot_kernels {
         /// # Safety
         /// The processor has the backend's instructions.
         #[target_feature(enable = $feature)]
-        pub(in crate::gf256) unsafe fn madd<const TABLES: bool>(
+        pub(in crate::gf256) unsafe fn madd<const TABLES: bool, F: Field>(
             acc: &mut [u8],
             x: &[u8],
             t: &MulTable,
             c: u8,
         ) {
             let n = acc.len().min(x.len());
-            let (tl, th) = if TABLES { table(t) } else { multab(c) };
+            let (tl, th) = if TABLES { table(t) } else { multab_of::<F>(c) };
             if n >= W {
                 for v in 0..n / W {
                     // SAFETY: W·v + W ≤ n, inside both slices.
                     unsafe {
                         let p = acc.as_mut_ptr().add(W * v);
-                        let (lo, hi) = nibbles(load(x.as_ptr().add(W * v)));
-                        store(p, xor(load(p), lookup(tl, th, lo, hi)));
+                        let product = product::<F>(tl, th, load(x.as_ptr().add(W * v)));
+                        store(p, xor(load(p), product));
                     }
                 }
                 let tail = n % W;
@@ -852,9 +972,9 @@ macro_rules! dot_kernels {
                     // `TAIL_MASKS` from tail < W.
                     unsafe {
                         let mask = load(TAIL_MASKS.as_ptr().add(tail));
-                        let (lo, hi) = nibbles(load(x.as_ptr().add(start)));
+                        let product = product::<F>(tl, th, load(x.as_ptr().add(start)));
                         let p = acc.as_mut_ptr().add(start);
-                        store(p, xor(load(p), and(lookup(tl, th, lo, hi), mask)));
+                        store(p, xor(load(p), and(product, mask)));
                     }
                 }
             } else if n > 0 {
@@ -863,13 +983,24 @@ macro_rules! dot_kernels {
                 a[..n].copy_from_slice(&acc[..n]);
                 // SAFETY: the two buffers of W bytes.
                 unsafe {
-                    let (lo, hi) = nibbles(load(xs.as_ptr()));
-                    store(
-                        a.as_mut_ptr(),
-                        xor(load(a.as_ptr()), lookup(tl, th, lo, hi)),
-                    );
+                    let product = product::<F>(tl, th, load(xs.as_ptr()));
+                    store(a.as_mut_ptr(), xor(load(a.as_ptr()), product));
                 }
                 acc[..n].copy_from_slice(&a[..n]);
+            }
+        }
+
+        /// The products of the bytes of `x` by the table `(tl, th)` of a scalar of `F`: by the
+        /// two nibbles of each byte, or over GF(16), where a byte is an element below 16, by the
+        /// byte itself in the low half.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn product<F: Field>(tl: Vector, th: Vector, x: Vector) -> Vector {
+            if F::GF16 {
+                lookup1(tl, x)
+            } else {
+                let (lo, hi) = nibbles(x);
+                lookup(tl, th, lo, hi)
             }
         }
 
@@ -887,14 +1018,14 @@ macro_rules! dot_kernels {
 
         /// The products of one entry at `ptr` (`V` vectors) added to the `G` sums: with one sum,
         /// vector by vector, and with several, the nibbles of every vector first, shared by the
-        /// sums.
+        /// sums (over GF(16) the vectors themselves, an element being its own low nibble).
         ///
         /// # Safety
         /// The processor has the backend's instructions, `ptr` is valid for reads of `W·V`
         /// bytes, and `i` is below the lengths of the slices of `tab` (`TABLES`) or of `sc`.
         #[inline]
         #[target_feature(enable = $feature)]
-        unsafe fn step<const V: usize, const G: usize, const TABLES: bool>(
+        unsafe fn step<const V: usize, const G: usize, const TABLES: bool, F: Field>(
             sum: &mut [[Vector; V]; G],
             ptr: *const u8,
             tab: &[&[MulTable]; G],
@@ -905,24 +1036,34 @@ macro_rules! dot_kernels {
                 let (tl, th) = if TABLES {
                     table(&tab[0][i])
                 } else {
-                    multab(sc[i])
+                    multab_of::<F>(sc[i])
                 };
                 for (v, s) in sum[0].iter_mut().enumerate() {
                     // SAFETY: W·v + W ≤ W·V, inside what `ptr` is valid for.
-                    let (lo, hi) = nibbles(unsafe { load(ptr.add(W * v)) });
-                    *s = xor(*s, lookup(tl, th, lo, hi));
+                    let x = unsafe { load(ptr.add(W * v)) };
+                    *s = xor(*s, product::<F>(tl, th, x));
                 }
             } else {
                 let mut lo = [zero(); V];
                 let mut hi = [zero(); V];
                 for v in 0..V {
                     // SAFETY: as above.
-                    (lo[v], hi[v]) = nibbles(unsafe { load(ptr.add(W * v)) });
+                    let x = unsafe { load(ptr.add(W * v)) };
+                    if F::GF16 {
+                        lo[v] = x;
+                    } else {
+                        (lo[v], hi[v]) = nibbles(x);
+                    }
                 }
                 for (s, t) in sum.iter_mut().zip(tab) {
                     let (tl, th) = table(&t[i]);
                     for v in 0..V {
-                        s[v] = xor(s[v], lookup(tl, th, lo[v], hi[v]));
+                        let product = if F::GF16 {
+                            lookup1(tl, lo[v])
+                        } else {
+                            lookup(tl, th, lo[v], hi[v])
+                        };
+                        s[v] = xor(s[v], product);
                     }
                 }
             }
@@ -948,7 +1089,7 @@ mod x86 {
 
     use alloc::vec::Vec;
 
-    use super::{MulTable, REDUCE, Rows};
+    use super::{Field, MulTable, REDUCE, Rows};
 
     /// A token that SSSE3 is available: only [`Ssse3::detect`] makes one, so that the row
     /// operations, safe functions, may use SSSE3.
@@ -1019,6 +1160,57 @@ mod x86 {
         (lo, _mm_xor_si128(shifted, _mm_shuffle_epi8(reduce, out)))
     }
 
+    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: `lo` from the
+    /// multiples `c·xᵇ`, `b < 4` (`gf16::xtime`, without branches), each in the lanes whose index
+    /// has bit `b`, and `hi` zero.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn multab16(c: u8) -> (__m128i, __m128i) {
+        let c0 = c & 0x0f;
+        let c1 = crate::gf16::xtime(c0);
+        let c2 = crate::gf16::xtime(c1);
+        let c3 = crate::gf16::xtime(c2);
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (b0, b1, b2, b3) = unsafe {
+            (
+                _mm_loadu_si128(BITS[0].as_ptr().cast()),
+                _mm_loadu_si128(BITS[1].as_ptr().cast()),
+                _mm_loadu_si128(BITS[2].as_ptr().cast()),
+                _mm_loadu_si128(BITS[3].as_ptr().cast()),
+            )
+        };
+        let lo = _mm_xor_si128(
+            _mm_xor_si128(
+                _mm_and_si128(b0, _mm_set1_epi8(c0 as i8)),
+                _mm_and_si128(b1, _mm_set1_epi8(c1 as i8)),
+            ),
+            _mm_xor_si128(
+                _mm_and_si128(b2, _mm_set1_epi8(c2 as i8)),
+                _mm_and_si128(b3, _mm_set1_epi8(c3 as i8)),
+            ),
+        );
+        (lo, _mm_setzero_si128())
+    }
+
+    /// The table of `c` in the field `F`, built in registers.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    pub(super) fn multab_of<F: Field>(c: u8) -> (__m128i, __m128i) {
+        if F::GF16 { multab16(c) } else { multab(c) }
+    }
+
+    /// `c · x` for the sixteen bytes of `x` and the table `(lo, hi)` of `c` in the field `F`:
+    /// over GF(16) one lookup of each byte, an element below 16.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn product_of<F: Field>(lo: __m128i, hi: __m128i, nibble: __m128i, x: __m128i) -> __m128i {
+        if F::GF16 {
+            _mm_shuffle_epi8(lo, x)
+        } else {
+            product(lo, hi, nibble, x)
+        }
+    }
+
     /// [`Rows::xor_masked`].
     #[inline]
     #[target_feature(enable = "ssse3")]
@@ -1045,14 +1237,14 @@ mod x86 {
     /// [`Rows::scale`].
     #[inline]
     #[target_feature(enable = "ssse3")]
-    fn scale(x: &mut [u8], c: u8) {
+    fn scale<F: Field>(x: &mut [u8], c: u8) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         let nibble = _mm_set1_epi8(0x0f);
         for d in x.as_chunks_mut::<16>().0 {
             // SAFETY: one chunk of sixteen bytes.
             unsafe {
-                let v = product(lo, hi, nibble, _mm_loadu_si128(d.as_ptr().cast()));
+                let v = product_of::<F>(lo, hi, nibble, _mm_loadu_si128(d.as_ptr().cast()));
                 _mm_storeu_si128(d.as_mut_ptr().cast(), v);
             }
         }
@@ -1061,9 +1253,9 @@ mod x86 {
     /// [`Rows::madd`].
     #[inline]
     #[target_feature(enable = "ssse3")]
-    fn madd(acc: &mut [u8], x: &[u8], c: u8) {
+    fn madd<F: Field>(acc: &mut [u8], x: &[u8], c: u8) {
         debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         let nibble = _mm_set1_epi8(0x0f);
         for (d, s) in acc
             .as_chunks_mut::<16>()
@@ -1073,7 +1265,7 @@ mod x86 {
         {
             // SAFETY: one chunk of sixteen bytes each.
             unsafe {
-                let p = product(lo, hi, nibble, _mm_loadu_si128(s.as_ptr().cast()));
+                let p = product_of::<F>(lo, hi, nibble, _mm_loadu_si128(s.as_ptr().cast()));
                 let v = _mm_xor_si128(_mm_loadu_si128(d.as_ptr().cast()), p);
                 _mm_storeu_si128(d.as_mut_ptr().cast(), v);
             }
@@ -1088,13 +1280,13 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn scale(self, x: &mut [u8], c: u8) {
-            unsafe { scale(x, c) }
+        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale::<F>(x, c) }
         }
 
         #[inline(always)]
-        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
-            unsafe { madd(acc, x, c) }
+        fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd::<F>(acc, x, c) }
         }
     }
 
@@ -1103,11 +1295,11 @@ mod x86 {
     /// # Safety
     /// SSSE3 must be available.
     #[target_feature(enable = "ssse3")]
-    pub(super) unsafe fn tables(values: &[u8]) -> Vec<MulTable> {
+    pub(super) unsafe fn tables<F: Field>(values: &[u8]) -> Vec<MulTable> {
         values
             .iter()
             .map(|&c| {
-                let (lo, hi) = multab(c);
+                let (lo, hi) = multab_of::<F>(c);
                 let mut t = MulTable {
                     lo: [0; 16],
                     hi: [0; 16],
@@ -1122,13 +1314,13 @@ mod x86 {
             .collect()
     }
 
-    /// The table of `c` as [`multab`] builds it, for the tests.
+    /// The table of `c` in the field `F` as [`multab_of`] builds it, for the tests.
     #[cfg(test)]
-    pub(super) fn multab_bytes(_: Ssse3, c: u8) -> ([u8; 16], [u8; 16]) {
+    pub(super) fn multab_bytes<F: Field>(_: Ssse3, c: u8) -> ([u8; 16], [u8; 16]) {
         let (mut l, mut h) = ([0u8; 16], [0u8; 16]);
         // SAFETY: the token, and two stores of sixteen bytes into arrays of sixteen.
         unsafe {
-            let (lo, hi) = multab(c);
+            let (lo, hi) = multab_of::<F>(c);
             _mm_storeu_si128(l.as_mut_ptr().cast(), lo);
             _mm_storeu_si128(h.as_mut_ptr().cast(), hi);
         }
@@ -1172,6 +1364,17 @@ mod x86 {
         _mm256_xor_si256(_mm256_shuffle_epi8(lo, low), _mm256_shuffle_epi8(hi, high))
     }
 
+    /// [`product256`] in the field `F`: over GF(16) one lookup of each byte.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn product256_of<F: Field>(lo: __m256i, hi: __m256i, nibble: __m256i, x: __m256i) -> __m256i {
+        if F::GF16 {
+            _mm256_shuffle_epi8(lo, x)
+        } else {
+            product256(lo, hi, nibble, x)
+        }
+    }
+
     /// The sums of products with SSSE3 (`dot_kernels!`), sixteen bytes per vector.
     pub(super) mod k128 {
         use core::arch::x86_64::{
@@ -1179,8 +1382,8 @@ mod x86 {
             _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128, _mm_xor_si128,
         };
 
-        use super::multab;
-        use crate::gf256::{Job, MulTable};
+        use super::multab_of;
+        use crate::gf256::{Field, Job, MulTable};
 
         type Vector = __m128i;
         const W: usize = 16;
@@ -1252,6 +1455,12 @@ mod x86 {
 
         #[inline]
         #[target_feature(enable = "ssse3")]
+        fn lookup1(tl: Vector, x: Vector) -> Vector {
+            _mm_shuffle_epi8(tl, x)
+        }
+
+        #[inline]
+        #[target_feature(enable = "ssse3")]
         fn table(t: &MulTable) -> (Vector, Vector) {
             // SAFETY: the two halves of sixteen bytes of the table.
             unsafe {
@@ -1274,7 +1483,7 @@ mod x86 {
             _mm256_srli_epi16, _mm256_storeu_si256, _mm256_xor_si256,
         };
 
-        use crate::gf256::{Job, MulTable};
+        use crate::gf256::{Field, Job, MulTable};
 
         type Vector = __m256i;
         const W: usize = 32;
@@ -1343,6 +1552,12 @@ mod x86 {
 
         #[inline]
         #[target_feature(enable = "avx2")]
+        fn lookup1(tl: Vector, x: Vector) -> Vector {
+            _mm256_shuffle_epi8(tl, x)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2")]
         fn table(t: &MulTable) -> (Vector, Vector) {
             // SAFETY: the two halves of sixteen bytes of the table.
             unsafe {
@@ -1353,11 +1568,11 @@ mod x86 {
             }
         }
 
-        /// The table of `c` built in registers (SSSE3's), in both lanes.
+        /// The table of `c` in the field `F` built in registers (SSSE3's), in both lanes.
         #[inline]
         #[target_feature(enable = "avx2")]
-        fn multab(c: u8) -> (Vector, Vector) {
-            let (lo, hi) = super::multab(c);
+        fn multab_of<F: Field>(c: u8) -> (Vector, Vector) {
+            let (lo, hi) = super::multab_of::<F>(c);
             (
                 _mm256_broadcastsi128_si256(lo),
                 _mm256_broadcastsi128_si256(hi),
@@ -1391,9 +1606,9 @@ mod x86 {
     /// [`Rows::scale`] with AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn scale256(x: &mut [u8], c: u8) {
+    fn scale256<F: Field>(x: &mut [u8], c: u8) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         let (lo2, hi2) = (
             _mm256_broadcastsi128_si256(lo),
             _mm256_broadcastsi128_si256(hi),
@@ -1403,14 +1618,14 @@ mod x86 {
         for d in x32 {
             // SAFETY: one chunk of 32 bytes.
             unsafe {
-                let v = product256(lo2, hi2, nibble, _mm256_loadu_si256(d.as_ptr().cast()));
+                let v = product256_of::<F>(lo2, hi2, nibble, _mm256_loadu_si256(d.as_ptr().cast()));
                 _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
         }
         for d in x16.as_chunks_mut::<16>().0 {
             // SAFETY: one chunk of sixteen bytes.
             unsafe {
-                let v = product(
+                let v = product_of::<F>(
                     lo,
                     hi,
                     _mm_set1_epi8(0x0f),
@@ -1424,9 +1639,9 @@ mod x86 {
     /// [`Rows::madd`] with AVX2.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn madd256(acc: &mut [u8], x: &[u8], c: u8) {
+    fn madd256<F: Field>(acc: &mut [u8], x: &[u8], c: u8) {
         debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         let (lo2, hi2) = (
             _mm256_broadcastsi128_si256(lo),
             _mm256_broadcastsi128_si256(hi),
@@ -1437,7 +1652,7 @@ mod x86 {
         for (d, s) in a32.iter_mut().zip(x32) {
             // SAFETY: one chunk of 32 bytes each.
             unsafe {
-                let p = product256(lo2, hi2, nibble, _mm256_loadu_si256(s.as_ptr().cast()));
+                let p = product256_of::<F>(lo2, hi2, nibble, _mm256_loadu_si256(s.as_ptr().cast()));
                 let v = _mm256_xor_si256(_mm256_loadu_si256(d.as_ptr().cast()), p);
                 _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
@@ -1450,7 +1665,7 @@ mod x86 {
         {
             // SAFETY: one chunk of sixteen bytes each.
             unsafe {
-                let p = product(
+                let p = product_of::<F>(
                     lo,
                     hi,
                     _mm_set1_epi8(0x0f),
@@ -1470,13 +1685,13 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn scale(self, x: &mut [u8], c: u8) {
-            unsafe { scale256(x, c) }
+        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale256::<F>(x, c) }
         }
 
         #[inline(always)]
-        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
-            unsafe { madd256(acc, x, c) }
+        fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd256::<F>(acc, x, c) }
         }
     }
 }
@@ -1490,7 +1705,7 @@ mod neon {
 
     use alloc::vec::Vec;
 
-    use super::{MulTable, REDUCE, Rows};
+    use super::{Field, MulTable, REDUCE, Rows};
 
     /// The NEON row operations (NEON is part of every target this module is compiled for).
     #[derive(Clone, Copy, Debug)]
@@ -1536,6 +1751,56 @@ mod neon {
         )
     }
 
+    /// `REDUCE16[k] = k·x⁴` modulo x⁴ + x + 1, `k < 16`: the reduction of the bits from `x⁴` on
+    /// of a carry-less product of two elements of GF(16), which reach `x⁶`.
+    static REDUCE16: [u8; 16] = {
+        let mut t = [0u8; 16];
+        let mut k = 0;
+        while k < 16 {
+            t[k] = crate::gf16::mul(k as u8, 3);
+            k += 1;
+        }
+        t
+    };
+
+    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: the carry-less
+    /// products `c·i` by `PMUL`, their bits from `x⁴` on reduced by `REDUCE16` (`TBL`), and `hi`
+    /// zero.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn multab16(c: u8) -> (uint8x16_t, uint8x16_t) {
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (index, reduce) = unsafe { (vld1q_u8(INDEX.as_ptr()), vld1q_u8(REDUCE16.as_ptr())) };
+        let product = vreinterpretq_u8_p8(vmulq_p8(
+            vreinterpretq_p8_u8(vdupq_n_u8(c & 0x0f)),
+            vreinterpretq_p8_u8(index),
+        ));
+        let lo = veorq_u8(
+            vandq_u8(product, vdupq_n_u8(0x0f)),
+            vqtbl1q_u8(reduce, vshrq_n_u8::<4>(product)),
+        );
+        (lo, vdupq_n_u8(0))
+    }
+
+    /// The table of `c` in the field `F`, built in registers.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) fn multab_of<F: Field>(c: u8) -> (uint8x16_t, uint8x16_t) {
+        if F::GF16 { multab16(c) } else { multab(c) }
+    }
+
+    /// `c · x` for the sixteen bytes of `x` and the table `(lo, hi)` of `c` in the field `F`:
+    /// over GF(16) one lookup of each byte, an element below 16.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn product_of<F: Field>(lo: uint8x16_t, hi: uint8x16_t, x: uint8x16_t) -> uint8x16_t {
+        if F::GF16 {
+            vqtbl1q_u8(lo, x)
+        } else {
+            product(lo, hi, x)
+        }
+    }
+
     /// [`Rows::xor_masked`].
     #[inline]
     #[target_feature(enable = "neon")]
@@ -1559,21 +1824,26 @@ mod neon {
     /// [`Rows::scale`].
     #[inline]
     #[target_feature(enable = "neon")]
-    fn scale(x: &mut [u8], c: u8) {
+    fn scale<F: Field>(x: &mut [u8], c: u8) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         for d in x.as_chunks_mut::<16>().0 {
             // SAFETY: one chunk of sixteen bytes.
-            unsafe { vst1q_u8(d.as_mut_ptr(), product(lo, hi, vld1q_u8(d.as_ptr()))) };
+            unsafe {
+                vst1q_u8(
+                    d.as_mut_ptr(),
+                    product_of::<F>(lo, hi, vld1q_u8(d.as_ptr())),
+                )
+            };
         }
     }
 
     /// [`Rows::madd`].
     #[inline]
     #[target_feature(enable = "neon")]
-    fn madd(acc: &mut [u8], x: &[u8], c: u8) {
+    fn madd<F: Field>(acc: &mut [u8], x: &[u8], c: u8) {
         debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
-        let (lo, hi) = multab(c);
+        let (lo, hi) = multab_of::<F>(c);
         for (d, s) in acc
             .as_chunks_mut::<16>()
             .0
@@ -1582,8 +1852,8 @@ mod neon {
         {
             // SAFETY: one chunk of sixteen bytes each.
             unsafe {
-                let v = veorq_u8(vld1q_u8(d.as_ptr()), product(lo, hi, vld1q_u8(s.as_ptr())));
-                vst1q_u8(d.as_mut_ptr(), v);
+                let p = product_of::<F>(lo, hi, vld1q_u8(s.as_ptr()));
+                vst1q_u8(d.as_mut_ptr(), veorq_u8(vld1q_u8(d.as_ptr()), p));
             }
         }
     }
@@ -1596,13 +1866,13 @@ mod neon {
         }
 
         #[inline(always)]
-        fn scale(self, x: &mut [u8], c: u8) {
-            unsafe { scale(x, c) }
+        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale::<F>(x, c) }
         }
 
         #[inline(always)]
-        fn madd(self, acc: &mut [u8], x: &[u8], c: u8) {
-            unsafe { madd(acc, x, c) }
+        fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd::<F>(acc, x, c) }
         }
     }
 
@@ -1611,11 +1881,11 @@ mod neon {
     /// # Safety
     /// NEON must be available.
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn tables(values: &[u8]) -> Vec<MulTable> {
+    pub(super) unsafe fn tables<F: Field>(values: &[u8]) -> Vec<MulTable> {
         values
             .iter()
             .map(|&c| {
-                let (lo, hi) = multab(c);
+                let (lo, hi) = multab_of::<F>(c);
                 let mut t = MulTable {
                     lo: [0; 16],
                     hi: [0; 16],
@@ -1630,14 +1900,14 @@ mod neon {
             .collect()
     }
 
-    /// The table of `c` as [`multab`] builds it, for the tests.
+    /// The table of `c` in the field `F` as [`multab_of`] builds it, for the tests.
     #[cfg(test)]
-    pub(super) fn multab_bytes(c: u8) -> ([u8; 16], [u8; 16]) {
+    pub(super) fn multab_bytes<F: Field>(c: u8) -> ([u8; 16], [u8; 16]) {
         let (mut l, mut h) = ([0u8; 16], [0u8; 16]);
         // SAFETY: NEON is part of the target, and two stores of sixteen bytes into arrays of
         // sixteen.
         unsafe {
-            let (lo, hi) = multab(c);
+            let (lo, hi) = multab_of::<F>(c);
             vst1q_u8(l.as_mut_ptr(), lo);
             vst1q_u8(h.as_mut_ptr(), hi);
         }
@@ -1650,8 +1920,8 @@ mod neon {
             uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
         };
 
-        use super::multab;
-        use crate::gf256::{Job, MulTable};
+        use super::multab_of;
+        use crate::gf256::{Field, Job, MulTable};
 
         type Vector = uint8x16_t;
         const W: usize = 16;
@@ -1718,6 +1988,12 @@ mod neon {
 
         #[inline]
         #[target_feature(enable = "neon")]
+        fn lookup1(tl: Vector, x: Vector) -> Vector {
+            vqtbl1q_u8(tl, x)
+        }
+
+        #[inline]
+        #[target_feature(enable = "neon")]
         fn table(t: &MulTable) -> (Vector, Vector) {
             // SAFETY: the two halves of sixteen bytes of the table.
             unsafe { (vld1q_u8(t.lo.as_ptr()), vld1q_u8(t.hi.as_ptr())) }
@@ -1749,6 +2025,49 @@ mod tests {
         product as u8
     }
 
+    /// The schoolbook product in GF(16) = GF(2)[x]/(x⁴ + x + 1), independent of `gf16::mul`.
+    fn mul16_reference(a: u8, b: u8) -> u8 {
+        let mut product: u8 = 0;
+        for i in 0..4 {
+            if (b >> i) & 1 == 1 {
+                product ^= a << i;
+            }
+        }
+        for i in (4..8).rev() {
+            if (product >> i) & 1 == 1 {
+                product ^= 0x13 << (i - 4);
+            }
+        }
+        product
+    }
+
+    /// The schoolbook product of the field `F`.
+    fn reference<F: Field>(a: u8, b: u8) -> u8 {
+        if F::GF16 {
+            mul16_reference(a, b)
+        } else {
+            mul_reference(a, b)
+        }
+    }
+
+    /// A random element of the field `F`.
+    fn element<F: Field>(rng: &mut StdRng) -> u8 {
+        if F::GF16 {
+            rng.random_range(0..16)
+        } else {
+            rng.random()
+        }
+    }
+
+    /// Every element of the field `F`.
+    fn elements<F: Field>() -> Vec<u8> {
+        if F::GF16 {
+            (0..16).collect()
+        } else {
+            (0..=255).collect()
+        }
+    }
+
     #[test]
     fn multiplication_matches_schoolbook_on_every_pair() {
         for a in 0..=255u8 {
@@ -1759,35 +2078,49 @@ mod tests {
                 assert_eq!(table.mul(b), expected, "{a} * {b} by table");
             }
         }
+        for a in 0..16u8 {
+            let table = Gf16::table(a);
+            for b in 0..16u8 {
+                assert_eq!(Gf16::mul(a, b), mul16_reference(a, b), "GF(16) {a} * {b}");
+                assert_eq!(table.mul(b), mul16_reference(a, b), "GF(16) by table");
+            }
+        }
     }
 
-    /// The linear squaring and the tables built in registers, for every element.
+    /// The linear squaring and the tables built in registers, for every element of both fields.
     #[test]
     fn squares_and_register_tables_of_every_element() {
+        fn check<F: Field>() {
+            let field = F::NAME;
+            for a in elements::<F>() {
+                let table = F::table(a);
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                assert_eq!(
+                    neon::multab_bytes::<F>(a),
+                    (table.lo, table.hi),
+                    "NEON table of {a} ({field})"
+                );
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if let Some(token) = x86::Ssse3::detect() {
+                    assert_eq!(
+                        x86::multab_bytes::<F>(token, a),
+                        (table.lo, table.hi),
+                        "SSSE3 table of {a} ({field})"
+                    );
+                }
+                let _ = table;
+            }
+            let all = elements::<F>();
+            let expected: Vec<MulTable> = all.iter().map(|&a| F::table(a)).collect();
+            for b in Backend::all() {
+                assert_eq!(b.tables::<F>(&all), expected, "{b:?} ({field})");
+            }
+        }
         for a in 0..=255u8 {
             assert_eq!(square(a), mul_reference(a, a), "{a}²");
-            let table = MulTable::new(a);
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            assert_eq!(
-                neon::multab_bytes(a),
-                (table.lo, table.hi),
-                "NEON table of {a}"
-            );
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            if let Some(token) = x86::Ssse3::detect() {
-                assert_eq!(
-                    x86::multab_bytes(token, a),
-                    (table.lo, table.hi),
-                    "SSSE3 table of {a}"
-                );
-            }
-            let _ = table;
         }
-        let all: Vec<u8> = (0..=255).collect();
-        let expected: Vec<MulTable> = all.iter().map(|&a| MulTable::new(a)).collect();
-        for b in Backend::all() {
-            assert_eq!(b.tables(&all), expected, "{b:?}");
-        }
+        check::<Gf256>();
+        check::<Gf16>();
     }
 
     #[test]
@@ -1795,6 +2128,10 @@ mod tests {
         assert_eq!(inv(0), 0);
         for a in 1..=255u8 {
             assert_eq!(mul(a, inv(a)), 1, "{a}");
+        }
+        assert_eq!(Gf16::inv(0), 0);
+        for a in 1..16u8 {
+            assert_eq!(Gf16::mul(a, Gf16::inv(a)), 1, "GF(16) {a}");
         }
     }
 
@@ -1808,48 +2145,91 @@ mod tests {
     }
 
     /// The sums of products of every backend agree with the portable ones, with tables and with
-    /// scalars, for every width up to 300 (every block size and tail of the vector backends, and
-    /// several blocks), rows of entries (`stride` the width) and rows of longer rows, and
-    /// several counts (with AddressSanitizer, also that no load leaves the source, as 0.2.0 and
-    /// 0.2.1 read up to 14 bytes past the entries for m < 15).
+    /// scalars, in both fields, for every width up to 300 (every block size and tail of the vector
+    /// backends, and several blocks), rows of entries (`stride` the width) and rows of longer
+    /// rows, and several counts (with AddressSanitizer, also that no load leaves the source, as
+    /// 0.2.0 and 0.2.1 read up to 14 bytes past the entries for m < 15).
     #[test]
     fn dot_paths_agree() {
-        let mut rng = StdRng::seed_from_u64(0x646f_7400);
-        for len in 1..=300 {
-            for count in [1, 2, 3, 7, 20] {
-                for extra in [0, 5, 64] {
-                    let stride = len + extra;
-                    let tables: Vec<MulTable> =
-                        (0..count).map(|_| MulTable::new(rng.random())).collect();
-                    let scalars: Vec<u8> = tables.iter().map(MulTable::scalar).collect();
-                    let src: Vec<u8> = (0..(count - 1) * stride + len)
-                        .map(|_| rng.random())
-                        .collect();
-                    let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                    let mut expected = acc.clone();
-                    for (i, &c) in scalars.iter().enumerate() {
-                        for (e, &x) in expected.iter_mut().zip(&src[i * stride..][..len]) {
-                            *e ^= mul_reference(c, x);
+        fn check<F: Field>(rng: &mut StdRng) {
+            let field = F::NAME;
+            for len in 1..=300 {
+                for count in [1, 2, 3, 7, 20] {
+                    for extra in [0, 5, 64] {
+                        let stride = len + extra;
+                        let scalars: Vec<u8> = (0..count).map(|_| element::<F>(rng)).collect();
+                        let tables: Vec<MulTable> = scalars.iter().map(|&c| F::table(c)).collect();
+                        let src: Vec<u8> = (0..(count - 1) * stride + len)
+                            .map(|_| element::<F>(rng))
+                            .collect();
+                        let acc: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                        let mut expected = acc.clone();
+                        for (i, &c) in scalars.iter().enumerate() {
+                            for (e, &x) in expected.iter_mut().zip(&src[i * stride..][..len]) {
+                                *e ^= reference::<F>(c, x);
+                            }
                         }
-                    }
-                    for b in Backend::all() {
-                        let mut a = acc.clone();
-                        b.dot(&mut a, &src, stride, &tables);
-                        assert_eq!(
-                            a, expected,
-                            "{b:?}, len {len}, count {count}, stride {stride}"
-                        );
-                        let mut a = acc.clone();
-                        b.dot_scalars(&mut a, &src, stride, &scalars);
-                        assert_eq!(a, expected, "{b:?} scalars, len {len}, count {count}");
+                        for b in Backend::all() {
+                            let mut a = acc.clone();
+                            b.dot::<F>(&mut a, &src, stride, &tables);
+                            assert_eq!(
+                                a, expected,
+                                "{b:?} {field}, len {len}, count {count}, stride {stride}"
+                            );
+                            let mut a = acc.clone();
+                            b.dot_scalars::<F>(&mut a, &src, stride, &scalars);
+                            assert_eq!(
+                                a, expected,
+                                "{b:?} {field} scalars, len {len}, count {count}"
+                            );
+                        }
                     }
                 }
             }
         }
+        let mut rng = StdRng::seed_from_u64(0x646f_7400);
+        check::<Gf256>(&mut rng);
+        check::<Gf16>(&mut rng);
+    }
+
+    /// Several outputs over the same entries ([`Backend::dot_multi`]) against the sums one by one,
+    /// in both fields, for the widths of the outputs of the parameter sets and the groups of one
+    /// to nine outputs.
+    #[test]
+    fn dot_multi_agrees_with_single_sums() {
+        fn check<F: Field>(rng: &mut StdRng) {
+            let field = F::NAME;
+            for len in [1, 16, 31, 45, 64, 72, 96, 100] {
+                for outputs in 1..=9 {
+                    let count = 11;
+                    let stride = len + 3;
+                    let tstride = count + 2;
+                    let src: Vec<u8> = (0..(count - 1) * stride + len)
+                        .map(|_| element::<F>(rng))
+                        .collect();
+                    let tables: Vec<MulTable> = (0..(outputs - 1) * tstride + count)
+                        .map(|_| F::table(element::<F>(rng)))
+                        .collect();
+                    let accs: Vec<u8> = (0..outputs * len).map(|_| element::<F>(rng)).collect();
+                    let mut expected = accs.clone();
+                    for (o, acc) in expected.chunks_exact_mut(len).enumerate() {
+                        portable::dot_in::<F>(acc, &src, stride, &tables[o * tstride..][..count]);
+                    }
+                    for b in Backend::all() {
+                        let mut a = accs.clone();
+                        b.dot_multi::<F>(&mut a, len, &src, stride, &tables, tstride, count);
+                        assert_eq!(a, expected, "{b:?} {field}, len {len}, {outputs} outputs");
+                    }
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x6d75_6c74);
+        check::<Gf256>(&mut rng);
+        check::<Gf16>(&mut rng);
     }
 
     /// The public products, which run on the backend of the processor, equal the schoolbook
-    /// product at every length up to 70, as every backend does.
+    /// product at every length up to 70, as every backend does, in both fields.
     #[test]
     fn vector_paths_agree() {
         let mut rng = StdRng::seed_from_u64(0x6766_3235);
@@ -1877,55 +2257,91 @@ mod tests {
                 }
                 for b in Backend::all() {
                     let mut a = acc.clone();
-                    b.madd_table(&mut a, &x, &table);
+                    b.madd_table::<Gf256>(&mut a, &x, &table);
                     assert_eq!(a, expected, "{b:?}");
+                }
+                // GF(16): elements below 16
+                let c16 = c & 15;
+                let x16: Vec<u8> = x.iter().map(|&t| t & 15).collect();
+                let acc16: Vec<u8> = acc.iter().map(|&t| t & 15).collect();
+                let expected16: Vec<u8> = acc16
+                    .iter()
+                    .zip(&x16)
+                    .map(|(&s, &t)| s ^ mul16_reference(c16, t))
+                    .collect();
+                let table16 = Gf16::table(c16);
+                let mut a = acc16.clone();
+                portable::madd_table_in::<Gf16>(&mut a, &x16, &table16);
+                assert_eq!(a, expected16, "GF(16) portable");
+                for b in Backend::all() {
+                    let mut a = acc16.clone();
+                    b.madd_table::<Gf16>(&mut a, &x16, &table16);
+                    assert_eq!(a, expected16, "{b:?} GF(16)");
                 }
             }
         }
     }
 
     /// `madd`, whose vector paths build the table in registers, against the portable product at
-    /// every length up to 70 and for every scalar.
+    /// every length up to 70 and for every scalar, in both fields.
     #[test]
     fn madd_with_register_tables_agrees() {
-        let mut rng = StdRng::seed_from_u64(0x6d61_6464);
-        for len in 0..70 {
-            for c in 0..=255u8 {
-                let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                let mut expected = acc.clone();
-                portable::madd_table(&mut expected, &x, &MulTable::new(c));
-                let mut a = acc.clone();
-                madd(&mut a, &x, c);
-                assert_eq!(a, expected, "len = {len}, c = {c}");
-                for b in Backend::all() {
-                    let mut a = acc.clone();
-                    b.madd(&mut a, &x, c);
-                    assert_eq!(a, expected, "{b:?}, len = {len}, c = {c}");
+        fn check<F: Field>(rng: &mut StdRng) {
+            let field = F::NAME;
+            for len in 0..70 {
+                for c in elements::<F>() {
+                    let x: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                    let acc: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                    let mut expected = acc.clone();
+                    portable::madd_table_in::<F>(&mut expected, &x, &F::table(c));
+                    let product: Vec<u8> = acc
+                        .iter()
+                        .zip(&x)
+                        .map(|(&s, &t)| s ^ reference::<F>(c, t))
+                        .collect();
+                    assert_eq!(expected, product, "portable {field}, len = {len}, c = {c}");
+                    if !F::GF16 {
+                        let mut a = acc.clone();
+                        madd(&mut a, &x, c);
+                        assert_eq!(a, expected, "len = {len}, c = {c}");
+                    }
+                    for b in Backend::all() {
+                        let mut a = acc.clone();
+                        b.madd::<F>(&mut a, &x, c);
+                        assert_eq!(a, expected, "{b:?} {field}, len = {len}, c = {c}");
+                    }
                 }
             }
         }
+        let mut rng = StdRng::seed_from_u64(0x6d61_6464);
+        check::<Gf256>(&mut rng);
+        check::<Gf16>(&mut rng);
     }
 
     /// The row operations of the vector elimination on every backend that has them, against the
-    /// portable products, for rows of one to eight vectors of sixteen bytes and every scalar.
+    /// portable products, for rows of one to eight vectors of sixteen bytes and every scalar of
+    /// both fields.
     #[test]
     fn row_operations_agree() {
-        fn check<R: Rows>(rows: R, name: &str) {
+        fn check<R: Rows, F: Field>(rows: R, name: &str) {
+            let field = F::NAME;
             let mut rng = StdRng::seed_from_u64(0x726f_7773);
             for len in (16..=128).step_by(16) {
-                for c in 0..=255u8 {
-                    let x: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                    let acc: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                for c in elements::<F>() {
+                    let x: Vec<u8> = (0..len).map(|_| element::<F>(&mut rng)).collect();
+                    let acc: Vec<u8> = (0..len).map(|_| element::<F>(&mut rng)).collect();
                     let mut expected = acc.clone();
-                    portable::madd_table(&mut expected, &x, &MulTable::new(c));
+                    portable::madd_table_in::<F>(&mut expected, &x, &F::table(c));
                     let mut a = acc.clone();
-                    rows.madd(&mut a, &x, c);
-                    assert_eq!(a, expected, "{name} madd, len {len}, c {c}");
+                    rows.madd::<F>(&mut a, &x, c);
+                    assert_eq!(a, expected, "{name} {field} madd, len {len}, c {c}");
                     let mut y = x.clone();
-                    rows.scale(&mut y, c);
-                    let scaled: Vec<u8> = x.iter().map(|&t| mul_reference(c, t)).collect();
-                    assert_eq!(y, scaled, "{name} scale, len {len}, c {c}");
+                    rows.scale::<F>(&mut y, c);
+                    let scaled: Vec<u8> = x.iter().map(|&t| reference::<F>(c, t)).collect();
+                    assert_eq!(y, scaled, "{name} {field} scale, len {len}, c {c}");
+                    let mut y = x.clone();
+                    scale_in::<F>(&mut y, c);
+                    assert_eq!(y, scaled, "scale_in {field}, len {len}, c {c}");
                     let mut d = acc.clone();
                     rows.xor_masked(&mut d, &x, 0);
                     assert_eq!(d, acc, "{name} xor_masked 0");
@@ -1936,14 +2352,19 @@ mod tests {
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        check(neon::Neon, "NEON");
+        {
+            check::<_, Gf256>(neon::Neon, "NEON");
+            check::<_, Gf16>(neon::Neon, "NEON");
+        }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             if let Some(token) = x86::Ssse3::detect() {
-                check(token, "SSSE3");
+                check::<_, Gf256>(token, "SSSE3");
+                check::<_, Gf16>(token, "SSSE3");
             }
             if let Some(token) = x86::Avx2::detect() {
-                check(token, "AVX2");
+                check::<_, Gf256>(token, "AVX2");
+                check::<_, Gf16>(token, "AVX2");
             }
         }
     }

@@ -1,11 +1,13 @@
 //! The batched matrix operations of key generation and signing (`parallel_matrix_op.c`,
-//! `blas_matrix_ref.c`).
+//! `blas_matrix_ref.c`), generic over the field (`F`, GF(256) or GF(16) one element a byte).
 //!
-//! Layouts, as in the reference: a *batched* matrix has entries of `m` bytes, entry `e` of
+//! Layouts, as in the reference: a *batched* matrix has entries of `m` elements, entry `e` of
 //! which belongs to equation `e`. `P1` (`v × v`) and `P3` (`m × m`) are upper triangular and
 //! stored row by row over the upper triangle. `P2` and `S` (`v × m`) are stored row by row.
 //! The oil matrix `O` (`v × m`, one element per entry) is stored column by column: `O[k][j]` is
-//! byte `j·v + k`.
+//! element `j·v + k`. Over GF(16) these are the reference's layouts unpacked, one element a byte
+//! where the reference packs two: every vector of the reference starts on a byte, as `v` and `m`
+//! are even.
 
 use alloc::{vec, vec::Vec};
 
@@ -15,12 +17,12 @@ use side_channel_toolkit::{
 };
 
 use crate::{
-    gf256::{self, Backend, MulTable, Rows},
+    gf256::{self, Backend, Field, MulTable, Rows},
     params::Params,
 };
 
-/// The byte offset of entry `(i, j)`, `i ≤ j`, of an upper triangular `dim × dim` matrix whose
-/// entries have `width` bytes.
+/// The offset of entry `(i, j)`, `i ≤ j`, of an upper triangular `dim × dim` matrix whose entries
+/// have `width` elements.
 #[inline(always)]
 pub(crate) const fn tri_offset(i: usize, j: usize, dim: usize, width: usize) -> usize {
     width * (i * dim - i * (i + 1) / 2 + j)
@@ -34,7 +36,7 @@ pub(crate) const fn tri_offset(i: usize, j: usize, dim: usize, width: usize) -> 
 /// the diagonal of `P1` entering `S` twice and cancelling, as `(P1 + P1ᵀ)` has a zero diagonal in
 /// characteristic 2. Without, in one pass over the rows of `P1 + P1ᵀ`
 /// (`batch_2trimat_madd_multab`).
-pub(crate) fn s_and_p3(
+pub(crate) fn s_and_p3<F: Field>(
     b: Backend,
     params: &Params,
     p1: &[u8],
@@ -43,8 +45,8 @@ pub(crate) fn s_and_p3(
     p3: Option<&mut [u8]>,
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    // O[k][j] is byte j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v]
-    let o_tables = Secret::new(b.tables(o));
+    // O[k][j] is element j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v]
+    let o_tables = Secret::new(b.tables::<F>(o));
     let mut s = p2;
     // the entries (k, i) of P1, k ≤ i, or every entry of row i of P1 + P1ᵀ, one after another
     let mut row = vec![0u8; v * m];
@@ -54,16 +56,16 @@ pub(crate) fn s_and_p3(
             for i in 0..v {
                 let p1_row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
                 let s_row = &mut s[i * m * m..][..m * m];
-                b.dot_multi(s_row, m, p1_row, m, &o_tables[i..], v, v - i);
+                b.dot_multi::<F>(s_row, m, p1_row, m, &o_tables[i..], v, v - i);
             }
-            upper_ot_times(b, params, p3, &o_tables, &s);
+            upper_ot_times::<F>(b, params, p3, &o_tables, &s);
             // S[i][j] += Σ_{k ≤ i} P1[k][i] O[k][j]
             for i in 0..v {
                 for k in 0..=i {
                     row[k * m..][..m].copy_from_slice(&p1[tri_offset(k, i, v, m)..][..m]);
                 }
                 let s_row = &mut s[i * m * m..][..m * m];
-                b.dot_multi(s_row, m, &row[..(i + 1) * m], m, &o_tables, v, i + 1);
+                b.dot_multi::<F>(s_row, m, &row[..(i + 1) * m], m, &o_tables, v, i + 1);
             }
         }
         None => {
@@ -75,7 +77,7 @@ pub(crate) fn s_and_p3(
                 row[i * m..][..m].fill(0);
                 row[(i + 1) * m..]
                     .copy_from_slice(&p1[tri_offset(i, i, v, m) + m..][..(v - i - 1) * m]);
-                b.dot_multi(&mut s[i * m * m..][..m * m], m, &row, m, &o_tables, v, v);
+                b.dot_multi::<F>(&mut s[i * m * m..][..m * m], m, &row, m, &o_tables, v, v);
             }
         }
     }
@@ -88,7 +90,13 @@ pub(crate) fn s_and_p3(
 /// elements of column `i` of `O` ([`Backend::dot_multi`] with the stride of a row, four rows of
 /// `M` at a time). Rows are processed in order, so every entry above the diagonal is written
 /// before the transposed contribution is added to it.
-fn upper_ot_times(b: Backend, params: &Params, p3: &mut [u8], o_tables: &[MulTable], t: &[u8]) {
+fn upper_ot_times<F: Field>(
+    b: Backend,
+    params: &Params,
+    p3: &mut [u8],
+    o_tables: &[MulTable],
+    t: &[u8],
+) {
     const ROWS: usize = 4;
     let (v, m) = (params.v(), params.m());
     let mut rows = Scratch::zeroed(ROWS * m * m);
@@ -96,7 +104,7 @@ fn upper_ot_times(b: Backend, params: &Params, p3: &mut [u8], o_tables: &[MulTab
         let n = ROWS.min(m - first);
         let rows = &mut rows[..n * m * m];
         rows.fill(0);
-        b.dot_multi(rows, m * m, t, m * m, &o_tables[first * v..], v, v);
+        b.dot_multi::<F>(rows, m * m, t, m * m, &o_tables[first * v..], v, v);
         for (i, row) in (first..).zip(rows.chunks_exact(m * m)) {
             for j in 0..i {
                 gf256::add(&mut p3[tri_offset(j, i, m, m)..][..m], &row[j * m..][..m]);
@@ -108,22 +116,27 @@ fn upper_ot_times(b: Backend, params: &Params, p3: &mut [u8], o_tables: &[MulTab
     }
 }
 
-/// `L = vᵀ S` as `m` columns of `m` bytes: byte `j·m + e` is `(vᵀ S_e)_j`, the coefficient of
-/// oil variable `j` in equation `e` (`gfmat_prod(mat_l1, S, …, vinegar)`), for the tables `vt`
+/// `L = vᵀ S` as `m` columns of `m` elements: element `j·m + e` is `(vᵀ S_e)_j`, the coefficient
+/// of oil variable `j` in equation `e` (`gfmat_prod(mat_l1, S, …, vinegar)`), for the tables `vt`
 /// of the vinegar values: the sum of the rows of `S` times them.
-pub(crate) fn linear_part(b: Backend, params: &Params, s: &[u8], vt: &[MulTable]) -> Vec<u8> {
+pub(crate) fn linear_part<F: Field>(
+    b: Backend,
+    params: &Params,
+    s: &[u8],
+    vt: &[MulTable],
+) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
     let mut l = vec![0u8; m * m];
-    b.dot(&mut l, s, m * m, &vt[..v]);
+    b.dot::<F>(&mut l, s, m * m, &vt[..v]);
     l
 }
 
 /// `L = vᵀ S` with `S = (P1 + P1ᵀ) O + P2` left implicit, for signing from the seed
-/// (`l1_mat_from_p2`): `vᵀ P2`, then `p = (P1 + P1ᵀ) v` (`v` entries of `m` bytes, the diagonal of
-/// `P1` cancelling in characteristic 2), then column `j` of `L` gains `Σ_k O[k][j] · p_k`. About
+/// (`l1_mat_from_p2`): `vᵀ P2`, then `p = (P1 + P1ᵀ) v` (`v` entries of `m` elements, the diagonal
+/// of `P1` cancelling in characteristic 2), then column `j` of `L` gains `Σ_k O[k][j] · p_k`. About
 /// `v² + 2vm` products of entries, where forming `S` takes about `v²m`. The result is that of
 /// [`linear_part`] on `S`.
-pub(crate) fn linear_part_implicit(
+pub(crate) fn linear_part_implicit<F: Field>(
     b: Backend,
     params: &Params,
     p1: &[u8],
@@ -132,52 +145,57 @@ pub(crate) fn linear_part_implicit(
     vt: &[MulTable],
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    let mut l = linear_part(b, params, p2, vt);
+    let mut l = linear_part::<F>(b, params, p2, vt);
     // p_j = Σ_{k > j} P1[j][k] v_k + Σ_{k < j} P1[k][j] v_k: row j of P1 above the diagonal both
     // gives p_j (times v_k) and adds v_j times its entries to the p_k with k > j
     let mut p = Scratch::zeroed(v * m);
     for j in 0..v {
         let above = &p1[tri_offset(j, j, v, m) + m..][..(v - j - 1) * m];
-        b.dot(&mut p[j * m..][..m], above, m, &vt[j + 1..v]);
-        b.madd_table(&mut p[(j + 1) * m..], above, &vt[j]);
+        b.dot::<F>(&mut p[j * m..][..m], above, m, &vt[j + 1..v]);
+        b.madd_table::<F>(&mut p[(j + 1) * m..], above, &vt[j]);
     }
-    // O[k][j] is byte j·v + k: each element enters one sum, its table built in registers
+    // O[k][j] is element j·v + k: each element enters one sum, its table built in registers
     for (j, column) in l.chunks_exact_mut(m).enumerate() {
-        b.dot_scalars(column, &p, m, &o[j * v..(j + 1) * v]);
+        b.dot_scalars::<F>(column, &p, m, &o[j * v..(j + 1) * v]);
     }
     l
 }
 
 /// `(vᵀ P1_e v)_e`, the vinegar part of the public map (`batch_quad_trimat_eval`), for the tables
 /// `vt` of the vinegar values.
-pub(crate) fn vinegar_part(b: Backend, params: &Params, p1: &[u8], vt: &[MulTable]) -> Vec<u8> {
+pub(crate) fn vinegar_part<F: Field>(
+    b: Backend,
+    params: &Params,
+    p1: &[u8],
+    vt: &[MulTable],
+) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
     let mut y = vec![0u8; m];
     let mut tmp = Scratch::zeroed(m);
     for i in 0..v {
         tmp.fill(0);
         let row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
-        b.dot(&mut tmp, row, m, &vt[i..v]);
-        b.madd_table(&mut y, &tmp, &vt[i]);
+        b.dot::<F>(&mut tmp, row, m, &vt[i..v]);
+        b.madd_table::<F>(&mut y, &tmp, &vt[i]);
     }
     y
 }
 
-/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]` and `b = rhs`: constant time
-/// but for the result, which is `None` exactly when `A` is singular. When `A` is invertible the
-/// solution is unique, so the signatures do not depend on how the system is solved. With NEON,
-/// AVX2 or SSSE3, the elimination of the package's optimized builds ([`solve_rows`]), with the
-/// portable backend that of the reference ([`solve_scalar`]).
-pub(crate) fn solve(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+/// Solves `A x = b` for the `m × m` matrix `A[e][j] = l[j·m + e]` and `b = rhs` over the field
+/// `F`: constant time but for the result, which is `None` exactly when `A` is singular. When `A`
+/// is invertible the solution is unique, so the signatures do not depend on how the system is
+/// solved. With NEON, AVX2 or SSSE3, the elimination of the package's optimized builds
+/// ([`solve_rows`]), with the portable backend that of the reference ([`solve_scalar`]).
+pub(crate) fn solve<F: Field>(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
     match b {
-        Backend::Portable => solve_scalar(m, l, rhs),
+        Backend::Portable => solve_scalar::<F>(m, l, rhs),
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        Backend::Neon => solve_rows(gf256::Neon, m, l, rhs),
+        Backend::Neon => solve_rows::<_, F>(gf256::Neon, m, l, rhs),
         // SAFETY (of both): the token says that the processor has the instructions.
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Backend::Ssse3(token) => unsafe { solve_ssse3(token, m, l, rhs) },
+        Backend::Ssse3(token) => unsafe { solve_ssse3::<F>(token, m, l, rhs) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Backend::Avx2(token) => unsafe { solve_avx2(token, m, l, rhs) },
+        Backend::Avx2(token) => unsafe { solve_avx2::<F>(token, m, l, rhs) },
     }
 }
 
@@ -188,8 +206,13 @@ pub(crate) fn solve(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "ssse3")]
 #[inline(never)]
-unsafe fn solve_ssse3(token: gf256::Ssse3, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
-    solve_rows(token, m, l, b)
+unsafe fn solve_ssse3<F: Field>(
+    token: gf256::Ssse3,
+    m: usize,
+    l: &[u8],
+    b: &[u8],
+) -> Option<Vec<u8>> {
+    solve_rows::<_, F>(token, m, l, b)
 }
 
 /// [`solve_rows`] compiled with AVX2, so that its row operations inline.
@@ -199,8 +222,13 @@ unsafe fn solve_ssse3(token: gf256::Ssse3, m: usize, l: &[u8], b: &[u8]) -> Opti
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-unsafe fn solve_avx2(token: gf256::Avx2, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
-    solve_rows(token, m, l, b)
+unsafe fn solve_avx2<F: Field>(
+    token: gf256::Avx2,
+    m: usize,
+    l: &[u8],
+    b: &[u8],
+) -> Option<Vec<u8>> {
+    solve_rows::<_, F>(token, m, l, b)
 }
 
 /// The elimination of the package's optimized builds (`gf256mat_gaussian_elim_neon` and
@@ -212,7 +240,8 @@ unsafe fn solve_avx2(token: gf256::Avx2, m: usize, l: &[u8], b: &[u8]) -> Option
 /// pivot is not zero without it), the pivot row is scaled by the inverse of its pivot and its
 /// multiples are subtracted from the rows below, each with the table of its multiplier built in
 /// registers. The back substitution adds `x_i` times column `i` above the diagonal to `x`, for
-/// `i` from the last down, sixteen rows at a time. The buffers are wiped on drop.
+/// `i` from the last down, sixteen rows at a time. The buffers are wiped on drop. Over GF(16)
+/// the same, one element a byte.
 #[cfg_attr(
     not(any(
         all(target_arch = "aarch64", target_feature = "neon"),
@@ -221,7 +250,7 @@ unsafe fn solve_avx2(token: gf256::Avx2, m: usize, l: &[u8], b: &[u8]) -> Option
     allow(dead_code)
 )]
 #[inline(always)]
-fn solve_rows<R: Rows>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+fn solve_rows<R: Rows, F: Field>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     let w = (m + 1).next_multiple_of(16);
     let offset = w - (m + 1);
     let mut a = Scratch::zeroed(m * w);
@@ -258,11 +287,11 @@ fn solve_rows<R: Rows>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>>
             }
         }
         ok &= gf256::is_nonzero(pivot);
-        rows.scale(row_i, gf256::inv(pivot));
+        rows.scale::<F>(row_i, F::inv(pivot));
         for row_j in lower.chunks_exact_mut(w) {
             let row_j = &mut row_j[start..];
             let factor = row_j[col - start];
-            rows.madd(row_j, row_i, factor);
+            rows.madd::<F>(row_j, row_i, factor);
         }
     }
     // the one decision on secrets, which signing reveals by its retry (`ct`)
@@ -284,23 +313,23 @@ fn solve_rows<R: Rows>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>>
         column[i] = 0;
         let n = i.next_multiple_of(16);
         let xi = x[i];
-        rows.madd(&mut x[..n], &column[..n], xi);
+        rows.madd::<F>(&mut x[..n], &column[..n], xi);
     }
     Some(x[..m].to_vec())
 }
 
 /// The Gaussian elimination of the reference (`gf256mat_gaussian_elim_ref`, then
-/// `gf256mat_back_substitute_ref`), for the targets without a vector backend and as the
-/// reference of the tests. The augmented matrix is wiped on return.
-pub(crate) fn solve_scalar(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+/// `gf256mat_back_substitute_ref`, and their GF(16) forms), for the targets without a vector
+/// backend and as the reference of the tests. The augmented matrix is wiped on return.
+pub(crate) fn solve_scalar<F: Field>(m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     // The matrix lives in a buffer wiped on drop, also on unwind, and the elimination works on it
     // as a plain slice: through `Scratch`'s `DerefMut` in its loops, signing took 8 % longer.
     let mut a = Scratch::zeroed(m * (m + 1));
-    solve_in(m, l, b, &mut a)
+    solve_in::<F>(m, l, b, &mut a)
 }
 
 #[inline(never)]
-fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
+fn solve_in<F: Field>(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
     let w = m + 1;
     for e in 0..m {
         for j in 0..m {
@@ -308,6 +337,7 @@ fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
         }
         a[e * w + m] = b[e];
     }
+    let backend = Backend::detect();
     let mut ok = 1u8;
     for i in 0..m {
         let (upper, lower) = a.split_at_mut((i + 1) * w);
@@ -341,12 +371,12 @@ fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
         }
         let pivot = row_i[i];
         ok &= gf256::is_nonzero(pivot);
-        gf256::scale(&mut row_i[i..], gf256::inv(pivot));
+        gf256::scale_in::<F>(&mut row_i[i..], F::inv(pivot));
         let row_i = &row_i[i..];
         for j in 0..m - i - 1 {
             let row_j = &mut lower[j * w + i..(j + 1) * w];
             let factor = row_j[0];
-            gf256::madd(row_j, row_i, factor);
+            backend.madd::<F>(row_j, row_i, factor);
         }
     }
     // the one decision on secrets, which signing reveals by its retry (`ct`)
@@ -357,7 +387,7 @@ fn solve_in(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<u8>> {
     let mut x: Vec<u8> = (0..m).map(|e| a[e * w + m]).collect();
     for i in (1..m).rev() {
         for j in 0..i {
-            x[j] ^= gf256::mul(a[j * w + i], x[i]);
+            x[j] ^= F::mul(a[j * w + i], x[i]);
         }
     }
     Some(x)
@@ -368,6 +398,12 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
+
+    /// `count` random elements of the field of `params`.
+    fn random(rng: &mut StdRng, params: &Params, count: usize) -> Vec<u8> {
+        let mask = if params.gf16() { 0x0f } else { 0xff };
+        (0..count).map(|_| rng.random::<u8>() & mask).collect()
+    }
 
     #[test]
     fn triangle_offsets_enumerate_the_upper_triangle() {
@@ -382,135 +418,157 @@ mod tests {
         assert_eq!(next, width * crate::params::triangle(dim));
     }
 
-    /// The linear part with `S` implicit equals the one with `S` formed, for the three sets.
+    /// The linear part with `S` implicit equals the one with `S` formed, for every set.
     #[test]
     fn implicit_s_gives_the_same_linear_part() {
         let mut rng = StdRng::seed_from_u64(0x6c31_6d61);
         for &p in Params::ALL {
-            let (v, m) = (p.v(), p.m());
-            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.random()).collect();
-            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.random()).collect();
-            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.random()).collect();
-            let b = Backend::detect();
-            let s = s_and_p3(b, &p, &p1, p2.clone(), &o, None);
-            for _ in 0..3 {
-                let vinegar: Vec<u8> = (0..v).map(|_| rng.random()).collect();
-                let vt = b.tables(&vinegar);
-                let expected = linear_part(b, &p, &s, &vt);
-                assert_eq!(expected.len(), m * m);
-                assert_eq!(
-                    linear_part_implicit(b, &p, &p1, &p2, &o, &vt),
-                    expected,
-                    "{}",
-                    p.name()
-                );
-            }
+            with_field!(p, F => {
+                let (v, m) = (p.v(), p.m());
+                let p1 = random(&mut rng, &p, p.p1_len());
+                let p2 = random(&mut rng, &p, p.p2_len());
+                let o = random(&mut rng, &p, p.o_len());
+                let b = Backend::detect();
+                let s = s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, None);
+                for _ in 0..3 {
+                    let vinegar = random(&mut rng, &p, v);
+                    let vt = b.tables::<F>(&vinegar);
+                    let expected = linear_part::<F>(b, &p, &s, &vt);
+                    assert_eq!(expected.len(), m * m);
+                    assert_eq!(
+                        linear_part_implicit::<F>(b, &p, &p1, &p2, &o, &vt),
+                        expected,
+                        "{}",
+                        p.name()
+                    );
+                }
+            });
         }
     }
 
     /// Every backend of the processor gives the bytes of the portable one for `S` (with and
     /// without `P3`, which give the same `S`), `P3`, both linear parts and the vinegar part, for
-    /// the three sets.
+    /// every set.
     #[test]
     fn backends_agree_on_the_matrix_operations() {
         let mut rng = StdRng::seed_from_u64(0x6261_636b);
         for &p in Params::ALL {
-            let p1: Vec<u8> = (0..p.p1_bytes()).map(|_| rng.random()).collect();
-            let p2: Vec<u8> = (0..p.p2_bytes()).map(|_| rng.random()).collect();
-            let o: Vec<u8> = (0..p.o_bytes()).map(|_| rng.random()).collect();
-            let vinegar: Vec<u8> = (0..p.v()).map(|_| rng.random()).collect();
-            let vt = Backend::Portable.tables(&vinegar);
-            let run = |b: Backend| {
-                let mut p3 = vec![0u8; p.p3_bytes()];
-                let s = s_and_p3(b, &p, &p1, p2.clone(), &o, Some(&mut p3));
-                assert_eq!(s, s_and_p3(b, &p, &p1, p2.clone(), &o, None), "{b:?}");
-                let l = linear_part(b, &p, &s, &vt);
-                let implicit = linear_part_implicit(b, &p, &p1, &p2, &o, &vt);
-                (s, p3, l, implicit, vinegar_part(b, &p, &p1, &vt))
-            };
-            let expected = run(Backend::Portable);
-            for b in Backend::all() {
-                assert!(run(b) == expected, "{} with {b:?}", p.name());
-            }
+            with_field!(p, F => {
+                let p1 = random(&mut rng, &p, p.p1_len());
+                let p2 = random(&mut rng, &p, p.p2_len());
+                let o = random(&mut rng, &p, p.o_len());
+                let vinegar = random(&mut rng, &p, p.v());
+                let vt = Backend::Portable.tables::<F>(&vinegar);
+                let run = |b: Backend| {
+                    let mut p3 = vec![0u8; p.p3_len()];
+                    let s = s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, Some(&mut p3));
+                    assert_eq!(s, s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, None), "{b:?}");
+                    let l = linear_part::<F>(b, &p, &s, &vt);
+                    let implicit = linear_part_implicit::<F>(b, &p, &p1, &p2, &o, &vt);
+                    (s, p3, l, implicit, vinegar_part::<F>(b, &p, &p1, &vt))
+                };
+                let expected = run(Backend::Portable);
+                if p.gf16() {
+                    // every output is a vector of elements below 16
+                    assert!(expected.0.iter().chain(&expected.1).all(|&e| e < 16));
+                }
+                for b in Backend::all() {
+                    assert!(run(b) == expected, "{} with {b:?}", p.name());
+                }
+            });
         }
     }
 
-    /// The dispatched solver against the reference's elimination, for the sizes of the three sets
-    /// and small ones (one vector a row and more), on random systems, systems whose pivots are
-    /// zero until rows below repair them, and singular ones, so that both agree on which systems
-    /// are singular and on the solutions of the others.
+    /// The dispatched solver against the reference's elimination, in both fields, for the sizes
+    /// of the sets and small ones (one vector a row and more), on random systems, systems whose
+    /// pivots are zero until rows below repair them, and singular ones, so that both agree on
+    /// which systems are singular and on the solutions of the others.
     #[test]
     fn vector_solver_agrees_with_the_reference() {
-        let mut rng = StdRng::seed_from_u64(0x7665_6373);
-        for m in [1usize, 2, 3, 15, 16, 17, 31, 44, 72, 96] {
-            for trial in 0..60 {
-                let mut l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
-                match trial % 4 {
-                    // the first few columns of every row zero but in the last rows: the pivot
-                    // search adds rows below
-                    1 => {
-                        for j in 0..m.min(3) {
-                            for e in 0..m.saturating_sub(2) {
-                                l[j * m + e] = 0;
+        fn check<F: Field>(rng: &mut StdRng, mask: u8, sizes: &[usize]) {
+            let field = F::NAME;
+            for &m in sizes {
+                for trial in 0..60 {
+                    let mut l: Vec<u8> = (0..m * m).map(|_| rng.random::<u8>() & mask).collect();
+                    match trial % 4 {
+                        // the first few columns of every row zero but in the last rows: the pivot
+                        // search adds rows below
+                        1 => {
+                            for j in 0..m.min(3) {
+                                for e in 0..m.saturating_sub(2) {
+                                    l[j * m + e] = 0;
+                                }
                             }
                         }
-                    }
-                    // two equal columns: singular
-                    2 if m > 1 => {
-                        let (first, rest) = l.split_at_mut(m);
-                        rest[..m].copy_from_slice(first);
-                    }
-                    // sparse
-                    3 => {
-                        for v in l.iter_mut() {
-                            if rng.random_range(0..4) != 0 {
-                                *v = 0;
+                        // two equal columns: singular
+                        2 if m > 1 => {
+                            let (first, rest) = l.split_at_mut(m);
+                            rest[..m].copy_from_slice(first);
+                        }
+                        // sparse
+                        3 => {
+                            for v in l.iter_mut() {
+                                if rng.random_range(0..4) != 0 {
+                                    *v = 0;
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                let b: Vec<u8> = (0..m).map(|_| rng.random()).collect();
-                for backend in Backend::all() {
-                    assert_eq!(
-                        solve(backend, m, &l, &b),
-                        solve_scalar(m, &l, &b),
-                        "m = {m}, trial {trial}, {backend:?}"
-                    );
+                    let b: Vec<u8> = (0..m).map(|_| rng.random::<u8>() & mask).collect();
+                    for backend in Backend::all() {
+                        assert_eq!(
+                            solve::<F>(backend, m, &l, &b),
+                            solve_scalar::<F>(m, &l, &b),
+                            "{field}, m = {m}, trial {trial}, {backend:?}"
+                        );
+                    }
                 }
             }
         }
+        let mut rng = StdRng::seed_from_u64(0x7665_6373);
+        check::<gf256::Gf256>(&mut rng, 0xff, &[1, 2, 3, 15, 16, 17, 31, 44, 72, 96]);
+        check::<gf256::Gf16>(&mut rng, 0x0f, &[1, 2, 3, 15, 16, 17, 31, 64]);
     }
 
-    /// The solver returns the solution of random invertible systems and refuses a singular one.
+    /// The solver returns the solution of random invertible systems and refuses a singular one,
+    /// in both fields.
     #[test]
     fn solver_inverts_and_detects_singular_systems() {
-        let mut rng = StdRng::seed_from_u64(0x736f_6c76);
-        let m = 45;
-        let mut solved = 0;
-        for _ in 0..50 {
-            let l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
-            let x: Vec<u8> = (0..m).map(|_| rng.random()).collect();
-            // b = A x with A[e][j] = l[j m + e]
-            let b: Vec<u8> = (0..m)
-                .map(|e| (0..m).fold(0u8, |acc, j| acc ^ gf256::mul(l[j * m + e], x[j])))
-                .collect();
-            if let Some(found) = solve(Backend::detect(), m, &l, &b) {
-                assert_eq!(found, x);
-                solved += 1;
+        fn check<F: Field>(rng: &mut StdRng, mask: u8, m: usize, at_least: usize) {
+            let field = F::NAME;
+            let mut solved = 0;
+            for _ in 0..50 {
+                let l: Vec<u8> = (0..m * m).map(|_| rng.random::<u8>() & mask).collect();
+                let x: Vec<u8> = (0..m).map(|_| rng.random::<u8>() & mask).collect();
+                // b = A x with A[e][j] = l[j m + e]
+                let b: Vec<u8> = (0..m)
+                    .map(|e| (0..m).fold(0u8, |acc, j| acc ^ F::mul(l[j * m + e], x[j])))
+                    .collect();
+                if let Some(found) = solve::<F>(Backend::detect(), m, &l, &b) {
+                    assert_eq!(found, x);
+                    solved += 1;
+                }
             }
+            assert!(solved >= at_least, "{field}: {solved}");
+            // two equal columns: singular, whatever b is
+            let mut l: Vec<u8> = (0..m * m).map(|_| rng.random::<u8>() & mask).collect();
+            let (first, rest) = l.split_at_mut(m);
+            rest[..m].copy_from_slice(first);
+            assert_eq!(solve::<F>(Backend::detect(), m, &l, &vec![1u8; m]), None);
+            // a zero first pivot that a later row repairs
+            let mut l = vec![0u8; 4];
+            l[1] = 1; // A[1][0] = 1
+            l[2] = 1; // A[0][1] = 1
+            assert_eq!(
+                solve::<F>(Backend::detect(), 2, &l, &[5, 7]),
+                Some(vec![7, 5])
+            );
         }
-        // a uniform 45 × 45 matrix over GF(256) is singular with probability about 1/255
-        assert!(solved >= 45, "{solved}");
-        // two equal columns: singular, whatever b is
-        let mut l: Vec<u8> = (0..m * m).map(|_| rng.random()).collect();
-        let (first, rest) = l.split_at_mut(m);
-        rest[..m].copy_from_slice(first);
-        assert_eq!(solve(Backend::detect(), m, &l, &vec![1u8; m]), None);
-        // a zero first pivot that a later row repairs
-        let mut l = vec![0u8; 4];
-        l[1] = 1; // A[1][0] = 1
-        l[2] = 1; // A[0][1] = 1
-        assert_eq!(solve(Backend::detect(), 2, &l, &[5, 7]), Some(vec![7, 5]));
+        let mut rng = StdRng::seed_from_u64(0x736f_6c76);
+        // a uniform 45 × 45 matrix over GF(256) is singular with probability about 1/255, a
+        // 64 × 64 one over GF(16) with about 1/15 (the product of 1 − 16⁻ⁱ is about 0.934)
+        check::<gf256::Gf256>(&mut rng, 0xff, 45, 45);
+        check::<gf256::Gf16>(&mut rng, 0x0f, 64, 40);
     }
 }

@@ -3,6 +3,56 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- uov-Is, the parameter set of the specification over GF(16) = GF(2)[x]/(x⁴ + x + 1), with
+  `(n, m) = (160, 64)`, in the classic, pkc and pkc-skc formats: `Params::IS`, second in
+  `Params::ALL` as in the specification's Table 1. Its keys and signatures are byte for byte the
+  reference's, checked against 300 new known answers generated from the package's `Is`, `Is_pkc`
+  and `Is_pkc_skc` (`tools/kat/gen_kats.sh`, whose driver agrees with the package's own generator
+  on uov-Is pkc-skc as on uov-Ip).
+- The API takes and gives one field element a byte for uov-Is too, each below 16 (`PublicKey::row`,
+  `entry` and `eval`, `target`, `Signature::new` and `s`), and only the encodings pack two
+  elements a byte, the element of even index in the low nibble, as the reference. `Params::q`
+  tells the size of the field. `Signature::new` refuses a byte above 15 with the new
+  `Error::InvalidElement`, and `PublicKey::eval` panics on one. `Signature::params` gives the set
+  of a signature.
+- `field16`: the arithmetic of GF(16) (`mul`, `inv`, `xtime`), constant time, for proof systems
+  that evaluate the public map of uov-Is.
+- uov-Is runs on every backend: NEON, AVX2 and SSSE3 look each byte up once, an element being its
+  own low nibble, where GF(256) takes two lookups by nibble, and the tables of GF(16) scalars are
+  built in registers (`PMUL` and a `TBL` for the reduction modulo x⁴ + x + 1 on AArch64, masks of
+  the bits of the index on x86-64). The portable path multiplies without tables with the feature
+  `constant-time`, as for GF(256). `tests/ctgrind.rs` checks uov-Is too (`CTGRIND_PARAMS` takes
+  `Is`, and the default is all four sets).
+- The feature `signature`, off by default: the traits of the `signature` crate 3.0, re-exported as
+  `quadric_uov::signature`. `RandomizedSigner` for `SecretKey`, `CompressedSecretKey` and
+  `KeyPair`, with the inherent `sign`'s one request of 16 bytes, `Verifier` for `PublicKey` and
+  `CompressedPublicKey`, `Keypair` for `KeyPair` (its verifying key the compressed public key it
+  holds), and `SignatureEncoding` for `Signature`, which decodes from its length alone, every set
+  having a length of its own. No `Signer`: the specification draws the salt at random and defines
+  no deterministic signing.
+
+### Changed
+
+- `Params::ALL` holds uov-Is, so code that iterates over it meets a set over GF(16): its vectors
+  are bytes below 16, to be multiplied with `field16`, not `field`. The outputs of uov-Ip, uov-III
+  and uov-V are unchanged, byte for byte, and all 900 of their known answers pass as before.
+- `Params::p1_bytes`, `p2_bytes`, `p3_bytes` and `o_bytes` count the bytes of the encodings, which
+  for uov-Is hold two elements a byte (they equal the counts of elements over GF(256)).
+- `Signature` keeps its parameter set, which its encoding needs, and `PublicKey::verify` and
+  `CompressedPublicKey::verify` refuse a signature of another set before anything else.
+- uov-Ip, uov-III and uov-V run as in 0.2.1 (0.97 to 1.07 times its time on the Apple M4, two runs
+  of each version alternated). uov-Is on the Apple M4, against the package's NEON build: key
+  generation takes 1.35 times less time, signing 1.15 times less (1.08 from the seed),
+  verification 1.22 times less with the expanded key and about as long with the compressed key.
+  On an AMD EPYC (Zen 3) the package's AVX2 build signs and verifies uov-Is with the expanded key
+  about 1.33 times faster, and this crate generates its keys 1.28 times faster.
+- `tools/bench/bench_ref.sh` takes the sets from `SETS` (for example `SETS="Ip Is"`), and
+  `tools/kat/gen_kats.sh` limits a run to the variants in `VARIANTS`.
+
 ## [0.2.1] - 2026-12-09
 
 ### Added
