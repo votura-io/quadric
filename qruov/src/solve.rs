@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
-use crate::field::{Field, dot, splat};
+use crate::field::{Field, splat};
 
 /// All ones if `x != 0`, for `x < 2^31`. The input and the mask pass through optimization
 /// barriers (`black_box`), so that the compiler cannot tell the mask is 0 or all ones and turn the
@@ -184,7 +184,7 @@ impl Echelon {
     pub(crate) fn kernel_products(&self, v: &[u8]) -> wipe::Secret<Vec<u8>> {
         wipe::Secret::new(
             (self.rank..self.m)
-                .map(|r| self.field.reduce(dot(self.t_row(r), v)))
+                .map(|r| self.field.reduce(self.field.dot(self.t_row(r), v)))
                 .collect(),
         )
     }
@@ -198,7 +198,7 @@ impl Echelon {
         }
         let mut diff = 0u32;
         for (r, &b) in (self.rank..self.m).zip(ku) {
-            let a = self.field.reduce(dot(self.t_row(r), t));
+            let a = self.field.reduce(self.field.dot(self.t_row(r), t));
             diff |= u32::from(a ^ b);
         }
         ctgrind::declassify(nonzero(diff)) == 0
@@ -223,10 +223,10 @@ impl Echelon {
         }
         // T·b on the rows with a pivot, then back substitution from the last of them
         for i in (0..self.rank).rev() {
-            let tb = field.reduce(dot(self.t_row(i), b));
+            let tb = field.reduce(field.dot(self.t_row(i), b));
             let row = &self.rows[i * 2 * m..i * 2 * m + m];
             // U is 1 in the pivot column of row i, where x is still 0, and 0 before it
-            let value = field.sub(tb, field.reduce(dot(row, x)));
+            let value = field.sub(tb, field.reduce(field.dot(row, x)));
             for c in 0..m {
                 let here = (self.pivot[c] & equal(self.pivot_row[c], i as u32)) as u8;
                 x[c] |= value & here;
@@ -346,7 +346,7 @@ mod tests {
                         let x0: Vec<u8> = (0..m).map(|_| (next() % q) as u8).collect();
                         // b = L·x0 (consistent) or random
                         let consistent_b: Vec<u8> = (0..m)
-                            .map(|r| field.reduce(dot(&l[r * m..(r + 1) * m], &x0)))
+                            .map(|r| field.reduce(field.dot(&l[r * m..(r + 1) * m], &x0)))
                             .collect();
                         let random_b: Vec<u8> = (0..m).map(|_| (next() % q) as u8).collect();
                         let echelon = Echelon::new(field, &l, m, delta);

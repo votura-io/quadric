@@ -3,6 +3,55 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- The feature `signature`: the traits of the `signature` crate 3.0, re-exported as
+  `quadric_qruov::signature`. `RandomizedSigner` for `SecretKey` and `KeyPair`, with the three
+  requests of 32 bytes of the inherent `sign`, so the same generator gives the same signature,
+  `Keypair` for `KeyPair`, `Verifier` for `PublicKey` and `SignatureEncoding` for `Signature`. No
+  deterministic `Signer`: the specification defines no deterministic signing and asks for random
+  or pseudorandom values in signing (section 4.9). The AES and SHAKE instances of a category, q
+  and ℓ have the same signatures and every other pair of instances differs in length, so a
+  signature decoded from bytes alone takes the AES instance of its length, and the trait's
+  `verify` checks a signature under the instance of the public key when the length is that
+  instance's. The inherent `verify` still refuses a signature of another instance.
+- AVX2 on x86-64, detected at run time with the feature `std`: the dot products (`VPMADDUBSW`,
+  `VPMADDWD`), the products of the planes of key generation, the transform, and the sampling of
+  public bytes.
+- `UDOT` on AArch64 processors with the dot-product instructions (detected at run time on Linux,
+  in the target on macOS): the dot products and the products of the planes. It is a
+  data-independent-time instruction (DDI 0487 M.d, C7.2.415 and C7.2.416), written as assembly
+  since its intrinsics are not stable in Rust 1.95.
+
+### Changed
+
+- Key generation multiplies the planes by tiles of four rows by four, their sums reduced modulo q
+  in the vector registers, evaluates the pairs of opposite points ±x of q = 31 and 127 at once
+  (the sums over the even and over the odd coefficients, then their sum and their difference,
+  half the products), and on AVX2 multiplies the symmetric P1 by rows, its plane laid out once by
+  groups of four rows and the sums landing in the lanes of their columns. The planes are reduced
+  below q before every product. The same keys, byte for byte.
+- Verification unpacks the signature and the public key eight elements a word, multiplies the
+  elements of the signature in the ring with loops of a known length, and finds the rejected
+  bytes of the public matrices by vector compares (NEON, AVX2).
+- `--cfg quadric_qruov_backend="portable"` also forces the portable products: on AArch64 the NEON
+  products without `UDOT`, on x86-64 no AVX2.
+- On AArch64 with NEON the portable products are no longer compiled in, not even behind the
+  detection of the processor, so that no function there holds their vectorized sums, which LLVM
+  moves out of the vector registers with `FMOV` (general).
+- Against 0.1.1 on the Apple M4, all 30 instances, two runs of each version alternated per
+  instance with the package's optimized build (load average 1.7 to 3.7): key generation takes 1.12
+  to 1.50 times less time, signing 1.07 to 1.55 times less, verification 1.03 to 2.10 times less,
+  and the package's build takes 1.73 to 5.80, 1.12 to 18.7 and 1.31 to 4.09 times as long as this
+  version. On an AMD EPYC (Zen 3, shared, load average 139 to 145), six instances, the two
+  versions run alternately in one program: key generation takes 2.10 to 3.05 times less time,
+  signing 1.13 to 2.56 times less, verification 1.15 to 2.61 times less. The package's AVX2 build
+  is still faster there (its medians of 11 runs against the medians of this crate): 1.8 to 3.3
+  times at key generation, 1.4 to 3.3 at signing and 1.1 to 2.5 at verification (3.3 to 8.3, 1.8
+  to 5.3 and 1.3 to 3.7 against 0.1.1).
+
 ## [0.1.1] - 2026-12-09
 
 ### Changed

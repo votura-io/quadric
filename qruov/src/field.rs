@@ -4,6 +4,7 @@
 //! coefficients of 1, x, …, x^(ℓ−1).
 
 use crate::params::Params;
+use crate::simd::{Dots, Simd, dispatched};
 
 /// The largest ℓ of the instances.
 pub(crate) const MAX_ELL: usize = 10;
@@ -21,10 +22,12 @@ pub(crate) struct Field {
     ell: usize,
     fc: u32,
     fe: usize,
+    /// The vector code of the processor, for the dot products.
+    simd: Simd,
 }
 
 impl Field {
-    pub(crate) const fn new(params: &Params) -> Self {
+    pub(crate) fn new(params: &Params) -> Self {
         let q = params.q();
         Self {
             q,
@@ -34,7 +37,18 @@ impl Field {
             ell: params.ell(),
             fc: params.fc(),
             fe: params.fe(),
+            simd: Simd::detect(),
         }
+    }
+
+    /// The vector code of the processor.
+    pub(crate) const fn simd(&self) -> Simd {
+        self.simd
+    }
+
+    /// `Σ a_i·b_i` over the integers, for bytes below 128 and at most 2^18 terms.
+    pub(crate) fn dot(&self, a: &[u8], b: &[u8]) -> u32 {
+        dot_of(self.simd, a, b)
     }
 
     pub(crate) const fn q(&self) -> u32 {
@@ -43,6 +57,11 @@ impl Field {
 
     pub(crate) const fn ell(&self) -> usize {
         self.ell
+    }
+
+    /// k with q = 2^k − 1.
+    pub(crate) const fn bits(&self) -> u32 {
+        self.bits
     }
 
     /// `x mod q` for any `x`. The quotient estimate `⌊x·⌊2^32/q⌋/2^32⌋` is ⌊x/q⌋ or one less, so
@@ -165,7 +184,7 @@ impl Field {
     /// and q into `out`. `x^ℓ = fc·x^fe + 1`, folded from the top degree down. The coefficients
     /// stay below 2^32 for every sum this crate forms (at most 1,490 products of two elements
     /// below q, then at most three folds by fc ≤ 5).
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn reduce_poly(&self, acc: &mut [u32], out: &mut [u8]) {
         let ell = self.ell;
         for t in (ell..2 * ell - 1).rev() {
@@ -178,7 +197,28 @@ impl Field {
         }
     }
 
-    /// The product `a·b` in the ring.
+    /// The product `a·b` in the ring for ℓ = L, the schoolbook sums, then the folds of
+    /// `x^ℓ = fc·x^fe + 1` from the top degree down and the reductions modulo q: [`Field::mul_poly`]
+    /// with the loops of a known length.
+    #[inline]
+    pub(crate) fn mul_ring<const L: usize>(&self, a: &[u8; L], b: &[u8; L]) -> [u8; L] {
+        debug_assert_eq!(L, self.ell);
+        let mut acc = [0u32; 2 * MAX_ELL - 1];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                acc[i + j] += u32::from(x) * u32::from(y);
+            }
+        }
+        for t in (L..2 * L - 1).rev() {
+            let top = acc[t];
+            acc[t - L] += top;
+            acc[t - L + self.fe] += self.fc * top;
+        }
+        core::array::from_fn(|t| self.reduce(acc[t]))
+    }
+
+    /// The product `a·b` in the ring: the oracle of the tests for [`Field::mul_ring`].
+    #[cfg(test)]
     pub(crate) fn mul_poly(&self, a: &[u8], b: &[u8], out: &mut [u8]) {
         let mut acc = [0u32; 2 * MAX_ELL - 1];
         for (i, &x) in a.iter().enumerate() {
@@ -229,155 +269,55 @@ impl Field {
     /// elements) and the Z matrix `z` of y ([`Field::phi_rows`]): a product of a matrix over the
     /// ring by a vector, as F_q dot products.
     pub(crate) fn mul_rows(&self, rows: &[u8], z: &[u8], out: &mut [u8]) {
-        match self.ell {
-            3 => self.mul_rows_by::<3>(rows, z, out),
-            10 => self.mul_rows_by::<2>(rows, z, out),
-            _ => unreachable!("ℓ is 3 or 10"),
-        }
-    }
-
-    /// [`Field::mul_rows`], N coefficients at a time (N divides ℓ), which load the row once.
-    fn mul_rows_by<const N: usize>(&self, rows: &[u8], z: &[u8], out: &mut [u8]) {
-        let ell = self.ell;
-        let width = z.len() / ell;
-        for (row, o) in rows.chunks_exact(width).zip(out.chunks_exact_mut(ell)) {
-            for (zs, os) in z.chunks_exact(N * width).zip(o.as_chunks_mut::<N>().0) {
-                let sums = dot_n::<N>(
-                    row,
-                    core::array::from_fn(|i| &zs[i * width..(i + 1) * width]),
-                );
-                for (oc, sum) in os.iter_mut().zip(sums) {
-                    *oc = self.reduce(sum);
-                }
-            }
-        }
+        mul_rows_of(self.simd, self, rows, z, out);
     }
 }
 
-/// [`dot`] of `a` with each of the N slices of `b`, which have its length.
+dispatched! {
+    /// [`Dots::dot`] with the backend `simd`.
+    fn dot_of(a: &[u8], b: &[u8]) -> u32 => dot_with
+}
+
 #[inline(always)]
-pub(crate) fn dot_n<const N: usize>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        neon::dot_n(a, b)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-    {
-        portable::dot_n(a, b)
+fn dot_with<D: Dots>(dots: D, a: &[u8], b: &[u8]) -> u32 {
+    dots.dot(a, b)
+}
+
+dispatched! {
+    /// [`Field::mul_rows`] with the backend `simd`.
+    fn mul_rows_of(field: &Field, rows: &[u8], z: &[u8], out: &mut [u8]) => mul_rows_with
+}
+
+#[inline(always)]
+fn mul_rows_with<D: Dots>(dots: D, field: &Field, rows: &[u8], z: &[u8], out: &mut [u8]) {
+    match field.ell {
+        3 => mul_rows_by::<D, 3>(dots, field, rows, z, out),
+        10 => mul_rows_by::<D, 2>(dots, field, rows, z, out),
+        _ => unreachable!("ℓ is 3 or 10"),
     }
 }
 
-/// `Σ a_i·b_i` over the integers, for bytes below 128 and at most 2^18 terms.
-#[inline]
-pub(crate) fn dot(a: &[u8], b: &[u8]) -> u32 {
-    dot_n::<1>(a, [b])[0]
-}
-
-/// The products by NEON: `UMULL` (8 × 8 → 16 bits) and `UADALP` (pairs added into 32-bit lanes),
-/// 16 bytes at a time, then 8, then one by one. The accumulators stay in vector registers, and
-/// each sum leaves by `ADDV` and `UMOV`, written as assembly: LLVM moves such a sum out with
-/// `FMOV` (general), which is not among the data-independent-time instructions of Arm's DIT
-/// (DDI 0487 M.d, C7.2.157), while `UMULL`, `UADALP`, `ADDV` and `UMOV` are (C7.2.432, C7.2.405,
-/// C7.2.6, C7.2.430).
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod neon {
-    use core::arch::aarch64::{
-        uint32x4_t, vaddq_u32, vdupq_n_u32, vget_low_u8, vld1_u8, vld1q_u8, vmull_high_u8,
-        vmull_u8, vpadalq_u16,
-    };
-
-    /// The sum of the four lanes of `v`.
-    #[inline(always)]
-    fn sum_lanes(v: uint32x4_t) -> u32 {
-        let sum: u32;
-        // SAFETY: two register-only instructions, no memory, no flags.
-        unsafe {
-            core::arch::asm!(
-                "addv {t:s}, {v:v}.4s",
-                "umov {sum:w}, {t:v}.s[0]",
-                v = in(vreg) v,
-                t = out(vreg) _,
-                sum = out(reg) sum,
-                options(pure, nomem, nostack, preserves_flags),
+/// [`Field::mul_rows`], N coefficients at a time (N divides ℓ), which load the row once.
+#[inline(always)]
+fn mul_rows_by<D: Dots, const N: usize>(
+    dots: D,
+    field: &Field,
+    rows: &[u8],
+    z: &[u8],
+    out: &mut [u8],
+) {
+    let ell = field.ell;
+    let width = z.len() / ell;
+    for (row, o) in rows.chunks_exact(width).zip(out.chunks_exact_mut(ell)) {
+        for (zs, os) in z.chunks_exact(N * width).zip(o.as_chunks_mut::<N>().0) {
+            let sums = dots.dot_n::<N>(
+                row,
+                core::array::from_fn(|i| &zs[i * width..(i + 1) * width]),
             );
-        }
-        sum
-    }
-
-    #[inline(always)]
-    pub(super) fn dot_n<const N: usize>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
-        let len = a.len();
-        for bi in &b {
-            assert_eq!(bi.len(), len);
-        }
-        // SAFETY: NEON is in the target (the cfg), and every load reads 16 or 8 bytes below
-        // `len` of slices of length `len`.
-        unsafe {
-            // the low and the high halves accumulate apart, two independent chains of `UADALP`
-            // a sum rather than one, which its latency would bound
-            let mut acc = [vdupq_n_u32(0); N];
-            let mut acc_hi = [vdupq_n_u32(0); N];
-            let mut at = 0;
-            while at + 16 <= len {
-                let x = vld1q_u8(a.as_ptr().add(at));
-                for ((lo, hi), b_i) in acc.iter_mut().zip(acc_hi.iter_mut()).zip(&b) {
-                    let y = vld1q_u8(b_i.as_ptr().add(at));
-                    *lo = vpadalq_u16(*lo, vmull_u8(vget_low_u8(x), vget_low_u8(y)));
-                    *hi = vpadalq_u16(*hi, vmull_high_u8(x, y));
-                }
-                at += 16;
-            }
-            if at + 8 <= len {
-                let x = vld1_u8(a.as_ptr().add(at));
-                for (acc_i, b_i) in acc.iter_mut().zip(&b) {
-                    let y = vld1_u8(b_i.as_ptr().add(at));
-                    *acc_i = vpadalq_u16(*acc_i, vmull_u8(x, y));
-                }
-                at += 8;
-            }
-            core::array::from_fn(|i| {
-                let mut sum = sum_lanes(vaddq_u32(acc[i], acc_hi[i]));
-                // at most seven products, kept scalar: vectorized, this loop would end in `FMOV`
-                for (&x, &y) in a[at..].iter().zip(&b[i][at..]) {
-                    sum = core::hint::black_box(sum + u32::from(x) * u32::from(y));
-                }
-                sum
-            })
-        }
-    }
-}
-
-/// The products in portable code, 16 at a time, then 8, then one by one, left to the compiler's
-/// vectorizer (no DIT on these targets).
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-mod portable {
-    #[inline(always)]
-    pub(super) fn dot_n<const N: usize>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
-        core::array::from_fn(|i| dot(a, b[i]))
-    }
-
-    #[inline(always)]
-    fn dot(a: &[u8], b: &[u8]) -> u32 {
-        let mut acc = [0u32; 8];
-        let (ca, ra) = a.as_chunks::<16>();
-        let (cb, rb) = b.as_chunks::<16>();
-        for (x, y) in ca.iter().zip(cb) {
-            for k in 0..16 {
-                acc[k % 8] += u32::from(u16::from(x[k]) * u16::from(y[k]));
+            for (oc, sum) in os.iter_mut().zip(sums) {
+                *oc = field.reduce(sum);
             }
         }
-        let (ca, ra) = ra.as_chunks::<8>();
-        let (cb, rb) = rb.as_chunks::<8>();
-        for (x, y) in ca.iter().zip(cb) {
-            for k in 0..8 {
-                acc[k] += u32::from(u16::from(x[k]) * u16::from(y[k]));
-            }
-        }
-        let mut sum: u32 = acc.iter().sum();
-        for (&x, &y) in ra.iter().zip(rb) {
-            sum += u32::from(x) * u32::from(y);
-        }
-        sum
     }
 }
 
@@ -458,6 +398,15 @@ mod tests {
                 let mut got = vec![0u8; ell];
                 f.mul_poly(&a, &b, &mut got);
                 assert_eq!(got, expected, "{}", p.name());
+                let known = match ell {
+                    3 => f
+                        .mul_ring::<3>(a[..].try_into().unwrap(), b[..].try_into().unwrap())
+                        .to_vec(),
+                    _ => f
+                        .mul_ring::<10>(a[..].try_into().unwrap(), b[..].try_into().unwrap())
+                        .to_vec(),
+                };
+                assert_eq!(known, expected, "mul_ring, {}", p.name());
                 let mut phi = vec![0u8; ell * ell];
                 f.phi(&b, &mut phi);
                 for c in 0..ell {
@@ -491,7 +440,8 @@ mod tests {
                 .zip(&b[..len])
                 .map(|(&x, &y)| u32::from(x) * u32::from(y))
                 .sum();
-            assert_eq!(dot(&a[..len], &b[..len]), expected);
+            let field = Field::new(&Params::ALL[0]);
+            assert_eq!(field.dot(&a[..len], &b[..len]), expected);
         }
     }
 }

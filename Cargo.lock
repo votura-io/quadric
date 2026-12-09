@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "quadric-qruov"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes",
  "criterion",
@@ -545,6 +545,7 @@ dependencies = [
  "sha2",
  "shake",
  "side-channel-toolkit",
+ "signature",
  "subtle",
  "zeroize",
 ]

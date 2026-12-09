@@ -14,6 +14,8 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
+use crate::simd::Simd;
+
 /// Rejection sampling on public bytes: the first `n` bytes of `buf` become the elements. The head
 /// goes by blocks of 64 bytes: the bytes equal to q found by [`mask_word`] as the bits of a mask,
 /// then each of them replaced, in order, by the next accepted byte of the tail ([`Accepted`]).
@@ -31,22 +33,116 @@ pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
         mask: 0,
     };
     let (blocks, rest) = head.as_chunks_mut::<64>();
-    for block in blocks {
-        let mut rejected = 0u64;
-        let (words, _) = block.as_chunks_mut::<8>();
-        for (k, w) in words.iter_mut().enumerate() {
-            let (v, flags) = mask_word(*w, q);
-            *w = v.to_le_bytes();
-            rejected |= flags << (8 * k);
+    match Simd::detect() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Simd::Avx2(token) => {
+            // SAFETY: the token proves AVX2
+            unsafe { blocks_avx2(token, blocks, q, &mut tail) }
         }
-        while rejected != 0 {
-            block[rejected.trailing_zeros() as usize] = tail.next();
-            rejected &= rejected - 1;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        _ => {
+            for block in blocks {
+                let rejected = mask_block_neon(block, q);
+                replace(block, rejected, &mut tail);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        _ => {
+            for block in blocks {
+                let rejected = mask_block(block, q);
+                replace(block, rejected, &mut tail);
+            }
         }
     }
     for x in rest {
         let v = *x & q;
         *x = if v == q { tail.next() } else { v };
+    }
+}
+
+/// Each byte of `block` equal to q after the masking (bit i of `rejected` for byte i) replaced, in
+/// order, by the next accepted byte of the tail.
+#[inline(always)]
+fn replace(block: &mut [u8; 64], mut rejected: u64, tail: &mut Accepted<'_>) {
+    while rejected != 0 {
+        block[rejected.trailing_zeros() as usize] = tail.next();
+        rejected &= rejected - 1;
+    }
+}
+
+/// The bytes of `block` masked to the bits of q, and the bytes equal to q then as the bits of the
+/// result, by [`mask_word`].
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn mask_block(block: &mut [u8; 64], q: u8) -> u64 {
+    let mut rejected = 0u64;
+    let (words, _) = block.as_chunks_mut::<8>();
+    for (k, w) in words.iter_mut().enumerate() {
+        let (v, flags) = mask_word(*w, q);
+        *w = v.to_le_bytes();
+        rejected |= flags << (8 * k);
+    }
+    rejected
+}
+
+/// [`mask_block`] on NEON: `AND` and `CMEQ` 16 bytes at a time, the flags weighted by the powers of
+/// two of their places in a byte and summed by `ADDP` into the 64 bits of the result. On public
+/// bytes (the result leaves by a move to a general register).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn mask_block_neon(block: &mut [u8; 64], q: u8) -> u64 {
+    use core::arch::aarch64::{
+        uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8,
+        vreinterpretq_u64_u8, vst1q_u8,
+    };
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: NEON is in the target, and every load and store is of 16 bytes within the 64 of
+    // `block`.
+    unsafe {
+        let qv = vdupq_n_u8(q);
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+        let flags: [uint8x16_t; 4] = core::array::from_fn(|k| {
+            let at = block.as_mut_ptr().add(16 * k);
+            let v = vandq_u8(vld1q_u8(at), qv);
+            vst1q_u8(at, v);
+            vandq_u8(vceqq_u8(v, qv), weights)
+        });
+        let s = vpaddq_u8(vpaddq_u8(flags[0], flags[1]), vpaddq_u8(flags[2], flags[3]));
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(s, s)))
+    }
+}
+
+/// The blocks of [`public`] on AVX2: `VPAND`, `VPCMPEQB` and `VPMOVMSKB` 32 bytes at a time.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+fn blocks_avx2(
+    _token: crate::simd::Avx2Token,
+    blocks: &mut [[u8; 64]],
+    q: u8,
+    tail: &mut Accepted<'_>,
+) {
+    use core::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_set1_epi8, _mm256_storeu_si256,
+    };
+    for block in blocks {
+        // SAFETY: AVX2 (this function's feature), and every load and store is of 32 bytes within
+        // the 64 of `block`.
+        let rejected = unsafe {
+            let qv = _mm256_set1_epi8(q as i8);
+            let mut halves = [0u64; 2];
+            for (k, h) in halves.iter_mut().enumerate() {
+                let at = block.as_mut_ptr().add(32 * k);
+                let v = _mm256_and_si256(_mm256_loadu_si256(at.cast()), qv);
+                _mm256_storeu_si256(at.cast(), v);
+                *h = u64::from(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, qv)) as u32);
+            }
+            halves[0] | halves[1] << 32
+        };
+        replace(block, rejected, tail);
     }
 }
 

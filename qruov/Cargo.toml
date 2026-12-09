@@ -1,6 +1,6 @@
 [package]
 name = "quadric-qruov"
-version = "0.1.1"
+version = "0.1.2"
 description = "The QR-UOV signature scheme of the NIST round-3 specification (version 3.0, the 30 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-qruov"
 readme = "README.md"
@@ -41,6 +41,9 @@ zeroize = { version = "1", default-features = false, features = ["alloc", "deriv
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
 side-channel-toolkit = { version = "0.1.8", default-features = false, features = ["alloc"] }
+# The traits of the `signature` crate 3.0 (`RandomizedSigner`, `Verifier`, `Keypair`,
+# `SignatureEncoding`), with the feature `signature`.
+signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
 
 [features]
 default = ["std", "zeroize"]
@@ -59,6 +62,9 @@ ctgrind = ["side-channel-toolkit/ctgrind"]
 # key generation and signing), and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and
 # the `Zeroizing` buffers that the API returns wipe either way.
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
+# Off by default. The traits of the `signature` crate 3.0 for the keys and signatures, re-exported
+# as `quadric_qruov::signature`.
+signature = ["dep:signature"]
 
 [dev-dependencies]
 # AES-256 for the NIST DRBG of the known-answer tests.
@@ -76,6 +82,11 @@ harness = false
 name = "ctgrind"
 harness = false
 
+# The traits of the `signature` crate, with the feature of that name.
+[[test]]
+name = "signature"
+required-features = ["signature"]
+
 # `--cfg quadric_qruov_backend="portable"` (in RUSTFLAGS) expands the AES instances with the
 # `aes` crate on every target, for the tests of that path on processors with the AES
 # instructions.
@@ -84,4 +95,5 @@ level = "warn"
 check-cfg = ['cfg(quadric_qruov_backend, values("portable"))']
 
 [package.metadata.docs.rs]
+features = ["signature"]
 rustdoc-args = ["--html-in-header", "docs/katex-header.html"]

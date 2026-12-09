@@ -22,9 +22,10 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
-use crate::field::{Field, dot_n};
+use crate::field::Field;
 use crate::params::{Params, SEED_PK_BYTES};
 use crate::qr::Expander;
+use crate::simd::{Dots, Folds, Simd, dispatched};
 
 /// The matrices of one (q, ℓ): `eval` (LL × ℓ), `interp` (ℓ × LL), `reeval = eval·interp`
 /// (LL × LL), row by row.
@@ -439,6 +440,7 @@ pub(crate) struct Emi {
     eval: &'static [u8],
     interp: &'static [u8],
     reeval: &'static [u8],
+    simd: Simd,
 }
 
 impl Emi {
@@ -453,6 +455,7 @@ impl Emi {
                 eval: t.eval.as_flattened(),
                 interp: t.interp.as_flattened(),
                 reeval: t.reeval.as_flattened(),
+                simd: Simd::detect(),
             }
         }
         match (params.q(), params.ell(), params.fc(), params.fe()) {
@@ -507,12 +510,95 @@ impl Emi {
                 o.copy_from_slice(&input[c * in_stride..][..n]);
                 continue;
             }
-            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-            neon::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full);
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-            portable::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full);
+            match self.simd {
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                Simd::Avx2(token) => {
+                    // SAFETY: the token proves AVX2
+                    unsafe { avx2::combine(token, self, wr, batch, input, in_stride, o, full) }
+                }
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                _ => neon::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full),
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                _ => portable::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full),
+            }
         }
     }
+
+    /// The evaluations at a pair of opposite points ±x of the `cols` planes of `input`
+    /// (`in_stride` apart, `n` elements each, a multiple of 16), `w` the row of +x (that of −x
+    /// is `(−1)^t·w[t]`), into `plus` and `minus`, reduced below q: the sums over the even and
+    /// the odd coefficients once, then their sum and their difference, half the products of two
+    /// rows of [`Emi::combine`].
+    fn combine_pair(
+        &self,
+        w: &[u8],
+        input: &[u8],
+        in_stride: usize,
+        plus: &mut [u8],
+        minus: &mut [u8],
+    ) {
+        let n = plus.len();
+        assert_eq!(n % 16, 0);
+        assert_eq!(minus.len(), n);
+        assert!(input.len() >= (w.len() - 1) * in_stride + n);
+        let batch = if self.q == 127 { 4 } else { w.len() };
+        match self.simd {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Simd::Avx2(token) => {
+                // SAFETY: the token proves AVX2
+                unsafe { avx2::combine_pair(token, self, w, batch, input, in_stride, plus, minus) }
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            _ => neon::combine_pair(self, w, batch, input, in_stride, plus, minus),
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            _ => portable::combine_pair(self, w, batch, input, in_stride, plus, minus),
+        }
+    }
+
+    /// The rows of the evaluation in the order of the planes: a single point (`Single(p)`), or
+    /// the points +x and −x of planes p and p + 1 (`Pair(p)`), row p + 1 being `(−1)^t` times row
+    /// p (the points ±1, …, ±8 for q = 31 and 127). The unit rows (the points 0 and ∞) are
+    /// singles. On the public tables only, and out of line, so that its divisions stay apart from
+    /// the code on secrets in an audit of the assembly.
+    #[inline(never)]
+    fn eval_groups(&self) -> Vec<EvalGroup> {
+        let (ell, q) = (self.eval.len() / self.planes, self.q);
+        let row = |p: usize| &self.eval[p * ell..][..ell];
+        let unit = |r: &[u8]| r.iter().filter(|&&x| x != 0).count() == 1;
+        let mut groups = Vec::new();
+        let mut p = 0;
+        while p < self.planes {
+            let opposite = p + 1 < self.planes
+                && !unit(row(p))
+                && row(p)
+                    .iter()
+                    .zip(row(p + 1))
+                    .enumerate()
+                    .all(|(t, (&a, &b))| {
+                        let want = if t % 2 == 1 {
+                            (q - u16::from(a)) % q
+                        } else {
+                            u16::from(a)
+                        };
+                        u16::from(b) == want
+                    });
+            if opposite {
+                groups.push(EvalGroup::Pair(p));
+                p += 2;
+            } else {
+                groups.push(EvalGroup::Single(p));
+                p += 1;
+            }
+        }
+        groups
+    }
+}
+
+/// A group of rows of the evaluation ([`Emi::eval_groups`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvalGroup {
+    Single(usize),
+    Pair(usize),
 }
 
 /// [`Emi::combine`] on NEON: 16 elements at a time in two vectors of 16-bit lanes, `UMLAL` by
@@ -583,6 +669,62 @@ mod neon {
             }
         }
     }
+
+    /// [`super::Emi::combine_pair`] on NEON: the even and the odd sums in their own 16-bit lanes
+    /// (`UMLAL`), each folded and reduced below q, then `e + o` and `e + q − o` reduced by `SUB`
+    /// and `UMIN`, narrowed by `UZP1`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine_pair(
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        plus: &mut [u8],
+        minus: &mut [u8],
+    ) {
+        let n = plus.len();
+        // SAFETY: NEON is in the target (the cfg), and the caller checked that every load (plane
+        // below `w.len()`, element below `n`) and store (element below `n`) is in bounds.
+        unsafe {
+            let q = vdupq_n_u16(emi.q);
+            let right = vdupq_n_s16(-(emi.bits as i16));
+            let fold = |x: uint16x8_t| vaddq_u16(vandq_u16(x, q), vshlq_u16(x, right));
+            let below_q = |x: uint16x8_t| vminq_u16(x, vsubq_u16(x, q));
+            let reduce = |x: uint16x8_t| below_q(fold(fold(fold(x))));
+            // the sum over the coefficients of one parity, [low, high], reduced below q
+            let part = |k: usize, parity: usize| {
+                let (mut lo, mut hi) = (vdupq_n_u16(0), vdupq_n_u16(0));
+                let mut count = 0;
+                for c in (parity..w.len()).step_by(2) {
+                    if count == batch {
+                        lo = fold(lo);
+                        hi = fold(hi);
+                        count = 0;
+                    }
+                    let x = vld1q_u8(input.as_ptr().add(c * in_stride + k));
+                    let wv = vdupq_n_u8(w[c]);
+                    lo = vmlal_u8(lo, vget_low_u8(x), vget_low_u8(wv));
+                    hi = vmlal_high_u8(hi, x, wv);
+                    count += 1;
+                }
+                [reduce(lo), reduce(hi)]
+            };
+            let mut k = 0;
+            while k < n {
+                let e = part(k, 0);
+                let o = part(k, 1);
+                let sum = |h: usize| below_q(vaddq_u16(e[h], o[h]));
+                let diff = |h: usize| below_q(vsubq_u16(vaddq_u16(e[h], q), o[h]));
+                let narrow = |lo: uint16x8_t, hi: uint16x8_t| {
+                    vuzp1q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi))
+                };
+                vst1q_u8(plus.as_mut_ptr().add(k), narrow(sum(0), sum(1)));
+                vst1q_u8(minus.as_mut_ptr().add(k), narrow(diff(0), diff(1)));
+                k += 16;
+            }
+        }
+    }
 }
 
 /// [`Emi::combine`] in portable code: the same sums and folds on 16 lanes, left to the compiler's
@@ -643,6 +785,334 @@ mod portable {
             }
         }
     }
+
+    /// [`super::Emi::combine_pair`] in portable code, the even and the odd sums on 16 lanes each.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine_pair(
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        plus: &mut [u8],
+        minus: &mut [u8],
+    ) {
+        let (q, bits) = (emi.q, emi.bits);
+        let fold = |acc: &mut [u16; 16]| {
+            for a in acc.iter_mut() {
+                *a = (*a & q) + (*a >> bits);
+            }
+        };
+        // q where the difference is negative (its top bit), then added back
+        let below_q = |a: u16| {
+            let d = a.wrapping_sub(q);
+            d.wrapping_add(q & 0u16.wrapping_sub(d >> 15))
+        };
+        for (k, (pc, mc)) in plus
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(minus.as_chunks_mut::<16>().0.iter_mut())
+            .enumerate()
+        {
+            let mut acc = [[0u16; 16]; 2];
+            for (parity, part) in acc.iter_mut().enumerate() {
+                let mut count = 0;
+                for c in (parity..w.len()).step_by(2) {
+                    if count == batch {
+                        fold(part);
+                        count = 0;
+                    }
+                    let x = input[c * in_stride + 16 * k..].first_chunk::<16>().unwrap();
+                    for (a, &xe) in part.iter_mut().zip(x) {
+                        *a += u16::from(w[c]) * u16::from(xe);
+                    }
+                    count += 1;
+                }
+                fold(part);
+                fold(part);
+                fold(part);
+                for a in part.iter_mut() {
+                    *a = below_q(*a);
+                }
+            }
+            for (e, ((p, m), &o)) in acc[0]
+                .iter()
+                .zip(pc.iter_mut().zip(mc.iter_mut()).zip(&acc[1]))
+            {
+                *p = below_q(e + o) as u8;
+                *m = below_q(e + q - o) as u8;
+            }
+        }
+    }
+}
+
+/// [`Emi::combine`] and [`Emi::combine_pair`] on AVX2: 16 elements at a time in 16-bit lanes,
+/// the bytes widened by `VPMOVZXBW`, multiplied by the entries of the matrix (public) with
+/// `VPMULLW` and added, with the folds and bounds of the NEON code (a product of two elements is
+/// at most 126² < 2^15, so a 16-bit lane holds it), narrowed by `VPACKUSWB`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod avx2 {
+    use alloc::vec::Vec;
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_packus_epi16,
+        _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
+        _mm_unpacklo_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+        _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_min_epu16, _mm256_min_epu32,
+        _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permutevar8x32_epi32,
+        _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256,
+        _mm256_srl_epi16, _mm256_srl_epi32, _mm256_storeu_si256, _mm256_sub_epi16,
+        _mm256_sub_epi32,
+    };
+
+    use super::Emi;
+    use crate::simd::{Avx2Token, Folds};
+
+    /// `x ↦ (x & q) + (x >> k)` on 16-bit lanes.
+    #[inline(always)]
+    unsafe fn fold(x: __m256i, q: __m256i, shift: __m128i) -> __m256i {
+        // SAFETY: AVX2, the caller's.
+        unsafe { _mm256_add_epi16(_mm256_and_si256(x, q), _mm256_srl_epi16(x, shift)) }
+    }
+
+    /// `x mod q` for `x < 2q`.
+    #[inline(always)]
+    unsafe fn below_q(x: __m256i, q: __m256i) -> __m256i {
+        // SAFETY: AVX2, the caller's.
+        unsafe { _mm256_min_epu16(x, _mm256_sub_epi16(x, q)) }
+    }
+
+    /// The 16 lanes, below 256, as bytes at `out`.
+    #[inline(always)]
+    unsafe fn store(out: *mut u8, x: __m256i) {
+        // SAFETY: AVX2 and 16 bytes at `out`, the caller's.
+        unsafe {
+            let bytes =
+                _mm_packus_epi16(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+            _mm_storeu_si128(out.cast(), bytes);
+        }
+    }
+
+    /// `acc + w·x` for the 16 bytes of `input` at `at`.
+    #[inline(always)]
+    unsafe fn mul_add(acc: __m256i, input: &[u8], at: usize, w: u8) -> __m256i {
+        // SAFETY: AVX2 and 16 bytes of `input` at `at`, the caller's.
+        unsafe {
+            let x = _mm256_cvtepu8_epi16(_mm_loadu_si128(input.as_ptr().add(at).cast()));
+            _mm256_add_epi16(acc, _mm256_mullo_epi16(x, _mm256_set1_epi16(i16::from(w))))
+        }
+    }
+
+    /// One row `w` of [`Emi::combine`] into `out`.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine(
+        _token: Avx2Token,
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        out: &mut [u8],
+        full: bool,
+    ) {
+        let n = out.len();
+        // SAFETY: AVX2 (this function's feature), and the caller checked that every load (plane
+        // below `w.len()`, element below `n`) and store is in bounds.
+        unsafe {
+            let q = _mm256_set1_epi16(emi.q as i16);
+            let shift = _mm_cvtsi32_si128(emi.bits as i32);
+            let mut k = 0;
+            while k < n {
+                let mut acc = _mm256_setzero_si256();
+                let mut c = 0;
+                for wb in w.chunks(batch) {
+                    if c > 0 {
+                        acc = fold(acc, q, shift);
+                    }
+                    for &wc in wb {
+                        acc = mul_add(acc, input, c * in_stride + k, wc);
+                        c += 1;
+                    }
+                }
+                acc = fold(fold(acc, q, shift), q, shift);
+                if full {
+                    acc = below_q(fold(acc, q, shift), q);
+                }
+                store(out.as_mut_ptr().add(k), acc);
+                k += 16;
+            }
+        }
+    }
+
+    /// [`Emi::combine_pair`]: the even and the odd sums apart, each reduced below q, then their
+    /// sum and their difference.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine_pair(
+        _token: Avx2Token,
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        plus: &mut [u8],
+        minus: &mut [u8],
+    ) {
+        let n = plus.len();
+        // SAFETY: AVX2 (this function's feature), and the caller checked that every load (plane
+        // below `w.len()`, element below `n`) and store is in bounds.
+        unsafe {
+            let q = _mm256_set1_epi16(emi.q as i16);
+            let shift = _mm_cvtsi32_si128(emi.bits as i32);
+            let mut k = 0;
+            while k < n {
+                // the even and the odd sums, each in its own loop so that it stays in a register
+                let mut e = _mm256_setzero_si256();
+                let mut count = 0;
+                for c in (0..w.len()).step_by(2) {
+                    if count == batch {
+                        e = fold(e, q, shift);
+                        count = 0;
+                    }
+                    e = mul_add(e, input, c * in_stride + k, w[c]);
+                    count += 1;
+                }
+                let mut o = _mm256_setzero_si256();
+                count = 0;
+                for c in (1..w.len()).step_by(2) {
+                    if count == batch {
+                        o = fold(o, q, shift);
+                        count = 0;
+                    }
+                    o = mul_add(o, input, c * in_stride + k, w[c]);
+                    count += 1;
+                }
+                // no closure here: it might not inherit this function's target feature
+                let e = below_q(fold(fold(fold(e, q, shift), q, shift), q, shift), q);
+                let o = below_q(fold(fold(fold(o, q, shift), q, shift), q, shift), q);
+                store(plus.as_mut_ptr().add(k), below_q(_mm256_add_epi16(e, o), q));
+                store(
+                    minus.as_mut_ptr().add(k),
+                    below_q(_mm256_sub_epi16(_mm256_add_epi16(e, q), o), q),
+                );
+                k += 16;
+            }
+        }
+    }
+
+    /// The products `out[i][j] = Σ_e a_i[e]·s[e][j] mod q` of the `m` rows of `a` (`width` bytes,
+    /// a multiple of 16, the elements past `v` zero) with the `v` rows of `s` (the same width),
+    /// for every column j below `width`: a plane of `S'ᵀ·P1`, the symmetric P1 read by rows rather
+    /// than by columns. The rows of `s` (public) are laid out by groups of four once: for each
+    /// column, its entries in the four rows, as `VPMADDUBSW` with `VPMADDWD` by ones multiplies
+    /// four bytes by four and sums them into a 32-bit lane. Each row of `a` is then broadcast four
+    /// bytes at a time against the layout, eight columns a register, so that the sums of a row
+    /// land in the lanes of its columns, with no horizontal sum. `layout` is scratch space.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn products_rows(
+        _token: Avx2Token,
+        folds: Folds,
+        a: &[u8],
+        m: usize,
+        s: &[u8],
+        v: usize,
+        width: usize,
+        out: &mut [u8],
+        layout: &mut Vec<u8>,
+    ) {
+        assert_eq!(width % 16, 0);
+        assert!(v <= width && a.len() >= m * width && s.len() >= v * width);
+        assert!(out.len() >= m * width);
+        let groups = v.div_ceil(4);
+        let blocks = width / 8;
+        // every byte is written below: cleared only when the size changes
+        if layout.len() != groups * blocks * 32 {
+            layout.clear();
+            layout.resize(groups * blocks * 32, 0);
+        }
+        // SAFETY: AVX2 (this function's feature), every load of 8 bytes is within a row of `s`
+        // (`8·b + 8 ≤ width`), every load of 32 bytes and every store within `layout` (sized
+        // above) or a row of `out`, and every broadcast of 4 bytes within a row of `a`
+        // (`4·g + 4 ≤ 4·groups ≤ width`, `width` being a multiple of 16 at least v).
+        unsafe {
+            for g in 0..groups {
+                let rows: [Option<&[u8]>; 4] = core::array::from_fn(|k| {
+                    let r = 4 * g + k;
+                    (r < v).then(|| &s[r * width..(r + 1) * width])
+                });
+                for b in 0..blocks {
+                    let load = |r: Option<&[u8]>| match r {
+                        Some(row) => _mm_loadl_epi64(row.as_ptr().add(8 * b).cast()),
+                        None => _mm_setzero_si128(),
+                    };
+                    let x01 = _mm_unpacklo_epi8(load(rows[0]), load(rows[1]));
+                    let x23 = _mm_unpacklo_epi8(load(rows[2]), load(rows[3]));
+                    let dst = layout.as_mut_ptr().add((g * blocks + b) * 32);
+                    _mm_storeu_si128(dst.cast(), _mm_unpacklo_epi16(x01, x23));
+                    _mm_storeu_si128(dst.add(16).cast(), _mm_unpackhi_epi16(x01, x23));
+                }
+            }
+            let ones = _mm256_set1_epi16(1);
+            let q = _mm256_set1_epi32(folds.q as i32);
+            let shift = _mm_cvtsi32_si128(folds.bits as i32);
+            // the columns in order after `VPACKUSDW` and `VPACKUSWB` of four registers
+            let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            for i in 0..m {
+                let row = a.as_ptr().add(i * width);
+                let mut b0 = 0;
+                // eight registers of eight columns at a time, 64 columns
+                while b0 < blocks {
+                    let nb = (blocks - b0).min(8);
+                    let mut acc = [_mm256_setzero_si256(); 8];
+                    for g in 0..groups {
+                        let w = _mm256_set1_epi32(row.add(4 * g).cast::<i32>().read_unaligned());
+                        let base = layout.as_ptr().add((g * blocks + b0) * 32);
+                        for (k, s) in acc.iter_mut().enumerate().take(nb) {
+                            let x = _mm256_loadu_si256(base.add(32 * k).cast());
+                            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones);
+                            *s = _mm256_add_epi32(*s, p);
+                        }
+                    }
+                    for s in acc.iter_mut().take(nb) {
+                        for _ in 0..folds.count {
+                            *s = _mm256_add_epi32(
+                                _mm256_and_si256(*s, q),
+                                _mm256_srl_epi32(*s, shift),
+                            );
+                        }
+                        *s = _mm256_min_epu32(*s, _mm256_sub_epi32(*s, q));
+                    }
+                    // four registers, 32 columns, a store
+                    let mut k = 0;
+                    while k < nb {
+                        let left = (nb - k).min(4);
+                        let reg = |j: usize| {
+                            if j < left {
+                                acc[k + j]
+                            } else {
+                                _mm256_setzero_si256()
+                            }
+                        };
+                        let lo = _mm256_packus_epi32(reg(0), reg(1));
+                        let hi = _mm256_packus_epi32(reg(2), reg(3));
+                        let bytes = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(lo, hi), order);
+                        let dst = out.as_mut_ptr().add(i * width + 8 * (b0 + k));
+                        if left == 4 {
+                            _mm256_storeu_si256(dst.cast(), bytes);
+                        } else {
+                            // two registers, 16 columns (`width` is a multiple of 16)
+                            _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(bytes));
+                        }
+                        k += 4;
+                    }
+                    b0 += 8;
+                }
+            }
+        }
+    }
 }
 
 /// Rounds a row of `n` elements up to a multiple of 16 bytes, so that the products of the planes
@@ -652,8 +1122,9 @@ pub(crate) const fn padded(n: usize) -> usize {
 }
 
 /// `out[i·out_stride + j] = Σ_e a_i[e]·b_j[e] mod q` for the rows a_i (i < `a_rows`) and b_j
-/// (`j < b_rows`, and `j ≥ i` with `upper`) of `width` bytes, a multiple of 16: one plane of a
-/// product of matrices. The rows of `b` load once for four rows of `a`.
+/// (`j < b_rows`, and `j ≥ i` with `upper`) of `width` bytes, a multiple of 16, elements of F_q
+/// (below q): one plane of a product of matrices, by tiles of four rows of each
+/// ([`Dots::tile4`]). With `upper`, some entries below the diagonal are written too.
 #[allow(clippy::too_many_arguments)]
 fn products(
     field: &Field,
@@ -666,24 +1137,83 @@ fn products(
     out_stride: usize,
     upper: bool,
 ) {
-    fn row(m: &[u8], i: usize, width: usize) -> &[u8] {
-        &m[i * width..][..width]
-    }
-    for j in 0..b_rows {
-        let bj = row(b, j, width);
-        let end = if upper { a_rows.min(j + 1) } else { a_rows };
+    products_of(
+        field.simd(),
+        field,
+        a,
+        a_rows,
+        b,
+        b_rows,
+        width,
+        out,
+        out_stride,
+        upper,
+    );
+}
+
+dispatched! {
+    /// [`products`] with the backend `simd`.
+    #[allow(clippy::too_many_arguments)]
+    fn products_of(
+        field: &Field,
+        a: &[u8],
+        a_rows: usize,
+        b: &[u8],
+        b_rows: usize,
+        width: usize,
+        out: &mut [u8],
+        out_stride: usize,
+        upper: bool,
+    ) => products_with
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn products_with<D: Dots>(
+    dots: D,
+    field: &Field,
+    a: &[u8],
+    a_rows: usize,
+    b: &[u8],
+    b_rows: usize,
+    width: usize,
+    out: &mut [u8],
+    out_stride: usize,
+    upper: bool,
+) {
+    assert_eq!(width % 16, 0);
+    assert!(a.len() >= a_rows * width && b.len() >= b_rows * width);
+    assert!(a_rows == 0 || b_rows == 0 || out.len() >= (a_rows - 1) * out_stride + b_rows);
+    let folds = Folds::new(field, width);
+    // tiles of four rows of a by four of b, the last ones of each padded by repeating a row, the
+    // products of the repeated rows computed and not stored. With `upper`, the tiles that reach
+    // the diagonal also fill some entries below it, which the caller does not read.
+    let mut j = 0;
+    while j < b_rows {
+        let jn = (b_rows - j).min(4);
+        // SAFETY (of the pointers and the tile): every row index is below `b_rows` (`a_rows`), so
+        // the row lies within the slice, as checked above
+        let bj: [*const u8; 4] =
+            core::array::from_fn(|k| unsafe { b.as_ptr().add((j + k.min(jn - 1)) * width) });
+        let end = if upper { a_rows.min(j + jn) } else { a_rows };
         let mut i = 0;
-        while i + 4 <= end {
-            let sums = dot_n::<4>(bj, core::array::from_fn(|k| row(a, i + k, width)));
-            for (k, s) in sums.into_iter().enumerate() {
-                out[(i + k) * out_stride + j] = field.reduce_opaque(s);
+        while i < end {
+            let i_n = (end - i).min(4);
+            let ai: [*const u8; 4] =
+                core::array::from_fn(|k| unsafe { a.as_ptr().add((i + k.min(i_n - 1)) * width) });
+            let tile = unsafe { dots.tile4(field, ai, bj, width, folds) };
+            for (k, t) in tile.iter().enumerate().take(i_n) {
+                let o = &mut out[(i + k) * out_stride + j..];
+                if jn == 4 {
+                    // a copy of a known size, rather than a call of `memcpy`
+                    *o.first_chunk_mut::<4>().expect("four columns") = *t;
+                } else {
+                    o[..jn].copy_from_slice(&t[..jn]);
+                }
             }
             i += 4;
         }
-        while i < end {
-            out[i * out_stride + j] = field.reduce_opaque(dot_n::<1>(bj, [row(a, i, width)])[0]);
-            i += 1;
-        }
+        j += 4;
     }
 }
 
@@ -769,8 +1299,13 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
     let mut expander = Expander::new(params, seed_pk);
     let mut p1c = vec![0u8; ell * v * vp];
     let mut p2c = vec![0u8; ell * m * vp];
-    let mut p1e = vec![0u8; v * vp];
-    let mut p2e = vec![0u8; m * vp];
+    // the planes of P1 and P2 of a group of points (two for a pair ±x)
+    let groups = emi.eval_groups();
+    // the scratch space of the products by rows on AVX2
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let mut layout = Vec::new();
+    let mut p1e = [vec![0u8; v * vp], vec![0u8; v * vp]];
+    let mut p2e = [vec![0u8; m * vp], vec![0u8; m * vp]];
     let mut a = wipe::Secret::new(vec![0u8; ll * m * vp]);
     let mut are = wipe::Secret::new(vec![0u8; ll * m * vp]);
     let mut x = wipe::Secret::new(vec![0u8; ll * m * m]);
@@ -783,33 +1318,52 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
         with_ell!(ell, symmetric_planes(upper, v, vp, &mut p1c));
         let p2 = expander.p2_coeffs(eq);
         with_ell!(ell, transposed_planes(p2, v, m, vp, &mut p2c));
-        for p in 0..ll {
-            let ep = &emi.eval[p * ell..][..ell];
-            emi.combine(ep, 1, ell, &p1c, v * vp, &mut p1e, 0, v * vp, false);
-            emi.combine(ep, 1, ell, &p2c, m * vp, &mut p2e, 0, m * vp, false);
-            let sp = &sdt[p * m * vp..][..m * vp];
-            products(
-                &field,
-                sp,
-                m,
-                &p1e,
-                v,
-                vp,
-                &mut a[p * m * vp..][..m * vp],
-                vp,
-                false,
-            );
-            products(
-                &field,
-                sp,
-                m,
-                &p2e,
-                m,
-                vp,
-                &mut x[p * m * m..][..m * m],
-                m,
-                false,
-            );
+        for &group in &groups {
+            // reduced below q: the products take elements of F_q (see `crate::simd`)
+            let (first, count) = match group {
+                EvalGroup::Single(p) => {
+                    let ep = &emi.eval[p * ell..][..ell];
+                    emi.combine(ep, 1, ell, &p1c, v * vp, &mut p1e[0], 0, v * vp, true);
+                    emi.combine(ep, 1, ell, &p2c, m * vp, &mut p2e[0], 0, m * vp, true);
+                    (p, 1)
+                }
+                EvalGroup::Pair(p) => {
+                    let ep = &emi.eval[p * ell..][..ell];
+                    let [p1_plus, p1_minus] = &mut p1e;
+                    emi.combine_pair(ep, &p1c, v * vp, p1_plus, p1_minus);
+                    let [p2_plus, p2_minus] = &mut p2e;
+                    emi.combine_pair(ep, &p2c, m * vp, p2_plus, p2_minus);
+                    (p, 2)
+                }
+            };
+            for (h, (p1h, p2h)) in p1e.iter().zip(&p2e).take(count).enumerate() {
+                let p = first + h;
+                let sp = &sdt[p * m * vp..][..m * vp];
+                let ap = &mut a[p * m * vp..][..m * vp];
+                match field.simd() {
+                    // P1 is symmetric: its rows are its columns
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                    Simd::Avx2(token) => {
+                        let folds = Folds::new(&field, vp);
+                        // SAFETY: the token proves AVX2
+                        unsafe {
+                            avx2::products_rows(token, folds, sp, m, p1h, v, vp, ap, &mut layout)
+                        };
+                    }
+                    _ => products(&field, sp, m, p1h, v, vp, ap, vp, false),
+                }
+                products(
+                    &field,
+                    sp,
+                    m,
+                    p2h,
+                    m,
+                    vp,
+                    &mut x[p * m * m..][..m * m],
+                    m,
+                    false,
+                );
+            }
         }
         emi.combine(
             emi.reeval,
@@ -820,7 +1374,7 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
             &mut are,
             m * vp,
             m * vp,
-            false,
+            true,
         );
         for p in 0..ll {
             let sp = &sdt[p * m * vp..][..m * vp];
@@ -876,6 +1430,140 @@ mod tests {
             Params::QRUOV1_Q31_L10_AES,
             Params::QRUOV1_Q7_L10_AES,
         ]
+    }
+
+    /// The rows of the evaluation group into the pairs ±x of q = 31 and 127 (eight for ℓ = 10, one
+    /// for ℓ = 3) and singles, in the order of the planes, and none pair for q = 7.
+    #[test]
+    fn evaluation_rows_pair_up() {
+        for params in families() {
+            let emi = Emi::new(&params);
+            let groups = emi.eval_groups();
+            let pairs = groups
+                .iter()
+                .filter(|g| matches!(g, EvalGroup::Pair(_)))
+                .count();
+            let expected = match (params.q(), params.ell()) {
+                (7, _) => 0,
+                (_, 3) => 1,
+                _ => 8,
+            };
+            assert_eq!(pairs, expected, "{}", params.name());
+            let mut next = 0;
+            for g in groups {
+                match g {
+                    EvalGroup::Single(p) => {
+                        assert_eq!(p, next);
+                        next += 1;
+                    }
+                    EvalGroup::Pair(p) => {
+                        assert_eq!(p, next);
+                        next += 2;
+                    }
+                }
+            }
+            assert_eq!(next, emi.planes(), "{}", params.name());
+        }
+    }
+
+    /// A pair of planes evaluated at once equals the two rows of `combine`, reduced, for random and
+    /// for the largest elements.
+    #[test]
+    fn pairs_agree_with_their_rows() {
+        let mut next = stream(0x7061_6972);
+        for params in families() {
+            let emi = Emi::new(&params);
+            let (q, ell) = (params.q(), params.ell());
+            let n = 96;
+            for group in emi.eval_groups() {
+                let EvalGroup::Pair(p) = group else { continue };
+                for extreme in [false, true] {
+                    let input: Vec<u8> = (0..ell * n)
+                        .map(|_| {
+                            if extreme {
+                                (q - 1) as u8
+                            } else {
+                                (next() % u64::from(q)) as u8
+                            }
+                        })
+                        .collect();
+                    let rows = &emi.eval[p * ell..(p + 2) * ell];
+                    let mut expected = vec![0u8; 2 * n];
+                    emi.combine(rows, 2, ell, &input, n, &mut expected, n, n, true);
+                    let (mut plus, mut minus) = (vec![0u8; n], vec![0u8; n]);
+                    emi.combine_pair(&rows[..ell], &input, n, &mut plus, &mut minus);
+                    assert_eq!(plus, expected[..n], "{} plane {p}", params.name());
+                    assert_eq!(minus, expected[n..], "{} plane {}", params.name(), p + 1);
+                }
+            }
+        }
+    }
+
+    /// The products by rows of AVX2 against the sums, for shapes of the instances and edges (v not
+    /// a multiple of 4, widths not a multiple of 32), random and largest elements. Only where the
+    /// processor has AVX2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn products_by_rows_agree() {
+        let Simd::Avx2(token) = Simd::detect() else {
+            return;
+        };
+        let mut next = stream(0x726f_7773);
+        for params in families() {
+            let field = Field::new(&params);
+            let q = params.q();
+            for (m, v, width) in [
+                (1, 1, 16),
+                (4, 5, 16),
+                (18, 52, 64),
+                (6, 54, 64),
+                (19, 149, 160),
+            ] {
+                for extreme in [false, true] {
+                    let mut elem = |e: usize| -> u8 {
+                        if e >= v {
+                            0
+                        } else if extreme {
+                            (q - 1) as u8
+                        } else {
+                            (next() % u64::from(q)) as u8
+                        }
+                    };
+                    let a: Vec<u8> = (0..m * width).map(|k| elem(k % width)).collect();
+                    let s: Vec<u8> = (0..v * width).map(|k| elem(k % width)).collect();
+                    let mut out = vec![0xaau8; m * width];
+                    let mut layout = Vec::new();
+                    let folds = Folds::new(&field, width);
+                    // SAFETY: the token proves AVX2
+                    unsafe {
+                        avx2::products_rows(
+                            token,
+                            folds,
+                            &a,
+                            m,
+                            &s,
+                            v,
+                            width,
+                            &mut out,
+                            &mut layout,
+                        )
+                    };
+                    for i in 0..m {
+                        for j in 0..width {
+                            let sum: u32 = (0..v)
+                                .map(|e| u32::from(a[i * width + e]) * u32::from(s[e * width + j]))
+                                .sum();
+                            assert_eq!(
+                                u32::from(out[i * width + j]),
+                                sum % q,
+                                "{} {m} {v} {width}",
+                                params.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The tables multiply: for sums of products of random elements, the interpolation of the
@@ -997,7 +1685,7 @@ mod tests {
             [(1, 1, 16), (3, 5, 32), (4, 4, 64), (7, 9, 48), (18, 52, 64)]
         {
             let a: Vec<u8> = (0..a_rows * width).map(|_| (next() % 127) as u8).collect();
-            let b: Vec<u8> = (0..b_rows * width).map(|_| (next() % 256) as u8).collect();
+            let b: Vec<u8> = (0..b_rows * width).map(|_| (next() % 127) as u8).collect();
             for upper in [false, true] {
                 let mut out = vec![0xaau8; a_rows * b_rows];
                 products(
@@ -1006,7 +1694,7 @@ mod tests {
                 for i in 0..a_rows {
                     for j in 0..b_rows {
                         if upper && j < i {
-                            assert_eq!(out[i * b_rows + j], 0xaa);
+                            // below the diagonal: not read, and possibly written by a tile
                             continue;
                         }
                         let sum: u32 = (0..width)

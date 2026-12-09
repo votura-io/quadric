@@ -23,28 +23,63 @@ pub(crate) fn pack(values: &[u8], bits: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// The `count` elements packed in `bytes` (of the right length), or `None` if one equals q or a
-/// padding bit is set (`load_fq_checked`).
+/// The `count` elements packed in `bytes`, or `None` if the length is not that of `count`
+/// elements, one equals q or a padding bit is set (`load_fq_checked`). On public values only (the
+/// public key and the signature): the checks return early.
 pub(crate) fn unpack_checked(bytes: &[u8], count: usize, bits: u32, q: u8) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; count];
-    let mask = (1u32 << bits) - 1;
-    let mut acc = 0u32;
-    let mut have = 0u32;
-    let mut bytes_iter = bytes.iter();
-    for x in out.iter_mut() {
-        while have < bits {
-            acc |= u32::from(*bytes_iter.next()?) << have;
-            have += 8;
-        }
-        *x = (acc & mask) as u8;
-        acc >>= bits;
-        have -= bits;
+    let total = count * bits as usize;
+    if bytes.len() != total.div_ceil(8) {
+        return None;
     }
-    // the padding: what is left of the last byte, and no byte after it
-    if acc != 0 || bytes_iter.next().is_some() || out.contains(&q) {
+    // the padding, the bits of the last byte past the last element
+    if !total.is_multiple_of(8) && bytes[bytes.len() - 1] >> (total % 8) != 0 {
+        return None;
+    }
+    let mut out = vec![0u8; count];
+    match bits {
+        3 => unpack_by::<3>(bytes, &mut out),
+        5 => unpack_by::<5>(bytes, &mut out),
+        7 => unpack_by::<7>(bytes, &mut out),
+        _ => unreachable!("q is 7, 31 or 127"),
+    }
+    if out.contains(&q) {
         return None;
     }
     Some(out)
+}
+
+/// Unpacks `out.len()` elements of B bits from `bytes` (at least as many bytes as they take):
+/// eight at a time from the B bytes that hold them, read as a little-endian word, then the rest
+/// one by one.
+fn unpack_by<const B: usize>(bytes: &[u8], out: &mut [u8]) {
+    let mask = (1u64 << B) - 1;
+    let (groups, rest) = out.as_chunks_mut::<8>();
+    for (g, o) in groups.iter_mut().enumerate() {
+        let src = &bytes[g * B..];
+        let x = match src.first_chunk::<8>() {
+            Some(word) => u64::from_le_bytes(*word),
+            None => {
+                let mut word = [0u8; 8];
+                word[..B].copy_from_slice(&src[..B]);
+                u64::from_le_bytes(word)
+            }
+        };
+        for (k, e) in o.iter_mut().enumerate() {
+            *e = ((x >> (k * B)) & mask) as u8;
+        }
+    }
+    let mut acc = 0u64;
+    let mut have = 0;
+    let mut src = bytes[groups.len() * B..].iter();
+    for e in rest.iter_mut() {
+        while have < B {
+            acc |= u64::from(*src.next().expect("enough bytes")) << have;
+            have += 8;
+        }
+        *e = (acc & mask) as u8;
+        acc >>= B;
+        have -= B;
+    }
 }
 
 #[cfg(test)]

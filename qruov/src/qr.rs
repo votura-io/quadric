@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
-use crate::field::{Field, dot};
+use crate::field::Field;
 use crate::params::{Params, SEED_PK_BYTES};
 use crate::prg::PublicPrg;
 use crate::sample;
@@ -214,7 +214,7 @@ pub(crate) fn sign_system(
         expander.p2_transposed(eq, &mut p2t);
         // w = P1·y, u = (yᵀ·w)_(fe − 1)
         field.mul_rows(&p1, &zy, &mut w);
-        u_out[eq] = field.reduce(dot(&yp, &w));
+        u_out[eq] = field.reduce(field.dot(&yp, &w));
         // S'ᵀ·w, element k the coefficients of Σ_i S'_ik·w_i
         for k in 0..m {
             field.mul_rows(&w, &zs[k * z_len..][..z_len], &mut t1[k * ell..][..ell]);
@@ -246,22 +246,34 @@ pub(crate) fn vinegar_part(params: &Params, s: &[u8], y: &[u8], o: &[u8], out: &
 /// `upper`, else for every i, j (c = 1). The order is that of the coefficients of P1, P3
 /// (upper) and P2 (all).
 fn features(field: &Field, z: &[u8], z2: &[u8], upper: bool, out: &mut Vec<u8>) {
-    let ell = field.ell();
-    let mut prod = [0u8; crate::field::MAX_ELL];
-    for (i, a) in z.chunks_exact(ell).enumerate() {
-        for (j, b) in z2.chunks_exact(ell).enumerate() {
-            if upper && j < i {
-                continue;
+    with_ell!(field.ell(), features_by(field, z, z2, upper, out));
+}
+
+/// [`features`] for ℓ = L: the products in the ring by [`Field::mul_ring`], written in place.
+fn features_by<const L: usize>(field: &Field, z: &[u8], z2: &[u8], upper: bool, out: &mut Vec<u8>) {
+    let (za, _) = z.as_chunks::<L>();
+    let (zb, _) = z2.as_chunks::<L>();
+    let count = if upper {
+        za.len() * (za.len() + 1) / 2
+    } else {
+        za.len() * zb.len()
+    };
+    let start = out.len();
+    out.resize(start + count * L, 0);
+    let (dst, _) = out[start..].as_chunks_mut::<L>();
+    let perm: [usize; L] = core::array::from_fn(|t| field.perm(t));
+    let mut k = 0;
+    for (i, a) in za.iter().enumerate() {
+        // the off-diagonal products count twice: 2·a, computed once
+        let a2: [u8; L] = a.map(|x| field.reduce16(2 * u32::from(x)));
+        for (j, b) in zb.iter().enumerate().skip(if upper { i } else { 0 }) {
+            let factor = if upper && i != j { &a2 } else { a };
+            let prod = field.mul_ring::<L>(factor, b);
+            let d = &mut dst[k];
+            for (&p, &t) in prod.iter().zip(&perm) {
+                d[t] = p;
             }
-            field.mul_poly(a, b, &mut prod[..ell]);
-            if upper && i != j {
-                for p in prod[..ell].iter_mut() {
-                    *p = field.reduce16(2 * u32::from(*p));
-                }
-            }
-            let start = out.len();
-            out.resize(start + ell, 0);
-            field.permute(&prod[..ell], &mut out[start..]);
+            k += 1;
         }
     }
 }
@@ -286,9 +298,9 @@ pub(crate) fn evaluate(
     let mut expander = Expander::new(params, seed_pk);
     (0..params.m())
         .map(|eq| {
-            let a = field.reduce(dot(expander.p1_coeffs(eq), &s11));
-            let b = field.reduce(dot(expander.p2_coeffs(eq), &s12));
-            let c = field.reduce(dot(&p3[eq * s22.len()..][..s22.len()], &s22));
+            let a = field.reduce(field.dot(expander.p1_coeffs(eq), &s11));
+            let b = field.reduce(field.dot(expander.p2_coeffs(eq), &s12));
+            let c = field.reduce(field.dot(&p3[eq * s22.len()..][..s22.len()], &s22));
             field.reduce16(u32::from(a) + 2 * u32::from(b) + u32::from(c))
         })
         .collect()

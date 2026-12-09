@@ -94,6 +94,21 @@
 //! does: about 1.2·10⁻¹⁹ per signature for q = 127 under the random-matrix heuristic of the
 //! specification (section 6.2), which assumes at most 2⁶¹ signatures per key for its proof.
 //!
+//! # The `signature` crate
+//!
+//! With the feature `signature`, the keys and signatures implement the traits of the `signature`
+//! crate 3.0, re-exported as `quadric_qruov::signature`: `RandomizedSigner` for [`SecretKey`] and
+//! [`KeyPair`], `Keypair` for [`KeyPair`], `Verifier` for [`PublicKey`] and `SignatureEncoding`
+//! for [`Signature`]. Randomized signing makes the inherent `sign`'s three requests to the
+//! generator, so the same generator gives the same signature. There is no deterministic `Signer`:
+//! the specification asks for random or pseudorandom values in signing (section 4.9) and defines
+//! no deterministic variant. A signature decoded from bytes alone takes the AES instance of its
+//! length, since the AES and SHAKE instances of a category, q and ℓ have the same signatures, and
+//! the trait's verification checks a signature under the instance of the public key when its
+//! length is that instance's. The inherent `sign`, `verify` and `to_bytes` keep their names, so
+//! the trait methods of those names are called through the trait, as
+//! `Verifier::verify(&public, msg, &sig)`.
+//!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
@@ -162,12 +177,20 @@ mod params;
 mod prg;
 mod qr;
 mod sample;
+mod simd;
 mod solve;
+#[cfg(feature = "signature")]
+mod traits;
 
 pub use crate::params::{Params, Prg};
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
 /// callers can name its traits and wrappers without depending on it.
 pub use rand_core;
+/// The `signature` crate 3.0, whose traits the keys and signatures implement with the feature
+/// `signature` (`RandomizedSigner`, `Verifier`, `Keypair`, `SignatureEncoding`), re-exported so
+/// that callers can name them without depending on it.
+#[cfg(feature = "signature")]
+pub use signature;
 
 use crate::field::Field;
 use crate::params::{SEED_PK_BYTES, SEED_SK_BYTES};
@@ -256,15 +279,22 @@ impl PublicKey {
         self.bytes[..SEED_PK_BYTES].try_into().expect("16 bytes")
     }
 
-    /// Verifies a signature of `msg` (`Verify`, Algorithm 3): s canonical and encoded without the
-    /// value q, and `P(s)` equal to the hash of the message and the salt.
+    /// Verifies a signature of `msg` (`Verify`, Algorithm 3): a signature of this key's instance,
+    /// s canonical and encoded without the value q, and `P(s)` equal to the hash of the message
+    /// and the salt.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
+        sig.params == self.params && self.verify_encoding(msg, &sig.bytes)
+    }
+
+    /// [`PublicKey::verify`] of the encoding `ρ ‖ s` of a signature, read as one of this key's
+    /// instance.
+    fn verify_encoding(&self, msg: &[u8], bytes: &[u8]) -> bool {
         let params = &self.params;
-        if sig.params != *params {
+        if bytes.len() != params.signature_bytes() {
             return false;
         }
         let q = params.q() as u8;
-        let (salt, packed) = sig.bytes.split_at(params.salt_bytes());
+        let (salt, packed) = bytes.split_at(params.salt_bytes());
         let Some(s) = pack::unpack_checked(packed, params.v() + params.m(), params.q_bits(), q)
         else {
             return false;
