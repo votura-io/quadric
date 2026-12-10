@@ -1,0 +1,142 @@
+name: Benchmarks on arm64
+
+# The criterion benchmarks of one crate on GitHub's arm64 Linux runners, started by hand, for
+# numbers from server cores (the crates are tuned on an Apple M4). Two builds alternated, A, B, B,
+# A per round, each in its own target directory and run from one directory with one environment:
+# the checked-out commit (B) against `base` (A, a tag or commit), or, when `base` is empty, the
+# checked-out commit (A) against the same built with `extra_rustflags` (B). For example:
+#
+#   gh workflow run bench-arm64.yml -f crate=quadric-mayo -f base=quadric-mayo-v0.2.2
+#   gh workflow run bench-arm64.yml -f crate=quadric-mayo -f extra_rustflags='-C target-feature=+sha3'
+#
+# The raw outputs are an artifact, and the job summary gives A's time over B's (above 1: B is
+# faster). The runners are shared virtual machines, so only ratios of alternated runs carry over.
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: The crate to measure
+        type: choice
+        options: [quadric-mayo, quadric-mqom, quadric-qruov, quadric-uov]
+        default: quadric-mayo
+      base:
+        description: A tag or commit for A (empty to compare rustflags instead)
+        type: string
+        default: ""
+      extra_rustflags:
+        description: Without base, the extra RUSTFLAGS of B
+        type: string
+        default: "-C target-feature=+sha3"
+      filter:
+        description: A criterion filter, a regular expression (empty for every benchmark)
+        type: string
+        default: ""
+      rounds:
+        description: Rounds of A, B, B, A
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-arm64
+  cancel-in-progress: false
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: The processor
+        shell: bash
+        run: |
+          lscpu
+          grep -m1 '^Features' /proc/cpuinfo
+          rustc --version
+      - name: Build A and B
+        shell: bash
+        env:
+          CRATE: ${{ inputs.crate }}
+          BASE: ${{ inputs.base }}
+          EXTRA: ${{ inputs.extra_rustflags }}
+        run: |
+          bench=${CRATE#quadric-}
+          build() { # side, directory, rustflags
+            (cd "$2" && RUSTFLAGS="$3" CARGO_TARGET_DIR="$RUNNER_TEMP/t-$1" cargo bench --locked -p "$CRATE" \
+              --bench "$bench" --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.kind == ["bench"]) | .executable') \
+              > "$RUNNER_TEMP/bin-$1"
+            test -s "$RUNNER_TEMP/bin-$1"
+            echo "$1: $(cat "$RUNNER_TEMP/bin-$1")"
+          }
+          if [ -n "$BASE" ]; then
+            git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+            build a "$RUNNER_TEMP/base" ""
+            build b "$GITHUB_WORKSPACE" ""
+            echo "A: $BASE ($(git rev-parse --short "$BASE^{commit}")), B: $(git rev-parse --short HEAD)" > "$RUNNER_TEMP/sides"
+          else
+            build a "$GITHUB_WORKSPACE" ""
+            build b "$GITHUB_WORKSPACE" "$EXTRA"
+            echo "A: $(git rev-parse --short HEAD), B: the same with RUSTFLAGS='$EXTRA'" > "$RUNNER_TEMP/sides"
+          fi
+      - name: Run, alternated
+        shell: bash
+        env:
+          FILTER: ${{ inputs.filter }}
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/results" "$RUNNER_TEMP/crit"
+          cd "$RUNNER_TEMP/crit"
+          export CRITERION_HOME="$RUNNER_TEMP/crit"
+          k=0
+          for r in $(seq 1 "$ROUNDS"); do
+            for side in a b b a; do
+              k=$((k + 1))
+              echo "round $r, run $k: $side, load $(cut -d' ' -f1-3 /proc/loadavg)"
+              "$(cat "$RUNNER_TEMP/bin-$side")" --bench --warm-up-time 2 --measurement-time 4 ${FILTER:+"$FILTER"} \
+                > "$GITHUB_WORKSPACE/results/${side}_$k.txt" 2> "$GITHUB_WORKSPACE/results/${side}_$k.err"
+            done
+          done
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## ${{ inputs.crate }} on $(lscpu | sed -n 's/^Model name: *//p' | head -1)"
+            echo
+            cat "$RUNNER_TEMP/sides"
+            echo
+            python3 - "$GITHUB_WORKSPACE/results" <<'EOF'
+          import collections, glob, os, re, sys
+          unit = {"ns": 1e-3, "µs": 1.0, "us": 1.0, "ms": 1e3, "s": 1e6}
+          runs = {"a": collections.defaultdict(list), "b": collections.defaultdict(list)}
+          for path in sorted(glob.glob(os.path.join(sys.argv[1], "*_*.txt"))):
+              side = os.path.basename(path).split("_")[0]
+              text = open(path, errors="replace").read()
+              for m in re.finditer(r"^(\S+)\s+time:\s+\[\S+ \S+ (\S+) (\S+) \S+ \S+\]", text, re.M):
+                  runs[side][m[1]].append(float(m[2]) * unit[m[3]])
+          print("| benchmark | A (µs) | B (µs) | A / B | spread of A, of B |")
+          print("|---|---|---|---|---|")
+          for name in runs["a"]:
+              a, b = runs["a"][name], runs["b"].get(name)
+              if not b:
+                  continue
+              ma, mb = sum(a) / len(a), sum(b) / len(b)
+              print(f"| {name} | {ma:,.2f} | {mb:,.2f} | {ma / mb:.3f} | {max(a) / min(a):.3f}, {max(b) / min(b):.3f} |")
+          EOF
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-${{ inputs.crate }}-${{ github.run_id }}
+          path: results
