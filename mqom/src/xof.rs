@@ -76,6 +76,36 @@ impl Xof {
     }
 }
 
+/// An XOF's output read a piece at a time: the low-memory mode's batching matrices Γ, a row of
+/// each at a time.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) enum Reader {
+    Shake128(shake::Shake128Reader),
+    Shake256(shake::Shake256Reader),
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Xof {
+    /// The output, to read in order.
+    pub(crate) fn reader(self) -> Reader {
+        match self {
+            Xof::Shake128(h) => Reader::Shake128(h.finalize_xof()),
+            Xof::Shake256(h) => Reader::Shake256(h.finalize_xof()),
+        }
+    }
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Reader {
+    /// The next `out.len()` bytes of the output.
+    pub(crate) fn read(&mut self, out: &mut [u8]) {
+        match self {
+            Reader::Shake128(r) => r.read(out),
+            Reader::Shake256(r) => r.read(out),
+        }
+    }
+}
+
 /// `XOF_domain(parts, len)`.
 pub(crate) fn xof(lambda: usize, domain: u8, parts: &[&[u8]], len: usize) -> Vec<u8> {
     let mut h = Xof::new(lambda, domain);
@@ -90,9 +120,77 @@ pub(crate) fn hash(lambda: usize, domain: u8, parts: &[&[u8]]) -> Vec<u8> {
     xof(lambda, domain, parts, 2 * lambda)
 }
 
+/// The first `out.len()` bytes of SHAKE-128 (λ = 16) or SHAKE-256 of the parts, without a domain
+/// byte: the mask `XOF(sk ‖ rnd)` of a pre-signature (Algorithm 44, the package's `Sign_Prepare`).
+pub(crate) fn xof_untagged_into(lambda: usize, parts: &[&[u8]], out: &mut [u8]) {
+    let mut h = Xof::raw(lambda);
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize_into(out);
+}
+
 /// The first `len` bytes of `XOF_i(…)` for its whole input `input`, the domain byte first.
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn xof_of_input(lambda: usize, input: &[u8], len: usize) -> Vec<u8> {
     let mut h = Xof::raw(lambda);
     h.update(input);
     h.finalize(len)
+}
+
+/// [`xof_of_input`] of every input (whole inputs, the domain byte first, all of one length) into
+/// the outputs of `outs` (all of one length): four at a time on AVX2 (x86-64), two at a time with
+/// the SHA-3 instructions of AArch64, one at a time elsewhere and for the rest.
+pub(crate) fn xof_of_inputs(lambda: usize, inputs: &[&[u8]], outs: &mut [Vec<u8>]) {
+    assert_eq!(inputs.len(), outs.len());
+    #[cfg_attr(
+        not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )),
+        allow(unused_mut)
+    )]
+    let mut done = 0;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::keccak4::available() {
+        while inputs.len() - done >= 4 {
+            let [o0, o1, o2, o3] = &mut outs[done..done + 4] else {
+                unreachable!("four outputs")
+            };
+            let i = &inputs[done..done + 4];
+            crate::keccak4::shake_x4(
+                lambda,
+                [i[0], i[1], i[2], i[3]],
+                [&mut o0[..], &mut o1[..], &mut o2[..], &mut o3[..]],
+            );
+            done += 4;
+        }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if crate::keccak2::available() {
+        while inputs.len() - done >= 2 {
+            let [o0, o1] = &mut outs[done..done + 2] else {
+                unreachable!("two outputs")
+            };
+            crate::keccak2::shake_x2(
+                lambda,
+                [inputs[done], inputs[done + 1]],
+                [&mut o0[..], &mut o1[..]],
+            );
+            done += 2;
+        }
+    }
+    for (input, out) in inputs[done..].iter().zip(&mut outs[done..]) {
+        let mut h = Xof::raw(lambda);
+        h.update(input);
+        h.finalize_into(out);
+    }
 }

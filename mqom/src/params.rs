@@ -264,6 +264,16 @@ impl Params {
         3 * self.lambda + 4 + self.opening_bytes()
     }
 
+    /// Bytes of a pre-signature `rnd ‖ masked(presig_id ‖ salt ‖ α1 ‖ mseed ‖ ∆x)` (Algorithm 44):
+    /// Table 19 of the specification, plus the 32 bytes of `rnd`.
+    pub const fn presignature_bytes(&self) -> usize {
+        crate::PRESIGNATURE_RND_BYTES
+            + 3 * self.lambda
+            + self.tau * self.u_bytes()
+            + self.lambda
+            + self.tau * self.delta_x_bytes()
+    }
+
     pub(crate) const fn lambda(&self) -> usize {
         self.lambda
     }
@@ -330,6 +340,15 @@ impl Params {
         self.eta() * self.ext_bytes()
     }
 
+    /// Bytes of one auxiliary value ∆x[e] as an opening carries it: all of x's for the one-tree
+    /// variant, all but the first λ, which correlated trees make zero (`∆x⁽¹⁾`).
+    pub(crate) const fn delta_x_bytes(&self) -> usize {
+        match self.variant {
+            Variant::Ct => self.x_bytes() - self.lambda,
+            Variant::Ot { .. } => self.x_bytes(),
+        }
+    }
+
     /// Bytes of the opening: the sibling paths, the hidden leaf commitments, the auxiliary
     /// values ∆x and α1 (spec, section 3.2).
     pub(crate) const fn opening_bytes(&self) -> usize {
@@ -389,6 +408,25 @@ mod tests {
             }
             assert_eq!(p.eta() * p.mu() * p.base_bits(), p.security_bits());
             assert_eq!(p.n() % p.mu(), 0);
+        }
+    }
+
+    /// Table 19 of the specification (the pre-signatures without the 32 bytes of `rnd`), and the
+    /// sizes of the 18 instances apart, so that a pre-signature of another instance has another
+    /// length.
+    #[test]
+    fn presignature_sizes_of_the_specification() {
+        let table: [usize; 18] = [
+            264, 424, 448, 640, 608, 880, 576, 1014, 960, 1464, 1344, 1968, 1008, 1712, 1728, 2528,
+            2368, 3584,
+        ];
+        for (p, size) in Params::ALL.iter().zip(table) {
+            assert_eq!(p.presignature_bytes(), 32 + size, "{}", p.name());
+        }
+        for (i, p) in Params::ALL.iter().enumerate() {
+            for q in &Params::ALL[i + 1..] {
+                assert_ne!(p.presignature_bytes(), q.presignature_bytes());
+            }
         }
     }
 }

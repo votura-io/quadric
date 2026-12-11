@@ -11,51 +11,63 @@ use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
+use crate::field::{lift16, mul8, mul16, xtime};
 use crate::ggm::{self, BigTree, index_identifier, sel, tweaked_cipher};
 use crate::mq::Lanes;
-use crate::params::{Ext, Params, Variant};
-use crate::xof::{domain, xof_of_input};
+use crate::params::{Base, Ext, Params, Variant};
+use crate::rijndael::Cipher;
+use crate::xof::domain;
+#[cfg(not(quadric_mqom_memory = "low"))]
+use crate::xof::xof_of_input;
 
 /// No hidden leaf: the signer's call. The hidden leaf is a plain index, so that the loops over the
 /// leaves compare initialized words (an `Option`'s payload is undefined when `None`, which
 /// Memcheck flags in the branch-free comparison that LLVM emits for AArch64).
 const NO_LEAF: usize = usize::MAX;
 
+/// The leaves committed, expanded and folded together ([`process_leaves`]): their blocks under one
+/// key are in flight together on the AES instructions, and their tape blocks are folded while
+/// they are in the first-level cache, so that no tape is ever stored whole.
+const GROUP: usize = 32;
+
 /// The buffers of the leaves of one commitment or evaluation, reused from repetition to
 /// repetition: allocated (zeroed) once, wiped once on drop. Each repetition writes every byte
 /// that it reads.
+#[cfg(not(quadric_mqom_memory = "low"))]
 struct LeafBuffers {
     /// The nodes of a correlated tree (2N), the leaves last, or the N leaves gathered from the
     /// big tree (`ot`).
     nodes: wipe::Scratch,
-    /// The two halves of the leaf commitments, N·λ bytes each.
-    com_left: wipe::Scratch,
-    com_right: wipe::Scratch,
-    /// The tapes of the leaves, N·(|x| + |u|) bytes.
-    raw: wipe::Scratch,
-    /// The blocks of one expansion step, N·λ bytes, and the scratch of a tree's levels.
+    /// The scratch of a tree's levels, [`ggm::level_scratch`] bytes.
     enc: wipe::Scratch,
-    /// The first blocks of the tapes (`ct`) or ψ of the seeds (`ot`), N·λ bytes.
-    first: wipe::Scratch,
+    /// The blocks of a group of leaves under one key, [`GROUP`]·λ bytes.
+    cur: wipe::Scratch,
+    /// `Enc_0` of a group's seeds (`ct`) or their ψ (`ot`), [`GROUP`]·λ bytes.
+    base: wipe::Scratch,
+    /// `Σ raw_i` and the Gray-code buckets of the folding, `(1 + log2 N)·(|x| + |u|)` bytes.
+    fold: wipe::Scratch,
 }
 
+#[cfg(not(quadric_mqom_memory = "low"))]
 impl LeafBuffers {
     fn new(params: &Params) -> Self {
         let seeds = params.n_evals() * params.lambda();
         let ct = params.variant() == Variant::Ct;
+        let group = GROUP.min(params.n_evals()) * params.lambda();
+        let raw_bytes = params.x_bytes() + params.u_bytes();
         Self {
             nodes: wipe::Scratch::zeroed(if ct { 2 * seeds } else { seeds }),
-            com_left: wipe::Scratch::zeroed(seeds),
-            com_right: wipe::Scratch::zeroed(seeds),
-            raw: wipe::Scratch::zeroed(params.n_evals() * (params.x_bytes() + params.u_bytes())),
-            enc: wipe::Scratch::zeroed(seeds),
-            first: wipe::Scratch::zeroed(seeds),
+            enc: wipe::Scratch::zeroed(ggm::level_scratch(params)),
+            cur: wipe::Scratch::zeroed(group),
+            base: wipe::Scratch::zeroed(group),
+            fold: wipe::Scratch::zeroed((1 + params.log2_n() as usize) * raw_bytes),
         }
     }
 }
 
 /// Where the leaves start in [`LeafBuffers::nodes`]: after the N inner nodes of a correlated
 /// tree, at 0 for leaves gathered from the big tree.
+#[cfg(not(quadric_mqom_memory = "low"))]
 const fn first_leaf(params: &Params) -> usize {
     match params.variant() {
         Variant::Ct => params.n_evals() * params.lambda(),
@@ -65,23 +77,25 @@ const fn first_leaf(params: &Params) -> usize {
 
 /// The bytes of the input of `com1[e]`: `XOF_7`'s domain byte, `e`, the salt, the leaf
 /// commitments and ∆x.
+#[cfg(not(quadric_mqom_memory = "low"))]
 const fn com1_input_bytes(params: &Params) -> usize {
     2 + params.lambda() + 2 * params.lambda() * params.n_evals() + dx_bytes(params)
 }
 
 /// The outputs of one repetition's leaves: the folded shares.
-struct Folded {
+pub(crate) struct Folded {
     /// `Σ_i raw_i`, `|x| + |u|` bytes: `x̄_Acc ‖ ū_Acc`.
-    acc: wipe::Scratch,
+    pub(crate) acc: wipe::Scratch,
     /// `x̄_Fold ∈ K^n` and `ū_Fold ∈ K^η`.
-    x_fold: wipe::Secret<Vec<u16>>,
-    u_fold: wipe::Secret<Vec<u16>>,
+    pub(crate) x_fold: wipe::Secret<Vec<u16>>,
+    pub(crate) u_fold: wipe::Secret<Vec<u16>>,
     /// The commitment of the hidden leaf, in the verifier's call (`out_ls_com[e]`).
     hidden_slot: usize,
 }
 
 /// The bytes of ∆x that `com1[e]` hashes: all but the λ first bits for `ct`, whose correlated
 /// trees make them zero, all for `ot`.
+#[cfg(not(quadric_mqom_memory = "low"))]
 const fn dx_bytes(params: &Params) -> usize {
     match params.variant() {
         Variant::Ct => params.x_bytes() - params.lambda(),
@@ -89,39 +103,48 @@ const fn dx_bytes(params: &Params) -> usize {
     }
 }
 
-/// `left_i ‖ right_i` for every leaf `i` (`L` = λ bytes each), into `out`: copies of a size known
-/// at compile time.
-fn interleave<const L: usize>(out: &mut [u8], left: &[u8], right: &[u8]) {
-    let (ls, _) = left.as_chunks::<L>();
-    let (rs, _) = right.as_chunks::<L>();
-    for ((pair, l), r) in out.chunks_exact_mut(2 * L).zip(ls).zip(rs) {
-        let (a, b) = pair.split_at_mut(L);
-        a.copy_from_slice(l);
-        b.copy_from_slice(r);
-    }
-}
-
 /// The commitments `com1[e]`, in the order of the repetitions, from their whole inputs. Where the
-/// processor has AVX2 they are hashed four at a time (the module `keccak4`), so that at
-/// most four inputs wait, elsewhere one at a time as they come.
+/// processor has AVX2 they are hashed four at a time (the module `keccak4`), where it has the
+/// SHA-3 instructions of AArch64 two at a time (the module `keccak2`), so that at most that many
+/// inputs wait, elsewhere one at a time as they come.
+#[cfg(not(quadric_mqom_memory = "low"))]
 struct Com1Hashes {
     lambda: usize,
-    #[cfg_attr(
-        not(all(target_arch = "x86_64", target_feature = "sse2")),
-        allow(dead_code)
-    )]
+    /// How many inputs one call hashes: 4, 2 or 1.
+    width: usize,
     pending: Vec<wipe::Scratch>,
     /// The inputs hashed, whose buffers the next repetitions take again ([`Com1Hashes::buffer`]).
     free: Vec<wipe::Scratch>,
     out: Vec<Vec<u8>>,
 }
 
+/// How many commitments `com1[e]` one call of the sponge hashes on this processor.
+#[cfg(not(quadric_mqom_memory = "low"))]
+fn com1_width() -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::keccak4::available() {
+        return 4;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if crate::keccak2::available() {
+        return 2;
+    }
+    1
+}
+
+#[cfg(not(quadric_mqom_memory = "low"))]
 impl Com1Hashes {
     fn new(lambda: usize, tau: usize) -> Self {
+        let width = com1_width();
         Self {
             lambda,
-            pending: Vec::with_capacity(4),
-            free: Vec::with_capacity(4),
+            width,
+            pending: Vec::with_capacity(width),
+            free: Vec::with_capacity(width),
             out: Vec::with_capacity(tau),
         }
     }
@@ -135,23 +158,15 @@ impl Com1Hashes {
         }
     }
 
-    /// Hashes the input of the next repetition, now or with three others.
+    /// Hashes the input of the next repetition, now or with the others of its call.
     fn push(&mut self, input: wipe::Scratch) {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if crate::keccak4::available() {
-            self.pending.push(input);
-            if self.pending.len() == 4 {
-                self.flush();
-            }
-            return;
+        self.pending.push(input);
+        if self.pending.len() == self.width {
+            self.flush();
         }
-        self.out
-            .push(xof_of_input(self.lambda, &input, 2 * self.lambda));
-        self.free.push(input);
     }
 
     /// Hashes the waiting inputs, the last one repeated in the lanes they leave free.
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     fn flush(&mut self) {
         let k = self.pending.len();
         if k == 0 {
@@ -160,38 +175,245 @@ impl Com1Hashes {
         let len = 2 * self.lambda;
         let input = |i: usize| -> &[u8] { &self.pending[i.min(k - 1)] };
         let mut outs = [[0u8; 64]; 4];
-        let [o0, o1, o2, o3] = &mut outs;
-        crate::keccak4::shake_x4(
-            self.lambda,
-            [input(0), input(1), input(2), input(3)],
-            [
-                &mut o0[..len],
-                &mut o1[..len],
-                &mut o2[..len],
-                &mut o3[..len],
-            ],
-        );
+        match self.width {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            4 => {
+                let [o0, o1, o2, o3] = &mut outs;
+                crate::keccak4::shake_x4(
+                    self.lambda,
+                    [input(0), input(1), input(2), input(3)],
+                    [
+                        &mut o0[..len],
+                        &mut o1[..len],
+                        &mut o2[..len],
+                        &mut o3[..len],
+                    ],
+                );
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            2 => {
+                let [o0, o1, _, _] = &mut outs;
+                crate::keccak2::shake_x2(
+                    self.lambda,
+                    [input(0), input(1)],
+                    [&mut o0[..len], &mut o1[..len]],
+                );
+            }
+            _ => {
+                let h = xof_of_input(self.lambda, input(0), len);
+                outs[0][..len].copy_from_slice(&h);
+            }
+        }
         self.out.extend(outs[..k].iter().map(|o| o[..len].to_vec()));
         self.free.append(&mut self.pending);
     }
 
     /// The commitments of every repetition pushed.
-    #[cfg_attr(
-        not(all(target_arch = "x86_64", target_feature = "sse2")),
-        allow(unused_mut)
-    )]
     fn finish(mut self) -> Vec<Vec<u8>> {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         self.flush();
         self.out
     }
 }
 
-/// Commits and expands the leaves of repetition `e`, which `bufs.nodes` holds from
-/// [`first_leaf`] on, writes the input of `com1[e]` (`Hash_7(e, salt, ls_com[e], …)`) up to ∆x
-/// into `com1`, and folds the shares (`BLC.ConvertToLine`, Algorithm 38, and
-/// `BLC.ConvertToLineEvaluation`, Algorithm 12). The commitment of the hidden leaf `hidden` (or
-/// [`NO_LEAF`]) is `hidden_com`.
+/// The Gray-code bucket of leaf `i` in the folding (Algorithm 37): the bit in which `ω_i` and
+/// `ω_{i+1}` differ, `ω_N` being 0.
+const fn gray_bucket(i: usize, n_leaves: usize, log2_n: usize) -> usize {
+    if i + 1 == n_leaves {
+        log2_n - 1
+    } else {
+        (i + 1).trailing_zeros() as usize
+    }
+}
+
+/// `dst ⊕= src`, byte by byte over the length of `dst`.
+#[inline]
+fn xor_into(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d ^= s;
+    }
+}
+
+/// Block `i` of `half` (`L` = λ bytes each) into its half of leaf `i`'s commitment in `coms`
+/// (`left_i ‖ right_i`, the right half at `off` = λ): copies of a size known at compile time.
+fn place_half<const L: usize>(coms: &mut [u8], half: &[u8], off: usize) {
+    let (blocks, _) = half.as_chunks::<L>();
+    for (pair, block) in coms.chunks_exact_mut(2 * L).zip(blocks) {
+        pair[off..off + L].copy_from_slice(block);
+    }
+}
+
+/// `(1 << j)·lift(ρᵇ)` for the four bits `b` of a nibble, `J` buckets `j`: the images in x̄_Fold of
+/// the bits of a coordinate of bucket j (GF(16)), public constants, in K = GF(2¹⁶) or GF(256).
+const fn fold_constants<const J: usize>(wide: bool) -> [[u16; 4]; J] {
+    let mut t = [[0u16; 4]; J];
+    let mut j = 0;
+    while j < J {
+        let mut b = 0;
+        while b < 4 {
+            let l = lift16(1 << b);
+            t[j][b] = if wide {
+                mul16(1 << j, l as u16)
+            } else {
+                mul8(1 << j, l) as u16
+            };
+            b += 1;
+        }
+        j += 1;
+    }
+    t
+}
+
+/// [`fold_constants`] over GF(256), N ≤ 256 there.
+const FOLD_GF256: [[u16; 4]; 8] = fold_constants::<8>(false);
+/// [`fold_constants`] over GF(2¹⁶), N up to 2¹⁶.
+const FOLD_GF65536: [[u16; 4]; 16] = fold_constants::<16>(true);
+
+/// The folding of one block of a group's tapes (Algorithm 37), leaf by leaf in their order:
+/// `Σ raw_i ⊕= tape_i` but for the hidden leaf, whose tape is zero, then the Gray-code bucket of
+/// leaf `i` `⊕= Σ raw_i`, over the bytes `at..` of each tape. The leaves are `first..`, the hidden
+/// one public (the verifier's `i*`).
+struct Fold {
+    first: usize,
+    hidden: usize,
+    n_leaves: usize,
+    log2_n: usize,
+    /// The bytes of one tape, `|x| + |u|`, the stride of the buckets.
+    stride: usize,
+    at: usize,
+}
+
+impl Fold {
+    /// Full blocks of `L` = λ bytes, XORs of a size known at compile time.
+    fn full<const L: usize>(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8]) {
+        let acc: &mut [u8; L] = acc.try_into().expect("a block");
+        let (tapes, _) = tape.as_chunks::<L>();
+        for (i, t) in tapes.iter().enumerate() {
+            let leaf = self.first + i;
+            if leaf != self.hidden {
+                for k in 0..L {
+                    acc[k] ^= t[k];
+                }
+            }
+            let at = gray_bucket(leaf, self.n_leaves, self.log2_n) * self.stride + self.at;
+            let bucket: &mut [u8; L] = (&mut fd[at..at + L]).try_into().expect("a block");
+            for k in 0..L {
+                bucket[k] ^= acc[k];
+            }
+        }
+    }
+
+    /// The last block of the tapes, of `acc.len()` bytes, shorter than λ.
+    fn partial(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8], lambda: usize) {
+        let len = acc.len();
+        for (i, t) in tape.chunks_exact(lambda).enumerate() {
+            let leaf = self.first + i;
+            if leaf != self.hidden {
+                xor_into(acc, &t[..len]);
+            }
+            let at = gray_bucket(leaf, self.n_leaves, self.log2_n) * self.stride + self.at;
+            xor_into(&mut fd[at..at + len], acc);
+        }
+    }
+}
+
+/// The block ciphers of repetition `e`'s leaves: the two halves of `SeedCommit` and the blocks of
+/// `SeedExpand`, under the keys of `IndexIdentifier(e, b)`.
+pub(crate) struct LeafCiphers {
+    left: Cipher,
+    right: Cipher,
+    expand: Vec<Cipher>,
+}
+
+impl LeafCiphers {
+    pub(crate) fn new(params: &Params, salt: &[u8], e: usize) -> Self {
+        let blocks = (params.x_bytes() + params.u_bytes()).div_ceil(params.lambda());
+        Self {
+            left: tweaked_cipher(params, salt, sel::COMMIT_LEFT, e),
+            right: tweaked_cipher(params, salt, sel::COMMIT_RIGHT, e),
+            expand: (0..blocks)
+                .map(|b| tweaked_cipher(params, salt, sel::EXPAND, index_identifier(e, b)))
+                .collect(),
+        }
+    }
+}
+
+/// Commits, expands and folds one group of at most [`GROUP`] leaves of a repetition, the leaves
+/// `first..` whose seeds `group` holds: their commitments, two blocks per leaf (`left ‖ right`),
+/// into `coms`, and each block of their tapes folded into `fold` (`Σ raw_i`, then the Gray-code
+/// buckets) as it comes. The tape of a leaf is `SeedExpand(salt, e, lseed[i], |x| + |u|)`
+/// (Algorithms 34 and 35): for `ct` its block 0 is the seed and block `b` `Enc_b(seed) ⊕
+/// Enc_0(seed)`, for `ot` block `b` is `Enc_b(seed) ⊕ ψ(seed)`. The hidden leaf `hidden` (or
+/// [`NO_LEAF`]) has a zero tape. `cur` and `base` hold the group's bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_group(
+    params: &Params,
+    ciphers: &LeafCiphers,
+    group: &[u8],
+    first: usize,
+    hidden: usize,
+    cur: &mut [u8],
+    base: &mut [u8],
+    fold: &mut [u8],
+    coms: &mut [u8],
+) {
+    let lambda = params.lambda();
+    let raw_bytes = params.x_bytes() + params.u_bytes();
+    let correlated = params.variant() == Variant::Ct;
+    let (acc, fd) = fold.split_at_mut(raw_bytes);
+    // the seed commitments, two blocks per leaf
+    for (cipher, off) in [(&ciphers.left, 0), (&ciphers.right, lambda)] {
+        ggm::encrypt_ff(cipher, group, cur);
+        match lambda {
+            16 => place_half::<16>(coms, cur, off),
+            24 => place_half::<24>(coms, cur, off),
+            32 => place_half::<32>(coms, cur, off),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+    // the tapes, block by block, each block folded as it comes
+    if correlated {
+        ciphers.expand[0].encrypt_blocks_into(group, base);
+    } else {
+        ggm::psi(group, base, lambda);
+    }
+    for (b, cipher) in ciphers.expand.iter().enumerate() {
+        let len = lambda.min(raw_bytes - b * lambda);
+        let tape: &[u8] = if correlated && b == 0 {
+            group
+        } else {
+            cipher.encrypt_blocks_into(group, cur);
+            xor_into(cur, base);
+            cur
+        };
+        let acc_b = &mut acc[b * lambda..b * lambda + len];
+        let fold = Fold {
+            first,
+            hidden,
+            n_leaves: params.n_evals(),
+            log2_n: params.log2_n() as usize,
+            stride: raw_bytes,
+            at: b * lambda,
+        };
+        match (len == lambda, lambda) {
+            (true, 16) => fold.full::<16>(acc_b, fd, tape),
+            (true, 24) => fold.full::<24>(acc_b, fd, tape),
+            (true, 32) => fold.full::<32>(acc_b, fd, tape),
+            _ => fold.partial(acc_b, fd, tape, lambda),
+        }
+    }
+}
+
+/// Commits, expands and folds the leaves of repetition `e`, which `bufs.nodes` holds from
+/// [`first_leaf`] on, [`GROUP`] leaves at a time ([`process_group`]), and writes the input of
+/// `com1[e]` (`Hash_7(e, salt, ls_com[e], …)`) up to ∆x into `com1` (`BLC.ConvertToLine`,
+/// Algorithm 38, and `BLC.ConvertToLineEvaluation`, Algorithm 12). Each block of a group's tapes is
+/// folded as it comes (Algorithm 37), every byte over the leaves in their order, the hidden leaf's
+/// tape being zero. The commitment of the hidden leaf `hidden` (or [`NO_LEAF`]) is `hidden_com`.
+#[cfg(not(quadric_mqom_memory = "low"))]
 fn process_leaves(
     params: &Params,
     salt: &[u8],
@@ -203,136 +425,113 @@ fn process_leaves(
 ) -> Folded {
     let lambda = params.lambda();
     let n_leaves = params.n_evals();
-    let (x_bytes, u_bytes) = (params.x_bytes(), params.u_bytes());
-    let raw_bytes = x_bytes + u_bytes;
-    let seeds = &bufs.nodes[first_leaf(params)..first_leaf(params) + n_leaves * lambda];
-
-    // the seed commitments, two blocks per leaf
-    let left = tweaked_cipher(params, salt, sel::COMMIT_LEFT, e);
-    let right = tweaked_cipher(params, salt, sel::COMMIT_RIGHT, e);
-    ggm::encrypt_ff(&left, seeds, &mut bufs.com_left);
-    ggm::encrypt_ff(&right, seeds, &mut bufs.com_right);
+    let start = first_leaf(params);
+    let ciphers = LeafCiphers::new(params, salt, e);
     let prefix = 2 + lambda;
     com1[0] = domain::COM1;
     com1[1] = e as u8;
     com1[2..prefix].copy_from_slice(salt);
-    let leaf_coms = &mut com1[prefix..prefix + 2 * lambda * n_leaves];
-    match lambda {
-        16 => interleave::<16>(leaf_coms, &bufs.com_left, &bufs.com_right),
-        24 => interleave::<24>(leaf_coms, &bufs.com_left, &bufs.com_right),
-        32 => interleave::<32>(leaf_coms, &bufs.com_left, &bufs.com_right),
-        _ => unreachable!("λ of 16, 24 or 32 bytes"),
+
+    bufs.fold.fill(0);
+    for g in (0..n_leaves).step_by(GROUP) {
+        let count = GROUP.min(n_leaves - g);
+        let group = &bufs.nodes[start + g * lambda..start + (g + count) * lambda];
+        // the seed commitments into their places in com1
+        let coms = &mut com1[prefix + 2 * lambda * g..prefix + 2 * lambda * (g + count)];
+        process_group(
+            params,
+            &ciphers,
+            group,
+            g,
+            hidden,
+            &mut bufs.cur[..count * lambda],
+            &mut bufs.base[..count * lambda],
+            &mut bufs.fold,
+            coms,
+        );
     }
     if hidden != NO_LEAF {
         let at = prefix + 2 * lambda * hidden;
         com1[at..at + 2 * lambda]
             .copy_from_slice(hidden_com.expect("the hidden leaf's commitment"));
     }
+    finish_fold(params, &bufs.fold, hidden)
+}
 
-    // the expansion of every leaf, block by block under one key per block index
-    expand_leaves(
-        params,
-        salt,
-        e,
-        seeds,
-        raw_bytes,
-        &mut bufs.raw,
-        &mut bufs.enc,
-        &mut bufs.first,
-    );
-    let raw = &bufs.raw;
-
-    // the folding (Algorithm 37), the hidden leaf's tape being zero
+/// The folded shares of a repetition from its folding buffer (`Σ raw_i` and the Gray-code
+/// buckets), once every leaf is in.
+pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded {
+    let (x_bytes, u_bytes) = (params.x_bytes(), params.u_bytes());
+    let raw_bytes = x_bytes + u_bytes;
     let log2_n = params.log2_n() as usize;
-    let mut acc = wipe::Scratch::zeroed(raw_bytes);
-    let mut fd = wipe::Scratch::zeroed(log2_n * raw_bytes);
-    for i in 0..n_leaves {
-        if i != hidden {
-            for (a, r) in acc.iter_mut().zip(&raw[i * raw_bytes..(i + 1) * raw_bytes]) {
-                *a ^= r;
-            }
-        }
-        // p_i, the bit in which ω_i and ω_{i+1} differ (ω_N = 0)
-        let p = if i + 1 == n_leaves {
-            log2_n - 1
-        } else {
-            (i + 1).trailing_zeros() as usize
-        };
-        for (f, a) in fd[p * raw_bytes..(p + 1) * raw_bytes]
-            .iter_mut()
-            .zip(acc.iter())
-        {
-            *f ^= a;
-        }
-    }
+    let (acc, fd) = fold.split_at(raw_bytes);
+
+    // x̄_Fold = Σ_j (1 << j)·lift(fd_j), with 1 << j the basis element j of K: for GF(2) the bit
+    // of bucket j in place j, for GF(16) the images under (1 << j)·lift of the bits of each nibble,
+    // public constants under the masks of secret bits (lift is GF(2)-linear)
     let (ext, base, n, eta) = (params.ext(), params.base(), params.n(), params.eta());
     let mut x_fold = wipe::Secret::new(vec![0u16; n]);
     let mut u_fold = wipe::Secret::new(vec![0u16; eta]);
+    let mut nibbles = wipe::Scratch::zeroed(if base == Base::Gf16 { n } else { 0 });
     for j in 0..log2_n {
-        let basis = 1u16 << j;
         let fdj = &fd[j * raw_bytes..(j + 1) * raw_bytes];
-        for k in 0..n {
-            x_fold[k] ^= ext.mul(basis, base.lift(base.get(fdj, k)));
-        }
-        for k in 0..eta {
-            u_fold[k] ^= ext.mul(basis, ext.get(&fdj[x_bytes..], k));
+        match base {
+            Base::Gf2 => {
+                for (k, xf) in x_fold.iter_mut().enumerate() {
+                    *xf ^= u16::from((fdj[k / 8] >> (k % 8)) & 1) << j;
+                }
+            }
+            Base::Gf16 => {
+                let c = match ext {
+                    Ext::Gf256 => FOLD_GF256[j],
+                    Ext::Gf65536 => FOLD_GF65536[j],
+                };
+                // the nibbles of bucket j, then a pass over the coordinates per bit: the
+                // vectorizer then works across coordinates from memory, where over the four bits
+                // of one coordinate it took the sum back from a vector register by FMOV (general),
+                // which DIT does not cover
+                for (k, v) in nibbles.iter_mut().enumerate() {
+                    *v = (fdj[k / 2] >> (4 * (k % 2))) & 0xf;
+                }
+                for (bit, &cb) in c.iter().enumerate() {
+                    for (xf, &v) in x_fold.iter_mut().zip(nibbles.iter()) {
+                        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> bit) & 1));
+                    }
+                }
+            }
         }
     }
+    // ū_Fold = Σ_j (1 << j)·fd_j over K, where 1 << j is ξʲ for j < 8 and ξʲ⁻⁸·ν above (K is
+    // GF(256)[ν] with ν² = ν + ξ⁵, or GF(256) itself, N ≤ 256 then): Σ_{j<8} ξʲ·fd_j + ν·Σ_{j≥8}
+    // ξʲ⁻⁸·fd_j, each sum by Horner's rule, products by ξ on every byte (xtime), no product of
+    // secrets
+    let mut lo = wipe::Scratch::zeroed(u_bytes);
+    let mut hi = wipe::Scratch::zeroed(u_bytes);
+    for j in (0..log2_n).rev() {
+        let s = if j >= 8 { &mut hi } else { &mut lo };
+        for (a, &v) in s
+            .iter_mut()
+            .zip(&fd[j * raw_bytes + x_bytes..(j + 1) * raw_bytes])
+        {
+            *a = xtime(*a) ^ v;
+        }
+    }
+    for (k, uf) in u_fold.iter_mut().enumerate() {
+        *uf = ext.get(&lo, k);
+        if log2_n > 8 {
+            // (h0 + h1·ν)·ν = ξ⁵·h1 + (h0 + h1)·ν
+            let (h0, h1) = (hi[2 * k], hi[2 * k + 1]);
+            let xi5_h1 = xtime(xtime(xtime(xtime(xtime(h1)))));
+            *uf ^= u16::from(xi5_h1) | (u16::from(h0 ^ h1) << 8);
+        }
+    }
+    let mut acc_out = wipe::Scratch::zeroed(raw_bytes);
+    acc_out.copy_from_slice(acc);
     Folded {
-        acc,
+        acc: acc_out,
         x_fold,
         u_fold,
         hidden_slot: hidden,
-    }
-}
-
-/// `SeedExpand(salt, e, lseed[i], raw_bytes)` for every leaf (Algorithms 34 and 35): `N` tapes
-/// of `raw_bytes` bytes into `raw`. `enc` holds the blocks of a step, and `first` (N·λ bytes) the
-/// first blocks of the tapes for `ct` or ψ of the seeds for `ot`.
-#[allow(clippy::too_many_arguments)]
-fn expand_leaves(
-    params: &Params,
-    salt: &[u8],
-    e: usize,
-    seeds: &[u8],
-    raw_bytes: usize,
-    raw: &mut [u8],
-    enc: &mut [u8],
-    first: &mut [u8],
-) {
-    let lambda = params.lambda();
-    let n_leaves = seeds.len() / lambda;
-    let blocks = raw_bytes.div_ceil(lambda);
-    let correlated = params.variant() == Variant::Ct;
-    let enc = &mut enc[..seeds.len()];
-    let first = &mut first[..seeds.len()];
-    if !correlated {
-        ggm::psi(seeds, first, lambda);
-    }
-    for b in 0..blocks {
-        let cipher = tweaked_cipher(params, salt, sel::EXPAND, index_identifier(e, b));
-        enc.copy_from_slice(seeds);
-        cipher.encrypt_blocks(enc);
-        if correlated {
-            // the tape is seed ‖ (Enc_1(seed) ⊕ Enc_0(seed)) ‖ …: its λ first bytes are the seed
-            if b == 0 {
-                first.copy_from_slice(enc);
-                enc.copy_from_slice(seeds);
-            } else {
-                for (x, f) in enc.iter_mut().zip(first.iter()) {
-                    *x ^= f;
-                }
-            }
-        } else {
-            // the tape is ‖_b (Enc_b(seed) ⊕ ψ(seed)), ψ in `first`
-            for (x, p) in enc.iter_mut().zip(first.iter()) {
-                *x ^= p;
-            }
-        }
-        let len = lambda.min(raw_bytes - b * lambda);
-        for i in 0..n_leaves {
-            raw[i * raw_bytes + b * lambda..][..len].copy_from_slice(&enc[i * lambda..][..len]);
-        }
     }
 }
 
@@ -354,6 +553,40 @@ impl Key {
             side_channel_toolkit::ctgrind::public(&mut dx[..]);
         }
     }
+
+    /// The compressed key of a pre-signature (`ckey`, Algorithm 44): `mseed ‖ ∆x[0] ‖ … ‖
+    /// ∆x[τ − 1]`, without the salt, which the pre-signature carries apart, δ, which the secret key
+    /// gives, and the tree, which the opening derives again ([`BigTree::open_without_tree`]).
+    pub(crate) fn ckey(&self) -> wipe::Scratch {
+        // every ∆x[e] has one length
+        let len = self.mseed.len() + self.delta_x.len() * self.delta_x.first().map_or(0, Vec::len);
+        let mut out = wipe::Scratch::zeroed(len);
+        let (m, mut rest) = out.split_at_mut(self.mseed.len());
+        m.copy_from_slice(&self.mseed);
+        for dx in &self.delta_x {
+            let (d, next) = rest.split_at_mut(dx.len());
+            d.copy_from_slice(dx);
+            rest = next;
+        }
+        out
+    }
+
+    /// The key of [`Key::ckey`] with its salt and δ (the first λ bytes of x, used by correlated
+    /// trees only), without a tree (Algorithm 45).
+    pub(crate) fn from_ckey(params: &Params, salt: &[u8], ckey: &[u8], delta: &[u8]) -> Self {
+        let lambda = params.lambda();
+        let (mseed, dx) = ckey.split_at(lambda);
+        Self {
+            salt: salt.to_vec(),
+            mseed: wipe::Secret::new(mseed.to_vec()),
+            delta: wipe::Secret::new(delta.to_vec()),
+            delta_x: dx
+                .chunks_exact(params.delta_x_bytes())
+                .map(<[u8]>::to_vec)
+                .collect(),
+            tree: None,
+        }
+    }
 }
 
 /// The commitment's outputs for the PIOP.
@@ -369,6 +602,7 @@ pub(crate) struct Commitment {
 }
 
 /// `BLC.Commit(mseed, salt, x)` (Algorithms 13 and 14).
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Commitment {
     let (lambda, tau, n_leaves) = (params.lambda(), params.tau(), params.n_evals());
     let (ext, n, eta) = (params.ext(), params.n(), params.eta());
@@ -397,12 +631,7 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
                     &mut bufs.enc,
                 );
             }
-            Some(tree) => {
-                for i in 0..n_leaves {
-                    bufs.nodes[i * lambda..(i + 1) * lambda]
-                        .copy_from_slice(tree.leaf(tau * i + e));
-                }
-            }
+            Some(tree) => tree.gather(tau, e, &mut bufs.nodes[..n_leaves * lambda]),
         }
         let mut input = com1.buffer(com1_input_bytes(params));
         let folded = process_leaves(params, salt, e, NO_LEAF, None, &mut bufs, &mut input);
@@ -467,6 +696,23 @@ pub(crate) fn open(params: &Params, key: &Key, i_star: &[usize], alpha1: &[Vec<u
         com
     };
     let mut out = Vec::with_capacity(params.opening_bytes());
+    if key.tree.is_none() && params.variant() != Variant::Ct {
+        // a key without its tree (a pre-signature's): the opening derived from mseed
+        let hidden = ggm::hidden_leaf_indexes(params, i_star);
+        let (path, leaves) = BigTree::open_without_tree(params, salt, &key.mseed, &hidden);
+        out.extend_from_slice(&path);
+        for (e, leaf) in leaves.iter().enumerate() {
+            out.extend_from_slice(&commit_leaf(e, leaf));
+        }
+        for dx in &key.delta_x {
+            out.extend_from_slice(dx);
+        }
+        for a in alpha1 {
+            out.extend_from_slice(a);
+        }
+        debug_assert_eq!(out.len(), params.opening_bytes());
+        return out;
+    }
     match &key.tree {
         None => {
             for e in 0..tau {
@@ -497,6 +743,7 @@ pub(crate) fn open(params: &Params, key: &Key, i_star: &[usize], alpha1: &[Vec<u
 }
 
 /// The verifier's view of one repetition.
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) struct Evaluation {
     /// `com1[e]`, 2λ bytes.
     pub(crate) com1: Vec<u8>,
@@ -508,6 +755,7 @@ pub(crate) struct Evaluation {
 }
 
 /// `BLC.Eval(salt, opening, i*)` (Algorithms 19 and 20). The opening has the right length.
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn eval(
     params: &Params,
     salt: &[u8],
@@ -552,10 +800,7 @@ pub(crate) fn eval(
             let hidden = ggm::hidden_leaf_indexes(params, i_star);
             let (tree, _) = BigTree::partially_expand(params, salt, path, &hidden);
             for e in 0..tau {
-                for i in 0..n_leaves {
-                    bufs.nodes[i * lambda..(i + 1) * lambda]
-                        .copy_from_slice(tree.leaf(tau * i + e));
-                }
+                tree.gather(tau, e, &mut bufs.nodes[..n_leaves * lambda]);
                 let dx = &dxs[e * x_bytes..(e + 1) * x_bytes];
                 out.push(evaluate(
                     params,
@@ -581,6 +826,7 @@ pub(crate) fn eval(
 /// One repetition of `BLC.Eval`: the evaluations at `ω_{i*}`. The input of the commitment goes to
 /// `com1`, whose hash the caller writes into the evaluation.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(quadric_mqom_memory = "low"))]
 fn evaluate(
     params: &Params,
     salt: &[u8],
@@ -618,4 +864,375 @@ fn evaluate(
         u_eval,
         alpha1: alpha1.to_vec(),
     }
+}
+
+// The low-memory mode (`--cfg quadric_mqom_memory="low"`): the leaves come from the walks of the
+// trees a piece at a time (`ggm::ct_walk`, `BigTree::walk`), each repetition's commitments go into
+// its sponge as they come and its tapes into its folding buffer, and no tree, array of leaves or
+// input of `com1` is ever whole.
+
+/// One repetition in the low-memory mode: the sponge of `com1[e] = Hash_7(e, salt, ls_com[e], …)`,
+/// which absorbs the leaf commitments as they come, the folding buffer of its leaves, and its
+/// hidden leaf (the verifier's `i*[e]`, or [`NO_LEAF`]).
+#[cfg(quadric_mqom_memory = "low")]
+struct Repetition {
+    sponge: crate::xof::Xof,
+    fold: wipe::Scratch,
+    hidden: usize,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Repetition {
+    fn new(params: &Params, salt: &[u8], e: usize, hidden: usize) -> Self {
+        let mut sponge = crate::xof::Xof::new(params.lambda(), domain::COM1);
+        sponge.update(&[e as u8]);
+        sponge.update(salt);
+        let raw_bytes = params.x_bytes() + params.u_bytes();
+        Self {
+            sponge,
+            fold: wipe::Scratch::zeroed((1 + params.log2_n() as usize) * raw_bytes),
+            hidden,
+        }
+    }
+}
+
+/// The scratch of the low-memory leaf processing: the blocks of a group and its commitments.
+#[cfg(quadric_mqom_memory = "low")]
+struct Groups {
+    cur: wipe::Scratch,
+    base: wipe::Scratch,
+    coms: wipe::Scratch,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Groups {
+    fn new(params: &Params) -> Self {
+        let group = GROUP.min(params.n_evals()) * params.lambda();
+        Self {
+            cur: wipe::Scratch::zeroed(group),
+            base: wipe::Scratch::zeroed(group),
+            coms: wipe::Scratch::zeroed(2 * group),
+        }
+    }
+
+    /// Commits, expands and folds the leaves `first..` of a repetition whose seeds `seeds` holds
+    /// (at most [`GROUP`]) into `rep` ([`process_group`]), and absorbs their commitments into its
+    /// sponge, the hidden leaf's replaced by `hidden_com` (the verifier's, from the opening).
+    fn add(
+        &mut self,
+        params: &Params,
+        ciphers: &LeafCiphers,
+        rep: &mut Repetition,
+        first: usize,
+        seeds: &[u8],
+        hidden_com: Option<&[u8]>,
+    ) {
+        let lambda = params.lambda();
+        let count = seeds.len() / lambda;
+        let coms = &mut self.coms[..2 * lambda * count];
+        process_group(
+            params,
+            ciphers,
+            seeds,
+            first,
+            rep.hidden,
+            &mut self.cur[..count * lambda],
+            &mut self.base[..count * lambda],
+            &mut rep.fold,
+            coms,
+        );
+        if rep.hidden != NO_LEAF && (first..first + count).contains(&rep.hidden) {
+            let at = 2 * lambda * (rep.hidden - first);
+            coms[at..at + 2 * lambda]
+                .copy_from_slice(hidden_com.expect("the hidden leaf's commitment"));
+        }
+        rep.sponge.update(coms);
+    }
+}
+
+/// The bytes of leaves that a window of the big tree's walk holds at most ([`Window`]).
+#[cfg(quadric_mqom_memory = "low")]
+const WINDOW_BYTES: usize = 16 * 1024;
+
+/// The leaves of the big tree in their order, as its walk gives them, regrouped by repetition: a
+/// window of `per` leaves of every repetition (`τ·j + e` for the j of the window), then each
+/// repetition's group handed on, in the order of the repetitions. `per` is the largest power of
+/// two from 8 to [`GROUP`] whose window fits in [`WINDOW_BYTES`]: fewer leaves a group for more
+/// repetitions and longer seeds (8 blocks under one key still fill the AES units).
+#[cfg(quadric_mqom_memory = "low")]
+struct Window {
+    tau: usize,
+    lambda: usize,
+    per: usize,
+    leaves: wipe::Scratch,
+    group: wipe::Scratch,
+    start: usize,
+    filled: usize,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Window {
+    fn new(params: &Params) -> Self {
+        let (tau, lambda) = (params.tau(), params.lambda());
+        let fit = (WINDOW_BYTES / (tau * lambda)).max(1);
+        let per = (1usize << (usize::BITS - 1 - fit.leading_zeros())).clamp(8, GROUP);
+        debug_assert_eq!(params.n_evals() % per, 0, "whole windows");
+        Self {
+            tau,
+            lambda,
+            per,
+            leaves: wipe::Scratch::zeroed(per * tau * lambda),
+            group: wipe::Scratch::zeroed(per * lambda),
+            start: 0,
+            filled: 0,
+        }
+    }
+
+    /// The leaves `first..` (λ bytes each), the next ones of the walk: `flush(e, j, group)` for
+    /// every repetition `e` once a window is whole, `group` its leaves `j..j + per`.
+    fn push(&mut self, first: usize, seeds: &[u8], flush: &mut impl FnMut(usize, usize, &[u8])) {
+        let (tau, lambda, per) = (self.tau, self.lambda, self.per);
+        let width = per * tau;
+        for (t, seed) in seeds.chunks_exact(lambda).enumerate() {
+            debug_assert_eq!(
+                first + t,
+                self.start + self.filled,
+                "the leaves in their order"
+            );
+            let at = self.filled * lambda;
+            self.leaves[at..at + lambda].copy_from_slice(seed);
+            self.filled += 1;
+            if self.filled == width {
+                for e in 0..tau {
+                    for j in 0..per {
+                        let src = (j * tau + e) * lambda;
+                        self.group[j * lambda..(j + 1) * lambda]
+                            .copy_from_slice(&self.leaves[src..src + lambda]);
+                    }
+                    flush(e, self.start / tau, &self.group);
+                }
+                self.start += width;
+                self.filled = 0;
+            }
+        }
+    }
+}
+
+/// The leaves of every repetition from the walks of the trees, a group at a time into the
+/// repetitions' states, which `done(e, state)` then takes: one correlated tree after another
+/// (one state at a time), or the big tree regrouped by repetition ([`Window`], every state at
+/// once). `hidden` gives the hidden leaf of a repetition (or [`NO_LEAF`]), `known_ct` and
+/// `known_ot` the walk's start (the signer's or the verifier's), `hidden_com` the verifier's
+/// commitment of a repetition's hidden leaf.
+#[cfg(quadric_mqom_memory = "low")]
+fn walk_leaves<'a>(
+    params: &Params,
+    salt: &[u8],
+    hidden: impl Fn(usize) -> usize,
+    known_ct: impl Fn(usize) -> crate::ggm::CtKnown<'a>,
+    known_ot: crate::ggm::OtKnown<'_>,
+    hidden_com: impl Fn(usize) -> Option<&'a [u8]>,
+    mut done: impl FnMut(usize, Repetition),
+) {
+    let tau = params.tau();
+    let mut groups = Groups::new(params);
+    match params.variant() {
+        Variant::Ct => {
+            for e in 0..tau {
+                let ciphers = LeafCiphers::new(params, salt, e);
+                let mut rep = Repetition::new(params, salt, e, hidden(e));
+                ggm::ct_walk(params, salt, e, &known_ct(e), |first, seeds| {
+                    groups.add(params, &ciphers, &mut rep, first, seeds, hidden_com(e));
+                });
+                done(e, rep);
+            }
+        }
+        Variant::Ot { .. } => {
+            let mut reps: Vec<Repetition> = (0..tau)
+                .map(|e| Repetition::new(params, salt, e, hidden(e)))
+                .collect();
+            let mut window = Window::new(params);
+            BigTree::walk(params, salt, &known_ot, &mut |first, seeds| {
+                window.push(first, seeds, &mut |e, j, group| {
+                    let ciphers = LeafCiphers::new(params, salt, e);
+                    groups.add(params, &ciphers, &mut reps[e], j, group, hidden_com(e));
+                });
+            });
+            for (e, rep) in reps.into_iter().enumerate() {
+                done(e, rep);
+            }
+        }
+    }
+}
+
+/// `BLC.Commit(mseed, salt, x)` in the low-memory mode: the outputs of the default commitment,
+/// but `x0` in τ + 1 lanes (the last one for the PIOP's `lift(x)`) and a key without a tree, the
+/// leaves from the walks of the trees.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Commitment {
+    let (lambda, tau) = (params.lambda(), params.tau());
+    let (ext, n, eta) = (params.ext(), params.n(), params.eta());
+    let x_bytes = params.x_bytes();
+    let delta = wipe::Secret::new(x[..lambda].to_vec());
+    let mut x0 = Lanes::zeroed(ext, n, tau + 1);
+    let (mut u0, mut u1) = (Vec::with_capacity(tau), Vec::with_capacity(tau));
+    let mut delta_x = Vec::with_capacity(tau);
+    let mut com1 = Vec::with_capacity(tau);
+    walk_leaves(
+        params,
+        salt,
+        |_| NO_LEAF,
+        |_| crate::ggm::CtKnown::Signer {
+            mseed,
+            delta: &delta,
+        },
+        crate::ggm::OtKnown::Signer { mseed },
+        |_| None,
+        |e, mut rep| {
+            let folded = finish_fold(params, &rep.fold, NO_LEAF);
+            // ∆x[e] = x − x̄_Acc, public once signed
+            let mut dx: Vec<u8> = x
+                .iter()
+                .zip(&folded.acc[..x_bytes])
+                .map(|(a, b)| a ^ b)
+                .collect();
+            if params.variant() == Variant::Ct {
+                debug_assert!(dx[..lambda].iter().all(|&b| b == 0), "correlated trees");
+                dx.drain(..lambda);
+            }
+            rep.sponge.update(&dx);
+            com1.push(rep.sponge.finalize(2 * lambda));
+            delta_x.push(dx);
+            for k in 0..n {
+                x0.set(k, e, folded.x_fold[k]);
+            }
+            u0.push(wipe::Secret::new(folded.u_fold.to_vec()));
+            let mut u1e = wipe::Secret::new(vec![0u16; eta]);
+            for k in 0..eta {
+                u1e[k] = ext.get(&folded.acc[x_bytes..], k);
+            }
+            u1.push(u1e);
+        },
+    );
+    Commitment {
+        com1,
+        x0,
+        u0,
+        u1,
+        key: Key {
+            salt: salt.to_vec(),
+            mseed: wipe::Secret::new(mseed.to_vec()),
+            delta,
+            delta_x,
+            tree: None,
+        },
+    }
+}
+
+/// The verifier's view of every repetition in the low-memory mode: `com1[e]`, `P_x(r)` of every
+/// repetition in τ lanes, `P_u(r)` and α1 of each.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) struct Evaluations {
+    pub(crate) com1: Vec<Vec<u8>>,
+    pub(crate) x_eval: Lanes,
+    pub(crate) u_eval: Vec<Vec<u16>>,
+    pub(crate) alpha1: Vec<Vec<u8>>,
+}
+
+/// `BLC.Eval(salt, opening, i*)` in the low-memory mode, the leaves from the walks of the trees
+/// below the opening. The opening has the right length.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn eval(params: &Params, salt: &[u8], opening: &[u8], i_star: &[usize]) -> Evaluations {
+    let (lambda, tau) = (params.lambda(), params.tau());
+    let (ext, base, n, eta) = (params.ext(), params.base(), params.n(), params.eta());
+    let (x_bytes, u_bytes) = (params.x_bytes(), params.u_bytes());
+    // the parts of the opening of each repetition: its path (ct), the commitment of its hidden
+    // leaf, ∆x (all of it, the λ first bytes zero for ct) and the bytes of it that com1 hashes, α1
+    let path_bytes = params.log2_n() as usize * lambda;
+    let ct_chunk = path_bytes + 2 * lambda + x_bytes - lambda + u_bytes;
+    let (ot_path, ot_rest) = match params.variant() {
+        Variant::Ct => (&opening[..0], opening),
+        Variant::Ot { t_open } => opening.split_at(t_open * lambda),
+    };
+    let part = |e: usize| -> (&[u8], &[u8], &[u8], &[u8]) {
+        match params.variant() {
+            Variant::Ct => {
+                let c = &opening[e * ct_chunk..(e + 1) * ct_chunk];
+                let (path, rest) = c.split_at(path_bytes);
+                let (hidden_com, rest) = rest.split_at(2 * lambda);
+                let (dx_part, alpha1) = rest.split_at(x_bytes - lambda);
+                (path, hidden_com, dx_part, alpha1)
+            }
+            Variant::Ot { .. } => {
+                let (hidden_coms, rest) = ot_rest.split_at(tau * 2 * lambda);
+                let (dxs, alphas) = rest.split_at(tau * x_bytes);
+                (
+                    &[][..],
+                    &hidden_coms[e * 2 * lambda..(e + 1) * 2 * lambda],
+                    &dxs[e * x_bytes..(e + 1) * x_bytes],
+                    &alphas[e * u_bytes..(e + 1) * u_bytes],
+                )
+            }
+        }
+    };
+    let hidden = match params.variant() {
+        Variant::Ct => Vec::new(),
+        Variant::Ot { .. } => ggm::hidden_leaf_indexes(params, i_star),
+    };
+    let mut out = Evaluations {
+        com1: Vec::with_capacity(tau),
+        x_eval: Lanes::zeroed(ext, n, tau),
+        u_eval: Vec::with_capacity(tau),
+        alpha1: Vec::with_capacity(tau),
+    };
+    walk_leaves(
+        params,
+        salt,
+        |e| i_star[e],
+        |e| crate::ggm::CtKnown::Verifier {
+            path: part(e).0,
+            i_star: i_star[e],
+        },
+        crate::ggm::OtKnown::Verifier {
+            path: ot_path,
+            hidden_leaves: &hidden,
+        },
+        |e| Some(part(e).1),
+        |e, mut rep| {
+            let (_, _, dx_hashed, alpha1) = part(e);
+            let folded = finish_fold(params, &rep.fold, i_star[e]);
+            debug_assert_eq!(folded.hidden_slot, i_star[e]);
+            rep.sponge.update(dx_hashed);
+            out.com1.push(rep.sponge.finalize(2 * lambda));
+            // ∆x whole: for ct its λ first bytes are zero and left out of the opening
+            let dx_at = |k: usize| -> u8 {
+                match params.variant() {
+                    Variant::Ct => {
+                        let bits = params.base_bits();
+                        let skip = 8 * lambda / bits;
+                        if k < skip {
+                            0
+                        } else {
+                            base.get(dx_hashed, k - skip)
+                        }
+                    }
+                    Variant::Ot { .. } => base.get(dx_hashed, k),
+                }
+            };
+            let r = Ext::omega(i_star[e]);
+            // P_x(r) = (∆x + x̄_Acc)·r − x̄_Fold, P_u(r) = ū_Acc·r − ū_Fold
+            for k in 0..n {
+                let v = dx_at(k) ^ base.get(&folded.acc[..x_bytes], k);
+                out.x_eval
+                    .set(k, e, ext.mul(base.lift(v), r) ^ folded.x_fold[k]);
+            }
+            out.u_eval.push(
+                (0..eta)
+                    .map(|k| ext.mul(ext.get(&folded.acc[x_bytes..], k), r) ^ folded.u_fold[k])
+                    .collect(),
+            );
+            out.alpha1.push(alpha1.to_vec());
+        },
+    );
+    out
 }

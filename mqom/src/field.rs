@@ -32,11 +32,7 @@ pub(crate) const fn mul8(a: u8, b: u8) -> u8 {
 
 /// `a·b` in GF(2¹⁶): `(a0 + a1ν)(b0 + b1ν) = a0b0 + ξ⁵a1b1 + (a0b1 + a1b0 + a1b1)ν`, with three
 /// products of GF(256) (`F2to16.__mul__`). On AArch64 [`Ext::mul`] takes the assembly product, and
-/// this one checks it in the tests.
-#[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    allow(dead_code)
-)]
+/// this one checks it in the tests and computes constants at compile time.
 #[inline]
 pub(crate) const fn mul16(a: u16, b: u16) -> u16 {
     let (a0, a1) = (a as u8, (a >> 8) as u8);

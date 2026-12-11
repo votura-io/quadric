@@ -9,6 +9,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use side_channel_toolkit::wipe;
+
 use crate::params::{Params, Variant};
 use crate::rijndael::Cipher;
 
@@ -29,9 +31,15 @@ pub(crate) const fn index_identifier(e: usize, j: usize) -> usize {
     e + 64 * j
 }
 
-/// `TweakSalt(salt, sel, v)` (Algorithm 31): the salt with its last 2 bytes (`ct`) or 3 bytes
-/// (`ot`) replaced by `sel + 4·v`, little endian.
-pub(crate) fn tweak_salt(params: &Params, salt: &[u8], sel: usize, v: usize) -> Vec<u8> {
+/// `TweakSalt(salt, sel, v)` (Algorithm 31) in the first λ bytes of `out`: the salt with its last
+/// 2 bytes (`ct`) or 3 bytes (`ot`) replaced by `sel + 4·v`, little endian. Public.
+pub(crate) fn tweak_salt<'a>(
+    params: &Params,
+    salt: &[u8],
+    sel: usize,
+    v: usize,
+    out: &'a mut [u8; 32],
+) -> &'a [u8] {
     let n_sep = match params.variant() {
         Variant::Ct => 2,
         Variant::Ot { .. } => 3,
@@ -42,25 +50,15 @@ pub(crate) fn tweak_salt(params: &Params, salt: &[u8], sel: usize, v: usize) -> 
         tweak < 1 << (8 * n_sep - 1),
         "the top bit of the tweak is zero"
     );
-    let mut out = salt[..lambda - n_sep].to_vec();
-    out.extend_from_slice(&tweak.to_le_bytes()[..n_sep]);
-    out
-}
-
-/// `TweakSalt(salt, sel, v)` written into `out` (λ bytes), without an allocation.
-fn tweak_salt_into(params: &Params, salt: &[u8], sel: usize, v: usize, out: &mut [u8]) {
-    let n_sep = match params.variant() {
-        Variant::Ct => 2,
-        Variant::Ot { .. } => 3,
-    };
-    let lambda = salt.len();
     out[..lambda - n_sep].copy_from_slice(&salt[..lambda - n_sep]);
-    out[lambda - n_sep..].copy_from_slice(&((sel + 4 * v) as u32).to_le_bytes()[..n_sep]);
+    out[lambda - n_sep..lambda].copy_from_slice(&tweak.to_le_bytes()[..n_sep]);
+    &out[..lambda]
 }
 
-/// The cipher of `TweakSalt(salt, sel, v)`.
+/// The cipher of `TweakSalt(salt, sel, v)`, the key built on the stack (no allocation a key).
 pub(crate) fn tweaked_cipher(params: &Params, salt: &[u8], sel: usize, v: usize) -> Cipher {
-    Cipher::new(&tweak_salt(params, salt, sel, v))
+    let mut key = [0u8; 32];
+    Cipher::new(tweak_salt(params, salt, sel, v, &mut key))
 }
 
 /// XORs `ψ(seed)` into `out` for the orthomorphism `ψ(l ‖ r) = (l ⊕ r) ‖ l` (Equation 9), seed
@@ -95,14 +93,14 @@ pub(crate) fn psi(seeds: &[u8], out: &mut [u8], lambda: usize) {
 /// `Enc(seed) ⊕ ψ(seed)` under `cipher` for every seed of `seeds` (`SeedDerive`, Algorithm 32,
 /// and each half of `SeedCommit`, Algorithm 33).
 pub(crate) fn encrypt_ff(cipher: &Cipher, seeds: &[u8], out: &mut [u8]) {
-    out.copy_from_slice(seeds);
-    cipher.encrypt_blocks(out);
+    cipher.encrypt_blocks_into(seeds, out);
     xor_psi(out, seeds, cipher.lambda());
 }
 
 /// The correlated tree of repetition `e` (`CT.SmallGGMTree.Expand`, Algorithm 21) into `tree`:
 /// the nodes `1, …, 2N − 1`, λ bytes each, nodes 0 and 1 unused (not written). The leaves are the
-/// last N nodes. `scratch` holds at least N/2 nodes.
+/// last N nodes. `scratch` holds at least [`level_scratch`] bytes.
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn ct_expand(
     params: &Params,
     salt: &[u8],
@@ -124,8 +122,20 @@ pub(crate) fn ct_expand(
     }
 }
 
+/// Parents derived per pass of [`derive_level`]: their seeds, encryptions and children stay in
+/// the first-level cache.
+const LEVEL_CHUNK: usize = 128;
+
+/// The bytes of the scratch of [`ct_expand`] and [`ct_partially_expand`]: one chunk of the
+/// largest level, N/2 nodes.
+#[cfg(not(quadric_mqom_memory = "low"))]
+pub(crate) fn level_scratch(params: &Params) -> usize {
+    LEVEL_CHUNK.min(params.n_evals() / 2) * params.lambda()
+}
+
 /// The children of the nodes `first..end` (all known): left `SeedDerive(node)`, right left ⊕ node.
-/// `scratch` holds at least `end − first` nodes.
+/// Per chunk of parents, their encryptions into `scratch`, then both children of each in one
+/// pass. `scratch` holds at least `min(end − first, LEVEL_CHUNK)` nodes.
 fn derive_level(
     cipher: &Cipher,
     tree: &mut [u8],
@@ -137,14 +147,49 @@ fn derive_level(
     let (parents, children) = tree.split_at_mut(2 * first * lambda);
     let parents = &parents[first * lambda..end * lambda];
     let children = &mut children[..2 * (end - first) * lambda];
-    // the left children first, packed, then spread with the right ones
-    let left = &mut scratch[..parents.len()];
-    encrypt_ff(cipher, parents, left);
-    for (k, (l, p)) in left.chunks(lambda).zip(parents.chunks(lambda)).enumerate() {
-        let pair = &mut children[2 * k * lambda..(2 * k + 2) * lambda];
-        pair[..lambda].copy_from_slice(l);
-        for b in 0..lambda {
-            pair[lambda + b] = l[b] ^ p[b];
+    for (p, c) in parents
+        .chunks(LEVEL_CHUNK * lambda)
+        .zip(children.chunks_mut(2 * LEVEL_CHUNK * lambda))
+    {
+        let enc = &mut scratch[..p.len()];
+        cipher.encrypt_blocks_into(p, enc);
+        match lambda {
+            16 => spread::<8>(c, enc, p),
+            24 => spread::<12>(c, enc, p),
+            32 => spread::<16>(c, enc, p),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+}
+
+/// The children pairs `l ‖ l ⊕ parent` into `children`, with `l = Enc(parent) ⊕ ψ(parent)` from
+/// the encryptions `enc` and `ψ(a ‖ b) = (a ⊕ b) ‖ a`, over halves of `H` bytes (λ/2) as
+/// [`xor_psi_halves`], which LLVM vectorizes for halves of 8 and 12 bytes. Halves of 16 bytes
+/// (λ = 32) it kept byte by byte, so those go a 64-bit word at a time.
+fn spread<const H: usize>(children: &mut [u8], enc: &[u8], parents: &[u8]) {
+    let es = enc.as_chunks::<H>().0.as_chunks::<2>().0;
+    let ps = parents.as_chunks::<H>().0.as_chunks::<2>().0;
+    let cs = children.as_chunks_mut::<H>().0.as_chunks_mut::<4>().0;
+    for ((c, [el, eh]), [pl, ph]) in cs.iter_mut().zip(es).zip(ps) {
+        if H == 16 {
+            for w in (0..H).step_by(8) {
+                let word = |a: &[u8; H]| u64::from_ne_bytes(a[w..w + 8].try_into().expect("8"));
+                let (el, eh, pl, ph) = (word(el), word(eh), word(pl), word(ph));
+                let x = pl ^ ph;
+                c[0][w..w + 8].copy_from_slice(&(el ^ x).to_ne_bytes());
+                c[1][w..w + 8].copy_from_slice(&(eh ^ pl).to_ne_bytes());
+                c[2][w..w + 8].copy_from_slice(&(el ^ ph).to_ne_bytes());
+                c[3][w..w + 8].copy_from_slice(&(eh ^ x).to_ne_bytes());
+            }
+            continue;
+        }
+        for i in 0..H {
+            let x = pl[i] ^ ph[i];
+            // the left child (eₗ ⊕ a ⊕ b) ‖ (eₕ ⊕ a), the right one that ⊕ (a ‖ b)
+            c[0][i] = el[i] ^ x;
+            c[1][i] = eh[i] ^ pl[i];
+            c[2][i] = el[i] ^ ph[i];
+            c[3][i] = eh[i] ^ x;
         }
     }
 }
@@ -193,7 +238,9 @@ pub(crate) fn ct_open(
 /// [`ct_expand`]: the ancestor's children come out wrong, one of them the ancestor below and the
 /// other the node of the path, which is then put back. The hidden leaf itself comes out wrong,
 /// and no caller reads it. The tree goes into `tree` as in [`ct_expand`], the leaves the last N
-/// nodes, whatever the unknown ancestors held before. `scratch` holds at least N/2 nodes.
+/// nodes, whatever the unknown ancestors held before. `scratch` holds at least
+/// [`level_scratch`] bytes.
+#[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn ct_partially_expand(
     params: &Params,
     salt: &[u8],
@@ -221,37 +268,76 @@ pub(crate) fn ct_partially_expand(
 }
 
 /// Nodes of the big tree derived per batch: their keys and seeds stay in the caches.
+#[cfg(not(quadric_mqom_memory = "low"))]
 const BIG_BATCH: usize = 512;
 
-/// The children of the nodes `ks` of the big tree, each under its own key `TweakSalt(salt, 2, k)`
-/// ([`rijndael::encrypt_each`](crate::rijndael::encrypt_each)).
-fn derive_big(params: &Params, salt: &[u8], nodes: &mut [u8], ks: &[usize], lambda: usize) {
-    let mut keys = vec![0u8; ks.len() * lambda];
-    let mut parents = vec![0u8; ks.len() * lambda];
-    for (i, &k) in ks.iter().enumerate() {
-        tweak_salt_into(
-            params,
-            salt,
-            sel::DERIVE,
-            k,
-            &mut keys[i * lambda..(i + 1) * lambda],
-        );
-        parents[i * lambda..(i + 1) * lambda].copy_from_slice(&nodes[k * lambda..(k + 1) * lambda]);
-    }
-    let mut left = parents.clone();
-    crate::rijndael::encrypt_each(lambda, &keys, &mut left);
-    xor_psi(&mut left, &parents, lambda);
-    for (i, &k) in ks.iter().enumerate() {
-        let l = &left[i * lambda..(i + 1) * lambda];
-        let p = &parents[i * lambda..(i + 1) * lambda];
-        let children = &mut nodes[2 * k * lambda..(2 * k + 2) * lambda];
-        children[..lambda].copy_from_slice(l);
-        for b in 0..lambda {
-            children[lambda + b] = l[b] ^ p[b];
+/// The buffers of [`derive_big`]: the keys of a batch (public) and the encryptions (secret,
+/// wiped on drop).
+#[cfg(not(quadric_mqom_memory = "low"))]
+struct BigBuffers {
+    keys: Vec<u8>,
+    enc: wipe::Scratch,
+}
+
+#[cfg(not(quadric_mqom_memory = "low"))]
+impl BigBuffers {
+    fn new(lambda: usize) -> Self {
+        Self {
+            keys: vec![0u8; BIG_BATCH * lambda],
+            enc: wipe::Scratch::zeroed(BIG_BATCH * lambda),
         }
     }
-    side_channel_toolkit::wipe::wipe(&mut left);
-    side_channel_toolkit::wipe::wipe(&mut parents);
+}
+
+/// The children of the nodes `first..end` of the big tree (all known, a contiguous range, as their
+/// children are), [`BIG_BATCH`] at a time, each under its own key `TweakSalt(salt, 2, k)`
+/// ([`rijndael::encrypt_each`](crate::rijndael::encrypt_each)): as [`derive_level`], the
+/// encryptions, then both children of each node in one pass.
+#[cfg(not(quadric_mqom_memory = "low"))]
+fn derive_big(
+    salt: &[u8],
+    nodes: &mut [u8],
+    first: usize,
+    end: usize,
+    lambda: usize,
+    bufs: &mut BigBuffers,
+) {
+    for start in (first..end).step_by(BIG_BATCH) {
+        let stop = (start + BIG_BATCH).min(end);
+        let count = stop - start;
+        let (parents, children) = nodes.split_at_mut(2 * start * lambda);
+        let parents = &parents[start * lambda..stop * lambda];
+        let children = &mut children[..2 * count * lambda];
+        let keys = &mut bufs.keys[..count * lambda];
+        let enc = &mut bufs.enc[..count * lambda];
+        match lambda {
+            16 => tweaked_keys::<16>(salt, start, keys),
+            24 => tweaked_keys::<24>(salt, start, keys),
+            32 => tweaked_keys::<32>(salt, start, keys),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+        enc.copy_from_slice(parents);
+        crate::rijndael::encrypt_each(lambda, keys, enc);
+        match lambda {
+            16 => spread::<8>(children, enc, parents),
+            24 => spread::<12>(children, enc, parents),
+            32 => spread::<16>(children, enc, parents),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+}
+
+/// The keys `TweakSalt(salt, 2, k)` of the big tree for the nodes `first..` (`L` = λ bytes each,
+/// as many as `keys` holds): the salt with its last 3 bytes `2 + 4k`, little endian (the one-tree
+/// variant, Algorithm 31).
+fn tweaked_keys<const L: usize>(salt: &[u8], first: usize, keys: &mut [u8]) {
+    let salt: &[u8; L] = salt.try_into().expect("a salt of λ bytes");
+    for (i, key) in keys.as_chunks_mut::<L>().0.iter_mut().enumerate() {
+        let tweak = ((sel::DERIVE + 4 * (first + i)) as u32).to_le_bytes();
+        debug_assert_eq!(tweak[3], 0, "a tweak of 23 bits");
+        *key = *salt;
+        key[L - 3..].copy_from_slice(&tweak[..3]);
+    }
 }
 
 /// The big tree of the one-tree variant (`OT.BigGGMTree`, Algorithms 24 to 29): τ·N leaves, a
@@ -279,18 +365,24 @@ impl BigTree {
     }
 
     /// `OT.BigGGMTree.Expand(salt, mseed)` (Algorithm 24).
+    #[cfg(not(quadric_mqom_memory = "low"))]
     pub(crate) fn expand(params: &Params, salt: &[u8], mseed: &[u8]) -> Self {
         let lambda = params.lambda();
         let (leaves, height, t_open) = Self::shape(params);
         let mut nodes = vec![0u8; 2 * leaves * lambda];
         nodes[lambda..2 * lambda].copy_from_slice(mseed);
         // level by level, so that every parent of a batch is known
+        let mut bufs = BigBuffers::new(lambda);
         let mut level = 1;
         while level < leaves {
-            let ks: Vec<usize> = (level..(2 * level).min(leaves)).collect();
-            for batch in ks.chunks(BIG_BATCH) {
-                derive_big(params, salt, &mut nodes, batch, lambda);
-            }
+            derive_big(
+                salt,
+                &mut nodes,
+                level,
+                (2 * level).min(leaves),
+                lambda,
+                &mut bufs,
+            );
             level *= 2;
         }
         Self {
@@ -322,10 +414,41 @@ impl BigTree {
         }
     }
 
+    /// `OT.FromLeafPosition(k)`: the leaf at node `k`, the inverse of [`BigTree::leaf_position`].
+    fn leaf_index(&self, k: usize) -> usize {
+        let deeper = 2 * self.leaves - (1 << self.height);
+        if k >= 1 << self.height {
+            k - (1 << self.height)
+        } else {
+            k - self.leaves + deeper
+        }
+    }
+
     /// Leaf `i`.
     pub(crate) fn leaf(&self, i: usize) -> &[u8] {
         let k = self.leaf_position(i);
         &self.nodes[k * self.lambda..(k + 1) * self.lambda]
+    }
+
+    /// The leaves `τ·i + e` of repetition `e`, `i` from 0 on, into `out` (λ bytes each), by copies
+    /// of a size known at compile time.
+    #[cfg(not(quadric_mqom_memory = "low"))]
+    pub(crate) fn gather(&self, tau: usize, e: usize, out: &mut [u8]) {
+        match self.lambda {
+            16 => self.gather_fixed::<16>(tau, e, out),
+            24 => self.gather_fixed::<24>(tau, e, out),
+            32 => self.gather_fixed::<32>(tau, e, out),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+
+    /// [`gather`](Self::gather) for `L` = λ.
+    #[cfg(not(quadric_mqom_memory = "low"))]
+    fn gather_fixed<const L: usize>(&self, tau: usize, e: usize, out: &mut [u8]) {
+        let nodes = self.nodes.as_chunks::<L>().0;
+        for (i, o) in out.as_chunks_mut::<L>().0.iter_mut().enumerate() {
+            *o = nodes[self.leaf_position(tau * i + e)];
+        }
     }
 
     /// The hidden nodes of the paths from the root to the hidden leaves, in depth-first order
@@ -385,6 +508,70 @@ impl BigTree {
         out
     }
 
+    /// `OT.BigGGMTree.OpenWithoutTree` (Algorithm 42): the opening of the hidden leaves, and
+    /// their seeds in the order of `hidden_leaves`, from the master seed alone, for a signature
+    /// finished from a pre-signature, which keeps no tree. A walk in depth-first order derives the
+    /// nodes of the hidden paths and of the opening only, the same walk as
+    /// [`BigTree::path_nodes`], so the opening is that of [`BigTree::open`].
+    pub(crate) fn open_without_tree(
+        params: &Params,
+        salt: &[u8],
+        mseed: &[u8],
+        hidden_leaves: &[usize],
+    ) -> (Vec<u8>, Vec<wipe::Scratch>) {
+        let lambda = params.lambda();
+        let (leaves, height, t_open) = Self::shape(params);
+        let shape = Self {
+            lambda,
+            leaves,
+            height,
+            t_open,
+            nodes: Vec::new(),
+        };
+        let hidden = shape.sensitive_nodes(hidden_leaves);
+        let mut size = hidden.len() + 1 - 2 * hidden_leaves.len();
+        assert!(size <= t_open, "a valid opening set");
+        let mut next_hidden = 0;
+        let mut stack = vec![(1usize, wipe::Scratch::from_vec(mseed.to_vec()))];
+        let mut path = Vec::with_capacity(t_open * lambda);
+        let mut seeds: Vec<Option<wipe::Scratch>> = hidden_leaves.iter().map(|_| None).collect();
+        while let Some((k, node)) = stack.pop() {
+            let is_leaf = k >= leaves;
+            if next_hidden < hidden.len() && k == hidden[next_hidden] {
+                next_hidden += 1;
+            } else if size < t_open && !is_leaf {
+                size += 1;
+            } else {
+                path.extend_from_slice(&node);
+                continue;
+            }
+            if is_leaf {
+                let i = shape.leaf_index(k);
+                let slot = hidden_leaves
+                    .iter()
+                    .position(|&h| h == i)
+                    .expect("a hidden leaf");
+                seeds[slot] = Some(node);
+            } else {
+                let cipher = tweaked_cipher(params, salt, sel::DERIVE, k);
+                let mut left = wipe::Scratch::zeroed(lambda);
+                encrypt_ff(&cipher, &node, &mut left);
+                let mut right = wipe::Scratch::zeroed(lambda);
+                for ((r, l), p) in right.iter_mut().zip(left.iter()).zip(node.iter()) {
+                    *r = l ^ p;
+                }
+                stack.push((2 * k + 1, right));
+                stack.push((2 * k, left));
+            }
+        }
+        assert_eq!(path.len(), t_open * lambda);
+        let seeds = seeds
+            .into_iter()
+            .map(|s| s.expect("every hidden leaf"))
+            .collect();
+        (path, seeds)
+    }
+
     /// The opening of the hidden leaves (`OT.BigGGMTree.Open`, Algorithm 28).
     pub(crate) fn open(&self, hidden_leaves: &[usize]) -> Vec<u8> {
         let mut path = Vec::with_capacity(self.t_open * self.lambda);
@@ -409,6 +596,7 @@ impl BigTree {
 
     /// The leaves but the hidden ones from an opening (`OT.BigGGMTree.PartiallyExpand`,
     /// Algorithm 29), and whether each leaf is known. Public data: the verifier's.
+    #[cfg(not(quadric_mqom_memory = "low"))]
     pub(crate) fn partially_expand(
         params: &Params,
         salt: &[u8],
@@ -430,17 +618,25 @@ impl BigTree {
                 .copy_from_slice(&path[pos * lambda..(pos + 1) * lambda]);
             known[k] = true;
         }
+        // level by level, each run of known nodes at once: the unknown ones, the ancestors of
+        // the hidden leaves, are few
+        let mut bufs = BigBuffers::new(lambda);
         let mut level = 1;
         while level < leaves {
-            let ks: Vec<usize> = (level..(2 * level).min(leaves))
-                .filter(|&k| known[k])
-                .collect();
-            for batch in ks.chunks(BIG_BATCH) {
-                derive_big(params, salt, &mut tree.nodes, batch, lambda);
-            }
-            for k in ks {
-                known[2 * k] = true;
-                known[2 * k + 1] = true;
+            let end = (2 * level).min(leaves);
+            let mut k = level;
+            while k < end {
+                if !known[k] {
+                    k += 1;
+                    continue;
+                }
+                let run = k;
+                while k < end && known[k] {
+                    known[2 * k] = true;
+                    known[2 * k + 1] = true;
+                    k += 1;
+                }
+                derive_big(salt, &mut tree.nodes, run, k, lambda, &mut bufs);
             }
             level *= 2;
         }
@@ -470,4 +666,334 @@ pub(crate) fn hidden_leaf_indexes(params: &Params, i_star: &[usize]) -> Vec<usiz
         .enumerate()
         .map(|(e, &i)| i * tau + e)
         .collect()
+}
+
+// The low-memory mode (`--cfg quadric_mqom_memory="low"`): the trees walked depth first, a piece
+// of a few dozen leaves derived at a time below the nodes of the current path, instead of whole.
+
+/// `log2` of the leaves of the pieces of a correlated tree that the low-memory walk derives whole:
+/// a group of the leaf processing (`blc::GROUP`), whose blocks under one key are in flight
+/// together.
+#[cfg(quadric_mqom_memory = "low")]
+const CT_PIECE_LOG2: usize = 5;
+
+/// What the low-memory walk of a correlated tree starts from: the signer's master seed and δ, or
+/// the verifier's sibling path (`log2 N` nodes from the leaf level up) and hidden leaf.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) enum CtKnown<'a> {
+    Signer { mseed: &'a [u8], delta: &'a [u8] },
+    Verifier { path: &'a [u8], i_star: usize },
+}
+
+/// The position of the highest bit in which `r − 1` and `r` differ, for `r ≥ 1`: the walk's nodes
+/// change from the depth of that bit down.
+#[cfg(quadric_mqom_memory = "low")]
+fn changed_bit(r: usize) -> usize {
+    (usize::BITS - 1 - (r ^ (r - 1)).leading_zeros()) as usize
+}
+
+/// The leaves of the correlated tree of repetition `e` in their order, `2^CT_PIECE_LOG2` at a time
+/// (`visit(first, leaves)`, λ bytes a leaf), with the nodes of [`ct_expand`] for the signer and of
+/// [`ct_partially_expand`] for the verifier, but one piece at a time: the walk keeps the nodes of
+/// its path down to the pieces' depth and the left child of each of their parents (whose right
+/// child is the left one ⊕ the parent, or ⊕ δ below the root), and derives each piece whole below
+/// it. Every derivation of the whole tree happens once. For the verifier the hidden leaf's
+/// ancestors are unknown, their siblings come from the path, and the hidden leaf itself comes out
+/// wrong (no caller reads it). The keys of the levels are public and so is the walk's order.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn ct_walk(
+    params: &Params,
+    salt: &[u8],
+    e: usize,
+    known: &CtKnown,
+    mut visit: impl FnMut(usize, &[u8]),
+) {
+    let lambda = params.lambda();
+    let log2_n = params.log2_n() as usize;
+    let s = CT_PIECE_LOG2.min(log2_n);
+    let d = log2_n - s;
+    let ciphers: Vec<Cipher> = (0..log2_n)
+        .map(|j| tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j)))
+        .collect();
+    // the verifier's hidden leaf (as a node) and its sibling path
+    let (hidden, opened): (Option<usize>, &[u8]) = match known {
+        CtKnown::Signer { .. } => (None, &[]),
+        CtKnown::Verifier { path, i_star } => (Some(params.n_evals() + i_star), path),
+    };
+    let ancestor = |depth: usize| hidden.map(|h| h >> (log2_n - depth));
+    let sibling = |depth: usize| &opened[(log2_n - depth) * lambda..(log2_n - depth + 1) * lambda];
+    // path[t], the walk's node at depth t, and lefts[t], the left child of path[t − 1]
+    let mut path = wipe::Scratch::zeroed((d + 1) * lambda);
+    let mut lefts = wipe::Scratch::zeroed((d + 1) * lambda);
+    if let CtKnown::Signer { mseed, .. } = known {
+        path[..lambda].copy_from_slice(mseed);
+    }
+    let mut piece = wipe::Scratch::zeroed((2 << s) * lambda);
+    let mut scratch = wipe::Scratch::zeroed(LEVEL_CHUNK.min(1 << (s - 1)) * lambda);
+    for r in 0..1usize << d {
+        let start = if r == 0 { 1 } else { d - changed_bit(r) };
+        for t in start..=d {
+            let node = (1 << t) + (r >> (d - t));
+            let (done, rest) = path.split_at_mut(t * lambda);
+            let out = &mut rest[..lambda];
+            let parent = &done[(t - 1) * lambda..];
+            if Some(node) == ancestor(t) {
+                // unknown to the verifier: below it only the siblings of the path are read
+                continue;
+            }
+            if Some(node ^ 1) == ancestor(t) {
+                out.copy_from_slice(sibling(t));
+                continue;
+            }
+            let left = &mut lefts[t * lambda..(t + 1) * lambda];
+            if node & 1 == 0 {
+                encrypt_ff(&ciphers[t - 1], parent, left);
+                out.copy_from_slice(left);
+            } else {
+                // the right child: the left one ⊕ δ below the root, ⊕ the parent below
+                let other: &[u8] = match (t, known) {
+                    (1, CtKnown::Signer { delta, .. }) => delta,
+                    _ => parent,
+                };
+                for ((o, l), p) in out.iter_mut().zip(left.iter()).zip(other) {
+                    *o = l ^ p;
+                }
+            }
+        }
+        // the piece below path[d], level by level, as ct_expand and ct_partially_expand do
+        let root = (1 << d) + r;
+        piece[lambda..2 * lambda].copy_from_slice(&path[d * lambda..(d + 1) * lambda]);
+        let hidden_here = Some(root) == ancestor(d);
+        for t in 0..s {
+            derive_level(
+                &ciphers[d + t],
+                &mut piece,
+                1 << t,
+                1 << (t + 1),
+                lambda,
+                &mut scratch,
+            );
+            if hidden_here {
+                // the sibling of the hidden ancestor one level down, put back from the path
+                let depth = d + t + 1;
+                let sib = ancestor(depth).expect("the verifier's walk") ^ 1;
+                let local = (1 << (t + 1)) + sib - (root << (t + 1));
+                piece[local * lambda..(local + 1) * lambda].copy_from_slice(sibling(depth));
+            }
+        }
+        visit(r << s, &piece[(1 << s) * lambda..(2 << s) * lambda]);
+    }
+}
+
+/// `log2` of the leaves of the pieces of the big tree that the low-memory walk derives whole.
+#[cfg(quadric_mqom_memory = "low")]
+const OT_PIECE_LOG2: usize = 6;
+
+/// What the low-memory walk of the big tree starts from: the signer's master seed, or the
+/// verifier's opening (`T_open` nodes in the order of [`BigTree::path_nodes`]) and hidden leaves.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) enum OtKnown<'a> {
+    Signer {
+        mseed: &'a [u8],
+    },
+    Verifier {
+        path: &'a [u8],
+        hidden_leaves: &'a [usize],
+    },
+}
+
+/// The buffers of the low-memory walk of the big tree: the nodes of the walk's path and the left
+/// children of their parents, a piece in heap order, and the keys and encryptions of one level of
+/// a piece.
+#[cfg(quadric_mqom_memory = "low")]
+struct WalkBuffers {
+    path: wipe::Scratch,
+    lefts: wipe::Scratch,
+    piece: wipe::Scratch,
+    keys: Vec<u8>,
+    enc: wipe::Scratch,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl BigTree {
+    /// The leaves of the big tree in their order, a run of consecutive leaves at a time
+    /// (`visit(first, seeds)`, λ bytes a leaf). The signer's walk derives everything below the
+    /// master seed. The verifier's follows the opening as `OT.BigGGMTree.PartiallyExpand` in the
+    /// memory-efficient form of Algorithm 43: the walk of [`BigTree::path_nodes`], each opened
+    /// node's subtree derived below it, and a zero placeholder for each hidden leaf. Below a known
+    /// node the walk keeps its path down to the pieces' depth and derives each piece of at most
+    /// `2^OT_PIECE_LOG2` leaves whole, each node once. Public order and keys.
+    pub(crate) fn walk(
+        params: &Params,
+        salt: &[u8],
+        known: &OtKnown,
+        visit: &mut impl FnMut(usize, &[u8]),
+    ) {
+        let lambda = params.lambda();
+        let (leaves, height, t_open) = Self::shape(params);
+        let shape = Self {
+            lambda,
+            leaves,
+            height,
+            t_open,
+            nodes: Vec::new(),
+        };
+        let levels = height as usize + 1;
+        let half = 1 << (OT_PIECE_LOG2 - 1);
+        let mut bufs = WalkBuffers {
+            path: wipe::Scratch::zeroed(levels * lambda),
+            lefts: wipe::Scratch::zeroed(levels * lambda),
+            piece: wipe::Scratch::zeroed((2 << OT_PIECE_LOG2) * lambda),
+            keys: vec![0u8; half * lambda],
+            enc: wipe::Scratch::zeroed(half * lambda),
+        };
+        match known {
+            OtKnown::Signer { mseed } => shape.walk_known(params, salt, 1, mseed, &mut bufs, visit),
+            OtKnown::Verifier {
+                path,
+                hidden_leaves,
+            } => {
+                let hidden = shape.sensitive_nodes(hidden_leaves);
+                let mut size = hidden.len() + 1 - 2 * hidden_leaves.len();
+                assert!(size <= t_open, "a valid opening set");
+                let (mut next_hidden, mut next_open) = (0, 0);
+                let zero = vec![0u8; lambda];
+                let mut stack = vec![1usize];
+                while let Some(k) = stack.pop() {
+                    let is_leaf = k >= leaves;
+                    if next_hidden < hidden.len() && k == hidden[next_hidden] {
+                        next_hidden += 1;
+                        if is_leaf {
+                            visit(shape.leaf_index(k), &zero);
+                            continue;
+                        }
+                    } else if size < t_open && !is_leaf {
+                        size += 1;
+                    } else {
+                        let node = &path[next_open * lambda..(next_open + 1) * lambda];
+                        next_open += 1;
+                        shape.walk_known(params, salt, k, node, &mut bufs, visit);
+                        continue;
+                    }
+                    if !is_leaf {
+                        stack.push(2 * k + 1);
+                        stack.push(2 * k);
+                    }
+                }
+                assert_eq!(next_open, t_open, "the whole opening read");
+            }
+        }
+    }
+
+    /// The leaves below the known node `k` (λ bytes `value`) in their order: the piece of `k` if it
+    /// is small, else a walk down to the pieces' depth, each piece derived whole there.
+    fn walk_known(
+        &self,
+        params: &Params,
+        salt: &[u8],
+        k: usize,
+        value: &[u8],
+        bufs: &mut WalkBuffers,
+        visit: &mut impl FnMut(usize, &[u8]),
+    ) {
+        let lambda = self.lambda;
+        let height = self.height as usize;
+        let dk = (usize::BITS - 1 - k.leading_zeros()) as usize;
+        if k >= self.leaves || height - dk <= OT_PIECE_LOG2 {
+            self.derive_piece(salt, k, value, bufs, visit);
+            return;
+        }
+        // the pieces' roots `levels` below k, inner nodes (at most height − 2 deep)
+        let levels = height - OT_PIECE_LOG2 - dk;
+        bufs.path[..lambda].copy_from_slice(value);
+        for r in 0..1usize << levels {
+            let start = if r == 0 { 1 } else { levels - changed_bit(r) };
+            for t in start..=levels {
+                let node = (k << t) + (r >> (levels - t));
+                let (done, rest) = bufs.path.split_at_mut(t * lambda);
+                let out = &mut rest[..lambda];
+                let parent = &done[(t - 1) * lambda..];
+                let left = &mut bufs.lefts[t * lambda..(t + 1) * lambda];
+                if node & 1 == 0 {
+                    let cipher = tweaked_cipher(params, salt, sel::DERIVE, node >> 1);
+                    encrypt_ff(&cipher, parent, left);
+                    out.copy_from_slice(left);
+                } else {
+                    for ((o, l), p) in out.iter_mut().zip(left.iter()).zip(parent) {
+                        *o = l ^ p;
+                    }
+                }
+            }
+            // the piece's root out of the path buffer, which the piece's derivation borrows
+            let mut root = [0u8; 32];
+            root[..lambda].copy_from_slice(&bufs.path[levels * lambda..(levels + 1) * lambda]);
+            self.derive_piece(salt, (k << levels) + r, &root[..lambda], bufs, visit);
+            wipe::wipe(&mut root);
+        }
+    }
+
+    /// The leaves below node `k` (λ bytes `value`), at most `2^OT_PIECE_LOG2`, in their order: the
+    /// piece derived level by level (the inner nodes of a level are its first ones, as in
+    /// [`BigTree::expand`]), then the leaves of its deepest level (children of the inner nodes of
+    /// depth `h_B − 1`) and those of depth `h_B − 1`, consecutive leaves in this order.
+    fn derive_piece(
+        &self,
+        salt: &[u8],
+        k: usize,
+        value: &[u8],
+        bufs: &mut WalkBuffers,
+        visit: &mut impl FnMut(usize, &[u8]),
+    ) {
+        let lambda = self.lambda;
+        if k >= self.leaves {
+            visit(self.leaf_index(k), value);
+            return;
+        }
+        let height = self.height as usize;
+        let dk = (usize::BITS - 1 - k.leading_zeros()) as usize;
+        bufs.piece[lambda..2 * lambda].copy_from_slice(value);
+        // local node u of local depth t is node (k << t) + u − 2^t, the inner ones first
+        let inner = |t: usize| self.leaves.saturating_sub(k << t).min(1 << t);
+        for t in 0..height - dk {
+            let count = inner(t);
+            let (parents, children) = bufs.piece.split_at_mut((2 << t) * lambda);
+            let parents = &parents[(1 << t) * lambda..((1 << t) + count) * lambda];
+            let children = &mut children[..2 * count * lambda];
+            let keys = &mut bufs.keys[..count * lambda];
+            let enc = &mut bufs.enc[..count * lambda];
+            match lambda {
+                16 => tweaked_keys::<16>(salt, k << t, keys),
+                24 => tweaked_keys::<24>(salt, k << t, keys),
+                32 => tweaked_keys::<32>(salt, k << t, keys),
+                _ => unreachable!("λ of 16, 24 or 32 bytes"),
+            }
+            enc.copy_from_slice(parents);
+            crate::rijndael::encrypt_each(lambda, keys, enc);
+            match lambda {
+                16 => spread::<8>(children, enc, parents),
+                24 => spread::<12>(children, enc, parents),
+                32 => spread::<16>(children, enc, parents),
+                _ => unreachable!("λ of 16, 24 or 32 bytes"),
+            }
+        }
+        // the deepest leaves, children of the inner nodes of depth h_B − 1, then the leaves of
+        // depth h_B − 1
+        let top = height - 1 - dk;
+        let inner_top = inner(top);
+        if inner_top > 0 {
+            let at = 2 << top;
+            visit(
+                self.leaf_index(k << (top + 1)),
+                &bufs.piece[at * lambda..(at + 2 * inner_top) * lambda],
+            );
+        }
+        let shallow = (1 << top) - inner_top;
+        if shallow > 0 {
+            let at = (1 << top) + inner_top;
+            visit(
+                self.leaf_index((k << top) + inner_top),
+                &bufs.piece[at * lambda..(at + shallow) * lambda],
+            );
+        }
+    }
 }

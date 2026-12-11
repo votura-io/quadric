@@ -3,6 +3,92 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- Pre-signatures (`PreSign` and `FinalizeSign`, Algorithms 44 and 45, section 4.3 of the
+  specification). `SecretKey::pre_sign` computes the part of a signature that does not depend on the
+  message, most of the work, and `SecretKey::finalize_sign` completes it into the signature of a
+  message: the challenge and the opening. The signature is byte for byte the one of
+  `sign_with_randomness` with the same master seed and salt. A `PreSignature` holds
+  `rnd ‖ masked data`, the data `presig_id ‖ salt ‖ α1 ‖ mseed ‖ ∆x` masked by `XOF(sk ‖ rnd)`, the
+  layout and the mask of the package's `Sign_Prepare`: for the same inputs the package's C code and
+  this crate make the same pre-signatures and the same signatures (tested on four instances).
+  `finalize_sign` takes the pre-signature by value and wipes it, and `PreSignature` has no `Clone`.
+  Its bytes (`to_bytes`, `from_bytes`) can be stored where others read, the mask keeping the key
+  from them, and whoever keeps them must finalize each one once: two signatures from one
+  pre-signature reveal the secret key. `pre_sign_with_randomness` for tests, and
+  `Params::presignature_bytes` (Table 19 of the specification, plus the 32 bytes of `rnd`).
+- The low-memory mode, a configuration of the final build
+  (`RUSTFLAGS='--cfg quadric_mqom_memory="low"'`, section 4.2 of the specification): signing,
+  pre-signatures and verification without the trees, the arrays of leaves, the inputs of the
+  commitments `com1`, the expanded equations or the batching matrices Γ. The trees are walked depth
+  first, a piece of 32 or 64 leaves derived at a time, each leaf committed, expanded and folded as
+  it comes and the commitments of each repetition absorbed into a sponge of its own, the opening
+  derives again from the master seed (Algorithms 40 and 42), and the verifier expands the big tree
+  along the opening (Algorithm 43). The PIOP reads each equation row by row from its PRG and applies
+  it to every repetition at once, sums of columns standing in for the products of rows, each pass
+  deriving the seeds of its own equations, and Γ a row at a time. Key generation reads each equation
+  row by row as well, as the package's memory-efficient key generation does, against planes of masks
+  of the bits of x that serve every row. The outputs are the same bytes (the known answers pass in
+  the mode). On the Apple M4 the heap peaks at 29.5 to 71.6 KiB for signing (201 KiB to 9.1 MiB by
+  default) and 27.4 to 75.7 KiB for verification (199 KiB to 6.2 MiB), the stack at 13,376 bytes,
+  for 1.36 to 1.63 times the time, and at 2.1 to 3.4 KiB for key generation (14.2 to 205 KiB), for
+  0.99 to 1.53 times the time. On x86-64 with AVX2 the sums of key generation take 32 bytes a
+  register: on an AMD EPYC (Zen 3) key generation in the mode takes 0.97 to 1.23 times the default
+  build's time, where the portable code takes 1.20 to 1.70. The completion of a pre-signature is the
+  same code in both modes. The default build keeps its code and its speed (0.95 to 1.02 times the
+  time before, in alternated runs): the processing of a group of leaves and the folding became
+  functions that both modes share, and the keys made of tweaked salts no longer allocate.
+
+### Changed
+
+- SHAKE: on AArch64 with the SHA-3 instructions (detected at run time with the feature `std`, turned
+  off with `--cfg quadric_mqom_backend="portable"`), the leaf commitments of two repetitions are
+  hashed at once, Keccak-f\[1600\] on two states by `EOR3`, `RAX1`, `XAR` and `BCAX`. The calls of
+  the XOF for the batching matrices Γ and for the seeds of the equations run two at a time there and
+  four at a time on AVX2, outputs longer than a block included.
+- The leaves of a repetition are committed, expanded and folded per group of 32, the blocks of the
+  tapes folded as they come (no tape of all N leaves), with XORs of a size known at compile time.
+  x̄_Fold comes from the bits of the buckets (GF(2)) or masked public constants (GF(16)), and ū_Fold
+  by Horner's rule, products by ξ and ν only, no product of secrets.
+- Enc encrypts from a source into a destination on the AES instructions, without a copy. A level of
+  a correlated tree is one encryption and one pass per chunk of 128 parents (was a copy, the
+  encryption, ψ and then the children), the pass by 64-bit words for λ = 32. The big tree derives
+  contiguous ranges, the keys of a batch written by copies of a known size, and the leaves of a
+  repetition are gathered the same way.
+- The key schedules run on the AES instructions, `AESE` on AArch64 and `AESENCLAST` on x86-64 of a
+  state whose four columns hold the last word, so that `ShiftRows` moves no byte: fused with the
+  rounds for the keys of the nodes of the big tree, and for every key of Enc (was the schedule of
+  FIPS 197 in software, its table read with public keys only).
+- Key generation streams the equations: the PRG output of each equation is read once, in its own
+  order, against planes of masks of x built once, `ŷ_i = Σ_b lift(ρᵇ)·Σ_p (z_b(p) ? s_p : 0)` with
+  `z_p = x_j·x_k`. On AArch64 the masks and the sums run on NEON (`LD1R`, `CMTST`, `TBL`) and the
+  result leaves the vector registers by `UMOV`, so no secret moves by `FMOV` (general), which DIT
+  does not cover.
+- Signing takes `Âx + b̂` from the products of the equations, with lift(x) as one more lane of the τ
+  repetitions (one more 64-bit word only for τ = 16), so the separate products by x and their tables
+  are gone. The triangles are transposed by blocks of 8 × 8 bytes, and the 256 multiples of a column
+  follow the Gray code (a running sum, no row read back).
+- The byte buffers of secrets are wiped by words (`side_channel_toolkit::wipe::Scratch`) rather than
+  byte by byte, and the scratch of a tree level is one chunk (at most 128 nodes) rather than N
+  nodes.
+- The constant-time check (`tests/ctgrind.rs`) runs a pre-signature and the signature from it too.
+- On the Apple M4, against 0.1.3 (two runs of each alternated per instance with the package's
+  optimized build, `-O3 -march=armv8-a+crypto+sha3` as Table 13): key generation takes 1.84 to 4.40
+  times less time, signing 1.40 to 2.19 times less and verification 1.41 to 2.17 times less, the
+  most at level 1. This crate takes 0.49 to 0.76 times the time of the package's build for key
+  generation, 0.66 to 0.97 for signing and 0.69 to 1.00 for verification (0.1.3: 1.29 to 2.85, 0.95
+  to 1.86 and 1.02 to 1.96), on par only in the verification of L1-gf16-short-ct. On an AMD EPYC
+  (Zen 3, shared, load average 120 to 121), by the minima of alternated calls with glibc's
+  thresholds raised, key generation takes 2.43 to 8.44 times less time than in 0.1.3, signing 1.11
+  to 1.82 and verification 1.17 to 1.82 times less, and this crate takes 0.38 to 0.98, 0.72 to 0.98
+  and 0.74 to 0.97 times the time of the package's AVX2 build (`gcc -O3 -maes -mvaes -mavx2`, Table
+  10). With glibc's defaults, which can give the large buffers back to the system between calls,
+  signing takes up to 1.15 times as long, and 1.06 and 1.03 times the package's time for
+  L1-gf2-shorter-ct and L1-gf16-fast-ct.
+
 ## [0.1.3] - 2026-12-10
 
 ### Added

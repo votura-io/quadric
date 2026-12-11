@@ -61,78 +61,6 @@ fn key_words_into(key: &[u8], w: &mut [u32; MAX_SKEY]) -> (usize, usize) {
     }
 }
 
-/// The key expansions of `L` keys at once, word by word, so that their serial chains (each word
-/// depends on the one before) run side by side: `w[l]` gets the words of `keys[l]`, for the
-/// first `count` keys.
-#[cfg(any(
-    all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ),
-    all(target_arch = "x86_64", target_feature = "sse2")
-))]
-#[inline]
-fn key_words_lanes<const L: usize>(
-    keys: &[u8],
-    lambda: usize,
-    count: usize,
-    w: &mut [[u32; MAX_SKEY]; L],
-) {
-    match lambda {
-        16 => expand_lanes::<4, 4, 10, L>(keys, lambda, count, w),
-        24 | 32 => expand_lanes::<8, 8, 14, L>(keys, lambda, count, w),
-        _ => panic!("a key of {lambda} bytes"),
-    }
-}
-
-/// [`expand`] for `L` keys in lockstep.
-#[cfg(any(
-    all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ),
-    all(target_arch = "x86_64", target_feature = "sse2")
-))]
-#[inline]
-fn expand_lanes<const NK: usize, const NB: usize, const ROUNDS: usize, const L: usize>(
-    keys: &[u8],
-    lambda: usize,
-    count: usize,
-    w: &mut [[u32; MAX_SKEY]; L],
-) {
-    for (l, wl) in w.iter_mut().enumerate() {
-        for (i, word) in wl.iter_mut().take(NK).enumerate() {
-            *word = if l < count && 4 * i < lambda {
-                let at = l * lambda + 4 * i;
-                u32::from_le_bytes(keys[at..at + 4].try_into().expect("four bytes"))
-            } else {
-                0
-            };
-        }
-    }
-    let total = NB * (ROUNDS + 1);
-    for i in (NK..total).step_by(NK) {
-        for wl in w.iter_mut() {
-            wl[i] = wl[i - NK] ^ sub_word(wl[i - 1].rotate_right(8)) ^ u32::from(RCON[i / NK]);
-        }
-        for j in 1..NK {
-            if i + j >= total {
-                break;
-            }
-            for wl in w.iter_mut() {
-                let temp = if NK > 6 && j == 4 {
-                    sub_word(wl[i + j - 1])
-                } else {
-                    wl[i + j - 1]
-                };
-                wl[i + j] = wl[i + j - NK] ^ temp;
-            }
-        }
-    }
-}
-
 /// The key expansion for `NK` key words, blocks of `NB` words and `ROUNDS` rounds, constants so
 /// that the positions of `SubWord` need no division (one schedule per node of the big tree).
 #[inline]
@@ -245,10 +173,11 @@ impl Cipher {
 
     /// Schedules `key` for `backend`, which the processor has.
     pub(crate) fn with_backend(backend: Backend, key: &[u8]) -> Self {
-        let (w, nb, rounds) = key_words(key);
-        let words = &w[..nb * (rounds + 1)];
         let imp = match backend {
-            Backend::Bitsliced => Imp::Bitsliced(Bitsliced::new(words, nb, rounds)),
+            Backend::Bitsliced => {
+                let (w, nb, rounds) = key_words(key);
+                Imp::Bitsliced(Bitsliced::new(&w[..nb * (rounds + 1)], nb, rounds))
+            }
             #[cfg(all(
                 target_arch = "aarch64",
                 target_feature = "neon",
@@ -256,10 +185,10 @@ impl Cipher {
             ))]
             // SAFETY: `Backend::Armv8` is detected only where the processor has the AES
             // instructions.
-            Backend::Armv8 => Imp::Armv8(unsafe { armv8::Keys::new(words, nb == 8) }),
+            Backend::Armv8 => Imp::Armv8(unsafe { armv8::Keys::from_key(key) }),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI and SSSE3.
-            Backend::AesNi => Imp::AesNi(unsafe { aesni::Keys::new(words, nb == 8) }),
+            Backend::AesNi => Imp::AesNi(unsafe { aesni::Keys::from_key(key) }),
         };
         Self {
             lambda: key.len(),
@@ -308,11 +237,39 @@ impl Cipher {
                 target_endian = "little"
             ))]
             // SAFETY: the keys exist only where the processor has the AES instructions.
-            Imp::Armv8(keys) => unsafe { armv8::encrypt(keys, lambda, data) },
+            Imp::Armv8(keys) => unsafe { armv8::encrypt(keys, lambda, None, data) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             // SAFETY: the keys exist only where the processor has AES-NI and SSSE3.
-            Imp::AesNi(keys) => unsafe { aesni::encrypt(keys, lambda, data) },
+            Imp::AesNi(keys) => unsafe { aesni::encrypt(keys, lambda, None, data) },
         }
+    }
+}
+
+impl Cipher {
+    /// Encrypts every λ-byte block of `src` into `dst`, of the same length, a multiple of λ: on
+    /// the AES instructions without a copy, in the bitsliced code as a copy encrypted in place.
+    pub(crate) fn encrypt_blocks_into(&self, src: &[u8], dst: &mut [u8]) {
+        let lambda = self.lambda;
+        assert_eq!(src.len(), dst.len());
+        assert_eq!(dst.len() % lambda, 0, "whole blocks");
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if let Imp::Armv8(keys) = &self.imp {
+            // SAFETY: the keys exist only where the processor has the AES instructions.
+            unsafe { armv8::encrypt(keys, lambda, Some(src), dst) };
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Imp::AesNi(keys) = &self.imp {
+            // SAFETY: the keys exist only where the processor has AES-NI and SSSE3.
+            unsafe { aesni::encrypt(keys, lambda, Some(src), dst) };
+            return;
+        }
+        dst.copy_from_slice(src);
+        self.encrypt_blocks(dst);
     }
 }
 
@@ -791,11 +748,11 @@ const PI_SHUFFLE: [u8; 16] = [0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2,
 ))]
 mod armv8 {
     use core::arch::aarch64::{
-        uint8x16_t, vaeseq_u8, vaesmcq_u8, vbslq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vld1q_u32,
-        vqtbl1q_u8, vreinterpretq_u8_u32, vst1q_u8,
+        uint8x16_t, vaeseq_u8, vaesmcq_u8, vbslq_u8, vdupq_n_u8, vdupq_n_u32, veorq_u8, vextq_u8,
+        vld1q_u8, vqtbl1q_u8, vreinterpretq_u8_u32, vst1q_u8,
     };
 
-    use super::{PI_BLEND, PI_SHUFFLE};
+    use super::{PI_BLEND, PI_SHUFFLE, RCON};
 
     /// The round keys: eleven for AES-128, fifteen pairs of halves for Rijndael-256, the first
     /// fourteen pairs permuted by π, since `AESE` adds the key after the permutation.
@@ -865,44 +822,43 @@ mod armv8 {
     }
 
     impl Keys {
-        /// The round keys of the words `words` (`key_words`).
+        /// The round keys of `key` (λ = 16, 24 or 32 bytes, the λ = 24 key padded with zeros),
+        /// expanded on the AES instructions ([`next_words`], [`next_words256`]): eleven for
+        /// AES-128, and for Rijndael-256 fifteen pairs of halves, the first fourteen permuted by π.
         ///
         /// # Safety
         /// The processor has the AES instructions.
         #[target_feature(enable = "aes")]
-        pub(super) unsafe fn new(words: &[u32], wide: bool) -> Self {
+        pub(super) unsafe fn from_key(key: &[u8]) -> Self {
+            let wide = key.len() != 16;
             let mut keys = Self {
                 rk: [vdupq_n_u8(0); 30],
                 wide,
             };
-            keys.fill(words, wide);
-            keys
-        }
-
-        /// Overwrites the round keys with those of `words`, in place.
-        #[target_feature(enable = "aes")]
-        #[inline]
-        fn fill(&mut self, words: &[u32], wide: bool) {
-            self.wide = wide;
-            let vec = |i: usize| -> uint8x16_t {
-                let w = &words[4 * i..4 * i + 4];
-                // SAFETY: four words, sixteen bytes, little endian as the key bytes.
-                unsafe { vreinterpretq_u8_u32(vld1q_u32(w.as_ptr())) }
-            };
-            if wide {
-                for round in 0..15 {
-                    let (mut l, mut r) = (vec(2 * round), vec(2 * round + 1));
-                    if round < 14 {
-                        (l, r) = pi(l, r);
-                    }
-                    self.rk[2 * round] = l;
-                    self.rk[2 * round + 1] = r;
+            let rot = load(&ROT_WORD3);
+            if !wide {
+                let mut k = load(key);
+                keys.rk[0] = k;
+                for (round, slot) in keys.rk[..11].iter_mut().enumerate().skip(1) {
+                    k = next_words(k, rot, rcon(round));
+                    *slot = k;
                 }
-            } else {
-                for (round, k) in self.rk.iter_mut().take(11).enumerate() {
-                    *k = vec(round);
-                }
+                return keys;
             }
+            let word3 = load(&WORD3);
+            let mut k = load_wide(key);
+            for round in 0..15 {
+                if round > 0 {
+                    k = next_words256(k, rot, word3, rcon(round));
+                }
+                let (mut l, mut r) = k;
+                if round < 14 {
+                    (l, r) = pi(l, r);
+                }
+                keys.rk[2 * round] = l;
+                keys.rk[2 * round + 1] = r;
+            }
+            keys
         }
     }
 
@@ -942,76 +898,142 @@ mod armv8 {
         }
     }
 
-    /// AES-128 of `N` blocks under `N` keys.
+    /// `RotWord` of word 3 of a key, in every word: the bytes of `TBL`.
+    const ROT_WORD3: [u8; 16] = [
+        13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12,
+    ];
+    /// Word 3 of a key, in every word.
+    const WORD3: [u8; 16] = [
+        12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
+    ];
+
+    /// `SubWord` of the word that `TBL` by `pick` puts in every column of the state: `AESE` with a
+    /// zero key, whose `ShiftRows` moves no byte when the four columns are equal.
     #[target_feature(enable = "aes")]
     #[inline]
-    fn aes128_each<const N: usize>(keys: &[Keys; N], blocks: &mut [uint8x16_t; N]) {
+    fn sub_word(key: uint8x16_t, pick: uint8x16_t) -> uint8x16_t {
+        vaeseq_u8(vqtbl1q_u8(key, pick), vdupq_n_u8(0))
+    }
+
+    /// The XORs of the prefixes of the words of `v`: word `i` is `v₀ ⊕ … ⊕ vᵢ`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn prefix(v: uint8x16_t) -> uint8x16_t {
+        let zero = vdupq_n_u8(0);
+        let v = veorq_u8(v, vextq_u8::<12>(zero, v));
+        veorq_u8(v, vextq_u8::<8>(zero, v))
+    }
+
+    /// `Rcon[i]` in the first byte of every word.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn rcon(i: usize) -> uint8x16_t {
+        vreinterpretq_u8_u32(vdupq_n_u32(u32::from(RCON[i])))
+    }
+
+    /// The next four words of a key schedule (FIPS 197, section 5.2): the prefix XORs of the four
+    /// before, plus `SubWord(RotWord(w₃)) ⊕ Rcon` in every word.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn next_words(k: uint8x16_t, rot: uint8x16_t, rcon: uint8x16_t) -> uint8x16_t {
+        veorq_u8(veorq_u8(prefix(k), rcon), sub_word(k, rot))
+    }
+
+    /// The next eight words of a Rijndael-256 key schedule of eight key words: the prefix XORs of
+    /// the first four before, plus `SubWord(RotWord(w₇)) ⊕ Rcon` of the last word before, then
+    /// the prefix XORs of the next four before, plus `SubWord` of the new word 3 (no `RotWord`, no
+    /// `Rcon`).
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn next_words256(
+        (a, b): (uint8x16_t, uint8x16_t),
+        rot: uint8x16_t,
+        word3: uint8x16_t,
+        rcon: uint8x16_t,
+    ) -> (uint8x16_t, uint8x16_t) {
+        let a = veorq_u8(veorq_u8(prefix(a), rcon), sub_word(b, rot));
+        (a, veorq_u8(prefix(b), sub_word(a, word3)))
+    }
+
+    /// AES-128 of `N` blocks under `N` keys, each round key expanded on the AES instructions just
+    /// before its round. Public keys only, as every key of Enc.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn aes128_each<const N: usize>(keys: &mut [uint8x16_t; N], blocks: &mut [uint8x16_t; N]) {
+        let rot = load(&ROT_WORD3);
         for round in 0..9 {
-            for (b, k) in blocks.iter_mut().zip(keys) {
-                *b = vaesmcq_u8(vaeseq_u8(*b, k.rk[round]));
+            let rc = rcon(round + 1);
+            for (b, k) in blocks.iter_mut().zip(keys.iter_mut()) {
+                *b = vaesmcq_u8(vaeseq_u8(*b, *k));
+                *k = next_words(*k, rot, rc);
             }
         }
-        for (b, k) in blocks.iter_mut().zip(keys) {
-            *b = veorq_u8(vaeseq_u8(*b, k.rk[9]), k.rk[10]);
+        let rc = rcon(10);
+        for (b, k) in blocks.iter_mut().zip(keys.iter()) {
+            *b = veorq_u8(vaeseq_u8(*b, *k), next_words(*k, rot, rc));
         }
     }
 
-    /// Rijndael-256 of `N` blocks under `N` keys.
+    /// Rijndael-256 of `N` blocks under `N` keys of eight words (the λ = 24 key padded with
+    /// zeros), as [`aes128_each`]: each round key permuted by π but the last one.
     #[target_feature(enable = "aes")]
     #[inline]
     fn rijndael256_each<const N: usize>(
-        keys: &[Keys; N],
+        keys: &mut [(uint8x16_t, uint8x16_t); N],
         blocks: &mut [(uint8x16_t, uint8x16_t); N],
     ) {
+        let (rot, word3) = (load(&ROT_WORD3), load(&WORD3));
         for round in 0..13 {
-            for ((l, r), k) in blocks.iter_mut().zip(keys) {
+            let rc = rcon(round + 1);
+            for ((l, r), k) in blocks.iter_mut().zip(keys.iter_mut()) {
                 let (pl, pr) = pi(*l, *r);
-                *l = vaesmcq_u8(vaeseq_u8(pl, k.rk[2 * round]));
-                *r = vaesmcq_u8(vaeseq_u8(pr, k.rk[2 * round + 1]));
+                let (kl, kr) = pi(k.0, k.1);
+                *l = vaesmcq_u8(vaeseq_u8(pl, kl));
+                *r = vaesmcq_u8(vaeseq_u8(pr, kr));
+                *k = next_words256(*k, rot, word3, rc);
             }
         }
-        for ((l, r), k) in blocks.iter_mut().zip(keys) {
+        let rc = rcon(14);
+        for ((l, r), k) in blocks.iter_mut().zip(keys.iter()) {
             let (pl, pr) = pi(*l, *r);
-            *l = veorq_u8(vaeseq_u8(pl, k.rk[26]), k.rk[28]);
-            *r = veorq_u8(vaeseq_u8(pr, k.rk[27]), k.rk[29]);
+            let (kl, kr) = pi(k.0, k.1);
+            let (fl, fr) = next_words256(*k, rot, word3, rc);
+            *l = veorq_u8(vaeseq_u8(pl, kl), fl);
+            *r = veorq_u8(vaeseq_u8(pr, kr), fr);
         }
     }
 
     /// Block `i` of `data` under key `i` of `keys`, `N` at a time.
     #[target_feature(enable = "aes")]
     #[inline]
-    fn each_group<const N: usize>(
-        lambda: usize,
-        keys: &[u8],
-        data: &mut [u8],
-        ks: &mut [Keys; LANES],
-        w: &mut [[u32; super::MAX_SKEY]; LANES],
-    ) {
-        let wide = lambda != 16;
-        let ks: &mut [Keys; N] = (&mut ks[..N]).try_into().expect("N ≤ LANES");
-        let count = keys.len() / lambda;
-        let w: &mut [[u32; super::MAX_SKEY]; N] = (&mut w[..N]).try_into().expect("N ≤ LANES");
-        super::key_words_lanes(keys, lambda, count, w);
-        let used = if wide { 120 } else { 44 };
-        for (k, wl) in ks.iter_mut().zip(w.iter()) {
-            k.fill(&wl[..used], wide);
-        }
-        let ks = &*ks;
-        if wide {
+    fn each_group<const N: usize>(lambda: usize, keys: &[u8], data: &mut [u8]) {
+        if lambda != 16 {
+            let mut ks = [(vdupq_n_u8(0), vdupq_n_u8(0)); N];
             let mut blocks = [(vdupq_n_u8(0), vdupq_n_u8(0)); N];
-            for (b, src) in blocks.iter_mut().zip(data.chunks(lambda)) {
+            for ((k, b), (key, src)) in ks
+                .iter_mut()
+                .zip(blocks.iter_mut())
+                .zip(keys.chunks(lambda).zip(data.chunks(lambda)))
+            {
+                *k = load_wide(key);
                 *b = load_wide(src);
             }
-            rijndael256_each(ks, &mut blocks);
+            rijndael256_each(&mut ks, &mut blocks);
             for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
                 store_wide(dst, *b);
             }
         } else {
+            let mut ks = [vdupq_n_u8(0); N];
             let mut blocks = [vdupq_n_u8(0); N];
-            for (b, src) in blocks.iter_mut().zip(data.chunks(16)) {
+            for ((k, b), (key, src)) in ks
+                .iter_mut()
+                .zip(blocks.iter_mut())
+                .zip(keys.chunks(16).zip(data.chunks(16)))
+            {
+                *k = load(key);
                 *b = load(src);
             }
-            aes128_each(ks, &mut blocks);
+            aes128_each(&mut ks, &mut blocks);
             for (b, dst) in blocks.iter().zip(data.chunks_mut(16)) {
                 store(dst, *b);
             }
@@ -1025,18 +1047,13 @@ mod armv8 {
     #[target_feature(enable = "aes")]
     pub(super) unsafe fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
         let group = if lambda == 16 { LANES } else { LANES / 2 };
-        let mut ks = [Keys {
-            rk: [vdupq_n_u8(0); 30],
-            wide: false,
-        }; LANES];
-        let mut w = [[0u32; super::MAX_SKEY]; LANES];
         let mut keys = keys.chunks_exact(group * lambda);
         let mut data_chunks = data.chunks_exact_mut(group * lambda);
         for (k, d) in (&mut keys).zip(&mut data_chunks) {
             if lambda == 16 {
-                each_group::<LANES>(lambda, k, d, &mut ks, &mut w);
+                each_group::<LANES>(lambda, k, d);
             } else {
-                each_group::<{ LANES / 2 }>(lambda, k, d, &mut ks, &mut w);
+                each_group::<{ LANES / 2 }>(lambda, k, d);
             }
         }
         for (k, d) in keys
@@ -1044,74 +1061,90 @@ mod armv8 {
             .chunks(lambda)
             .zip(data_chunks.into_remainder().chunks_mut(lambda))
         {
-            each_group::<1>(lambda, k, d, &mut ks, &mut w);
+            each_group::<1>(lambda, k, d);
         }
     }
 
-    /// Encrypts in place every λ-byte block of `data`.
+    /// Encrypts every λ-byte block of `src` into `dst`, of the same length, or of `dst` in place
+    /// without `src`.
     ///
     /// # Safety
     /// The processor has the AES instructions.
     #[target_feature(enable = "aes")]
-    pub(super) unsafe fn encrypt(keys: &Keys, lambda: usize, data: &mut [u8]) {
+    pub(super) unsafe fn encrypt(keys: &Keys, lambda: usize, src: Option<&[u8]>, dst: &mut [u8]) {
+        if let Some(s) = src {
+            assert_eq!(s.len(), dst.len());
+        }
         let rk = &keys.rk;
         if !keys.wide {
-            let (groups, rest) = data.as_chunks_mut::<{ 16 * LANES }>();
-            for group in groups {
-                group128::<LANES>(rk, group);
+            const STEP: usize = 16 * LANES;
+            let full = dst.len() / STEP * STEP;
+            for at in (0..full).step_by(STEP) {
+                group128::<LANES>(rk, src.map(|s| &s[at..at + STEP]), &mut dst[at..at + STEP]);
             }
             // the last blocks in flight together too
+            let (s, rest) = (src.map(|s| &s[full..]), &mut dst[full..]);
             match rest.len() / 16 {
                 0 => {}
-                1 => group128::<1>(rk, rest),
-                2 => group128::<2>(rk, rest),
-                3 => group128::<3>(rk, rest),
-                4 => group128::<4>(rk, rest),
-                5 => group128::<5>(rk, rest),
-                6 => group128::<6>(rk, rest),
-                _ => group128::<7>(rk, rest),
+                1 => group128::<1>(rk, s, rest),
+                2 => group128::<2>(rk, s, rest),
+                3 => group128::<3>(rk, s, rest),
+                4 => group128::<4>(rk, s, rest),
+                5 => group128::<5>(rk, s, rest),
+                6 => group128::<6>(rk, s, rest),
+                _ => group128::<7>(rk, s, rest),
             }
             return;
         }
         const WIDE_LANES: usize = LANES / 2;
-        let mut chunks = data.chunks_exact_mut(lambda * WIDE_LANES);
-        for group in &mut chunks {
-            group_wide::<WIDE_LANES>(rk, lambda, group);
+        let step = lambda * WIDE_LANES;
+        let full = dst.len() / step * step;
+        for at in (0..full).step_by(step) {
+            let s = src.map(|s| &s[at..at + step]);
+            group_wide::<WIDE_LANES>(rk, lambda, s, &mut dst[at..at + step]);
         }
-        let rest = chunks.into_remainder();
+        let (s, rest) = (src.map(|s| &s[full..]), &mut dst[full..]);
         match rest.len() / lambda {
             0 => {}
-            1 => group_wide::<1>(rk, lambda, rest),
-            2 => group_wide::<2>(rk, lambda, rest),
-            _ => group_wide::<3>(rk, lambda, rest),
+            1 => group_wide::<1>(rk, lambda, s, rest),
+            2 => group_wide::<2>(rk, lambda, s, rest),
+            _ => group_wide::<3>(rk, lambda, s, rest),
         }
     }
 
-    /// `N` AES-128 blocks of `data` in flight together.
+    /// `N` AES-128 blocks of `src` (or of `dst` without it) in flight together, into `dst`.
     #[target_feature(enable = "aes")]
     #[inline]
-    fn group128<const N: usize>(rk: &[uint8x16_t; 30], data: &mut [u8]) {
+    fn group128<const N: usize>(rk: &[uint8x16_t; 30], src: Option<&[u8]>, dst: &mut [u8]) {
         let mut blocks = [vdupq_n_u8(0); N];
-        for (b, src) in blocks.iter_mut().zip(data.chunks(16)) {
-            *b = load(src);
+        let from = src.unwrap_or(&*dst);
+        for (b, s) in blocks.iter_mut().zip(from.chunks(16)) {
+            *b = load(s);
         }
         aes128(rk, &mut blocks);
-        for (b, dst) in blocks.iter().zip(data.chunks_mut(16)) {
-            store(dst, *b);
+        for (b, d) in blocks.iter().zip(dst.chunks_mut(16)) {
+            store(d, *b);
         }
     }
 
-    /// `N` Rijndael-256 blocks of λ bytes of `data` in flight together.
+    /// `N` Rijndael-256 blocks of λ bytes of `src` (or of `dst` without it) in flight together,
+    /// into `dst`.
     #[target_feature(enable = "aes")]
     #[inline]
-    fn group_wide<const N: usize>(rk: &[uint8x16_t; 30], lambda: usize, data: &mut [u8]) {
+    fn group_wide<const N: usize>(
+        rk: &[uint8x16_t; 30],
+        lambda: usize,
+        src: Option<&[u8]>,
+        dst: &mut [u8],
+    ) {
         let mut blocks = [(vdupq_n_u8(0), vdupq_n_u8(0)); N];
-        for (b, src) in blocks.iter_mut().zip(data.chunks(lambda)) {
-            *b = load_wide(src);
+        let from = src.unwrap_or(&*dst);
+        for (b, s) in blocks.iter_mut().zip(from.chunks(lambda)) {
+            *b = load_wide(s);
         }
         rijndael256(rk, &mut blocks);
-        for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
-            store_wide(dst, *b);
+        for (b, d) in blocks.iter().zip(dst.chunks_mut(lambda)) {
+            store_wide(d, *b);
         }
     }
 }
@@ -1121,11 +1154,11 @@ mod armv8 {
 mod aesni {
     use core::arch::x86_64::{
         __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_and_si128, _mm_andnot_si128,
-        _mm_loadu_si128, _mm_or_si128, _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128,
-        _mm_xor_si128,
+        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
+        _mm_slli_si128, _mm_storeu_si128, _mm_xor_si128,
     };
 
-    use super::{PI_BLEND, PI_SHUFFLE};
+    use super::{PI_BLEND, PI_SHUFFLE, RCON};
 
     /// The round keys: eleven for AES-128, fifteen pairs of halves for Rijndael-256. `AESENC`
     /// adds the key last, so no key is permuted.
@@ -1192,32 +1225,95 @@ mod aesni {
         )
     }
 
+    /// `RotWord` of word 3 of a key, in every word: the bytes of `PSHUFB`.
+    const ROT_WORD3: [u8; 16] = [
+        13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12,
+    ];
+    /// Word 3 of a key, in every word.
+    const WORD3: [u8; 16] = [
+        12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
+    ];
+
+    /// The XORs of the prefixes of the words of `v`: word `i` is `v₀ ⊕ … ⊕ vᵢ`.
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline]
+    fn prefix(v: __m128i) -> __m128i {
+        let v = _mm_xor_si128(v, _mm_slli_si128::<4>(v));
+        _mm_xor_si128(v, _mm_slli_si128::<8>(v))
+    }
+
+    /// `Rcon[i]` in the first byte of every word.
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline]
+    fn rcon(i: usize) -> __m128i {
+        _mm_set1_epi32(i32::from(RCON[i]))
+    }
+
+    /// `SubWord` of the word that `PSHUFB` by `pick` puts in every column, plus `add`: `AESENCLAST`
+    /// (`ShiftRows`, which moves no byte when the four columns are equal, `SubBytes`, the key).
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline]
+    fn sub_word(key: __m128i, pick: __m128i, add: __m128i) -> __m128i {
+        _mm_aesenclast_si128(_mm_shuffle_epi8(key, pick), add)
+    }
+
+    /// The next four words of a key schedule (FIPS 197, section 5.2): the prefix XORs of the four
+    /// before, plus `SubWord(RotWord(w)) ⊕ Rcon` in every word, `w` word 3 of `last`.
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline]
+    fn next_words(k: __m128i, last: __m128i, rot: __m128i, rcon: __m128i) -> __m128i {
+        _mm_xor_si128(prefix(k), sub_word(last, rot, rcon))
+    }
+
+    /// The next eight words of a Rijndael-256 key schedule of eight key words: [`next_words`] on
+    /// the last word before, then the prefix XORs and `SubWord` of the new word 3.
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline]
+    fn next_words256(
+        (a, b): (__m128i, __m128i),
+        rot: __m128i,
+        word3: __m128i,
+        rcon: __m128i,
+    ) -> (__m128i, __m128i) {
+        let a = next_words(a, b, rot, rcon);
+        (
+            a,
+            _mm_xor_si128(prefix(b), sub_word(a, word3, _mm_setzero_si128())),
+        )
+    }
+
     impl Keys {
-        /// The round keys of the words `words` (`key_words`).
+        /// The round keys of `key` (λ = 16, 24 or 32 bytes, the λ = 24 key padded with zeros),
+        /// expanded on AES-NI ([`next_words`], [`next_words256`]): eleven for AES-128, fifteen
+        /// pairs of halves for Rijndael-256.
         ///
         /// # Safety
         /// The processor has AES-NI and SSSE3.
         #[target_feature(enable = "aes,ssse3")]
-        pub(super) unsafe fn new(words: &[u32], wide: bool) -> Self {
+        pub(super) unsafe fn from_key(key: &[u8]) -> Self {
+            let wide = key.len() != 16;
             let mut keys = Self {
                 rk: [_mm_setzero_si128(); 30],
                 wide,
             };
-            keys.fill(words, wide);
-            keys
-        }
-
-        /// Overwrites the round keys with those of `words`, in place.
-        #[target_feature(enable = "aes,ssse3")]
-        #[inline]
-        fn fill(&mut self, words: &[u32], wide: bool) {
-            self.wide = wide;
-            let n = if wide { 30 } else { 11 };
-            for i in 0..n {
-                let w = &words[4 * i..4 * i + 4];
-                // SAFETY: four words, sixteen bytes, little endian as the key bytes.
-                self.rk[i] = unsafe { _mm_loadu_si128(w.as_ptr().cast()) };
+            let rot = load(&ROT_WORD3);
+            if !wide {
+                let mut k = load(key);
+                keys.rk[0] = k;
+                for (round, slot) in keys.rk[..11].iter_mut().enumerate().skip(1) {
+                    k = next_words(k, k, rot, rcon(round));
+                    *slot = k;
+                }
+                return keys;
             }
+            let word3 = load(&WORD3);
+            let mut k = load_wide(key);
+            (keys.rk[0], keys.rk[1]) = k;
+            for round in 1..15 {
+                k = next_words256(k, rot, word3, rcon(round));
+                (keys.rk[2 * round], keys.rk[2 * round + 1]) = k;
+            }
+            keys
         }
     }
 
@@ -1260,77 +1356,90 @@ mod aesni {
         }
     }
 
+    /// AES-128 of `N` blocks under `N` keys, each round key expanded on AES-NI just before its
+    /// round. Public keys only, as every key of Enc.
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn aes128_each<const N: usize>(keys: &[Keys; N], blocks: &mut [__m128i; N]) {
-        for (b, k) in blocks.iter_mut().zip(keys) {
-            *b = _mm_xor_si128(*b, k.rk[0]);
+    fn aes128_each<const N: usize>(keys: &mut [__m128i; N], blocks: &mut [__m128i; N]) {
+        let rot = load(&ROT_WORD3);
+        for (b, k) in blocks.iter_mut().zip(keys.iter()) {
+            *b = _mm_xor_si128(*b, *k);
         }
         for round in 1..10 {
-            for (b, k) in blocks.iter_mut().zip(keys) {
-                *b = _mm_aesenc_si128(*b, k.rk[round]);
+            let rc = rcon(round);
+            for (b, k) in blocks.iter_mut().zip(keys.iter_mut()) {
+                *k = next_words(*k, *k, rot, rc);
+                *b = _mm_aesenc_si128(*b, *k);
             }
         }
-        for (b, k) in blocks.iter_mut().zip(keys) {
-            *b = _mm_aesenclast_si128(*b, k.rk[10]);
+        let rc = rcon(10);
+        for (b, k) in blocks.iter_mut().zip(keys.iter()) {
+            *b = _mm_aesenclast_si128(*b, next_words(*k, *k, rot, rc));
         }
     }
 
+    /// Rijndael-256 of `N` blocks under `N` keys of eight words (the λ = 24 key padded with
+    /// zeros), as [`aes128_each`].
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn rijndael256_each<const N: usize>(keys: &[Keys; N], blocks: &mut [(__m128i, __m128i); N]) {
-        for ((l, r), k) in blocks.iter_mut().zip(keys) {
-            *l = _mm_xor_si128(*l, k.rk[0]);
-            *r = _mm_xor_si128(*r, k.rk[1]);
+    fn rijndael256_each<const N: usize>(
+        keys: &mut [(__m128i, __m128i); N],
+        blocks: &mut [(__m128i, __m128i); N],
+    ) {
+        let (rot, word3) = (load(&ROT_WORD3), load(&WORD3));
+        for ((l, r), k) in blocks.iter_mut().zip(keys.iter()) {
+            *l = _mm_xor_si128(*l, k.0);
+            *r = _mm_xor_si128(*r, k.1);
         }
         for round in 1..14 {
-            for ((l, r), k) in blocks.iter_mut().zip(keys) {
+            let rc = rcon(round);
+            for ((l, r), k) in blocks.iter_mut().zip(keys.iter_mut()) {
+                *k = next_words256(*k, rot, word3, rc);
                 let (pl, pr) = pi(*l, *r);
-                *l = _mm_aesenc_si128(pl, k.rk[2 * round]);
-                *r = _mm_aesenc_si128(pr, k.rk[2 * round + 1]);
+                *l = _mm_aesenc_si128(pl, k.0);
+                *r = _mm_aesenc_si128(pr, k.1);
             }
         }
-        for ((l, r), k) in blocks.iter_mut().zip(keys) {
+        let rc = rcon(14);
+        for ((l, r), k) in blocks.iter_mut().zip(keys.iter()) {
+            let (fl, fr) = next_words256(*k, rot, word3, rc);
             let (pl, pr) = pi(*l, *r);
-            *l = _mm_aesenclast_si128(pl, k.rk[28]);
-            *r = _mm_aesenclast_si128(pr, k.rk[29]);
+            *l = _mm_aesenclast_si128(pl, fl);
+            *r = _mm_aesenclast_si128(pr, fr);
         }
     }
 
+    /// Block `i` of `data` under key `i` of `keys`, `N` at a time.
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn each_group<const N: usize>(
-        lambda: usize,
-        keys: &[u8],
-        data: &mut [u8],
-        ks: &mut [Keys; LANES],
-        w: &mut [[u32; super::MAX_SKEY]; LANES],
-    ) {
-        let wide = lambda != 16;
-        let ks: &mut [Keys; N] = (&mut ks[..N]).try_into().expect("N ≤ LANES");
-        let count = keys.len() / lambda;
-        let w: &mut [[u32; super::MAX_SKEY]; N] = (&mut w[..N]).try_into().expect("N ≤ LANES");
-        super::key_words_lanes(keys, lambda, count, w);
-        let used = if wide { 120 } else { 44 };
-        for (k, wl) in ks.iter_mut().zip(w.iter()) {
-            k.fill(&wl[..used], wide);
-        }
-        let ks = &*ks;
-        if wide {
+    fn each_group<const N: usize>(lambda: usize, keys: &[u8], data: &mut [u8]) {
+        if lambda != 16 {
+            let mut ks = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
             let mut blocks = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
-            for (b, src) in blocks.iter_mut().zip(data.chunks(lambda)) {
+            for ((k, b), (key, src)) in ks
+                .iter_mut()
+                .zip(blocks.iter_mut())
+                .zip(keys.chunks(lambda).zip(data.chunks(lambda)))
+            {
+                *k = load_wide(key);
                 *b = load_wide(src);
             }
-            rijndael256_each(ks, &mut blocks);
+            rijndael256_each(&mut ks, &mut blocks);
             for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
                 store_wide(dst, *b);
             }
         } else {
+            let mut ks = [_mm_setzero_si128(); N];
             let mut blocks = [_mm_setzero_si128(); N];
-            for (b, src) in blocks.iter_mut().zip(data.chunks(16)) {
+            for ((k, b), (key, src)) in ks
+                .iter_mut()
+                .zip(blocks.iter_mut())
+                .zip(keys.chunks(16).zip(data.chunks(16)))
+            {
+                *k = load(key);
                 *b = load(src);
             }
-            aes128_each(ks, &mut blocks);
+            aes128_each(&mut ks, &mut blocks);
             for (b, dst) in blocks.iter().zip(data.chunks_mut(16)) {
                 store(dst, *b);
             }
@@ -1344,18 +1453,13 @@ mod aesni {
     #[target_feature(enable = "aes,ssse3")]
     pub(super) unsafe fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
         let group = if lambda == 16 { LANES } else { LANES / 2 };
-        let mut ks = [Keys {
-            rk: [_mm_setzero_si128(); 30],
-            wide: false,
-        }; LANES];
-        let mut w = [[0u32; super::MAX_SKEY]; LANES];
         let mut keys = keys.chunks_exact(group * lambda);
         let mut data_chunks = data.chunks_exact_mut(group * lambda);
         for (k, d) in (&mut keys).zip(&mut data_chunks) {
             if lambda == 16 {
-                each_group::<LANES>(lambda, k, d, &mut ks, &mut w);
+                each_group::<LANES>(lambda, k, d);
             } else {
-                each_group::<{ LANES / 2 }>(lambda, k, d, &mut ks, &mut w);
+                each_group::<{ LANES / 2 }>(lambda, k, d);
             }
         }
         for (k, d) in keys
@@ -1363,79 +1467,95 @@ mod aesni {
             .chunks(lambda)
             .zip(data_chunks.into_remainder().chunks_mut(lambda))
         {
-            each_group::<1>(lambda, k, d, &mut ks, &mut w);
+            each_group::<1>(lambda, k, d);
         }
     }
 
-    /// Encrypts in place every λ-byte block of `data`.
+    /// Encrypts every λ-byte block of `src` into `dst`, of the same length, or of `dst` in place
+    /// without `src`.
     ///
     /// # Safety
     /// The processor has AES-NI and SSSE3.
     #[target_feature(enable = "aes,ssse3")]
-    pub(super) unsafe fn encrypt(keys: &Keys, lambda: usize, data: &mut [u8]) {
+    pub(super) unsafe fn encrypt(keys: &Keys, lambda: usize, src: Option<&[u8]>, dst: &mut [u8]) {
+        if let Some(s) = src {
+            assert_eq!(s.len(), dst.len());
+        }
         let rk = &keys.rk;
-        if data.len() >= 4 * lambda && vaes::available() {
+        if dst.len() >= 4 * lambda && vaes::available() {
             // SAFETY: the processor has VAES and AVX2.
-            unsafe { vaes::encrypt(rk, keys.wide, lambda, data) };
+            unsafe { vaes::encrypt(rk, keys.wide, lambda, src, dst) };
             return;
         }
         if !keys.wide {
-            let (groups, rest) = data.as_chunks_mut::<{ 16 * LANES }>();
-            for group in groups {
-                group128::<LANES>(rk, group);
+            const STEP: usize = 16 * LANES;
+            let full = dst.len() / STEP * STEP;
+            for at in (0..full).step_by(STEP) {
+                group128::<LANES>(rk, src.map(|s| &s[at..at + STEP]), &mut dst[at..at + STEP]);
             }
             // the last blocks in flight together too
+            let (s, rest) = (src.map(|s| &s[full..]), &mut dst[full..]);
             match rest.len() / 16 {
                 0 => {}
-                1 => group128::<1>(rk, rest),
-                2 => group128::<2>(rk, rest),
-                3 => group128::<3>(rk, rest),
-                4 => group128::<4>(rk, rest),
-                5 => group128::<5>(rk, rest),
-                6 => group128::<6>(rk, rest),
-                _ => group128::<7>(rk, rest),
+                1 => group128::<1>(rk, s, rest),
+                2 => group128::<2>(rk, s, rest),
+                3 => group128::<3>(rk, s, rest),
+                4 => group128::<4>(rk, s, rest),
+                5 => group128::<5>(rk, s, rest),
+                6 => group128::<6>(rk, s, rest),
+                _ => group128::<7>(rk, s, rest),
             }
             return;
         }
         const WIDE_LANES: usize = LANES / 2;
-        let mut chunks = data.chunks_exact_mut(lambda * WIDE_LANES);
-        for group in &mut chunks {
-            group_wide::<WIDE_LANES>(rk, lambda, group);
+        let step = lambda * WIDE_LANES;
+        let full = dst.len() / step * step;
+        for at in (0..full).step_by(step) {
+            let s = src.map(|s| &s[at..at + step]);
+            group_wide::<WIDE_LANES>(rk, lambda, s, &mut dst[at..at + step]);
         }
-        let rest = chunks.into_remainder();
+        let (s, rest) = (src.map(|s| &s[full..]), &mut dst[full..]);
         match rest.len() / lambda {
             0 => {}
-            1 => group_wide::<1>(rk, lambda, rest),
-            2 => group_wide::<2>(rk, lambda, rest),
-            _ => group_wide::<3>(rk, lambda, rest),
+            1 => group_wide::<1>(rk, lambda, s, rest),
+            2 => group_wide::<2>(rk, lambda, s, rest),
+            _ => group_wide::<3>(rk, lambda, s, rest),
         }
     }
 
-    /// `N` AES-128 blocks of `data` in flight together.
+    /// `N` AES-128 blocks of `src` (or of `dst` without it) in flight together, into `dst`.
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn group128<const N: usize>(rk: &[__m128i; 30], data: &mut [u8]) {
+    fn group128<const N: usize>(rk: &[__m128i; 30], src: Option<&[u8]>, dst: &mut [u8]) {
         let mut blocks = [_mm_setzero_si128(); N];
-        for (b, src) in blocks.iter_mut().zip(data.chunks(16)) {
-            *b = load(src);
+        let from = src.unwrap_or(&*dst);
+        for (b, s) in blocks.iter_mut().zip(from.chunks(16)) {
+            *b = load(s);
         }
         aes128(rk, &mut blocks);
-        for (b, dst) in blocks.iter().zip(data.chunks_mut(16)) {
-            store(dst, *b);
+        for (b, d) in blocks.iter().zip(dst.chunks_mut(16)) {
+            store(d, *b);
         }
     }
 
-    /// `N` Rijndael-256 blocks of λ bytes of `data` in flight together.
+    /// `N` Rijndael-256 blocks of λ bytes of `src` (or of `dst` without it) in flight together,
+    /// into `dst`.
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn group_wide<const N: usize>(rk: &[__m128i; 30], lambda: usize, data: &mut [u8]) {
+    fn group_wide<const N: usize>(
+        rk: &[__m128i; 30],
+        lambda: usize,
+        src: Option<&[u8]>,
+        dst: &mut [u8],
+    ) {
         let mut blocks = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
-        for (b, src) in blocks.iter_mut().zip(data.chunks(lambda)) {
-            *b = load_wide(src);
+        let from = src.unwrap_or(&*dst);
+        for (b, s) in blocks.iter_mut().zip(from.chunks(lambda)) {
+            *b = load_wide(s);
         }
         rijndael256(rk, &mut blocks);
-        for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
-            store_wide(dst, *b);
+        for (b, d) in blocks.iter().zip(dst.chunks_mut(lambda)) {
+            store_wide(d, *b);
         }
     }
 
@@ -1463,7 +1583,8 @@ mod aesni {
         /// Registers in flight.
         const LANES: usize = 8;
 
-        /// Encrypts in place every λ-byte block of `data`.
+        /// Encrypts every λ-byte block of `src` into `dst`, of the same length, or of `dst` in
+        /// place without `src`.
         ///
         /// # Safety
         /// The processor has VAES and AVX2.
@@ -1472,27 +1593,30 @@ mod aesni {
             rk: &[__m128i; 30],
             wide: bool,
             lambda: usize,
-            data: &mut [u8],
+            src: Option<&[u8]>,
+            dst: &mut [u8],
         ) {
             if wide {
                 let mut keys = [_mm256_setzero_si256(); 15];
                 for (i, k) in keys.iter_mut().enumerate() {
                     *k = _mm256_set_m128i(rk[2 * i + 1], rk[2 * i]);
                 }
-                let mut chunks = data.chunks_exact_mut(lambda * LANES);
-                for group in &mut chunks {
-                    wide_group::<LANES>(&keys, lambda, group);
+                let step = lambda * LANES;
+                let full = dst.len() / step * step;
+                for at in (0..full).step_by(step) {
+                    let s = src.map(|s| &s[at..at + step]);
+                    wide_group::<LANES>(&keys, lambda, s, &mut dst[at..at + step]);
                 }
-                let rest = chunks.into_remainder();
+                let (s, rest) = (src.map(|s| &s[full..]), &mut dst[full..]);
                 match rest.len() / lambda {
                     0 => {}
-                    1 => wide_group::<1>(&keys, lambda, rest),
-                    2 => wide_group::<2>(&keys, lambda, rest),
-                    3 => wide_group::<3>(&keys, lambda, rest),
-                    4 => wide_group::<4>(&keys, lambda, rest),
-                    5 => wide_group::<5>(&keys, lambda, rest),
-                    6 => wide_group::<6>(&keys, lambda, rest),
-                    _ => wide_group::<7>(&keys, lambda, rest),
+                    1 => wide_group::<1>(&keys, lambda, s, rest),
+                    2 => wide_group::<2>(&keys, lambda, s, rest),
+                    3 => wide_group::<3>(&keys, lambda, s, rest),
+                    4 => wide_group::<4>(&keys, lambda, s, rest),
+                    5 => wide_group::<5>(&keys, lambda, s, rest),
+                    6 => wide_group::<6>(&keys, lambda, s, rest),
+                    _ => wide_group::<7>(&keys, lambda, s, rest),
                 }
                 return;
             }
@@ -1500,38 +1624,48 @@ mod aesni {
             for (k, r) in keys.iter_mut().zip(rk) {
                 *k = _mm256_broadcastsi128_si256(*r);
             }
-            let (groups, rest) = data.as_chunks_mut::<{ 32 * LANES }>();
-            for group in groups {
-                pairs::<LANES>(&keys, group);
+            const STEP: usize = 32 * LANES;
+            let full = dst.len() / STEP * STEP;
+            for at in (0..full).step_by(STEP) {
+                pairs::<LANES>(
+                    &keys,
+                    src.map(|s| &s[at..at + STEP]),
+                    &mut dst[at..at + STEP],
+                );
             }
-            let (pairs_rest, single) = rest.split_at_mut(rest.len() / 32 * 32);
-            match pairs_rest.len() / 32 {
+            let pairs_end = full + (dst.len() - full) / 32 * 32;
+            let s = src.map(|s| &s[full..pairs_end]);
+            let rest = &mut dst[full..pairs_end];
+            match rest.len() / 32 {
                 0 => {}
-                1 => pairs::<1>(&keys, pairs_rest),
-                2 => pairs::<2>(&keys, pairs_rest),
-                3 => pairs::<3>(&keys, pairs_rest),
-                4 => pairs::<4>(&keys, pairs_rest),
-                5 => pairs::<5>(&keys, pairs_rest),
-                6 => pairs::<6>(&keys, pairs_rest),
-                _ => pairs::<7>(&keys, pairs_rest),
+                1 => pairs::<1>(&keys, s, rest),
+                2 => pairs::<2>(&keys, s, rest),
+                3 => pairs::<3>(&keys, s, rest),
+                4 => pairs::<4>(&keys, s, rest),
+                5 => pairs::<5>(&keys, s, rest),
+                6 => pairs::<6>(&keys, s, rest),
+                _ => pairs::<7>(&keys, s, rest),
             }
-            if !single.is_empty() {
+            if pairs_end < dst.len() {
                 // the last block alone, in the low lane
                 let mut two = [0u8; 32];
-                two[..16].copy_from_slice(single);
-                pairs::<1>(&keys, &mut two);
-                single.copy_from_slice(&two[..16]);
+                let from = src.map_or(&dst[pairs_end..], |s| &s[pairs_end..]);
+                two[..16].copy_from_slice(from);
+                pairs::<1>(&keys, None, &mut two);
+                dst[pairs_end..].copy_from_slice(&two[..16]);
             }
         }
 
-        /// `N` pairs of AES-128 blocks, 32 bytes each, in flight together.
+        /// `N` pairs of AES-128 blocks of `src` (or of `data` without it), 32 bytes each, in
+        /// flight together, into `data`.
         #[target_feature(enable = "avx2,vaes,aes")]
         #[inline]
-        fn pairs<const N: usize>(keys: &[__m256i; 11], data: &mut [u8]) {
+        fn pairs<const N: usize>(keys: &[__m256i; 11], src: Option<&[u8]>, data: &mut [u8]) {
             let mut x = [_mm256_setzero_si256(); N];
-            for (v, src) in x.iter_mut().zip(data.chunks(32)) {
+            let from = src.unwrap_or(&*data);
+            for (v, s) in x.iter_mut().zip(from.chunks(32)) {
                 // SAFETY: 32 bytes, unaligned load.
-                *v = _mm256_xor_si256(unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }, keys[0]);
+                *v = _mm256_xor_si256(unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }, keys[0]);
             }
             for &key in &keys[1..10] {
                 for v in x.iter_mut() {
@@ -1585,7 +1719,12 @@ mod aesni {
         /// round π and `VAESENC`, `VAESENCLAST` last.
         #[target_feature(enable = "avx2,vaes,aes")]
         #[inline]
-        fn wide_group<const N: usize>(keys: &[__m256i; 15], lambda: usize, data: &mut [u8]) {
+        fn wide_group<const N: usize>(
+            keys: &[__m256i; 15],
+            lambda: usize,
+            src: Option<&[u8]>,
+            data: &mut [u8],
+        ) {
             let mask = _mm256_broadcastsi128_si256(load(&PI_BLEND));
             let shuffle = _mm256_broadcastsi128_si256(load(&PI_SHUFFLE));
             let pi = |v: __m256i| {
@@ -1593,8 +1732,9 @@ mod aesni {
                 _mm256_shuffle_epi8(_mm256_blendv_epi8(v, swapped, mask), shuffle)
             };
             let mut x = [_mm256_setzero_si256(); N];
-            for (v, src) in x.iter_mut().zip(data.chunks(lambda)) {
-                *v = _mm256_xor_si256(load_block(src), keys[0]);
+            let from = src.unwrap_or(&*data);
+            for (v, s) in x.iter_mut().zip(from.chunks(lambda)) {
+                *v = _mm256_xor_si256(load_block(s), keys[0]);
             }
             for &key in &keys[1..14] {
                 for v in x.iter_mut() {
@@ -1741,6 +1881,30 @@ mod tests {
                     let mut out = data.clone();
                     Cipher::with_backend(backend, &key).encrypt_blocks(&mut out);
                     assert_eq!(out, expected, "{backend:?}, λ = {lambda}, {blocks} blocks");
+                }
+            }
+        }
+    }
+
+    /// Enc from a source into a destination agrees with Enc in place, on every backend, for
+    /// block counts around the groups of each (8 AES and 4 Rijndael-256 blocks, 16 and 8 on VAES,
+    /// the last AES block alone there).
+    #[test]
+    fn encrypt_into_is_encrypt_in_place() {
+        let mut rng = StdRng::seed_from_u64(3);
+        for lambda in [16usize, 24, 32] {
+            let mut key = vec![0u8; lambda];
+            rng.fill(&mut key[..]);
+            for blocks in [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 40] {
+                let mut src = vec![0u8; lambda * blocks];
+                rng.fill(&mut src[..]);
+                for backend in Backend::all() {
+                    let cipher = Cipher::with_backend(backend, &key);
+                    let mut in_place = src.clone();
+                    cipher.encrypt_blocks(&mut in_place);
+                    let mut into = vec![0u8; src.len()];
+                    cipher.encrypt_blocks_into(&src, &mut into);
+                    assert_eq!(into, in_place, "{backend:?}, λ = {lambda}, {blocks} blocks");
                 }
             }
         }

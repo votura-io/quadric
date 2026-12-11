@@ -4,16 +4,16 @@
 //! so is everything derived from them. Memcheck then reports each branch and each memory address
 //! that depends on a secret, but for what the code publishes and marks public itself: `mseed_eq`
 //! and ŷ (the public key), the salt, the commitments `com1`, `com2`, the auxiliary values ∆x, α1
-//! and `sig_id` (the signature). On Linux, x86-64 or AArch64:
+//! and `sig_id` (the signature), and a masked pre-signature. On Linux, x86-64 or AArch64:
 //!
 //! ```text
 //! cargo test --release -p quadric-mqom --features constant-time,ctgrind --test ctgrind --no-run
 //! CTGRIND_REQUIRED=1 valgrind --error-exitcode=1 --track-origins=yes <the binary that cargo names>
 //! ```
 //!
-//! For each instance it runs key generation, signing, and the comparison of two secret keys, on
-//! the block cipher of the processor (the AES instructions, or the bitsliced code, which
-//! `--cfg quadric_mqom_backend="portable"` forces).
+//! For each instance it runs key generation, signing, a pre-signature and the signature from it,
+//! and the comparison of two secret keys, on the block cipher of the processor (the AES
+//! instructions, or the bitsliced code, which `--cfg quadric_mqom_backend="portable"` forces).
 //! `CTGRIND_PARAMS` names the instances (comma-separated labels, all 18 by default). Without the
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
@@ -142,6 +142,20 @@ fn check(params: &Params, rng: &mut SecretRng) {
     public(&mut bytes[..]);
     let sig = quadric_mqom::Signature::from_bytes(params, &bytes).expect("length");
     assert!(pair.public.verify(msg, &sig), "the signature verifies");
+    // a pre-signature (masked, so public), then the signature from it
+    let presig = step(&format!("{name}: pre-signature"), || {
+        pair.secret.pre_sign(rng)
+    });
+    let sig = step(&format!("{name}: signature from the pre-signature"), || {
+        pair.secret.finalize_sign(presig, msg).expect("signature")
+    });
+    let mut bytes = sig.to_bytes();
+    public(&mut bytes[..]);
+    let sig = quadric_mqom::Signature::from_bytes(params, &bytes).expect("length");
+    assert!(
+        pair.public.verify(msg, &sig),
+        "the finalized signature verifies"
+    );
     let mut sk = pair.secret.to_bytes();
     let decoded = SecretKey::from_bytes(params, &sk).expect("sk");
     let same = step(

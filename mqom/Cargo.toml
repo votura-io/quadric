@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mqom"
-version = "0.1.3"
+version = "0.1.4"
 description = "The MQOM signature scheme of the NIST round-3 specification (version 3.0, the 18 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mqom"
 readme = "README.md"
@@ -83,10 +83,15 @@ required-features = ["signature"]
 
 # `--cfg quadric_mqom_backend="portable"` (in RUSTFLAGS) forces the bitsliced block cipher on
 # every target: for the tests and the constant-time check of that path on processors that have
-# the AES instructions.
+# the AES instructions. `--cfg quadric_mqom_memory="low"` selects the low-memory mode of signing
+# and verification (the trees walked depth first, the equations streamed), the same outputs in a
+# few dozen kilobytes, more slowly: a configuration of the final build, for small devices.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_mqom_backend, values("portable"))']
+check-cfg = [
+    'cfg(quadric_mqom_backend, values("portable"))',
+    'cfg(quadric_mqom_memory, values("low"))',
+]
 
 [package.metadata.docs.rs]
 features = ["signature"]

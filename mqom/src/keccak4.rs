@@ -47,11 +47,11 @@ pub(crate) fn available() -> bool {
     !cfg!(quadric_mqom_backend = "portable") && has_x86_feature!("avx2")
 }
 
-/// The first `outs[i].len()` bytes (at most the rate) of SHAKE-128 (`lambda` = 16) or SHAKE-256
-/// of `msgs[i]`, for four messages of one length.
+/// The first `outs[i].len()` bytes of SHAKE-128 (`lambda` = 16) or SHAKE-256 of `msgs[i]`, for
+/// four messages of one length and four outputs of one length.
 ///
 /// # Panics
-/// If the processor lacks AVX2, the lengths differ, or an output exceeds the rate.
+/// If the processor lacks AVX2 or the lengths differ.
 pub(crate) fn shake_x4(lambda: usize, msgs: [&[u8]; 4], outs: [&mut [u8]; 4]) {
     assert!(available(), "AVX2");
     let rate = if lambda == 16 { 168 } else { 136 };
@@ -61,8 +61,8 @@ pub(crate) fn shake_x4(lambda: usize, msgs: [&[u8]; 4], outs: [&mut [u8]; 4]) {
         "messages of one length"
     );
     assert!(
-        outs.iter().all(|o| o.len() <= rate),
-        "outputs within the rate"
+        outs.iter().all(|o| o.len() == outs[0].len()),
+        "outputs of one length"
     );
     // SAFETY: the processor has AVX2, checked above.
     unsafe { sponge(rate, msgs, outs) }
@@ -98,17 +98,28 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
         *lane = _mm256_xor_si256(*lane, gather(&blocks, 8 * i));
     }
     permute(&mut a);
-    let mut words = [0u64; 4];
-    for (i, lane) in a.iter().enumerate().take(lanes) {
-        // SAFETY: four words, 32 bytes, unaligned store.
-        unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), *lane) };
-        for (out, w) in outs.iter_mut().zip(words) {
-            let at = 8 * i;
-            if at < out.len() {
-                let n = (out.len() - at).min(8);
+    // the output, a block of the rate at a time
+    let total = outs[0].len();
+    let mut start = 0;
+    loop {
+        let mut words = [0u64; 4];
+        for (i, lane) in a.iter().enumerate().take(lanes) {
+            let at = start + 8 * i;
+            if at >= total {
+                break;
+            }
+            // SAFETY: four words, 32 bytes, unaligned store.
+            unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), *lane) };
+            let n = (total - at).min(8);
+            for (out, w) in outs.iter_mut().zip(words) {
                 out[at..at + n].copy_from_slice(&w.to_le_bytes()[..n]);
             }
         }
+        start += rate;
+        if start >= total {
+            break;
+        }
+        permute(&mut a);
     }
 }
 
@@ -196,7 +207,7 @@ mod tests {
     use super::*;
 
     /// The four-way sponge against the `shake` crate's, for both rates, messages around the block
-    /// boundaries and outputs of 32, 48 and 64 bytes.
+    /// boundaries and outputs of 2λ bytes, then outputs around the rates.
     #[test]
     fn four_way_sponge_is_shake() {
         if !available() {
@@ -215,34 +226,36 @@ mod tests {
             ] {
                 let msgs: Vec<Vec<u8>> =
                     (0..4).map(|_| (0..len).map(|_| next()).collect()).collect();
-                let out_len = 2 * lambda;
-                let mut outs = [[0u8; 64]; 4];
-                {
-                    let [o0, o1, o2, o3] = &mut outs;
-                    shake_x4(
-                        lambda,
-                        [&msgs[0], &msgs[1], &msgs[2], &msgs[3]],
-                        [
-                            &mut o0[..out_len],
-                            &mut o1[..out_len],
-                            &mut o2[..out_len],
-                            &mut o3[..out_len],
-                        ],
-                    );
-                }
-                for (msg, out) in msgs.iter().zip(&outs) {
-                    let mut want = [0u8; 64];
-                    if lambda == 16 {
-                        let mut h = Shake128::default();
-                        h.update(msg);
-                        h.finalize_xof().read(&mut want[..out_len]);
-                    } else {
-                        let mut h = Shake256::default();
-                        h.update(msg);
-                        h.finalize_xof().read(&mut want[..out_len]);
+                let outs = if len == 335 {
+                    [0usize, 1, 135, 136, 137, 167, 168, 169, 336, 337, 600, 2048].to_vec()
+                } else {
+                    [2 * lambda].to_vec()
+                };
+                for out_len in outs {
+                    let mut o: Vec<Vec<u8>> = (0..4).map(|_| alloc::vec![0u8; out_len]).collect();
+                    {
+                        let [o0, o1, o2, o3] = &mut o[..] else {
+                            unreachable!()
+                        };
+                        shake_x4(
+                            lambda,
+                            [&msgs[0], &msgs[1], &msgs[2], &msgs[3]],
+                            [&mut o0[..], &mut o1[..], &mut o2[..], &mut o3[..]],
+                        );
                     }
-                    assert_eq!(out[..out_len], want[..out_len], "λ {lambda}, {len} bytes");
-                    assert!(out[out_len..].iter().all(|&b| b == 0));
+                    for (msg, out) in msgs.iter().zip(&o) {
+                        let mut want = alloc::vec![0u8; out_len];
+                        if lambda == 16 {
+                            let mut h = Shake128::default();
+                            h.update(msg);
+                            h.finalize_xof().read(&mut want);
+                        } else {
+                            let mut h = Shake256::default();
+                            h.update(msg);
+                            h.finalize_xof().read(&mut want);
+                        }
+                        assert_eq!(*out, want, "λ {lambda}, {len} bytes, {out_len} out");
+                    }
                 }
             }
         }

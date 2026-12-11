@@ -34,6 +34,29 @@ for tests and known answers. Every randomized function takes the caller's genera
 `CryptoRng` of `rand_core` 0.10 (re-exported as `quadric_mqom::rand_core`), which `rand::rng()` of
 `rand` 0.10 is.
 
+Most of a signature does not depend on the message, and a pre-signature (section 4.3 of the
+specification) computes that part ahead of time. Finalizing it once the message is known costs the
+challenge and the opening only, and gives the signature that `sign` would with the same randomness:
+
+```rust
+use quadric_mqom::{Params, keygen, rand_core::UnwrapErr};
+use rand::rngs::SysRng;
+
+let mut rng = UnwrapErr(SysRng);
+let pair = keygen(&Params::L1_GF16_FAST_OT, &mut rng);
+let presig = pair.secret.pre_sign(&mut rng);          // mseed, the salt, then rnd (256 bits)
+let sig = pair.secret.finalize_sign(presig, b"message")?;
+assert!(pair.public.verify(b"message", &sig));
+# Ok::<(), quadric_mqom::Error>(())
+```
+
+A pre-signature must sign one message at most: two signatures from one pre-signature reveal the
+secret key. `finalize_sign` takes it by value and wipes it, and `PreSignature` has no `Clone`. Its
+bytes (`to_bytes`, `from_bytes`, `Params::presignature_bytes` long) are masked by `XOF(sk ‖ rnd)`
+and may be stored where others read them, and whoever stores them must finalize each one once. The
+layout and the mask are those of the package's `Sign_Prepare`, so its pre-signatures and this
+crate's are the same bytes.
+
 | instance | public key | secret key | signature (bytes) |
 |---|---|---|---|
 | L1-gf2-shorter-ct / ot | 52 | 72 | 2,492 / 2,492 |
@@ -65,9 +88,20 @@ for tests and known answers. Every randomized function takes the caller's genera
   checks the VAES path, which takes four blocks and more. The AES-NI path also runs as x86-64
   code under Rosetta 2. CI runs the tests, the known answers and the constant-time check also with
   the bitsliced code forced (`--cfg quadric_mqom_backend="portable"`) on x86-64 and arm64 Linux.
-* **SHAKE four at a time** (unit test, where the processor has AVX2): the four-way sponge against
-  the `shake` crate for SHAKE-128 and SHAKE-256, inputs around the block boundaries and outputs
-  of 32 to 64 bytes.
+* **SHAKE two and four at a time** (unit tests, where the processor has the SHA-3 instructions of
+  AArch64 or AVX2): the two-way and four-way sponges against the `shake` crate for SHAKE-128 and
+  SHAKE-256, inputs around the block boundaries, and outputs of 2λ bytes and of 0 to 2,048 bytes
+  around both rates.
+* **Pre-signatures** (`tests/presign.rs`): on every instance the signature finished from a
+  pre-signature is byte for byte that of `sign_with_randomness` with the same master seed and salt,
+  also after the pre-signature is encoded and decoded, random pre-signatures verify, other instances
+  and lengths are refused. On four instances (L1-gf16-fast-ct, L1-gf2-shorter-ot, L3-gf16-short-ot,
+  L5-gf16-fast-ct) the package's own C code, `KeyGen`, `Sign_Prepare` and `Sign_Finalize` on fixed
+  inputs, gives the pre-signatures and signatures whose digests the test checks against this
+  crate's. The pre-signature sizes are Table 19 of the specification.
+* **Pieces of the speed** (unit tests): encryption into another buffer against encryption in place
+  on every backend for 1 to 40 blocks, and the transpose of a triangle by blocks of 8 × 8 bytes
+  against the entry by entry one.
 * **Fields**: every product of GF(256) against schoolbook multiplication, the lift of GF(16) into
   GF(256) against the reference's table and as a morphism, and GF(2¹⁶) checked for the field
   axioms and inverses on samples. The products of the processor (the assembly product of AArch64
@@ -78,12 +112,17 @@ for tests and known answers. Every randomized function takes the caller's genera
 * **The traits of the `signature` crate** (`tests/signature.rs`, with the feature `signature`):
   the same signatures as the inherent API, verification through the trait, the encoding with and
   without an instance, a generator that fails, and the traits in generic code.
+* **The low-memory mode** (`--cfg quadric_mqom_memory="low"`, below): the same tests pass in it, the
+  known answers first, whose keys and signatures it must give byte for byte, also with the bitsliced
+  code forced, and it builds without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
+  `x86_64-unknown-none`.
 * **Sizes**: the key and signature sizes of every instance (Table 9 of the specification).
-* **Constant time** (`tests/ctgrind.rs`): key generation, signing and the comparison of secret keys
-  for the 18 instances under Valgrind's Memcheck with every secret marked undefined. CI runs it
-  with the feature `constant-time` on x86-64 and arm64 Linux, and Memcheck must report nothing.
-  CI also builds the crate without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
-  `x86_64-unknown-none`, and runs the tests on 32-bit x86.
+* **Constant time** (`tests/ctgrind.rs`): key generation, signing, a pre-signature and the signature
+  from it, and the comparison of secret keys for the 18 instances under Valgrind's Memcheck with
+  every secret marked undefined. CI runs it with the feature `constant-time` on x86-64, arm64 and
+  32-bit x86 Linux, and Memcheck must report nothing. CI also builds the crate without `std` for
+  `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`, and runs the tests on
+  32-bit x86.
 
 ## Provenance of the known answers
 
@@ -104,60 +143,69 @@ The secrets are the solution x, the master seed of the trees, every tree node an
 opened ones, the shares that the leaves expand into, and the lines they define. With the feature
 `constant-time`, no branch and no memory address depends on them:
 
-* **The block cipher**, which encrypts secret seeds (the derivation, commitment and expansion of
-  the tree nodes), runs on the AES instructions where the processor has them: `AESE` and `AESMC`
-  on AArch64, which Arm lists as data-independent-time instructions (DDI 0487 M.d, C7.2.8 and
-  C7.2.10), and AES-NI on x86-64, detected at run time with the feature `std`. Rijndael-256 runs
-  on them as two 128-bit halves, a fixed byte permutation (`TBL` or `PSHUFB` on public indexes)
-  before each round turning the AES row shifts of the halves into those of Rijndael-256, as the
-  package's `rijndael_arm_aes.c` and `rijndael_aes_ni.c` do. On x86-64 with VAES and AVX2, for
-  four blocks and more, AES-128 takes two blocks a 256-bit register and Rijndael-256 one block,
-  its halves in the two lanes, the permutation by `VPERM2I128`, `VPBLENDVB` and `VPSHUFB` on
-  public indexes (the package's `rijndael_vaes.c` does the same). Valgrind reports no VAES to the
-  program, so the constant-time check covers AES-NI there. Elsewhere, and with
-  `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced: the "ct64" representation
-  of BearSSL (Thomas Pornin), as the package's `rijndael_ct64_enc.h` extends it to Rijndael-256,
-  with the S-box computed by the circuit of Boyar and Peralta. Its keys are the salt with a
-  tweak, the seeds of the equations and the grinding keys, all public (specification, section
-  3.4.3), so the key schedule reads the S-box table.
-* **The products of the public equations by secret vectors** (the coefficients of the lines over
-  the τ repetitions) form, for each secret vector, its 256 multiples by shifts and XORs, and each
-  public entry of a matrix selects one: the addresses depend on the public matrices only. For x,
-  whose coordinates lie in the base field, each column of a matrix is added under the mask of a
-  bit (GF(2)), or multiplied by the lift of a coordinate through the 256 multiples of that lift
-  (GF(16)): the public entries select from two tables of sixteen of them (low and high nibbles),
-  in registers by `TBL` on NEON and `VPSHUFB` on AVX2, the tables loaded from memory.
+* **The block cipher**, which encrypts secret seeds (the derivation, commitment and expansion of the
+  tree nodes), runs on the AES instructions where the processor has them: `AESE` and `AESMC` on
+  AArch64, which Arm lists as data-independent-time instructions (DDI 0487 M.d, C7.2.8 and C7.2.10),
+  and AES-NI on x86-64, detected at run time with the feature `std`. Rijndael-256 runs on them as
+  two 128-bit halves, a fixed byte permutation (`TBL` or `PSHUFB` on public indexes) before each
+  round turning the AES row shifts of the halves into those of Rijndael-256, as the package's
+  `rijndael_arm_aes.c` and `rijndael_aes_ni.c` do. On x86-64 with VAES and AVX2, for four blocks and
+  more, AES-128 takes two blocks a 256-bit register and Rijndael-256 one block, its halves in the
+  two lanes, the permutation by `VPERM2I128`, `VPBLENDVB` and `VPSHUFB` on public indexes (the
+  package's `rijndael_vaes.c` does the same). Valgrind reports no VAES to the program, so the
+  constant-time check covers AES-NI there. Elsewhere, and with
+  `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced: the "ct64" representation of
+  BearSSL (Thomas Pornin), as the package's `rijndael_ct64_enc.h` extends it to Rijndael-256, with
+  the S-box computed by the circuit of Boyar and Peralta. Its keys are the salt with a tweak, the
+  seeds of the equations and the grinding keys, all public (specification, section 3.4.3), so the
+  bitsliced key schedule reads the S-box table. On the AES instructions the key schedules run on
+  them too: `AESE` (AArch64) or `AESENCLAST` (x86-64) of a state whose four columns hold the last
+  word of the key, so that the row shifts move no byte, its `SubWord` in every word.
+* **The products of the public equations by secret vectors** (the coefficients of the lines over the
+  τ repetitions, and x lifted into K as one more lane) form, for each secret vector, its 256
+  multiples by shifts and XORs, and each public entry of a matrix selects one: the addresses depend
+  on the public matrices only.
+* **Key generation** reads the output of each equation's PRG once against planes of masks of x: the
+  masks of the bits of `x_j·x_k` (GF(16), by masks of the bits of `x_j` and the multiples of `x_k`
+  by the powers of ρ) or of `x_j·x_k` (GF(2)), then ANDs and XORs of the equations with them, the
+  sums multiplied by the public `lift(ρᵇ)`. On NEON the masks broadcast by `LD1R` from memory, their
+  bits by `CMTST`, the products by `TBL` on nibbles of public tables, and the sum leaves the vector
+  registers by `UMOV` in assembly, so that no secret moves by `FMOV` (general).
 * **The products of the PIOP** (the lines' coefficients times their opening points, and the
   batching by Γ, over the τ repetitions) run lane by lane: on NEON by `PMULL` of eight lanes, the
   sums kept unreduced (16-bit polynomials, the reduction being linear) and reduced once a sum by
   `SHRN`, `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory. With AVX2 on
   x86-64 (detected at run time) 32 lanes a register by shift and add, `VPBLENDVB` selecting the
   multiples by the bits of one factor. Elsewhere by shift and add on eight lanes in a word. A
-  product of GF(2¹⁶) is three of GF(256) (Karatsuba). The same lane products give ŷ in key
-  generation, eight terms a word, the lifts of x computed in scalar code behind barriers and the
-  sums read back through memory, so that no `FMOV` (general) moves them.
-* **SHAKE** over the leaf commitments, where the processor has AVX2, hashes four repetitions at
-  once: Keccak-f\[1600\] on four states, one 64-bit lane each, as the package's
-  `BLC_Hash_com1_batch` does. No branch and no address depends on the data.
-* **Every other product of secrets** (the folding of the shares along the Gray code, the lift of
-  GF(16) into GF(256)) is branch-free: on AArch64 a carry-less product in
-  assembly whose instructions are all data-independent-time ones (`INS`, `PMULL`, `PMUL`, `UMOV`,
-  among others), since the compiler moved the operands of the shift-and-add product into vector
-  registers with `FMOV` (general), which DIT does not cover. Elsewhere it is shift and add.
+  product of GF(2¹⁶) is three of GF(256) (Karatsuba).
+* **SHAKE** over the leaf commitments hashes four repetitions at once where the processor has AVX2
+  (Keccak-f\[1600\] on four states, one 64-bit lane each, as the package's `BLC_Hash_com1_batch`
+  does), and two at once with the SHA-3 instructions of AArch64 (two states, `EOR3`, `RAX1`, `XAR`
+  and `BCAX`, data-independent-time instructions, DDI 0487 M.d C7.2.42, C7.2.260, C7.2.460 and
+  C7.2.12, the messages loaded by `LD1`). No branch and no address depends on the data.
+* **The folding of the shares** along the Gray code takes no product of secrets: x̄ from the bits of
+  the buckets (GF(2)) or public constants under the masks of their bits (GF(16)), ū by Horner's
+  rule, products by ξ (`xtime`) and by ν only.
+* **Every other product of secrets** (the lift of GF(16) into GF(256), the products of key
+  generation over GF(2¹⁶)) is branch-free: on AArch64 a carry-less product in assembly whose
+  instructions are all data-independent-time ones (`INS`, `PMULL`, `PMUL`, `UMOV`, among others),
+  since the compiler moved the operands of the shift-and-add product into vector registers with
+  `FMOV` (general), which DIT does not cover. Elsewhere it is shift and add.
 * **The grinding** and the choice of the opened leaves work on public values. The number of
   grinding trials varies, but depends only on `sig_id`, which the signature shows (specification,
   section 4.5).
 
-Key generation and signing run with Arm's DIT set where the processor has it
-([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time of every
-data-independent-time instruction not to depend on its data, and secret keys compare without an
-early exit. Without the feature, no guard sets DIT and keys compare with an early exit. The rest
-is constant time in every build.
+Key generation, signing, pre-signatures and their finalization run with Arm's DIT set where the
+processor has it ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time
+of every data-independent-time instruction not to depend on its data, and secret keys compare
+without an early exit. Without the feature, no guard sets DIT and keys compare with an early exit.
+The rest is constant time in every build.
 
-The secrets are wiped on drop, eight bytes at a time for the buffers of the leaves (the byte by
-byte wiping of a `Vec` took a quarter of signing), and key generation and signing overwrite
-32 KiB of the stack below their frames, with the feature `zeroize`, on by default. Wiping is best
-effort: the compiler may copy a secret where no wiped object reaches.
+The secrets are wiped on drop, eight bytes at a time for the buffers of the leaves and the masks of
+key generation (the byte by byte wiping of a `Vec` took a quarter of signing, and half of key
+generation), a pre-signature when it is finalized, and key generation, signing and pre-signatures
+overwrite 32 KiB of the stack below their frames, with the feature `zeroize`, on by default. Wiping
+is best effort: the compiler may copy a secret where no wiped object reaches.
 
 One gap is known: the bitsliced block cipher, which runs only on processors without the AES
 instructions, moves secrets with `FMOV` (general) on AArch64. Processors that have Arm's DIT
@@ -174,8 +222,8 @@ is off since it adds a dependency:
   `no_std` and needs only `alloc`, and it uses what the target enables at compile time, for
   example with `-C target-feature=+aes,+avx2`. CI builds it for `aarch64-unknown-none`,
   `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
-* `constant-time`: Arm's DIT around key generation and signing, and the comparison of secret keys
-  without an early exit (`subtle`).
+* `constant-time`: Arm's DIT around key generation, signing, pre-signatures and their finalization,
+  and the comparison of secret keys without an early exit (`subtle`).
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
   temporaries, the overwriting of the stack after key generation and signing, and the SHAKE
   sponge (`shake/zeroize`). Explicit calls (`Zeroize::zeroize`) and the `Zeroizing` encodings that
@@ -195,70 +243,158 @@ is off since it adds a dependency:
   (`Signature::from_bytes`). The inherent `sign`, `verify` and `to_bytes` keep their names, so the
   trait methods of those names are called through the trait (`Verifier::verify(&pk, msg, &sig)`).
 
-`RUSTFLAGS='--cfg quadric_mqom_backend="portable"'` forces the bitsliced block cipher, the
-portable lane products and the one-at-a-time SHAKE on every target: a configuration of the final
-build, not a feature, so that no dependency can slow down every user of the crate. The outputs
-are the same, and CI runs the known answers and the constant-time check with it.
+`RUSTFLAGS='--cfg quadric_mqom_backend="portable"'` forces the bitsliced block cipher, the portable
+lane products and the one-at-a-time SHAKE (no SHA-3 instructions, no AVX2) on every target: a
+configuration of the final build, not a feature, so that no dependency can slow down every user of
+the crate. The outputs are the same, and CI runs the known answers and the constant-time check with
+it.
 
 The minimum Rust version is 1.95. A new minimum comes only in a minor release and only to a
 compiler stable for at least six months.
 
+## The low-memory mode
+
+`RUSTFLAGS='--cfg quadric_mqom_memory="low"'` builds key generation, signing, pre-signatures and
+verification for devices with little memory, as section 4.2 of the specification describes. The
+trees are walked depth first, a piece of 32 leaves of a correlated tree or 64 of the big tree
+derived whole at a time below the nodes of the walk's path, and each leaf is committed, expanded and
+folded as it comes, the commitments of each repetition going into a sponge of its own (for `ot` a
+window of at most 16 KiB regroups the big tree's leaves by repetition). The opening derives again
+from the master seed (Algorithms 40 and 42), and the verifier expands the big tree along the opening
+(Algorithm 43). The PIOP reads each equation row by row from its PRG and applies it to every
+repetition at once: row j meets the 256 multiples of `x_j`, each public entry adding one of them
+into the sum of its column, and the sums of the columns give the same field elements as the sums of
+the rows, each a sum over the entries of the triangle taken in another order. A pass takes the
+equations whose sums fit in 16 KiB and derives their seeds as it begins, and the batching matrices Γ
+come a row at a time. Key generation
+reads each equation row by row as well, as the package's memory-efficient key generation does: each
+row against planes of masks of the bits of x, which serve every row, then the sums of the rows
+against the masks of the bits of `x_j` (the lift of GF(16) into the extension being a field
+embedding, the products `x_j·x_k` need no masks of their own). No tree, array of leaves, input of a
+commitment, expanded equation or Γ is ever whole. The keys and the signatures are the same bytes
+(the known answers pass in the mode), the walks, the products and the masked sums keep the
+constant-time discipline of the default code (public order and keys, multiples selected by public
+entries, public rows under masks of x), and the mode is a configuration of the final build rather
+than a feature, as `quadric_mqom_backend` is.
+
+The heap at its peak during each call, its output included, in KiB (a counting allocator, Apple M4,
+measured on 2026-12-11), and the time of the mode over the default build's (the medians of 31
+signatures and verifications or of 1,001 key generations, four runs of each alternated, measured on
+2026-12-10 and, for key generation, on 2026-12-11):
+
+| instance | key generation, default | low-memory | signing, default | low-memory | verification, default | low-memory | time, low-memory over default: key generation, signing, verification |
+|---|---|---|---|---|---|---|---|
+| L1-gf2-shorter-ct | 52.2 | 2.1 | 778 | 34.5 | 499 | 33.2 | 0.99, 1.36, 1.51 |
+| L1-gf2-shorter-ot | 52.2 | 2.1 | 3,594 | 34.5 | 3,212 | 33.2 | 0.99, 1.63, 1.60 |
+| L1-gf16-short-ct | 22.9 | 2.4 | 303 | 32.9 | 202 | 31.6 | 1.23, 1.55, 1.55 |
+| L1-gf16-short-ot | 22.9 | 2.4 | 1,039 | 32.9 | 939 | 31.6 | 1.21, 1.61, 1.56 |
+| L1-gf16-fast-ct | 14.2 | 2.1 | 201 | 29.5 | 199 | 27.4 | 1.53, 1.48, 1.51 |
+| L1-gf16-fast-ot | 14.2 | 2.1 | 337 | 31.8 | 199 | 33.5 | 1.53, 1.55, 1.55 |
+| L3-gf2-shorter-ct | 116 | 2.4 | 1,874 | 49.2 | 1,542 | 33.0 | 1.04, 1.42, 1.47 |
+| L3-gf2-shorter-ot | 116 | 2.4 | 5,046 | 53.5 | 3,764 | 55.6 | 1.05, 1.42, 1.43 |
+| L3-gf16-short-ct | 49.9 | 2.9 | 637 | 42.2 | 592 | 39.5 | 1.12, 1.45, 1.46 |
+| L3-gf16-short-ot | 49.9 | 2.9 | 2,423 | 53.2 | 2,080 | 55.2 | 1.11, 1.43, 1.42 |
+| L3-gf16-fast-ct | 29.9 | 2.5 | 612 | 36.1 | 609 | 31.9 | 1.21, 1.38, 1.41 |
+| L3-gf16-fast-ot | 29.9 | 2.5 | 924 | 49.5 | 609 | 52.8 | 1.22, 1.46, 1.46 |
+| L5-gf2-shorter-ct | 205 | 2.8 | 3,821 | 60.2 | 3,702 | 56.7 | 0.99, 1.45, 1.46 |
+| L5-gf2-shorter-ot | 205 | 2.8 | 9,351 | 68.2 | 6,301 | 70.3 | 1.00, 1.51, 1.51 |
+| L5-gf16-short-ct | 87.2 | 3.4 | 1,398 | 54.0 | 1,386 | 49.5 | 1.11, 1.58, 1.60 |
+| L5-gf16-short-ot | 87.2 | 3.4 | 4,598 | 71.6 | 3,543 | 75.7 | 1.11, 1.61, 1.61 |
+| L5-gf16-fast-ct | 51.4 | 2.9 | 1,375 | 46.7 | 1,370 | 39.8 | 1.21, 1.40, 1.43 |
+| L5-gf16-fast-ot | 51.4 | 2.9 | 1,953 | 70.7 | 1,373 | 74.2 | 1.21, 1.50, 1.56 |
+
+A pre-signature takes the heap of signing in both modes. The stack goes up to 12,464 bytes for
+signing and pre-signatures (8,272 by default), 13,376 for verification (8,944), the most for `ot`,
+and 5,136 for key generation (3,984), under the 32 KiB that signing and key generation wipe. Key
+generation needs no planes of masks of the products `x_j·x_k`, which the default build keeps for a
+whole triangle beside the stream of a whole equation, and takes the seeds of the equations four at a
+time: its heap stays between 2.1 and 3.4 KiB, against 14.2 to 205 KiB by default. Its time over the
+default build's is 0.99 to 1.05 for GF(2), whose rows each meet one plane, and 1.11 to 1.53 for
+GF(16), whose rows meet four planes and then sixteen masked sums each, the most where the rows are
+shortest (L1-gf16-fast). On x86-64 with AVX2 (detected at run time) the sums take 32 bytes a
+register, each chunk of a row of GF(16) against two planes at once. On the AMD EPYC of the
+performance section key generation in the mode then takes 0.97 to 1.05 times the default build's
+time for GF(16)-short, 1.08 to 1.23 for GF(2) and 1.10 to 1.20 for GF(16)-fast, where the portable
+code of 64-bit words takes 1.20 to 1.70, with the same heap and 6,224 bytes of stack (6,128 before),
+the medians of 1,001 key generations, four runs of each build alternated, load average 55.7 to 56.9,
+measured on 2026-12-11. The completion of a pre-signature (6.1 to 39.5 KiB) is the same code in
+both modes. In a profile of L1-gf2-shorter-ot a third of the mode's time is SHAKE, one sponge at a
+time where the default build hashes the commitments of two repetitions at once on AArch64 and of
+four on AVX2. The multiples of the PIOP, formed once a row for every pass rather than once a column,
+add more where the equations are large.
+
 ## Performance
 
-Version 0.1.3 generates keys by the base field (sums under masks for GF(2), products through
-tables in registers for GF(16)), batches by Γ over all repetitions at once, allocates the buffers
-of the leaves once per signature, and on x86-64 adds AVX2 products, SHAKE four at a time and
-VAES. On the Apple M4 (macOS, rustc 1.100.1), in milliseconds: this crate, criterion's estimates
-of its benchmark (`cargo bench -p quadric-mqom --bench mqom -- --warm-up-time 1 --measurement-time
-3`), against 0.1.2 and against the package's optimized build (the AES and SHA-3 instructions and
-NEON, `-O3 -march=armv8-a+crypto+sha3` as Table 13 of the specification, Apple clang 21.0.0), its
+Version 0.1.4 hashes the leaf commitments of two repetitions at once on AArch64 with the SHA-3
+instructions, commits, expands and folds the leaves of a repetition per group of 32, runs Enc and
+the key schedules on the AES instructions, streams the equations in key generation, and takes
+`Âx + b̂` from the products of the equations when signing. On the Apple M4 (macOS 27.2.1, rustc
+1.100.1), in milliseconds: this crate, criterion's estimates of its benchmark
+(`cargo bench -p quadric-mqom --bench mqom -- --warm-up-time 1 --measurement-time 3`), against 0.1.3
+and against the package's optimized build (the AES and SHA-3 instructions and NEON,
+`-O3 -march=armv8-a+crypto+sha3` as Table 13 of the specification, Apple clang 21.0.0), its
 `crypto_sign_keypair`, `crypto_sign_signature` and `crypto_sign_verify` timed by a small harness,
-the mean of their calls over at least 2 s each. Two runs of each, alternated per instance (C,
-0.1.2, 0.1.3, 0.1.3, 0.1.2, C, all from one directory), load average 2.7 to 4.2, measured on
-2026-12-09.
+the mean of their calls over 2 s (at most 5,000 calls). Two runs of each, alternated per instance
+(C, 0.1.3, 0.1.4, 0.1.4, 0.1.3, C, all from one directory), measured on 2026-12-10.
 
-| instance | keygen | sign | verify | speed-up over 0.1.2: keygen, sign, verify | the package's build: keygen, sign, verify | this crate's time over the package's |
-|---|---|---|---|---|---|---|
-| L1-gf2-shorter-ct | 0.084 | 3.39 | 2.85 | 5.56, 1.28, 1.20 | 0.037, 2.64, 2.01 | 2.28, 1.29, 1.41 |
-| L1-gf2-shorter-ot | 0.084 | 7.04 | 7.06 | 5.75, 1.15, 1.12 | 0.037, 4.83, 4.30 | 2.27, 1.46, 1.64 |
-| L1-gf16-short-ct | 0.044 | 1.57 | 1.54 | 3.41, 1.24, 1.18 | 0.015, 0.85, 0.79 | 2.85, 1.86, 1.96 |
-| L1-gf16-short-ot | 0.044 | 2.12 | 2.12 | 3.31, 1.15, 1.14 | 0.016, 1.22, 1.09 | 2.83, 1.74, 1.94 |
-| L1-gf16-fast-ct | 0.057 | 0.49 | 0.44 | 1.74, 1.32, 1.25 | 0.025, 0.30, 0.27 | 2.24, 1.64, 1.65 |
-| L1-gf16-fast-ot | 0.056 | 0.57 | 0.54 | 1.73, 1.26, 1.18 | 0.025, 0.35, 0.32 | 2.22, 1.62, 1.69 |
-| L3-gf2-shorter-ct | 0.44 | 9.06 | 8.56 | 3.39, 1.22, 1.20 | 0.33, 8.79, 8.27 | 1.32, 1.03, 1.04 |
-| L3-gf2-shorter-ot | 0.44 | 14.5 | 13.9 | 3.42, 1.13, 1.10 | 0.34, 12.3, 11.3 | 1.29, 1.18, 1.23 |
-| L3-gf16-short-ct | 0.14 | 4.48 | 4.36 | 2.99, 1.20, 1.20 | 0.10, 4.73, 4.19 | 1.41, 0.95, 1.04 |
-| L3-gf16-short-ot | 0.14 | 7.26 | 7.12 | 2.98, 1.11, 1.08 | 0.10, 6.42, 5.86 | 1.43, 1.13, 1.21 |
-| L3-gf16-fast-ct | 0.18 | 1.44 | 1.34 | 1.71, 1.34, 1.24 | 0.12, 1.35, 1.28 | 1.55, 1.07, 1.05 |
-| L3-gf16-fast-ot | 0.18 | 1.87 | 1.81 | 1.70, 1.20, 1.11 | 0.12, 1.55, 1.48 | 1.56, 1.21, 1.22 |
-| L5-gf2-shorter-ct | 0.83 | 15.6 | 15.2 | 3.96, 1.23, 1.20 | 0.57, 15.9, 14.8 | 1.44, 0.98, 1.02 |
-| L5-gf2-shorter-ot | 0.82 | 21.7 | 21.4 | 3.99, 1.16, 1.10 | 0.57, 19.3, 17.6 | 1.44, 1.13, 1.22 |
-| L5-gf16-short-ct | 0.27 | 8.14 | 7.80 | 3.37, 1.19, 1.21 | 0.17, 6.94, 6.55 | 1.57, 1.17, 1.19 |
-| L5-gf16-short-ot | 0.27 | 11.2 | 11.1 | 3.40, 1.12, 1.10 | 0.17, 8.55, 8.08 | 1.56, 1.31, 1.38 |
-| L5-gf16-fast-ct | 0.35 | 2.80 | 2.62 | 1.88, 1.38, 1.25 | 0.19, 2.63, 2.43 | 1.83, 1.07, 1.08 |
-| L5-gf16-fast-ot | 0.35 | 3.57 | 3.24 | 1.84, 1.31, 1.18 | 0.19, 3.11, 2.65 | 1.83, 1.15, 1.22 |
+| instance | keygen | sign | verify | speed-up over 0.1.3: keygen, sign, verify | the package's build: keygen, sign, verify | this crate's time over the package's |
+| L1-gf2-shorter-ct | 0.026 | 2.02 | 1.49 | 3.26, 1.66, 1.91 | 0.038, 2.61, 2.02 | 0.68, 0.77, 0.74 |
+| L1-gf2-shorter-ot | 0.026 | 3.30 | 3.30 | 3.25, 2.12, 2.14 | 0.037, 4.90, 4.38 | 0.69, 0.67, 0.76 |
+| L1-gf16-short-ct | 0.011 | 0.82 | 0.79 | 3.97, 1.94, 1.94 | 0.015, 0.84, 0.79 | 0.73, 0.97, 1.00 |
+| L1-gf16-short-ot | 0.011 | 0.97 | 0.98 | 3.99, 2.19, 2.17 | 0.015, 1.20, 1.07 | 0.71, 0.81, 0.92 |
+| L1-gf16-fast-ct | 0.013 | 0.27 | 0.25 | 4.39, 1.82, 1.78 | 0.026, 0.29, 0.27 | 0.50, 0.92, 0.93 |
+| L1-gf16-fast-ot | 0.013 | 0.29 | 0.28 | 4.40, 1.97, 1.94 | 0.026, 0.36, 0.32 | 0.49, 0.81, 0.88 |
+| L3-gf2-shorter-ct | 0.23 | 6.48 | 5.69 | 1.84, 1.40, 1.51 | 0.34, 8.73, 8.27 | 0.69, 0.74, 0.69 |
+| L3-gf2-shorter-ot | 0.23 | 8.84 | 8.28 | 1.94, 1.63, 1.67 | 0.33, 12.2, 11.0 | 0.68, 0.72, 0.75 |
+| L3-gf16-short-ct | 0.073 | 3.16 | 3.13 | 1.99, 1.44, 1.41 | 0.10, 4.74, 4.21 | 0.71, 0.67, 0.74 |
+| L3-gf16-short-ot | 0.068 | 4.33 | 4.16 | 2.12, 1.67, 1.69 | 0.10, 6.35, 5.86 | 0.67, 0.68, 0.71 |
+| L3-gf16-fast-ct | 0.071 | 0.96 | 0.90 | 2.56, 1.50, 1.47 | 0.12, 1.35, 1.22 | 0.60, 0.71, 0.74 |
+| L3-gf16-fast-ot | 0.071 | 1.07 | 1.05 | 2.58, 1.70, 1.62 | 0.12, 1.61, 1.40 | 0.59, 0.67, 0.75 |
+| L5-gf2-shorter-ct | 0.43 | 10.5 | 10.3 | 1.92, 1.49, 1.46 | 0.57, 15.8, 14.7 | 0.76, 0.66, 0.70 |
+| L5-gf2-shorter-ot | 0.43 | 13.1 | 12.7 | 1.91, 1.66, 1.67 | 0.57, 19.1, 17.6 | 0.76, 0.68, 0.72 |
+| L5-gf16-short-ct | 0.12 | 5.22 | 5.26 | 2.20, 1.52, 1.48 | 0.17, 6.94, 6.52 | 0.72, 0.75, 0.81 |
+| L5-gf16-short-ot | 0.12 | 6.56 | 6.56 | 2.20, 1.71, 1.72 | 0.17, 8.58, 8.20 | 0.71, 0.76, 0.80 |
+| L5-gf16-fast-ct | 0.13 | 1.90 | 1.82 | 2.74, 1.47, 1.42 | 0.19, 2.58, 2.41 | 0.66, 0.73, 0.76 |
+| L5-gf16-fast-ot | 0.13 | 2.33 | 2.05 | 2.76, 1.53, 1.58 | 0.19, 3.08, 2.64 | 0.66, 0.76, 0.78 |
 
-Eight instances whose runs differed by more than 5 % were measured again, and for each of their
-cells the table takes the pass whose runs agree better. The two runs of each side then agree
-within 5 % in 52 of the 54 cells, the others being the verification of L3-gf16-fast-ct (8.6 %)
-and the signing of L3-gf16-fast-ot (7.6 %). Against 0.1.2, key generation takes 1.70 to 5.75
-times less time (the most for the GF(2) instances), signing 1.11 to 1.38 times less and
-verification 1.08 to 1.25 times less. The package's build still generates keys 1.29 to 2.85
-times faster, and this crate signs in 0.95 to 1.86 times its time (less for L3-gf16-short-ct and
-L5-gf2-shorter-ct) and verifies in 1.02 to 1.96 times its time, the gap largest at level 1.
+Eleven instances whose runs differed by more than 5 % in the first pass (load average 2.8 to 3.3)
+were measured again (2.0 to 2.6), one of them a third time (1.7 to 2.9), and for each cell the table
+takes the pass whose runs agree best. The two runs of each side then agree within 5 % in 51 of the
+54 cells and within 9.9 % in all. Against 0.1.3, key generation takes 1.84 to 4.40 times less time,
+signing 1.40 to 2.19 times less and verification 1.41 to 2.17 times less, the most at level 1. This
+crate now takes 0.49 to 0.76 times the time of the package's build for key generation, 0.66 to 0.97
+for signing and 0.69 to 1.00 for verification, less in every cell but the verification of
+L1-gf16-short-ct, where the two are even (0.999).
 
-On an AMD EPYC (Zen 3, a virtual machine shared with other users, load average 105 to 145, so only
-the ratios carry over), per instance the package's AVX2 build, 0.1.2, 0.1.3, 0.1.3, 0.1.2 and the
-package's build again: key generation takes 1.65 to 2.73 times less time than in 0.1.2, signing
-1.33 to 1.84 times less and verification 1.37 to 1.83 times less. The package's build (gcc 13.3,
-`-O3 -maes -mvaes -mavx2`, the flags of the specification's Table 10) generates keys 2.1 to 4.2
-times faster, and this crate signs in 0.85 to 1.71 times its time (less for L1-gf2-shorter-ct
-and L5-gf16-fast) and verifies in 0.91 to 1.76 times its time.
+On an AMD EPYC (Zen 3, a virtual machine shared with other users, so only the ratios carry over),
+per instance and operation the package's AVX2 build, then 0.1.3 and this version alternating call by
+call in one program, twice, then the package's build again, the minimum and the median of 30, 12 and
+8 calls of each at levels 1, 3 and 5, glibc's thresholds for `mmap` and for trimming the heap raised
+for all (`MALLOC_MMAP_THRESHOLD_=16777216`, `MALLOC_TRIM_THRESHOLD_=67108864`), rustc 1.100.0, load
+average 120 to 121, measured on 2026-12-10: by the minima, key generation takes 2.43 to 8.44 times
+less time than in 0.1.3, signing 1.11 to 1.82 times less and verification 1.17 to 1.82 times less,
+and this crate takes 0.38 to 0.98 times the time of the package's build (gcc 13.3,
+`-O3 -maes -mvaes -mavx2`, the flags of the specification's Table 10) for key generation, 0.72 to
+0.98 for signing and 0.74 to 0.97 for verification. The minima of a side's two runs agree within 5 %
+in 160 of the 162 cells and within 20 % in all.
 
-Signing uses at most 13,848 bytes of stack on AArch64 and 12,648 on x86-64, key generation 4,544
-and 5,944, in every instance (side-channel-toolkit's `stack_depth`, the most of three fresh
-threads, without `zeroize`), since the large buffers are on the heap. The 32 KiB wipe is about 2.4
-times the largest.
+With glibc's defaults the large buffers of signing and verification may go back to the system
+between calls, depending on the layout of the heap, and bringing their pages back costs 2 to 3.5 µs
+a page on this machine. Run alone with the defaults, this crate signed in 0.99 to 1.15 times its
+time above, verified in 0.99 to 1.07 times and generated keys in 0.96 to 1.02 times, the most for
+signing with the correlated trees at level 1 and for L3-gf16-fast-ot and L5-gf16-fast-ot, while the
+package's build signed in 0.99 to 1.24 times its time. Under the defaults this crate takes 0.65 to
+1.06 times the package's time for signing, more for L1-gf2-shorter-ct (1.06) and L1-gf16-fast-ct
+(1.03), and 0.74 to 0.96 for verification. In a loop that keeps its signatures,
+MQOM3-L5-gf16-fast-ot signed in 1.21 times the time with the defaults, 445 page faults a signature
+against 3.5, and `MALLOC_TOP_PAD_=16777216` alone removed them. Where the large buffers start within
+a cache line (0 to 112 bytes modulo 128, in five instances) changed signing and verification by at
+most 1 %, the medians of three rounds.
+
+Signing uses at most 6,880 bytes of stack on AArch64 and 9,464 on x86-64, a pre-signature 6,912 and
+9,560, its completion 6,392 and 8,648, and key generation 3,888 and 5,768, in every instance
+(side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`), since
+the large buffers are on the heap. The 32 KiB wipe is about 3.4 times the largest.
 
 ## License
 
