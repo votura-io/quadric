@@ -1705,7 +1705,10 @@ mod tests {
             "FEAT_SHA3 on this processor: {sha3}, the dispatch takes EOR3: {}",
             eor3()
         );
-        assert_eq!(eor3(), sha3 && !cfg!(quadric_mayo_backend = "neon"));
+        // the dispatch sees the processor's features only with the feature `std`, the target's
+        // without it
+        let seen = cfg!(target_feature = "sha3") || (cfg!(feature = "std") && sha3);
+        assert_eq!(eor3(), seen && !cfg!(quadric_mayo_backend = "neon"));
         for &p in Params::ALL {
             with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
                 both_xors_match::<L, R, K, KP, O, OP>(&p, sha3)
