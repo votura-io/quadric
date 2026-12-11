@@ -3,6 +3,63 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `--cfg quadric_mayo_backend="neon"`: the NEON products with two `EOR` where the processor has
+  `EOR3` too (below), for the tests of that path and for comparisons.
+
+### Changed
+
+- On AArch64 targets whose target features lack the SHA-3 instructions (Linux on arm64, for one),
+  the NEON products detect FEAT_SHA3 at run time with the feature `std` and add their table lookups
+  three at a time with `EOR3` where the processor has it, as builds for `aarch64-apple-darwin`
+  always did. Each product has two entry points, with two `EOR` and with `EOR3`, both compiled for
+  NEON alone (the `EOR3` in inline assembly where the target lacks the feature, since the intrinsic
+  would not inline into code without it), and its wrapper picks one. `EOR3` is a
+  data-independent-time instruction (DDI 0487 M.d, C7.2.42). `--cfg quadric_mayo_backend="neon"`
+  keeps two `EOR`. On GitHub's Neoverse-N2 runners a build of 0.2.2 with `-C target-feature=+sha3`
+  verified 1.05 to 1.34 times faster than its default build, signed 1.02 to 1.17 times and expanded
+  secret keys up to 1.31 times: what the detection brings to such processors.
+- On x86-64 with AVX2, the expanded keys of MAYO_3 and MAYO_5, whose m-vectors are not whole limbs,
+  keep `P1` (and the public key `P2`) as AES-128-CTR gives them, and the products read the m-vectors
+  in place (MAYO-C's `PINV`): the expansion of a public key is the stream alone, and key generation,
+  the expansion of a secret key and signing with a compact key no longer unpack `P1`. The bytes read
+  past an m-vector land in padding nibbles of the products, which the right-hand side and the linear
+  system of signing clear and the encodings drop, and the expanded secret key zeroes the padding of
+  `L`, so that it equals its decoding. Other targets and processors keep whole limbs, and every
+  output is the same.
+- On AVX2 each part of a row of a product is walked by a loop of its own, with no test of which part
+  an entry is in (two entries a turn where a row keeps at most ten accumulators), and the code of
+  each product is one function without a call in its loops, so that the accumulators stay in
+  registers.
+- On AVX2 the tables of the signature in verification, public, come from a table of the field's
+  products (as MAYO-C's `mayo_S1_multabs`), and VAES keeps eight registers of two blocks in flight.
+- `compute_rhs` reduces by `f(z)` with four masked words a step instead of four products.
+- Decoding nibbles (the signature, `t`, `O`, the vinegar values) handles a byte at a time, which
+  vectorizes.
+- The deepest stack use is 5,240 bytes on x86-64 with AVX2 (4,776 for 0.2.2) and 4,336 on AArch64
+  (4,272), for signing with a compact key, both under the 8 KiB that the stack wipe covers.
+- On an AMD EPYC (Zen 3, with VAES), against 0.2.2 (the conditions of the README's x86-64 table):
+  the expansion of a public key takes 1.05 to 1.70 times less time (MAYO_3 and MAYO_5 1.70 and
+  1.54), key generation 1.03 to 1.40, the expansion of a secret key 1.04 to 1.38, signing with a
+  compact key 1.08 to 1.16, verification with a compact key 1.09 to 1.25 and with an expanded key
+  1.07 to 1.24, signing with an expanded key 1.00 to 1.06. Against the round-3 package's AVX2 build
+  this crate now takes 0.80 to 1.10 times its time for key generation, 0.95 to 1.12 for signing and
+  0.88 to 1.18 for verification through the NIST API, 0.87 to 1.21 for the expansion of a secret
+  key, 1.00 to 1.09 for that of a public key (1.74 to 1.76 for MAYO_3 and MAYO_5 in 0.2.2), 0.93 to
+  1.23 to sign and 0.81 to 1.08 to verify with expanded keys: ahead in 15 of the 28 cells, MAYO_2
+  behind in all seven of its own.
+- On the Apple M4, whose builds had `EOR3` already, every operation takes 0.97 to 1.02 times the
+  time of 0.2.2 (the conditions of the README's tables, two runs of each version alternated).
+  Against the round-3 package's NEON build, key generation, the expansion of a secret key and
+  signing take 11 to 33 % less time, verification 1.72 to 2.73 times less and the expansion of a
+  public key 35 to 48 % less, and against its reference build 7.2 to 16.3, 3.5 to 9.6 and 1.91 to
+  4.02 times less.
+- The README's x86-64 conditions say what glibc's defaults cost in the crate's benchmark: key
+  generation of MAYO_1, the first function that it runs, 1.81 times, the other cells within 2.4 %.
+
 ## [0.2.2] - 2026-12-10
 
 ### Changed

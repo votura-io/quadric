@@ -103,6 +103,12 @@
 //!
 //! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 on
 //! x86-64 processors that have it, and the portable products elsewhere. All give the same outputs.
+//! The NEON products add table lookups three at a time with `EOR3` where the processor has the
+//! SHA-3 instructions (FEAT_SHA3): always where the target enables them, as Apple's do, and on
+//! other targets where the feature `std` detects them at run time, as on Linux servers whose cores
+//! have them. `--cfg quadric_mayo_backend="neon"` keeps two `EOR` instead. On AVX2 the expanded
+//! keys of MAYO_3 and MAYO_5, whose m-vectors are not whole limbs, keep `P1` (and the public key
+//! `P2`) as the stream of AES-128-CTR gives them, which the products read in place, as MAYO-C does.
 //! AES-128-CTR, whose inputs are all public, uses the AES instructions where the processor has
 //! them (FEAT_AES, AES-NI, and VAES with AVX2 for two blocks a register) and the `aes` crate
 //! elsewhere. Building with `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the
@@ -244,8 +250,9 @@ impl core::error::Error for Error {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
-    /// NEON on AArch64: table lookups in registers (`TBL`), with `EOR3` where the target has the
-    /// SHA-3 instructions.
+    /// NEON on AArch64: table lookups in registers (`TBL`), with `EOR3` where the processor has
+    /// the SHA-3 instructions (enabled by the target, or detected at run time with the feature
+    /// `std`), unless built with `--cfg quadric_mayo_backend="neon"`.
     Neon,
     /// AVX2 on x86-64 processors that have it: table lookups in registers (`VPSHUFB`).
     Avx2,
@@ -313,12 +320,12 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
-/// AArch64 and 1.7 times on x86-64, which was at most 4,272 bytes on AArch64 macOS and 4,776 bytes
-/// on x86-64 Linux with AVX2 (2026-12-09, built without the feature `zeroize`, whose wipe a probe
-/// would see, and 5,208 on x86-64 before 0.2.2) and 5,192 without AVX2 (2026-12-03), each for
-/// signing with a compact key (rustc 1.100, the deepest word changed below the caller's frame,
-/// which a probe had filled with a pattern, in a new thread). On AArch64 macOS the depth changes
-/// from run to run, by up to 520 bytes, and less after a first call in the same thread.
+/// AArch64 and 1.6 times on x86-64, which was at most 4,336 bytes on AArch64 macOS and 5,240 bytes
+/// on x86-64 Linux with AVX2 (2026-12-10, built without the feature `zeroize`, whose wipe a probe
+/// would see, 4,776 in 0.2.2) and 5,192 without AVX2 (2026-12-03), each for signing with a compact
+/// key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had filled
+/// with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by up to
+/// 520 bytes, and less after a first call in the same thread.
 /// quadric-uov wipes about twice its use as well.
 /// A thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
@@ -479,6 +486,23 @@ fn keygen_core<
     seed: &[u8],
 ) -> PublicKey {
     let parts = expand_seed(p, seed);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if MB < 8 * L
+        && let Some(simd) = avx2::detect()
+    {
+        // P1 stays packed, as MAYO-C's key generation reads it: only P2, which becomes
+        // P1 O + P2, goes into whole limbs
+        let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
+        let mut p2 = wipe::Secret::new(p2);
+        let p3 = avx2::p3_upper::<L, R4, OP>(
+            simd,
+            p,
+            avx2::P1::Packed(&packed),
+            mvecs_mut::<L>(&mut p2),
+            &parts.o,
+        );
+        return public_key::<L, MB>(p, parts.pk_seed, &p3);
+    }
     let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
     // P2 becomes P1 O + P2, which depends on O
     let mut p2 = wipe::Secret::new(p2);
@@ -494,9 +518,13 @@ fn keygen_core<
     let p3 = neon::p3_upper::<L, R, OP>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let p3 = match avx2::detect() {
-        Some(simd) => {
-            avx2::p3_upper::<L, R4, OP>(simd, p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o)
-        }
+        Some(simd) => avx2::p3_upper::<L, R4, OP>(
+            simd,
+            p,
+            avx2::P1::Limbs(mvecs::<L>(&p1)),
+            mvecs_mut::<L>(&mut p2),
+            &parts.o,
+        ),
         None => portable(mvecs_mut::<L>(&mut p2)),
     };
     #[cfg(not(any(
@@ -508,13 +536,22 @@ fn keygen_core<
         all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     let p3 = portable(mvecs_mut::<L>(&mut p2));
+    public_key::<L, MB>(p, parts.pk_seed, &p3)
+}
+
+/// The compact public key `seed_pk ‖ P3` from the m-vectors of `P3`.
+fn public_key<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: [u8; PK_SEED_BYTES],
+    p3: &[[u64; L]],
+) -> PublicKey {
     let mut p3_bytes = vec![0u8; p.p3_bytes()];
-    gf16::pack_m_vecs::<L, MB>(&p3, &mut p3_bytes);
+    gf16::pack_m_vecs::<L, MB>(p3, &mut p3_bytes);
     // the public key, derived from the secret seed (ctgrind)
     ctgrind::public(&mut p3_bytes[..]);
     PublicKey {
         params: *p,
-        pk_seed: parts.pk_seed,
+        pk_seed,
         p3: p3_bytes,
     }
 }
@@ -636,6 +673,27 @@ impl SecretKey {
     ) -> ExpandedSecretKey {
         let p = &self.params;
         let mut parts = expand_seed(p, self.seed());
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if packed_layout(p)
+            && let Some(simd) = avx2::detect()
+        {
+            // P1 stays packed, as MAYO-C's `mayo_expand_sk` reads it
+            let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
+            let mut l = wipe::Secret::new(p2);
+            let p1 = avx2::P1::Packed(&packed);
+            avx2::p1p1t_times_o::<L, R4, OP>(simd, p, p1, &parts.o, mvecs_mut::<L>(&mut l));
+            // the bytes read past each m-vector of P1 land in the padding of L: zeroed, as an
+            // expanded key decoded from its bytes has it
+            matrix::clear_tails(mvecs_mut::<L>(&mut l), p.m());
+            return ExpandedSecretKey {
+                params: *p,
+                seed: self.seed,
+                o_bytes: core::mem::take(&mut *parts.o_bytes),
+                o: core::mem::take(&mut *parts.o),
+                p1: P1Store::Packed(packed),
+                l: core::mem::take(&mut *l),
+            };
+        }
         let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
         // L = (P1 + P1ᵀ) O + P2, secret from here on
         let mut l = wipe::Secret::new(p2);
@@ -654,7 +712,7 @@ impl SecretKey {
             Some(simd) => avx2::p1p1t_times_o::<L, R4, OP>(
                 simd,
                 p,
-                mvecs::<L>(&p1),
+                avx2::P1::Limbs(mvecs::<L>(&p1)),
                 &parts.o,
                 mvecs_mut::<L>(&mut l),
             ),
@@ -674,7 +732,7 @@ impl SecretKey {
             seed: self.seed,
             o_bytes: core::mem::take(&mut *parts.o_bytes),
             o: core::mem::take(&mut *parts.o),
-            p1,
+            p1: P1Store::Limbs(p1),
             l: core::mem::take(&mut *l),
         }
     }
@@ -716,8 +774,15 @@ impl SecretKey {
             K = k, O = o, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs, OP = o_pairs,
         ] => {
             let parts = expand_seed(p, self.seed());
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if packed_layout(p) {
+                let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
+                let p1 = P1View::Packed(&packed);
+                return sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, p1, &p2, false, msg, r);
+            }
             let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, &p1, &p2, false, msg, r)
+            let p1 = P1View::Limbs(&p1);
+            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, p1, &p2, false, msg, r)
         })
     }
 }
@@ -730,7 +795,7 @@ pub struct ExpandedSecretKey {
     seed: [u8; SK_SEED_BYTES_MAX],
     o_bytes: Vec<u8>,
     o: Vec<u8>,
-    p1: Vec<u64>,
+    p1: P1Store,
     l: Vec<u64>,
 }
 
@@ -803,11 +868,26 @@ impl ExpandedSecretKey {
         seed[..seed_bytes.len()].copy_from_slice(seed_bytes);
         let mut o = vec![0u8; p.v() * p.o()];
         gf16::decode(o_bytes, &mut o);
-        let mut p1 = vec![0u64; triangle(p.v()) * mvl];
         let mut l = vec![0u64; p.v() * p.o() * mvl];
-        with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-            gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
+        let p1 = with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
             gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(&mut l));
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if packed_layout(p) {
+                let mut packed = Vec::with_capacity(p1_bytes.len() + avx2::packed_slack::<L>(MB));
+                packed.extend_from_slice(p1_bytes);
+                packed.resize(p1_bytes.len() + avx2::packed_slack::<L>(MB), 0);
+                P1Store::Packed(packed)
+            } else {
+                let mut p1 = vec![0u64; triangle(p.v()) * mvl];
+                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
+                P1Store::Limbs(p1)
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            {
+                let mut p1 = vec![0u64; triangle(p.v()) * mvl];
+                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
+                P1Store::Limbs(p1)
+            }
         });
         Ok(Self {
             params: *p,
@@ -829,7 +909,11 @@ impl ExpandedSecretKey {
         seed.copy_from_slice(&self.seed[..p.sk_seed_bytes()]);
         o_bytes.copy_from_slice(&self.o_bytes);
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p1), p1);
+            match &self.p1 {
+                P1Store::Limbs(limbs) => gf16::pack_m_vecs::<L, MB>(mvecs::<L>(limbs), p1),
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                P1Store::Packed(packed) => p1.copy_from_slice(&packed[..p1.len()]),
+            }
             gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.l), l);
         });
         out
@@ -890,7 +974,8 @@ impl ExpandedSecretKey {
             L = m_vec_limbs, MB = m_bytes, VL = v_limbs, W = row_words,
             K = k, O = o, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs, OP = o_pairs,
         ] => {
-            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, &self.p1, &self.l, true, msg, r)
+            let p1 = self.p1.view();
+            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, p1, &self.l, true, msg, r)
         })
     }
 }
@@ -968,16 +1053,38 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
 
     /// `M` and `V P Vᵀ` of one attempt into `buf`, with the vinegar vectors `vdec`.
     #[allow(clippy::too_many_arguments, unused_variables)]
-    fn m_and_vpv<const L: usize, const R: usize, const R4: usize>(
+    fn m_and_vpv<const L: usize, const MB: usize, const R: usize, const R4: usize>(
         &mut self,
         p: &Params,
-        p1: &[[u64; L]],
+        p1: P1View<'_>,
         p2_or_l: &[[u64; L]],
         use_l: bool,
         vdec: &[u8],
         lambda: &[[u64; L]],
         buf: &mut matrix::SignBuffers,
     ) {
+        // P1 is packed only where the AVX2 products run ([`packed_layout`]). Elsewhere, which is
+        // not reached, it goes into whole limbs first
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let unpacked;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let p1 = match p1 {
+            P1View::Packed(bytes) if matches!(self, Self::Avx2 { .. }) => {
+                let p1 = avx2::P1::Packed(bytes);
+                return self.m_and_vpv_avx2::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
+            }
+            P1View::Packed(bytes) => {
+                let mut v = Vec::with_capacity(triangle(p.v()));
+                gf16::unpack_m_vecs_into::<L, MB>(&bytes[..p.p1_bytes()], &mut v);
+                unpacked = v;
+                &unpacked[..]
+            }
+            P1View::Limbs(p1) => mvecs::<L>(p1),
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let P1View::Limbs(p1) = p1;
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let p1 = mvecs::<L>(p1);
         match self {
             #[cfg(all(
                 target_arch = "aarch64",
@@ -989,14 +1096,33 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
                 neon::m_and_vpv::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
             }
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Self::Avx2 { simd, ot, vt } => {
-                avx2::v_multabs::<KP>(*simd, p, vdec, vt);
-                avx2::m_and_vpv::<L, R4, KP, OP>(*simd, p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
+            Self::Avx2 { .. } => {
+                let p1 = avx2::P1::Limbs(p1);
+                self.m_and_vpv_avx2::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
             }
             Self::Portable { om, vt } => {
                 matrix::masks_transposed(vdec, K, vt);
                 matrix::m_and_vpv::<L, K, O>(p, p1, p2_or_l, use_l, om, vt, lambda, buf);
             }
+        }
+    }
+
+    /// [`Self::m_and_vpv`] on AVX2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[allow(clippy::too_many_arguments)]
+    fn m_and_vpv_avx2<const L: usize, const R4: usize>(
+        &mut self,
+        p: &Params,
+        p1: avx2::P1<'_, L>,
+        p2_or_l: &[[u64; L]],
+        use_l: bool,
+        vdec: &[u8],
+        lambda: &[[u64; L]],
+        buf: &mut matrix::SignBuffers,
+    ) {
+        if let Self::Avx2 { simd, ot, vt } = self {
+            avx2::v_multabs::<KP>(*simd, p, vdec, vt);
+            avx2::m_and_vpv::<L, R4, KP, OP>(*simd, p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
         }
     }
 }
@@ -1022,7 +1148,7 @@ fn sign_core<
     p: &Params,
     seed: &[u8],
     o: &[u8],
-    p1: &[u64],
+    p1: P1View<'_>,
     p2_or_l: &[u64],
     use_l: bool,
     msg: &[u8],
@@ -1064,8 +1190,8 @@ fn sign_core<
         for (i, vi) in vdec.chunks_exact_mut(v).enumerate() {
             gf16::decode(&vbytes[i * p.v_bytes()..], vi);
         }
-        let (p1, p2_or_l) = (mvecs::<L>(p1), mvecs::<L>(p2_or_l));
-        products.m_and_vpv::<L, R, R4>(p, p1, p2_or_l, use_l, &vdec, &lambda, &mut buf);
+        let p2_or_l = mvecs::<L>(p2_or_l);
+        products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, &vdec, &lambda, &mut buf);
         matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
         matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), &mut a);
         gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
@@ -1145,13 +1271,23 @@ impl PublicKey {
     pub fn expand(&self) -> ExpandedPublicKey {
         let p = &self.params;
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-            let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let p12 = if packed_layout(p) {
+                P12::Packed(expand_p1_p2_packed::<L>(p, &self.pk_seed))
+            } else {
+                let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
+                P12::Limbs { p1, p2 }
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let p12 = {
+                let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
+                P12::Limbs { p1, p2 }
+            };
             let mut p3 = Vec::with_capacity(triangle(p.o()));
             gf16::unpack_m_vecs_into::<L, MB>(&self.p3, &mut p3);
             ExpandedPublicKey {
                 params: *p,
-                p1,
-                p2,
+                p12,
                 p3: p3.into_flattened(),
             }
         })
@@ -1168,9 +1304,92 @@ impl PublicKey {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExpandedPublicKey {
     params: Params,
-    p1: Vec<u64>,
-    p2: Vec<u64>,
+    p12: P12,
     p3: Vec<u64>,
+}
+
+/// `P1` and `P2` of an expanded public key, as the verification of this processor reads them.
+#[derive(Clone, PartialEq, Eq)]
+enum P12 {
+    /// Each m-vector in `L` whole limbs, its padding zero.
+    Limbs { p1: Vec<u64>, p2: Vec<u64> },
+    /// The bytes of `P1 ‖ P2` as the stream of AES-128-CTR gives them, `MB` bytes an m-vector, then
+    /// the zero bytes that the products read past the last one ([`avx2::packed_slack`]): where an
+    /// m-vector has padding (MAYO_3 and MAYO_5) and the processor AVX2, whose products read the
+    /// m-vectors in place, as MAYO-C's `PINV`. The expansion is then the stream alone.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Packed(Vec<u8>),
+}
+
+/// `P1` of an expanded secret key, as the products of signing on this processor read it.
+#[derive(Clone, PartialEq, Eq)]
+enum P1Store {
+    /// Each m-vector in `L` whole limbs, its padding zero.
+    Limbs(Vec<u64>),
+    /// The `MB` bytes of each m-vector as the stream gives them, then [`avx2::packed_slack`] zero
+    /// bytes, where [`packed_layout`] holds.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Packed(Vec<u8>),
+}
+
+impl P1Store {
+    fn view(&self) -> P1View<'_> {
+        match self {
+            Self::Limbs(p1) => P1View::Limbs(p1),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Packed(bytes) => P1View::Packed(bytes),
+        }
+    }
+}
+
+/// `P1` as signing reads it: from an expanded secret key ([`P1Store`]) or expanded for one
+/// signature.
+#[derive(Clone, Copy)]
+enum P1View<'a> {
+    Limbs(&'a [u64]),
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Packed(&'a [u8]),
+}
+
+/// `P1` packed and `P2` in whole limbs, from one pass of the stream: the products of key
+/// generation and of the secret key read `P1` in place and accumulate into `P2`, as MAYO-C's
+/// `expand_P1_P2` with `keep_p2_packed = 0`. `P1` keeps the slack that its readers need, zeroed.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn expand_p1_packed_p2<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (Vec<u8>, Vec<u64>) {
+    let mut packed = expand_p1_p2_packed::<L>(p, pk_seed);
+    let (n1, n2) = (triangle(p.v()) * MB, p.v() * p.o() * MB);
+    let mut p2 = Vec::with_capacity(p.v() * p.o());
+    gf16::unpack_m_vecs_into::<L, MB>(&packed[n1..n1 + n2], &mut p2);
+    let slack = avx2::packed_slack::<L>(MB);
+    packed.truncate(n1 + slack);
+    packed[n1..].fill(0);
+    (packed, p2.into_flattened())
+}
+
+/// Whether expanded public keys keep `P1 ‖ P2` packed ([`P12::Packed`]): where an m-vector has
+/// padding and the products of verification run on AVX2, detected at run time as theirs.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn packed_layout(p: &Params) -> bool {
+    p.m_bytes() < 8 * p.m_vec_limbs() && avx2::detect().is_some()
+}
+
+/// `P1 ‖ P2` packed ([`P12::Packed`]): the `MB` bytes of the m-vectors as the stream gives them,
+/// then the zero slack.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn expand_p1_p2_packed<const L: usize>(p: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> Vec<u8> {
+    let mb = p.m_bytes();
+    let len = (triangle(p.v()) + p.v() * p.o()) * mb;
+    let slack = avx2::packed_slack::<L>(mb);
+    let mut out = Vec::with_capacity(len + slack);
+    let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
+    ctr.fill_uninit(&mut out.spare_capacity_mut()[..len]);
+    // SAFETY: the stream wrote the first `len` bytes, inside the capacity.
+    unsafe { out.set_len(len) };
+    out.resize(len + slack, 0);
+    out
 }
 
 impl core::fmt::Debug for ExpandedPublicKey {
@@ -1198,10 +1417,22 @@ impl ExpandedPublicKey {
                 gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut vecs);
                 vecs.into_flattened()
             };
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let p12 = if packed_layout(p) {
+                let len = b1.len() + b2.len();
+                let mut packed = Vec::with_capacity(len + avx2::packed_slack::<L>(MB));
+                packed.extend_from_slice(b1);
+                packed.extend_from_slice(b2);
+                packed.resize(len + avx2::packed_slack::<L>(MB), 0);
+                P12::Packed(packed)
+            } else {
+                P12::Limbs { p1: unpack(b1), p2: unpack(b2) }
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let p12 = P12::Limbs { p1: unpack(b1), p2: unpack(b2) };
             Ok(Self {
                 params: *p,
-                p1: unpack(b1),
-                p2: unpack(b2),
+                p12,
                 p3: unpack(b3),
             })
         })
@@ -1214,8 +1445,17 @@ impl ExpandedPublicKey {
         let (b1, rest) = out.split_at_mut(p.p1_bytes());
         let (b2, b3) = rest.split_at_mut(p.p2_bytes());
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p1), b1);
-            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p2), b2);
+            match &self.p12 {
+                P12::Limbs { p1, p2 } => {
+                    gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p1), b1);
+                    gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p2), b2);
+                }
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                P12::Packed(packed) => {
+                    b1.copy_from_slice(&packed[..b1.len()]);
+                    b2.copy_from_slice(&packed[b1.len()..][..b2.len()]);
+                }
+            }
             gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.p3), b3);
         });
         out
@@ -1256,21 +1496,36 @@ impl ExpandedPublicKey {
         let (t, lambda) = target_and_lambda::<L, MB>(p, digest, &sig.salt);
         let mut s = vec![0u8; p.k() * p.n()];
         gf16::decode(&sig.s, &mut s);
-        let (p1, p2, p3) = (
-            mvecs::<L>(&self.p1),
-            mvecs::<L>(&self.p2),
-            mvecs::<L>(&self.p3),
-        );
+        let p3 = mvecs::<L>(&self.p3);
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
             not(quadric_mayo_backend = "portable")
         ))]
-        let mut sps = neon::sps::<L, R, KP>(p, p1, p2, p3, &s, &lambda);
+        let mut sps = {
+            let P12::Limbs { p1, p2 } = &self.p12;
+            neon::sps::<L, R, KP>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+        };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        let mut sps = match avx2::detect() {
-            Some(simd) => avx2::sps::<L, R4, KP>(simd, p, p1, p2, p3, &s, &lambda),
-            None => matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda),
+        let mut sps = match (&self.p12, avx2::detect()) {
+            (P12::Limbs { p1, p2 }, Some(simd)) => {
+                let p12 = avx2::P12::Limbs(mvecs::<L>(p1), mvecs::<L>(p2));
+                avx2::sps::<L, R4, KP>(simd, p, p12, p3, &s, &lambda)
+            }
+            (P12::Packed(packed), Some(simd)) => {
+                avx2::sps::<L, R4, KP>(simd, p, avx2::P12::Packed(packed), p3, &s, &lambda)
+            }
+            (P12::Limbs { p1, p2 }, None) => {
+                matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+            }
+            // not reached: a key is packed only where AVX2 was detected, as it is here
+            (P12::Packed(packed), None) => {
+                let (p1, p2) = packed[..p.p1_bytes() + p.p2_bytes()].split_at(p.p1_bytes());
+                let (mut v1, mut v2) = (Vec::new(), Vec::new());
+                gf16::unpack_m_vecs_into::<L, MB>(p1, &mut v1);
+                gf16::unpack_m_vecs_into::<L, MB>(p2, &mut v2);
+                matrix::sps::<L, K>(p, &v1, &v2, p3, &s, &lambda)
+            }
         };
         #[cfg(not(any(
             all(
@@ -1280,7 +1535,10 @@ impl ExpandedPublicKey {
             ),
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
-        let mut sps = matrix::sps::<L, K>(p, p1, p2, p3, &s, &lambda);
+        let mut sps = {
+            let P12::Limbs { p1, p2 } = &self.p12;
+            matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+        };
         let mut y = vec![0u8; p.m()];
         matrix::compute_rhs(p, &mut sps, &vec![0u8; p.m()], &mut y);
         bool::from(y.ct_eq(&t))

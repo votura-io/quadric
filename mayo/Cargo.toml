@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mayo"
-version = "0.2.2"
+version = "0.2.3"
 description = "The MAYO signature scheme of the NIST round-3 submission (MAYO_1, MAYO_2, MAYO_3, MAYO_5), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mayo"
 readme = "README.md"
@@ -87,10 +87,11 @@ name = "signature"
 required-features = ["signature"]
 
 # `--cfg quadric_mayo_backend="portable"` (in RUSTFLAGS) forces the portable products and the
-# `aes` crate (`Backend::selected`). `"aesni"` keeps AES-128-CTR on AES-NI where VAES is there too.
+# `aes` crate (`Backend::selected`). `"aesni"` keeps AES-128-CTR on AES-NI where VAES is there too,
+# `"neon"` keeps the NEON products on two `EOR` where the processor has `EOR3` (FEAT_SHA3) too.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_mayo_backend, values("portable", "aesni"))']
+check-cfg = ['cfg(quadric_mayo_backend, values("portable", "aesni", "neon"))']
 
 [package.metadata.docs.rs]
 features = ["signature"]

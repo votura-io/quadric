@@ -153,8 +153,10 @@ impl Ctr {
         }
     }
 
-    /// The next `out.len()` bytes of the stream, into memory that need not be initialized.
-    fn fill_uninit(&mut self, out: &mut [MaybeUninit<u8>]) {
+    /// The next `out.len()` bytes of the stream, into memory that need not be initialized. A pass
+    /// whose length is not a whole number of blocks drops the rest of its last block: the next
+    /// pass starts at the next block.
+    pub(crate) fn fill_uninit(&mut self, out: &mut [MaybeUninit<u8>]) {
         let blocks = out.len().div_ceil(16);
         assert!(
             u32::try_from(self.next + blocks).is_ok(),
@@ -552,7 +554,7 @@ mod vaes {
 
     /// Registers of two blocks encrypted together, so that the AES units need not wait for one
     /// register's rounds.
-    const REGS: usize = 4;
+    const REGS: usize = 8;
 
     /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
     /// `aesni::fill`.

@@ -19,6 +19,7 @@
 //! reference's `m_vec_mul_add` multiplies four times. The sums are the same.
 
 use alloc::{vec, vec::Vec};
+use core::hint::black_box;
 
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
@@ -416,7 +417,7 @@ pub(crate) fn m_and_vpv<const L: usize, const K: usize, const O: usize>(
 }
 
 /// Clears the elements past `m` in the last limb of each m-vector.
-fn clear_tails<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
+pub(crate) fn clear_tails<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
     if !m.is_multiple_of(16) {
         let mask = (1u64 << ((m % 16) * 4)) - 1;
         for v in vecs {
@@ -438,21 +439,36 @@ pub(crate) fn compute_rhs<const L: usize>(
     let (m, k) = (p.m(), p.k());
     clear_tails(vpv, m);
     let top_pos = ((m - 1) % 16) * 4;
+    // the tail of f times 1, x, x² and x³, an element a nibble: `top · f` is the sum of those that
+    // the bits of `top` select (public constants, so four masks for the four products of `mul`)
     let f = p.f_tail();
+    let tails: [u64; 4] = core::array::from_fn(|i| {
+        f.iter().enumerate().fold(0, |sum, (jj, &fj)| {
+            sum | u64::from(gf16::mul(fj, 1 << i)) << (4 * jj)
+        })
+    });
     let mut temp = [0u64; L];
     for (row, col) in p.whip().rev() {
         // times z: every element one place up, the element of degree m − 1 out. The reference
         // leaves the element pushed past m − 1 in the last limb, where nothing reads it.
-        let top = ((temp[L - 1] >> top_pos) & 0xf) as u8;
+        let top = (temp[L - 1] >> top_pos) & 0xf;
         temp[L - 1] <<= 4;
         for j in (0..L - 1).rev() {
             temp[j + 1] ^= temp[j] >> 60;
             temp[j] <<= 4;
         }
-        // z^m = f(z) − z^m, as −1 = 1
-        for (jj, &fj) in f.iter().enumerate() {
-            temp[0] ^= u64::from(gf16::mul(top, fj)) << (4 * jj);
-        }
+        // z^m = f(z) − z^m, as −1 = 1. The masks go through `black_box`, as in `gf16::mul`, so
+        // that no select on the secret `top` becomes a branch.
+        let masks = black_box([
+            0u64.wrapping_sub(top & 1),
+            0u64.wrapping_sub((top >> 1) & 1),
+            0u64.wrapping_sub((top >> 2) & 1),
+            0u64.wrapping_sub((top >> 3) & 1),
+        ]);
+        temp[0] ^= (masks[0] & tails[0])
+            ^ (masks[1] & tails[1])
+            ^ (masks[2] & tails[2])
+            ^ (masks[3] & tails[3]);
         add(&mut temp, &vpv[row * k + col]);
         if row != col {
             add(&mut temp, &vpv[col * k + row]);

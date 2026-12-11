@@ -156,6 +156,65 @@ fn multab2(t: &Tables, a: u8, b: u8) -> __m128i {
     _mm_or_si128(multab1(t, a), _mm_slli_epi16::<4>(multab1(t, b)))
 }
 
+/// The products of the field, `a·b` in byte `b` of row `a`, for the tables of public scalars.
+static PRODUCTS: [[u8; 16]; 16] = {
+    let mut table = [[0u8; 16]; 16];
+    let mut a = 0;
+    while a < 16 {
+        let mut b = 0;
+        while b < 16 {
+            let mut p = 0u8;
+            let mut i = 0;
+            while i < 4 {
+                if (a >> i) & 1 == 1 {
+                    p ^= (b as u8) << i;
+                }
+                i += 1;
+            }
+            // x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2, as `gf16::mul`
+            let top = p & 0xf0;
+            table[a][b] = (p ^ (top >> 4) ^ (top >> 3)) & 0x0f;
+            b += 1;
+        }
+        a += 1;
+    }
+    table
+};
+
+/// [`multabs`] for public scalars, the signature in verification: each table from two rows of
+/// [`PRODUCTS`] that the scalars index, as MAYO-C's `mayo_S1_multabs`, where `multabs` computes
+/// every table without a load at an index that could be secret.
+#[target_feature(enable = "avx2")]
+fn multabs_public<const NP: usize>(
+    rows: usize,
+    count: usize,
+    scalar: impl Fn(usize, usize) -> u8,
+    out: &mut Vec<[[u8; 16]; NP]>,
+) {
+    debug_assert_eq!(count.div_ceil(2), NP);
+    out.clear();
+    for r in 0..rows {
+        let mut tables = [[0u8; 16]; NP];
+        for (pair, table) in tables.iter_mut().enumerate() {
+            let a = &PRODUCTS[usize::from(scalar(r, 2 * pair) & 0xf)];
+            let b = if 2 * pair + 1 < count {
+                &PRODUCTS[usize::from(scalar(r, 2 * pair + 1) & 0xf)]
+            } else {
+                &PRODUCTS[0]
+            };
+            // SAFETY: the loads read the sixteen bytes of a row and the store writes those of
+            // `table`. The shift of 16-bit lanes moves no bit across a byte, every product being
+            // below 16.
+            unsafe {
+                let a = _mm_loadu_si128(a.as_ptr().cast());
+                let b = _mm_slli_epi16::<4>(_mm_loadu_si128(b.as_ptr().cast()));
+                _mm_storeu_si128(table.as_mut_ptr().cast(), _mm_or_si128(a, b));
+            }
+        }
+        out.push(tables);
+    }
+}
+
 /// The tables of `rows` rows of scalars, `NP` tables of two scalars each, as the NEON backend's:
 /// table `p` of row `r` holds `scalar(r, 2p)` and `scalar(r, 2p + 1)`, the latter zero past `count`.
 #[target_feature(enable = "avx2")]
@@ -232,13 +291,31 @@ fn madd_entry<const L: usize, const R: usize, const NP: usize>(
     e: &[u64; L],
     tables: &[[u8; 16]; NP],
 ) {
+    // SAFETY: an m-vector has its 8·L bytes.
+    unsafe { madd_at::<L, R, NP>(t, acc, e.as_ptr().cast(), tables) }
+}
+
+/// [`madd_entry`] for the m-vector whose 8·L bytes start at `e`, where they need not be whole
+/// limbs: in the packed layout (`MB` bytes an m-vector, [`Run::Packed`]) the bytes past the first
+/// `MB` belong to the next m-vector, and their products land in the padding of the results, which
+/// the caller ignores.
+///
+/// # Safety
+/// The 8·L bytes from `e` are readable.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_at<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Acc<R, NP>,
+    e: *const u8,
+    tables: &[[u8; 16]; NP],
+) {
     debug_assert_eq!(L.div_ceil(4), R);
     let mut lo = [_mm256_setzero_si256(); R];
     let mut hi = [_mm256_setzero_si256(); R];
-    let bytes = e.as_ptr().cast::<u8>();
     for c in 0..R {
-        // SAFETY: `e` has 8·L ≥ 32 bytes and the offset leaves 32 of them.
-        let x = unsafe { _mm256_loadu_si256(bytes.add(offset::<L, R>(c)).cast()) };
+        // SAFETY: 8·L ≥ 32 bytes are readable from `e` and the offset leaves 32 of them.
+        let x = unsafe { _mm256_loadu_si256(e.add(offset::<L, R>(c)).cast()) };
         lo[c] = _mm256_and_si256(x, t.low);
         hi[c] = _mm256_and_si256(_mm256_srli_epi16::<4>(x), t.low);
     }
@@ -267,11 +344,14 @@ fn disentangle(t: &Tables, low: __m256i, high: __m256i) -> (__m256i, __m256i) {
 /// `out[first + j·stride] += product j` for the `n ≤ 2·NP` products of a row. The last 32 bytes of
 /// each m-vector are read before the others are written, so that the limbs that two loads share
 /// are added once.
+///
+/// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
+/// each product, called from one place, which LLVM inlines whatever its size.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn flush<const L: usize, const R: usize, const NP: usize>(
+fn flush<const L: usize, const R: usize, const NP: usize, Site>(
     t: &Tables,
-    acc: &Acc<R, NP>,
+    acc: Acc<R, NP>,
     n: usize,
     out: &mut [[u64; L]],
     first: usize,
@@ -317,6 +397,13 @@ type Chunk<const NP: usize> = [[__m256i; 2]; NP];
 /// by 29 %, 24 slowed MAYO_3 by 8 to 29 %.
 const SINGLE_PASS_MAX: usize = 12;
 
+/// The most accumulators with which the runs of whole slices take two entries a turn of the loop:
+/// with 12 (six tables a load, those of `k` for MAYO_3 and MAYO_5) the second entry's nibbles
+/// spilled to the stack at every turn and slowed verification by 8 to 19 % on the EPYC, with 10
+/// (the tables of `k` for MAYO_1, of `o` for MAYO_3) and 6 (of `k` for MAYO_2) the loops stay in
+/// registers, and MAYO_2's take MAYO-C's 21 instructions an entry.
+const UNROLL_MAX: usize = 10;
+
 /// [`madd_entry`] for load `c` of the m-vector only.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -327,8 +414,25 @@ fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
     c: usize,
     tables: &[[u8; 16]; NP],
 ) {
-    // SAFETY: `e` has 8·L ≥ 32 bytes and the offset leaves 32 of them.
-    let x = unsafe { _mm256_loadu_si256(e.as_ptr().cast::<u8>().add(offset::<L, R>(c)).cast()) };
+    // SAFETY: an m-vector has its 8·L bytes.
+    unsafe { madd_chunk_at::<L, R, NP>(t, acc, e.as_ptr().cast(), c, tables) }
+}
+
+/// [`madd_chunk`] for the m-vector whose 8·L bytes start at `e`, as [`madd_at`].
+///
+/// # Safety
+/// The 8·L bytes from `e` are readable.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_chunk_at<const L: usize, const R: usize, const NP: usize>(
+    t: &Tables,
+    acc: &mut Chunk<NP>,
+    e: *const u8,
+    c: usize,
+    tables: &[[u8; 16]; NP],
+) {
+    // SAFETY: 8·L ≥ 32 bytes are readable from `e` and the offset leaves 32 of them.
+    let x = unsafe { _mm256_loadu_si256(e.add(offset::<L, R>(c)).cast()) };
     let lo = _mm256_and_si256(x, t.low);
     let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(x), t.low);
     for (pair, table) in acc.iter_mut().zip(tables) {
@@ -341,12 +445,15 @@ fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
 /// [`flush`] for load `c`. The last load of an m-vector whose limbs are not a multiple of 4
 /// repeats, in its first `32·R − 8·L` bytes, limbs that the pass of the load before added already:
 /// only the bytes past them are added.
+///
+/// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
+/// each product, called from one place, which LLVM inlines whatever its size.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[target_feature(enable = "avx2")]
-fn flush_chunk<const L: usize, const R: usize, const NP: usize>(
+fn flush_chunk<const L: usize, const R: usize, const NP: usize, Site>(
     t: &Tables,
-    acc: &Chunk<NP>,
+    acc: Chunk<NP>,
     c: usize,
     n: usize,
     out: &mut [[u64; L]],
@@ -377,34 +484,344 @@ fn flush_chunk<const L: usize, const R: usize, const NP: usize>(
     }
 }
 
-/// One row of a product: `out[first + j·stride] += Σ s_j · e` over the pairs `(e, tables)` that
-/// `pairs()` yields, for the `n ≤ 2·NP` scalars, in one pass if the accumulators fit
-/// ([`SINGLE_PASS_MAX`]), else one load of 32 bytes at a time.
+/// The entries of a row of a product that go with consecutive tables: entry `i` with `tables[i]`.
+/// A row is two runs, the second often [`Run::NONE`], each walked by a loop of its own: up to 0.2.2
+/// a row was an iterator, and a chain of two cost each entry a test of which half it was in.
+#[derive(Clone, Copy)]
+enum Run<'a, const L: usize, const NP: usize> {
+    /// Entry `i` is `entries[i]`.
+    Slice {
+        entries: &'a [[u64; L]],
+        tables: &'a [[[u8; 16]; NP]],
+    },
+    /// Entry `i` is `entries[first + i·step]`, column `first` of a matrix of `step` columns.
+    Strided {
+        entries: &'a [[u64; L]],
+        first: usize,
+        step: usize,
+        tables: &'a [[[u8; 16]; NP]],
+    },
+    /// Entry `i` is entry `(i, r)` of the upper triangular `dim × dim` matrix `entries` stored row
+    /// by row ([`row_start`]). From entry `(c, r)` to entry `(c + 1, r)` the index grows by
+    /// `dim − c − 1`, as MAYO-C's `pos += V_MAX − c − 1` in `P1t_times_Vt`.
+    Column {
+        entries: &'a [[u64; L]],
+        dim: usize,
+        r: usize,
+        tables: &'a [[[u8; 16]; NP]],
+    },
+    /// Entry `i` is the m-vector whose bytes start at `bytes[i·stride]`, `stride` the bytes of an
+    /// m-vector packed (`MB`, MAYO-C's `PINV`). Each entry's loads read 8·L bytes, so `bytes`
+    /// holds 8·L − `stride` more past the last entry ([`packed_slack`]).
+    Packed {
+        bytes: &'a [u8],
+        stride: usize,
+        tables: &'a [[[u8; 16]; NP]],
+    },
+    /// [`Run::Column`] of the upper triangular `dim × dim` matrix packed in `bytes` as in
+    /// [`Run::Packed`]: entry `(c, r)` starts at byte `(row_start(dim, c) + r − c)·stride`.
+    PackedColumn {
+        bytes: &'a [u8],
+        stride: usize,
+        dim: usize,
+        r: usize,
+        tables: &'a [[[u8; 16]; NP]],
+    },
+}
+
+/// The bytes that the products of verification read past the last m-vector packed: the 8·L − MB
+/// past its `MB` bytes, kept zero at the end of an expanded public key ([`Run::Packed`]).
+pub(crate) const fn packed_slack<const L: usize>(mb: usize) -> usize {
+    8 * L - mb
+}
+
+/// The start of the walk of a packed run: the first entry, after the check that every entry's 8·L
+/// bytes are inside `bytes`.
+#[inline(always)]
+fn packed_start<const L: usize, T>(bytes: &[u8], stride: usize, tables: &[T]) -> *const u8 {
+    if let Some(last) = tables.len().checked_sub(1) {
+        assert!(
+            last * stride + 8 * L <= bytes.len(),
+            "a packed run reads past its bytes"
+        );
+    }
+    bytes.as_ptr()
+}
+
+impl<const L: usize, const NP: usize> Run<'_, L, NP> {
+    /// No entry.
+    const NONE: Self = Run::Slice {
+        entries: &[],
+        tables: &[],
+    };
+}
+
+/// `acc + Σ_i entry_i · tables_i` over a run ([`madd_entry`] for each entry). The loops stay in
+/// functions with AVX2 (no closure through an iterator's `fold`, whose code has no AVX2 and so
+/// cannot take the products in), and the accumulators go in and out by value: their address never
+/// escapes to a function that is not inlined, so LLVM keeps them in registers through the loops.
+///
+/// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
+/// each product, called from one place, which LLVM inlines whatever its size.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
+fn madd_run<const L: usize, const R: usize, const NP: usize, Site>(
     t: &Tables,
-    pairs: impl Fn() -> I,
+    mut acc: Acc<R, NP>,
+    run: Run<'_, L, NP>,
+) -> Acc<R, NP> {
+    match run {
+        Run::Slice { entries, tables } if 2 * R * NP <= UNROLL_MAX => {
+            // two entries a turn of the loop, as MAYO-C's loops come out of GCC
+            let n = entries.len().min(tables.len());
+            let (e2, e1) = entries[..n].as_chunks::<2>();
+            let (t2, t1) = tables[..n].as_chunks::<2>();
+            for (e, table) in e2.iter().zip(t2) {
+                madd_entry(t, &mut acc, &e[0], &table[0]);
+                madd_entry(t, &mut acc, &e[1], &table[1]);
+            }
+            for (e, table) in e1.iter().zip(t1) {
+                madd_entry(t, &mut acc, e, table);
+            }
+        }
+        Run::Slice { entries, tables } => {
+            for (e, table) in entries.iter().zip(tables) {
+                madd_entry(t, &mut acc, e, table);
+            }
+        }
+        Run::Strided {
+            entries,
+            first,
+            step,
+            tables,
+        } => {
+            let mut pos = first;
+            for table in tables {
+                madd_entry(t, &mut acc, &entries[pos], table);
+                pos += step;
+            }
+        }
+        Run::Column {
+            entries,
+            dim,
+            r,
+            tables,
+        } => {
+            let mut pos = r;
+            for (c, table) in tables.iter().enumerate() {
+                madd_entry(t, &mut acc, &entries[pos], table);
+                pos += dim - 1 - c;
+            }
+        }
+        Run::Packed {
+            bytes,
+            stride,
+            tables,
+        } if 2 * R * NP <= UNROLL_MAX => {
+            let mut e = packed_start::<L, _>(bytes, stride, tables);
+            let (t2, t1) = tables.as_chunks::<2>();
+            for table in t2 {
+                // SAFETY: entries i and i + 1 start `i·stride` and `(i + 1)·stride` bytes into
+                // `bytes`, which holds the 8·L bytes of each (`packed_start`).
+                unsafe {
+                    madd_at::<L, R, NP>(t, &mut acc, e, &table[0]);
+                    madd_at::<L, R, NP>(t, &mut acc, e.wrapping_add(stride), &table[1]);
+                }
+                e = e.wrapping_add(2 * stride);
+            }
+            if let [table] = t1 {
+                // SAFETY: as above, for the last entry.
+                unsafe { madd_at::<L, R, NP>(t, &mut acc, e, table) };
+            }
+        }
+        Run::Packed {
+            bytes,
+            stride,
+            tables,
+        } => {
+            let mut e = packed_start::<L, _>(bytes, stride, tables);
+            for table in tables {
+                // SAFETY: entry i starts `i·stride` bytes into `bytes`, which holds its 8·L bytes
+                // (`packed_start`).
+                unsafe {
+                    madd_at::<L, R, NP>(t, &mut acc, e, table);
+                };
+                e = e.wrapping_add(stride);
+            }
+        }
+        Run::PackedColumn {
+            bytes,
+            stride,
+            dim,
+            r,
+            tables,
+        } => {
+            let mut pos = r * stride;
+            for (c, table) in tables.iter().enumerate() {
+                let e = &bytes[pos..][..8 * L];
+                // SAFETY: `e` holds the 8·L bytes of the entry.
+                unsafe { madd_at::<L, R, NP>(t, &mut acc, e.as_ptr(), table) };
+                pos += (dim - 1 - c) * stride;
+            }
+        }
+    }
+    acc
+}
+
+/// [`madd_run`] for load `c` of the m-vectors only ([`madd_chunk`]).
+///
+/// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
+/// each product, called from one place, which LLVM inlines whatever its size.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
+    t: &Tables,
+    mut acc: Chunk<NP>,
+    run: Run<'_, L, NP>,
+    c: usize,
+) -> Chunk<NP> {
+    match run {
+        Run::Slice { entries, tables } if 2 * NP <= UNROLL_MAX => {
+            let n = entries.len().min(tables.len());
+            let (e2, e1) = entries[..n].as_chunks::<2>();
+            let (t2, t1) = tables[..n].as_chunks::<2>();
+            for (e, table) in e2.iter().zip(t2) {
+                madd_chunk::<L, R, NP>(t, &mut acc, &e[0], c, &table[0]);
+                madd_chunk::<L, R, NP>(t, &mut acc, &e[1], c, &table[1]);
+            }
+            for (e, table) in e1.iter().zip(t1) {
+                madd_chunk::<L, R, NP>(t, &mut acc, e, c, table);
+            }
+        }
+        Run::Slice { entries, tables } => {
+            for (e, table) in entries.iter().zip(tables) {
+                madd_chunk::<L, R, NP>(t, &mut acc, e, c, table);
+            }
+        }
+        Run::Strided {
+            entries,
+            first,
+            step,
+            tables,
+        } => {
+            let mut pos = first;
+            for table in tables {
+                madd_chunk::<L, R, NP>(t, &mut acc, &entries[pos], c, table);
+                pos += step;
+            }
+        }
+        Run::Column {
+            entries,
+            dim,
+            r,
+            tables,
+        } => {
+            let mut pos = r;
+            for (i, table) in tables.iter().enumerate() {
+                madd_chunk::<L, R, NP>(t, &mut acc, &entries[pos], c, table);
+                pos += dim - 1 - i;
+            }
+        }
+        Run::Packed {
+            bytes,
+            stride,
+            tables,
+        } if 2 * NP <= UNROLL_MAX => {
+            let mut e = packed_start::<L, _>(bytes, stride, tables);
+            let (t2, t1) = tables.as_chunks::<2>();
+            for table in t2 {
+                // SAFETY: entries i and i + 1 start `i·stride` and `(i + 1)·stride` bytes into
+                // `bytes`, which holds the 8·L bytes of each (`packed_start`).
+                unsafe {
+                    madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, &table[0]);
+                    let next = e.wrapping_add(stride);
+                    madd_chunk_at::<L, R, NP>(t, &mut acc, next, c, &table[1]);
+                }
+                e = e.wrapping_add(2 * stride);
+            }
+            if let [table] = t1 {
+                // SAFETY: as above, for the last entry.
+                unsafe { madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, table) };
+            }
+        }
+        Run::Packed {
+            bytes,
+            stride,
+            tables,
+        } => {
+            let mut e = packed_start::<L, _>(bytes, stride, tables);
+            for table in tables {
+                // SAFETY: entry i starts `i·stride` bytes into `bytes`, which holds its 8·L bytes
+                // (`packed_start`).
+                unsafe {
+                    madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, table);
+                };
+                e = e.wrapping_add(stride);
+            }
+        }
+        Run::PackedColumn {
+            bytes,
+            stride,
+            dim,
+            r,
+            tables,
+        } => {
+            let mut pos = r * stride;
+            for (i, table) in tables.iter().enumerate() {
+                let e = &bytes[pos..][..8 * L];
+                // SAFETY: `e` holds the 8·L bytes of the entry.
+                unsafe { madd_chunk_at::<L, R, NP>(t, &mut acc, e.as_ptr(), c, table) };
+                pos += (dim - 1 - i) * stride;
+            }
+        }
+    }
+    acc
+}
+
+/// The first of the two runs of a row, for the copies of [`madd_run`] (`Site`).
+enum FirstRun {}
+
+/// The second of the two runs of a row, for the copies of [`madd_run`] (`Site`).
+enum SecondRun {}
+
+/// The rows `0..rows` of a product: with `(runs, first) = row(i)`, row `i` adds `Σ s_j · e` to
+/// `out[first + j·stride]` over the entries `e` of the runs and the scalars `s_j` of their tables,
+/// for the `n ≤ 2·NP` scalars, in one pass if the accumulators fit ([`SINGLE_PASS_MAX`]), else one
+/// load of 32 bytes at a time.
+///
+/// Each product calls this from one place with a closure of its own type, so that this function,
+/// [`madd_run`], [`flush`] and the like have one copy for each product (and for each of the two
+/// runs) and one caller each, which LLVM inlines whatever their size, and the kind of each run is
+/// known where it is walked, the loops of the other kinds gone. The
+/// rows are then code without a call: a call after the loops, which no vector register outlives in
+/// the x86-64 ABI, made LLVM store each accumulator to the stack after each entry (MAYO_5).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn products<'a, const L: usize, const R: usize, const NP: usize, F>(
+    t: &Tables,
+    rows: usize,
+    row: F,
     n: usize,
     out: &mut [[u64; L]],
-    first: usize,
     stride: usize,
 ) where
-    I: Iterator<Item = (&'a [u64; L], &'a [[u8; 16]; NP])>,
+    F: Fn(usize) -> ([Run<'a, L, NP>; 2], usize),
 {
-    if 2 * R * NP <= SINGLE_PASS_MAX {
-        let mut sum: Acc<R, NP> = [[[_mm256_setzero_si256(); R]; 2]; NP];
-        for (e, tables) in pairs() {
-            madd_entry(t, &mut sum, e, tables);
-        }
-        flush(t, &sum, n, out, first, stride);
-    } else {
-        for c in 0..R {
-            let mut sum: Chunk<NP> = [[_mm256_setzero_si256(); 2]; NP];
-            for (e, tables) in pairs() {
-                madd_chunk::<L, R, NP>(t, &mut sum, e, c, tables);
+    for i in 0..rows {
+        let (runs, first) = row(i);
+        let [run_a, run_b] = runs;
+        if 2 * R * NP <= SINGLE_PASS_MAX {
+            let mut sum: Acc<R, NP> = [[[_mm256_setzero_si256(); R]; 2]; NP];
+            sum = madd_run::<L, R, NP, (F, FirstRun)>(t, sum, run_a);
+            sum = madd_run::<L, R, NP, (F, SecondRun)>(t, sum, run_b);
+            flush::<L, R, NP, F>(t, sum, n, out, first, stride);
+        } else {
+            for c in 0..R {
+                let mut sum: Chunk<NP> = [[_mm256_setzero_si256(); 2]; NP];
+                sum = madd_chunk_run::<L, R, NP, (F, FirstRun)>(t, sum, run_a, c);
+                sum = madd_chunk_run::<L, R, NP, (F, SecondRun)>(t, sum, run_b, c);
+                flush_chunk::<L, R, NP, F>(t, sum, c, n, out, first, stride);
             }
-            flush_chunk::<L, R, NP>(t, &sum, c, n, out, first, stride);
         }
     }
 }
@@ -416,20 +833,41 @@ fn row_start(dim: usize, r: usize) -> usize {
     r * dim - r * r.saturating_sub(1) / 2
 }
 
+/// `P1` of key generation, of the expanded secret key and of signing: in whole limbs, or packed
+/// (`MB` bytes an m-vector, at least [`packed_slack`] bytes after it, as the stream gives them), as
+/// MAYO-C reads it where an m-vector has padding. The bytes past an m-vector then land in the
+/// padding of the products, which the readers of each product clear or ignore.
+#[derive(Clone, Copy)]
+pub(crate) enum P1<'a, const L: usize> {
+    Limbs(&'a [[u64; L]]),
+    Packed(&'a [u8]),
+}
+
 /// `acc += P1 O` (`P1_times_O`), `v × o`.
 #[target_feature(enable = "avx2")]
 fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     ot: &[[[u8; 16]; OP]],
     acc: &mut [[u64; L]],
 ) {
-    let (v, o) = (p.v(), p.o());
+    let (v, o, mb) = (p.v(), p.o(), p.m_bytes());
     let t = Tables::load();
-    for r in 0..v {
-        let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&ot[r..v]);
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, r * o, 1);
-    }
+    let row = |r: usize| {
+        let run = match p1 {
+            P1::Limbs(p1) => Run::Slice {
+                entries: &p1[row_start(v, r)..][..v - r],
+                tables: &ot[r..v],
+            },
+            P1::Packed(bytes) => Run::Packed {
+                bytes: &bytes[row_start(v, r) * mb..],
+                stride: mb,
+                tables: &ot[r..v],
+            },
+        };
+        ([run, Run::NONE], r * o)
+    };
+    products::<L, R, OP, _>(&t, v, row, o, acc, 1);
 }
 
 /// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
@@ -442,10 +880,16 @@ fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
 ) {
     let (v, o) = (p.v(), p.o());
     let t = Tables::load();
-    for c in 0..o {
-        let pairs = || (0..v).map(move |r| (&w[r * o + c], &ot[r]));
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, c, o);
-    }
+    let column = |c: usize| {
+        let run = Run::Strided {
+            entries: w,
+            first: c,
+            step: o,
+            tables: &ot[..v],
+        };
+        ([run, Run::NONE], c)
+    };
+    products::<L, R, OP, _>(&t, o, column, o, acc, o);
 }
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::matrix::p3_upper`]. `p2` becomes `P1 O + P2`.
@@ -453,7 +897,7 @@ fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
 #[target_feature(enable = "avx2")]
 fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     p2: &mut [[u64; L]],
     o: &[u8],
 ) -> Vec<[u64; L]> {
@@ -479,57 +923,104 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
 #[target_feature(enable = "avx2")]
 fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     o: &[u8],
     l: &mut [[u64; L]],
 ) {
-    let (v, od) = (p.v(), p.o());
+    let (v, od, mb) = (p.v(), p.o(), p.m_bytes());
     let tables = o_multabs_in::<OP>(p, o);
     let ot: &[[[u8; 16]; OP]] = &tables;
     let t = Tables::load();
-    for r in 0..v {
-        let pairs = || {
-            let above = (0..r).map(move |c| (&p1[row_start(v, c) + (r - c)], &ot[c]));
-            above.chain(
-                p1[row_start(v, r) + 1..][..v - r - 1]
-                    .iter()
-                    .zip(&ot[r + 1..v]),
-            )
+    let row = |r: usize| {
+        let runs = match p1 {
+            P1::Limbs(p1) => [
+                Run::Column {
+                    entries: p1,
+                    dim: v,
+                    r,
+                    tables: &ot[..r],
+                },
+                Run::Slice {
+                    entries: &p1[row_start(v, r) + 1..][..v - r - 1],
+                    tables: &ot[r + 1..v],
+                },
+            ],
+            P1::Packed(bytes) => [
+                Run::PackedColumn {
+                    bytes,
+                    stride: mb,
+                    dim: v,
+                    r,
+                    tables: &ot[..r],
+                },
+                Run::Packed {
+                    bytes: &bytes[(row_start(v, r) + 1) * mb..],
+                    stride: mb,
+                    tables: &ot[r + 1..v],
+                },
+            ],
         };
-        row_products::<L, R, OP, _>(&t, pairs, od, l, r * od, 1);
-    }
+        (runs, r * od)
+    };
+    products::<L, R, OP, _>(&t, v, row, od, l, 1);
 }
 
 /// `acc += P1 Vᵀ` (`P1_times_Vt`), `v × k`.
 #[target_feature(enable = "avx2")]
 fn p1_times_vt<const L: usize, const R: usize, const KP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     vt: &[[[u8; 16]; KP]],
     acc: &mut [[u64; L]],
 ) {
-    let (v, k) = (p.v(), p.k());
+    let (v, k, mb) = (p.v(), p.k(), p.m_bytes());
     let t = Tables::load();
-    for r in 0..v {
-        let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&vt[r..v]);
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
-    }
+    let row = |r: usize| {
+        let run = match p1 {
+            P1::Limbs(p1) => Run::Slice {
+                entries: &p1[row_start(v, r)..][..v - r],
+                tables: &vt[r..v],
+            },
+            P1::Packed(bytes) => Run::Packed {
+                bytes: &bytes[row_start(v, r) * mb..],
+                stride: mb,
+                tables: &vt[r..v],
+            },
+        };
+        ([run, Run::NONE], r * k)
+    };
+    products::<L, R, KP, _>(&t, v, row, k, acc, 1);
 }
 
 /// `acc += P1ᵀ Vᵀ` (`P1t_times_Vt`), `v × k`.
 #[target_feature(enable = "avx2")]
 fn p1t_times_vt<const L: usize, const R: usize, const KP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     vt: &[[[u8; 16]; KP]],
     acc: &mut [[u64; L]],
 ) {
-    let (v, k) = (p.v(), p.k());
+    let (v, k, mb) = (p.v(), p.k(), p.m_bytes());
     let t = Tables::load();
-    for r in 0..v {
-        let pairs = || (0..=r).map(move |c| (&p1[row_start(v, c) + (r - c)], &vt[c]));
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
-    }
+    let row = |r: usize| {
+        let run = match p1 {
+            P1::Limbs(p1) => Run::Column {
+                entries: p1,
+                dim: v,
+                r,
+                tables: &vt[..=r],
+            },
+            P1::Packed(bytes) => Run::PackedColumn {
+                bytes,
+                stride: mb,
+                dim: v,
+                r,
+                tables: &vt[..=r],
+            },
+        };
+        ([run, Run::NONE], r * k)
+    };
+    products::<L, R, KP, _>(&t, v, row, k, acc, 1);
 }
 
 /// `acc += V W` for `W` of `v × cols` m-vectors, `k × cols`.
@@ -543,10 +1034,16 @@ fn v_times_w<const L: usize, const R: usize, const KP: usize>(
 ) {
     let (v, k) = (p.v(), p.k());
     let t = Tables::load();
-    for c in 0..cols {
-        let pairs = || (0..v).map(move |r| (&w[r * cols + c], &vt[r]));
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, c, cols);
-    }
+    let column = |c: usize| {
+        let run = Run::Strided {
+            entries: w,
+            first: c,
+            step: cols,
+            tables: &vt[..v],
+        };
+        ([run, Run::NONE], c)
+    };
+    products::<L, R, KP, _>(&t, cols, column, k, acc, cols);
 }
 
 /// `acc += Wᵀ O` for `W` of `v × k` m-vectors (`Ut_times_O`), `k × o`.
@@ -559,10 +1056,16 @@ fn wt_times_o<const L: usize, const R: usize, const OP: usize>(
 ) {
     let (v, o, k) = (p.v(), p.o(), p.k());
     let t = Tables::load();
-    for c in 0..k {
-        let pairs = || (0..v).map(move |r| (&w[r * k + c], &ot[r]));
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, c * o, 1);
-    }
+    let column = |c: usize| {
+        let run = Run::Strided {
+            entries: w,
+            first: c,
+            step: k,
+            tables: &ot[..v],
+        };
+        ([run, Run::NONE], c * o)
+    };
+    products::<L, R, OP, _>(&t, k, column, o, acc, 1);
 }
 
 /// `acc[c] += Σ_r O[r][c] λ_r` over the vinegar columns of Λ (`m_lambda_times_O`).
@@ -574,8 +1077,15 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
     acc: &mut [[u64; L]],
 ) {
     let t = Tables::load();
-    let pairs = || lambda.iter().zip(ot).take(p.v());
-    row_products::<L, R, OP, _>(&t, pairs, p.o(), acc, 0, 1);
+    let v = p.v();
+    let row = |_| {
+        let run = Run::Slice {
+            entries: &lambda[..v],
+            tables: &ot[..v],
+        };
+        ([run, Run::NONE], 0)
+    };
+    products::<L, R, OP, _>(&t, 1, row, p.o(), acc, 1);
 }
 
 /// One attempt of signing, as the NEON backend's `m_and_vpv_in` and
@@ -585,7 +1095,7 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
 #[target_feature(enable = "avx2")]
 fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     p2_or_l: &[[u64; L]],
     use_l: bool,
     ot: &[[[u8; 16]; OP]],
@@ -618,42 +1128,86 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
     }
 }
 
+/// `P1` and `P2` of verification: in whole limbs, or packed as the expanded public key keeps them
+/// where an m-vector has padding (MAYO_3 and MAYO_5), `P1 ‖ P2` then `MB` bytes an m-vector and
+/// [`packed_slack`] more.
+#[derive(Clone, Copy)]
+pub(crate) enum P12<'a, const L: usize> {
+    Limbs(&'a [[u64; L]], &'a [[u64; L]]),
+    Packed(&'a [u8]),
+}
+
 /// The `k × k` m-vectors `s_iᵀ P s_j` with `Λ s_i` added to entry `(i, 0)`, as
-/// [`crate::matrix::sps`]. The signature is public: nothing here needs to be constant time.
+/// [`crate::matrix::sps`]. The signature is public: nothing here needs to be constant time. From
+/// packed `P1` and `P2` the padding of the results holds the products of the bytes past each
+/// m-vector, which [`crate::matrix::compute_rhs`] clears.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn sps_in<const L: usize, const R: usize, const KP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &[[u64; L]],
+    p12: P12<'_, L>,
     p3: &[[u64; L]],
     s: &[u8],
     lambda: &[[u64; L]],
 ) -> Vec<[u64; L]> {
     let (n, v, o, k) = (p.n(), p.v(), p.o(), p.k());
     let mut st = Vec::with_capacity(n);
-    multabs::<KP>(n, k, |c, j| s[j * n + c] & 0xf, &mut st);
+    multabs_public::<KP>(n, k, |c, j| s[j * n + c], &mut st);
     let t = Tables::load();
+    let st: &[[[u8; 16]; KP]] = &st;
     let mut ps = vec![[0u64; L]; n * k];
-    for r in 0..v {
-        let pairs = || {
-            let p1_row = p1[row_start(v, r)..][..v - r].iter().zip(&st[r..v]);
-            p1_row.chain(p2[r * o..][..o].iter().zip(&st[v..n]))
+    let (mb, p1_len) = (p.m_bytes(), triangle(v));
+    let p1_p2_row = |r: usize| {
+        let runs = match p12 {
+            P12::Limbs(p1, p2) => [
+                Run::Slice {
+                    entries: &p1[row_start(v, r)..][..v - r],
+                    tables: &st[r..v],
+                },
+                Run::Slice {
+                    entries: &p2[r * o..][..o],
+                    tables: &st[v..n],
+                },
+            ],
+            P12::Packed(bytes) => [
+                Run::Packed {
+                    bytes: &bytes[row_start(v, r) * mb..],
+                    stride: mb,
+                    tables: &st[r..v],
+                },
+                Run::Packed {
+                    bytes: &bytes[(p1_len + r * o) * mb..],
+                    stride: mb,
+                    tables: &st[v..n],
+                },
+            ],
         };
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
-    }
-    for r in v..n {
-        let pairs = || p3[row_start(o, r - v)..][..n - r].iter().zip(&st[r..n]);
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
-    }
+        (runs, r * k)
+    };
+    products::<L, R, KP, _>(&t, v, p1_p2_row, k, &mut ps, 1);
+    let p3_row = |r: usize| {
+        let run = Run::Slice {
+            entries: &p3[row_start(o, r)..][..o - r],
+            tables: &st[v + r..n],
+        };
+        ([run, Run::NONE], (v + r) * k)
+    };
+    products::<L, R, KP, _>(&t, o, p3_row, k, &mut ps, 1);
     for (r, lam) in lambda.iter().enumerate().take(n) {
         gf16::add(&mut ps[r * k], lam);
     }
     let mut sps = vec![[0u64; L]; k * k];
-    for c in 0..k {
-        let pairs = || (0..n).map(|r| (&ps[r * k + c], &st[r]));
-        row_products::<L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
-    }
+    let ps: &[[u64; L]] = &ps;
+    let column = |c: usize| {
+        let run = Run::Strided {
+            entries: ps,
+            first: c,
+            step: k,
+            tables: &st[..n],
+        };
+        ([run, Run::NONE], c)
+    };
+    products::<L, R, KP, _>(&t, k, column, k, &mut sps, k);
     sps
 }
 
@@ -1159,7 +1713,7 @@ pub(crate) fn v_multabs<const KP: usize>(
 pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
     _: Avx2,
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     p2: &mut [[u64; L]],
     o: &[u8],
 ) -> Vec<[u64; L]> {
@@ -1171,7 +1725,7 @@ pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
 pub(crate) fn p1p1t_times_o<const L: usize, const R: usize, const OP: usize>(
     _: Avx2,
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     o: &[u8],
     l: &mut [[u64; L]],
 ) {
@@ -1184,7 +1738,7 @@ pub(crate) fn p1p1t_times_o<const L: usize, const R: usize, const OP: usize>(
 pub(crate) fn m_and_vpv<const L: usize, const R: usize, const KP: usize, const OP: usize>(
     _: Avx2,
     p: &Params,
-    p1: &[[u64; L]],
+    p1: P1<'_, L>,
     p2_or_l: &[[u64; L]],
     use_l: bool,
     ot: &[[[u8; 16]; OP]],
@@ -1200,14 +1754,13 @@ pub(crate) fn m_and_vpv<const L: usize, const R: usize, const KP: usize, const O
 pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
     _: Avx2,
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &[[u64; L]],
+    p12: P12<'_, L>,
     p3: &[[u64; L]],
     s: &[u8],
     lambda: &[[u64; L]],
 ) -> Vec<[u64; L]> {
     // SAFETY: an `Avx2` token exists only where the processor has AVX2.
-    unsafe { sps_in::<L, R, KP>(p, p1, p2, p3, s, lambda) }
+    unsafe { sps_in::<L, R, KP>(p, p12, p3, s, lambda) }
 }
 
 #[cfg(test)]
@@ -1247,6 +1800,7 @@ mod tests {
 
     fn kernels_match<
         const L: usize,
+        const MB: usize,
         const R: usize,
         const K: usize,
         const KP: usize,
@@ -1269,14 +1823,40 @@ mod tests {
 
             let (mut p2a, mut p2b) = (p2.clone(), p2.clone());
             let a = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
-            let b = p3_upper::<L, R, OP>(simd, p, &p1, &mut p2b, &o_el);
+            let b = p3_upper::<L, R, OP>(simd, p, P1::Limbs(&p1), &mut p2b, &o_el);
             assert_eq!(a, b, "P3, {name}");
             assert_eq!(p2a, p2b, "P1 O + P2, {name}");
+            // P1 packed, the bytes after it not zero: P1 O + P2 then differs at most in its
+            // padding, and P3, from it, too
+            let mb = p.m_bytes();
+            let mut packed = vec![0xa5u8; p1.len() * mb + packed_slack::<L>(mb)];
+            gf16::pack_m_vecs::<L, MB>(&p1, &mut packed[..p1.len() * mb]);
+            let mut p2c = p2.clone();
+            let c = p3_upper::<L, R, OP>(simd, p, P1::Packed(&packed), &mut p2c, &o_el);
+            let tails = |vecs: &[[u64; L]]| -> Vec<[u64; L]> {
+                vecs.iter()
+                    .map(|e| {
+                        let mut e = *e;
+                        if !m.is_multiple_of(16) {
+                            e[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
+                        }
+                        e
+                    })
+                    .collect()
+            };
+            assert_eq!(tails(&a), tails(&c), "P3 from packed P1, {name}");
+            assert_eq!(tails(&p2a), tails(&p2c), "P1 O + P2 from packed P1, {name}");
 
-            let (mut la, mut lb) = (p2.clone(), p2.clone());
+            let (mut la, mut lb, mut lc) = (p2.clone(), p2.clone(), p2.clone());
             matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut la);
-            p1p1t_times_o::<L, R, OP>(simd, p, &p1, &o_el, &mut lb);
+            p1p1t_times_o::<L, R, OP>(simd, p, P1::Limbs(&p1), &o_el, &mut lb);
             assert_eq!(la, lb, "(P1 + P1ᵀ) O + P2, {name}");
+            p1p1t_times_o::<L, R, OP>(simd, p, P1::Packed(&packed), &o_el, &mut lc);
+            assert_eq!(
+                tails(&la),
+                tails(&lc),
+                "(P1 + P1ᵀ) O + P2 from packed P1, {name}"
+            );
 
             let v_el = random_elements(&mut rng, k * v);
             let mut vm = vec![gf16::Masks::default(); k * v];
@@ -1285,18 +1865,55 @@ mod tests {
             v_multabs::<KP>(simd, p, &v_el, &mut vt);
             let ot = o_multabs::<OP>(simd, p, &o_el);
             for (use_l, w) in [(false, &p2), (true, &la)] {
-                let (mut ba, mut bb) = (buffers(p), buffers(p));
+                let (mut ba, mut bb, mut bc) = (buffers(p), buffers(p), buffers(p));
                 matrix::m_and_vpv::<L, K, O>(p, &p1, w, use_l, &om, &vm, &lambda, &mut ba);
-                m_and_vpv::<L, R, KP, OP>(simd, p, &p1, w, use_l, &ot, &vt, &lambda, &mut bb);
+                let p1l = P1::Limbs(&p1);
+                m_and_vpv::<L, R, KP, OP>(simd, p, p1l, w, use_l, &ot, &vt, &lambda, &mut bb);
                 assert_eq!(*ba.m, *bb.m, "M, use_l = {use_l}, {name}");
                 assert_eq!(*ba.vpv, *bb.vpv, "VPV, use_l = {use_l}, {name}");
+                let p1p = P1::Packed(&packed);
+                m_and_vpv::<L, R, KP, OP>(simd, p, p1p, w, use_l, &ot, &vt, &lambda, &mut bc);
+                let (ma, mc) = (matrix::mvecs::<L>(&ba.m), matrix::mvecs::<L>(&bc.m));
+                assert_eq!(
+                    tails(ma),
+                    tails(mc),
+                    "M from packed P1, use_l = {use_l}, {name}"
+                );
+                let (va, vc) = (matrix::mvecs::<L>(&ba.vpv), matrix::mvecs::<L>(&bc.vpv));
+                assert_eq!(
+                    tails(va),
+                    tails(vc),
+                    "VPV from packed P1, use_l = {use_l}, {name}"
+                );
             }
 
             let s = random_elements(&mut rng, k * n);
+            let portable = matrix::sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda);
             assert_eq!(
-                matrix::sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda),
-                sps::<L, R, KP>(simd, p, &p1, &p2, &p3, &s, &lambda),
+                portable,
+                sps::<L, R, KP>(simd, p, P12::Limbs(&p1, &p2), &p3, &s, &lambda),
                 "S P Sᵀ, {name}"
+            );
+            // P1 ‖ P2 packed, the slack past them not zero: the results differ at most in their
+            // padding
+            let mb = p.m_bytes();
+            let mut packed = vec![0u8; (p1.len() + p2.len()) * mb + packed_slack::<L>(mb)];
+            let (b1, rest) = packed.split_at_mut(p1.len() * mb);
+            gf16::pack_m_vecs::<L, MB>(&p1, b1);
+            gf16::pack_m_vecs::<L, MB>(&p2, &mut rest[..p2.len() * mb]);
+            for b in &mut rest[p2.len() * mb..] {
+                *b = 0xa5;
+            }
+            let mut from_packed = sps::<L, R, KP>(simd, p, P12::Packed(&packed), &p3, &s, &lambda);
+            let mut expected = portable;
+            for e in expected.iter_mut().chain(from_packed.iter_mut()) {
+                if !m.is_multiple_of(16) {
+                    e[L - 1] &= (1u64 << (4 * (m % 16))) - 1;
+                }
+            }
+            assert_eq!(
+                expected, from_packed,
+                "S P Sᵀ from packed P1 and P2, {name}"
             );
         }
     }
@@ -1310,8 +1927,8 @@ mod tests {
             return;
         };
         for &p in Params::ALL {
-            with_shape!(p, [L = m_vec_limbs, R = m_vec_regs32, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
-                kernels_match::<L, R, K, KP, O, OP>(simd, &p)
+            with_shape!(p, [L = m_vec_limbs, MB = m_bytes, R = m_vec_regs32, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
+                kernels_match::<L, MB, R, K, KP, O, OP>(simd, &p)
             });
         }
     }

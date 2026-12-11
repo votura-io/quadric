@@ -9,7 +9,9 @@
 //! of a byte and `b` times each in the high nibble. The products of one row of a matrix of
 //! m-vectors with `2·NP` scalars accumulate in `4·NP·R` vector registers (`R` loads per
 //! m-vector), and `SLI`/`SRI` sort the nibbles back into m-vectors once per row ([`flush`]). The
-//! entries go two at a time, both lookups added to a sum with one `EOR3` ([`xor3`]), and in
+//! entries go two at a time, both lookups added to a sum with one `EOR3` ([`Xor3`]) where the
+//! processor has the SHA-3 instructions, two `EOR` elsewhere: each product has an entry point of
+//! each kind, both compiled for NEON alone, and its wrapper picks one at run time ([`eor3`]). In
 //! verification of the sets with an odd number of limbs two rows share the register of their last
 //! limb ([`tail_products`]).
 //!
@@ -217,21 +219,79 @@ fn madd_entry<const L: usize, const R: usize, const NP: usize>(
     }
 }
 
-/// `a ⊕ b ⊕ c`: one `EOR3` where the target has the SHA-3 instructions (FEAT_SHA3, part of
-/// `aarch64-apple-darwin`), two `EOR` elsewhere. `EOR3` is a data-independent-time instruction
-/// (DDI 0487 M.d, section B1.5.6), like `EOR`.
+/// `a ⊕ b ⊕ c` in the kernels: [`Eor3`] in one `EOR3` (FEAT_SHA3), [`Eor2`] in two `EOR`. The
+/// kernels take it as a type parameter, so that one source gives both builds: the entry points
+/// `*_in_sha3` take [`Eor3`] and run where the processor has FEAT_SHA3 (part of
+/// `aarch64-apple-darwin`, detected at run time with the feature `std` elsewhere, [`eor3`]), the
+/// others [`Eor2`]. `EOR3` is a data-independent-time instruction (DDI 0487 M.d, C7.2.42), like
+/// `EOR`.
+trait Xor3 {
+    /// `a ⊕ b ⊕ c`.
+    fn xor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t;
+}
+
+/// Two `EOR`, on every AArch64 processor.
+enum Eor2 {}
+
+/// One `EOR3`, only in the entry points `*_in_sha3`, which run where the processor has FEAT_SHA3.
+enum Eor3 {}
+
+impl Xor3 for Eor2 {
+    #[inline(always)]
+    fn xor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+        // SAFETY: this module is compiled only where NEON is part of the target.
+        unsafe { veorq_u8(veorq_u8(a, b), c) }
+    }
+}
+
+impl Xor3 for Eor3 {
+    #[inline(always)]
+    fn xor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+        #[cfg(target_feature = "sha3")]
+        // SAFETY: the target has FEAT_SHA3.
+        unsafe {
+            veor3q_u8(a, b, c)
+        }
+        // Without FEAT_SHA3 in the target, the intrinsic would need the target feature `sha3` in
+        // every kernel for LLVM to inline it, and it left calls instead (one a sum). One `EOR3` in
+        // assembly keeps the kernels `neon` only, inlined as with two `EOR`.
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            let r: uint8x16_t;
+            // SAFETY: the kernels take `Eor3` only inside the entry points `*_in_sha3`, which run
+            // only where the processor has FEAT_SHA3 ([`eor3`]). `EOR3` reads its three registers
+            // and writes the fourth, nothing else.
+            unsafe {
+                asm!(
+                    ".arch_extension sha3",
+                    "eor3 {r:v}.16b, {a:v}.16b, {b:v}.16b, {c:v}.16b",
+                    r = lateout(vreg) r,
+                    a = in(vreg) a,
+                    b = in(vreg) b,
+                    c = in(vreg) c,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            r
+        }
+    }
+}
+
+/// Whether the kernels take `EOR3`: where the target has FEAT_SHA3 (`aarch64-apple-darwin`), or
+/// with the feature `std` where the processor has it, never with
+/// `--cfg quadric_mayo_backend="neon"`, which keeps two `EOR` for the tests of that path.
 #[inline]
-#[target_feature(enable = "neon")]
-fn xor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
-    #[cfg(target_feature = "sha3")]
-    // SAFETY: the target has the SHA-3 instructions (the cfg above).
-    unsafe {
-        veor3q_u8(a, b, c)
+fn eor3() -> bool {
+    if cfg!(quadric_mayo_backend = "neon") {
+        return false;
     }
-    #[cfg(not(target_feature = "sha3"))]
-    {
-        veorq_u8(veorq_u8(a, b), c)
+    if cfg!(target_feature = "sha3") {
+        return true;
     }
+    #[cfg(feature = "std")]
+    return std::arch::is_aarch64_feature_detected!("sha3");
+    #[cfg(not(feature = "std"))]
+    false
 }
 
 /// The low and the high nibbles of the `R` loads of the m-vector `e`, as [`madd_entry`] reads it.
@@ -255,11 +315,11 @@ fn nibbles<const L: usize, const R: usize>(
 }
 
 /// [`madd_entry`] for two entries at once, `acc += e1 · tables1 + e2 · tables2`: each accumulator
-/// takes both products in one [`xor3`], so that a pair of entries costs one instruction less per
+/// takes both products in one [`Xor3`], so that a pair of entries costs one instruction less per
 /// lookup pair than two entries one after the other.
 #[inline]
 #[target_feature(enable = "neon")]
-fn madd_entries<const L: usize, const R: usize, const NP: usize>(
+fn madd_entries<X: Xor3, const L: usize, const R: usize, const NP: usize>(
     t: &Tables,
     acc: &mut Acc<R, NP>,
     (e1, tables1): (&[u64; L], &[[u8; 16]; NP]),
@@ -272,12 +332,12 @@ fn madd_entries<const L: usize, const R: usize, const NP: usize>(
         // SAFETY: a table is sixteen bytes.
         let (tab1, tab2) = unsafe { (vld1q_u8(table1.as_ptr()), vld1q_u8(table2.as_ptr())) };
         for c in 0..R {
-            pair[0][c] = xor3(
+            pair[0][c] = X::xor3(
                 pair[0][c],
                 vqtbl1q_u8(tab1, lo1[c]),
                 vqtbl1q_u8(tab2, lo2[c]),
             );
-            pair[1][c] = xor3(
+            pair[1][c] = X::xor3(
                 pair[1][c],
                 vqtbl1q_u8(tab1, hi1[c]),
                 vqtbl1q_u8(tab2, hi2[c]),
@@ -366,7 +426,7 @@ fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
 /// [`madd_chunk`] for two entries at once, as [`madd_entries`].
 #[inline]
 #[target_feature(enable = "neon")]
-fn madd_chunks<const L: usize, const R: usize, const NP: usize>(
+fn madd_chunks<X: Xor3, const L: usize, const R: usize, const NP: usize>(
     t: &Tables,
     acc: &mut Chunk<NP>,
     c: usize,
@@ -386,8 +446,8 @@ fn madd_chunks<const L: usize, const R: usize, const NP: usize>(
     for ((pair, table1), table2) in acc.iter_mut().zip(tables1).zip(tables2) {
         // SAFETY: a table is sixteen bytes.
         let (tab1, tab2) = unsafe { (vld1q_u8(table1.as_ptr()), vld1q_u8(table2.as_ptr())) };
-        pair[0] = xor3(pair[0], vqtbl1q_u8(tab1, lo1), vqtbl1q_u8(tab2, lo2));
-        pair[1] = xor3(pair[1], vqtbl1q_u8(tab1, hi1), vqtbl1q_u8(tab2, hi2));
+        pair[0] = X::xor3(pair[0], vqtbl1q_u8(tab1, lo1), vqtbl1q_u8(tab2, lo2));
+        pair[1] = X::xor3(pair[1], vqtbl1q_u8(tab1, hi1), vqtbl1q_u8(tab2, hi2));
     }
 }
 
@@ -436,7 +496,7 @@ fn flush_chunk<const L: usize, const R: usize, const NP: usize>(
 /// registers allow ([`pairs_in_one_pass`]), the last one alone if their number is odd.
 #[inline]
 #[target_feature(enable = "neon")]
-fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
+fn row_products<'a, X: Xor3, const L: usize, const R: usize, const NP: usize, I>(
     t: &Tables,
     pairs: impl Fn() -> I,
     n: usize,
@@ -452,7 +512,7 @@ fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
         if pairs_in_one_pass::<R, NP>() {
             while let Some(first) = entries.next() {
                 match entries.next() {
-                    Some(second) => madd_entries(t, &mut sum, first, second),
+                    Some(second) => madd_entries::<X, L, R, NP>(t, &mut sum, first, second),
                     None => madd_entry(t, &mut sum, first.0, first.1),
                 }
             }
@@ -464,7 +524,7 @@ fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
         flush(&sum, n, out, first, stride);
     } else {
         for c in 0..R {
-            chunk_pass::<L, R, NP, _>(t, pairs(), c, n, out, first, stride);
+            chunk_pass::<X, L, R, NP, _>(t, pairs(), c, n, out, first, stride);
         }
     }
 }
@@ -472,7 +532,7 @@ fn row_products<'a, const L: usize, const R: usize, const NP: usize, I>(
 /// The pass of [`row_products`] over chunk `c` of the m-vectors.
 #[inline]
 #[target_feature(enable = "neon")]
-fn chunk_pass<'a, const L: usize, const R: usize, const NP: usize, I>(
+fn chunk_pass<'a, X: Xor3, const L: usize, const R: usize, const NP: usize, I>(
     t: &Tables,
     mut entries: I,
     c: usize,
@@ -486,7 +546,7 @@ fn chunk_pass<'a, const L: usize, const R: usize, const NP: usize, I>(
     let mut sum: Chunk<NP> = [[vdupq_n_u8(0); 2]; NP];
     while let Some(one) = entries.next() {
         match entries.next() {
-            Some(two) => madd_chunks::<L, R, NP>(t, &mut sum, c, one, two),
+            Some(two) => madd_chunks::<X, L, R, NP>(t, &mut sum, c, one, two),
             None => madd_chunk::<L, R, NP>(t, &mut sum, one.0, c, one.1),
         }
     }
@@ -529,7 +589,7 @@ fn tail_nibbles<const L: usize>(
 #[inline]
 #[target_feature(enable = "neon")]
 #[allow(clippy::type_complexity)]
-fn tail_products<'a, const L: usize, const NP: usize, I>(
+fn tail_products<'a, X: Xor3, const L: usize, const NP: usize, I>(
     t: &Tables,
     mut entries: I,
     n: usize,
@@ -547,8 +607,8 @@ fn tail_products<'a, const L: usize, const NP: usize, I>(
             for ((pair, ta), tb) in sum.iter_mut().zip(tables_a).zip(tables_b) {
                 // SAFETY: a table is sixteen bytes.
                 let (ta, tb) = unsafe { (vld1q_u8(ta.as_ptr()), vld1q_u8(tb.as_ptr())) };
-                pair[0] = xor3(pair[0], vqtbl1q_u8(ta, lo_a), vqtbl1q_u8(tb, lo_b));
-                pair[1] = xor3(pair[1], vqtbl1q_u8(ta, hi_a), vqtbl1q_u8(tb, hi_b));
+                pair[0] = X::xor3(pair[0], vqtbl1q_u8(ta, lo_a), vqtbl1q_u8(tb, lo_b));
+                pair[1] = X::xor3(pair[1], vqtbl1q_u8(ta, hi_a), vqtbl1q_u8(tb, hi_b));
             }
         } else {
             for (pair, ta) in sum.iter_mut().zip(tables_a) {
@@ -582,7 +642,7 @@ fn row_start(dim: usize, r: usize) -> usize {
 
 /// `acc += P1 O` (`P1_times_O`), `v × o`.
 #[target_feature(enable = "neon")]
-fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
+fn p1_times_o<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     ot: &[[[u8; 16]; OP]],
@@ -592,13 +652,13 @@ fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
     let t = Tables::load();
     for r in 0..v {
         let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&ot[r..v]);
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, r * o, 1);
+        row_products::<X, L, R, OP, _>(&t, pairs, o, acc, r * o, 1);
     }
 }
 
 /// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
 #[target_feature(enable = "neon")]
-fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
+fn ot_times_w<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     w: &[[u64; L]],
     ot: &[[[u8; 16]; OP]],
@@ -608,15 +668,15 @@ fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
     let t = Tables::load();
     for c in 0..o {
         let pairs = || (0..v).map(move |r| (&w[r * o + c], &ot[r]));
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, c, o);
+        row_products::<X, L, R, OP, _>(&t, pairs, o, acc, c, o);
     }
 }
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as [`crate::matrix::p3_upper`].
 /// `p2` becomes `P1 O + P2`.
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "neon")]
-fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
+fn p3_upper_body<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     p2: &mut [[u64; L]],
@@ -624,9 +684,9 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
 ) -> Vec<[u64; L]> {
     let od = p.o();
     let ot = o_multabs_in::<OP>(p, o);
-    p1_times_o::<L, R, OP>(p, p1, &ot, p2);
+    p1_times_o::<X, L, R, OP>(p, p1, &ot, p2);
     let mut full = Wiped(vec![[0u64; L]; od * od]);
-    ot_times_w::<L, R, OP>(p, p2, &ot, &mut full);
+    ot_times_w::<X, L, R, OP>(p, p2, &ot, &mut full);
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
         out.push(full[r * od + r]);
@@ -641,9 +701,9 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
 
 /// `L = (P1 + P1ᵀ) O + P2`, in place of `P2` (`P1P1t_times_O`): row `r` gathers the entries
 /// `P1[c][r]` (`c < r`) and `P1[r][c]` (`c > r`), the diagonal cancelling.
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "neon")]
-fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
+fn p1p1t_times_o_body<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     o: &[u8],
@@ -662,13 +722,13 @@ fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
                     .zip(&ot[r + 1..v]),
             )
         };
-        row_products::<L, R, OP, _>(&t, pairs, od, l, r * od, 1);
+        row_products::<X, L, R, OP, _>(&t, pairs, od, l, r * od, 1);
     }
 }
 
 /// `acc += P1 Vᵀ` (`P1_times_Vt`), `v × k`, with the tables of the columns of `V`.
 #[target_feature(enable = "neon")]
-fn p1_times_vt<const L: usize, const R: usize, const KP: usize>(
+fn p1_times_vt<X: Xor3, const L: usize, const R: usize, const KP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     vt: &[[[u8; 16]; KP]],
@@ -678,13 +738,13 @@ fn p1_times_vt<const L: usize, const R: usize, const KP: usize>(
     let t = Tables::load();
     for r in 0..v {
         let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&vt[r..v]);
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
+        row_products::<X, L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
     }
 }
 
 /// `acc += P1ᵀ Vᵀ` (`P1t_times_Vt`), `v × k`: row `r` gathers the entries `P1[c][r]`, `c ≤ r`.
 #[target_feature(enable = "neon")]
-fn p1t_times_vt<const L: usize, const R: usize, const KP: usize>(
+fn p1t_times_vt<X: Xor3, const L: usize, const R: usize, const KP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     vt: &[[[u8; 16]; KP]],
@@ -694,14 +754,14 @@ fn p1t_times_vt<const L: usize, const R: usize, const KP: usize>(
     let t = Tables::load();
     for r in 0..v {
         let pairs = || (0..=r).map(move |c| (&p1[row_start(v, c) + (r - c)], &vt[c]));
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
+        row_products::<X, L, R, KP, _>(&t, pairs, k, acc, r * k, 1);
     }
 }
 
 /// `acc += V W` for `W` of `v × cols` m-vectors, `k × cols`: `V (P1 Vᵀ)` with `cols = k`
 /// (`Vt_times_Pv`), `V L` or `V P2` with `cols = o` (`Vt_times_L`).
 #[target_feature(enable = "neon")]
-fn v_times_w<const L: usize, const R: usize, const KP: usize>(
+fn v_times_w<X: Xor3, const L: usize, const R: usize, const KP: usize>(
     p: &Params,
     w: &[[u64; L]],
     cols: usize,
@@ -712,13 +772,13 @@ fn v_times_w<const L: usize, const R: usize, const KP: usize>(
     let t = Tables::load();
     for c in 0..cols {
         let pairs = || (0..v).map(move |r| (&w[r * cols + c], &vt[r]));
-        row_products::<L, R, KP, _>(&t, pairs, k, acc, c, cols);
+        row_products::<X, L, R, KP, _>(&t, pairs, k, acc, c, cols);
     }
 }
 
 /// `acc += Wᵀ O` for `W` of `v × k` m-vectors (`Ut_times_O`), `k × o`.
 #[target_feature(enable = "neon")]
-fn wt_times_o<const L: usize, const R: usize, const OP: usize>(
+fn wt_times_o<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     w: &[[u64; L]],
     ot: &[[[u8; 16]; OP]],
@@ -728,13 +788,13 @@ fn wt_times_o<const L: usize, const R: usize, const OP: usize>(
     let t = Tables::load();
     for c in 0..k {
         let pairs = || (0..v).map(move |r| (&w[r * k + c], &ot[r]));
-        row_products::<L, R, OP, _>(&t, pairs, o, acc, c * o, 1);
+        row_products::<X, L, R, OP, _>(&t, pairs, o, acc, c * o, 1);
     }
 }
 
 /// `acc[c] += Σ_r O[r][c] λ_r` over the vinegar columns of Λ (`m_lambda_times_O`), `o` m-vectors.
 #[target_feature(enable = "neon")]
-fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
+fn lambda_times_o<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     lambda: &[[u64; L]],
     ot: &[[[u8; 16]; OP]],
@@ -742,7 +802,7 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
 ) {
     let t = Tables::load();
     let pairs = || lambda.iter().zip(ot).take(p.v());
-    row_products::<L, R, OP, _>(&t, pairs, p.o(), acc, 0, 1);
+    row_products::<X, L, R, OP, _>(&t, pairs, p.o(), acc, 0, 1);
 }
 
 /// One attempt of signing, as [`crate::matrix::m_and_vpv`], in the order of MAYO-C's multab
@@ -752,9 +812,9 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
 /// still holding `Λ_v`) and `M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2`. `ot` and `vt` are the tables of `O`
 /// and of `V`.
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "neon")]
-fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize>(
+fn m_and_vpv_body<X: Xor3, const L: usize, const R: usize, const KP: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     p2_or_l: &[[u64; L]],
@@ -771,18 +831,18 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
     vpv.fill(0);
     pv.fill(0);
     let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
-    p1_times_vt::<L, R, KP>(p, p1, vt, pv);
+    p1_times_vt::<X, L, R, KP>(p, p1, vt, pv);
     for r in 0..v {
         gf16::add(&mut pv[r * k], &lambda[r]);
     }
-    v_times_w::<L, R, KP>(p, pv, k, vt, vpv);
+    v_times_w::<X, L, R, KP>(p, pv, k, vt, vpv);
     if use_l {
-        v_times_w::<L, R, KP>(p, p2_or_l, o, vt, m);
-        lambda_times_o::<L, R, OP>(p, lambda, ot, m);
+        v_times_w::<X, L, R, KP>(p, p2_or_l, o, vt, m);
+        lambda_times_o::<X, L, R, OP>(p, lambda, ot, m);
     } else {
-        p1t_times_vt::<L, R, KP>(p, p1, vt, pv);
-        wt_times_o::<L, R, OP>(p, pv, ot, m);
-        v_times_w::<L, R, KP>(p, p2_or_l, o, vt, m);
+        p1t_times_vt::<X, L, R, KP>(p, p1, vt, pv);
+        wt_times_o::<X, L, R, OP>(p, pv, ot, m);
+        v_times_w::<X, L, R, KP>(p, p2_or_l, o, vt, m);
     }
     // Λ_o into M_0 (m_lambda_oil)
     for col in 0..o {
@@ -794,9 +854,9 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
 /// [`crate::matrix::sps`], by the products of MAYO-C's NEON verification
 /// (`P1_times_S1_plus_P2_times_S2`, `P3_times_S2`, `S1t_times_PS1`, `S2t_times_PS2`), the tables
 /// those of the columns of `S`. The signature is public: nothing here needs to be constant time.
-#[inline(never)]
+#[inline]
 #[target_feature(enable = "neon")]
-fn sps_in<const L: usize, const R: usize, const KP: usize>(
+fn sps_body<X: Xor3, const L: usize, const R: usize, const KP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     p2: &[[u64; L]],
@@ -816,11 +876,11 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
             let p1_row = p1[row_start(v, r)..][..v - r].iter().zip(&st[r..v]);
             p1_row.chain(p2[r * o..][..o].iter().zip(&st[v..n]))
         };
-        head_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+        head_products::<X, L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
     }
     for r in v..n {
         let pairs = || p3[row_start(o, r - v)..][..n - r].iter().zip(&st[r..n]);
-        head_products::<L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
+        head_products::<X, L, R, KP, _>(&t, pairs, k, &mut ps, r * k, 1);
     }
     let zero = [0u64; L];
     if tails {
@@ -838,14 +898,21 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
                     .zip(&st[r + 1..n])
                     .map(|((a, b), tables)| (a, b, tables));
                 let rows = (r * k, Some(r * k + k));
-                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
+                tail_products::<X, L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
             } else {
                 let rest = p1[first + 1..][..v - r - 1]
                     .iter()
                     .chain(&p2[r * o..][..o])
                     .zip(&st[r + 1..n])
                     .map(|(a, tables)| (a, &zero, tables));
-                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, (r * k, None), 1);
+                tail_products::<X, L, KP, _>(
+                    &t,
+                    diagonal.chain(rest),
+                    k,
+                    &mut ps,
+                    (r * k, None),
+                    1,
+                );
             }
         }
         for r in (v..n).step_by(2) {
@@ -859,13 +926,20 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
                     .zip(&st[r + 1..n])
                     .map(|((a, b), tables)| (a, b, tables));
                 let rows = (r * k, Some(r * k + k));
-                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
+                tail_products::<X, L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, rows, 1);
             } else {
                 let rest = p3[first + 1..][..n - r - 1]
                     .iter()
                     .zip(&st[r + 1..n])
                     .map(|(a, tables)| (a, &zero, tables));
-                tail_products::<L, KP, _>(&t, diagonal.chain(rest), k, &mut ps, (r * k, None), 1);
+                tail_products::<X, L, KP, _>(
+                    &t,
+                    diagonal.chain(rest),
+                    k,
+                    &mut ps,
+                    (r * k, None),
+                    1,
+                );
             }
         }
     }
@@ -877,7 +951,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     let mut sps = vec![[0u64; L]; k * k];
     for c in 0..k {
         let pairs = || (0..n).map(|r| (&ps[r * k + c], &st[r]));
-        head_products::<L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
+        head_products::<X, L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
     }
     if tails {
         // the last limbs two columns at a time
@@ -887,7 +961,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
                 .chunks_exact(k)
                 .zip(&st)
                 .map(|(row, tables)| (&row[c], c2.map_or(&zero, |c2| &row[c2]), tables));
-            tail_products::<L, KP, _>(&t, entries, k, &mut sps, (c, c2), k);
+            tail_products::<X, L, KP, _>(&t, entries, k, &mut sps, (c, c2), k);
         }
     }
     sps
@@ -897,7 +971,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
 /// caller adds those with [`tail_products`].
 #[inline]
 #[target_feature(enable = "neon")]
-fn head_products<'a, const L: usize, const R: usize, const NP: usize, I>(
+fn head_products<'a, X: Xor3, const L: usize, const R: usize, const NP: usize, I>(
     t: &Tables,
     pairs: impl Fn() -> I,
     n: usize,
@@ -909,10 +983,10 @@ fn head_products<'a, const L: usize, const R: usize, const NP: usize, I>(
 {
     if shared_tails::<L, R, NP>() {
         for c in 0..R - 1 {
-            chunk_pass::<L, R, NP, _>(t, pairs(), c, n, out, first, stride);
+            chunk_pass::<X, L, R, NP, _>(t, pairs(), c, n, out, first, stride);
         }
     } else {
-        row_products::<L, R, NP, _>(t, pairs, n, out, first, stride);
+        row_products::<X, L, R, NP, _>(t, pairs, n, out, first, stride);
     }
 }
 
@@ -1205,6 +1279,118 @@ fn xor_bytes(v: uint8x16_t) -> u8 {
     byte as u8
 }
 
+// The entry points of the products: each body twice, with two `EOR` and with `EOR3`.
+
+/// [`p3_upper_body`] with two `EOR`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &mut [[u64; L]],
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    p3_upper_body::<Eor2, L, R, OP>(p, p1, p2, o)
+}
+
+/// [`p3_upper_body`] with `EOR3`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn p3_upper_in_sha3<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &mut [[u64; L]],
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    p3_upper_body::<Eor3, L, R, OP>(p, p1, p2, o)
+}
+
+/// [`p1p1t_times_o_body`] with two `EOR`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    o: &[u8],
+    l: &mut [[u64; L]],
+) {
+    p1p1t_times_o_body::<Eor2, L, R, OP>(p, p1, o, l)
+}
+
+/// [`p1p1t_times_o_body`] with `EOR3`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn p1p1t_times_o_in_sha3<const L: usize, const R: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    o: &[u8],
+    l: &mut [[u64; L]],
+) {
+    p1p1t_times_o_body::<Eor3, L, R, OP>(p, p1, o, l)
+}
+
+/// [`m_and_vpv_body`] with two `EOR`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2_or_l: &[[u64; L]],
+    use_l: bool,
+    ot: &[[[u8; 16]; OP]],
+    vt: &[[[u8; 16]; KP]],
+    lambda: &[[u64; L]],
+    buf: &mut crate::matrix::SignBuffers,
+) {
+    m_and_vpv_body::<Eor2, L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf)
+}
+
+/// [`m_and_vpv_body`] with `EOR3`.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn m_and_vpv_in_sha3<const L: usize, const R: usize, const KP: usize, const OP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2_or_l: &[[u64; L]],
+    use_l: bool,
+    ot: &[[[u8; 16]; OP]],
+    vt: &[[[u8; 16]; KP]],
+    lambda: &[[u64; L]],
+    buf: &mut crate::matrix::SignBuffers,
+) {
+    m_and_vpv_body::<Eor3, L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf)
+}
+
+/// [`sps_body`] with two `EOR`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn sps_in<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    sps_body::<Eor2, L, R, KP>(p, p1, p2, p3, s, lambda)
+}
+
+/// [`sps_body`] with `EOR3`.
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn sps_in_sha3<const L: usize, const R: usize, const KP: usize>(
+    p: &Params,
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    sps_body::<Eor3, L, R, KP>(p, p1, p2, p3, s, lambda)
+}
+
 // The entry points for the rest of the crate. The kernels above carry `#[target_feature(enable =
 // "neon")]`, which makes their intrinsics callable without `unsafe`, and calling them needs the
 // feature in the caller's context too: each wrapper below vouches for it.
@@ -1221,29 +1407,39 @@ pub(crate) fn v_multabs<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u
     unsafe { v_multabs_in::<KP>(p, v, out) }
 }
 
-/// `P3` of key generation ([`p3_upper_in`]).
+/// `P3` of key generation ([`p3_upper_body`]).
 pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     p2: &mut [[u64; L]],
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    // SAFETY: as for `o_multabs`.
-    unsafe { p3_upper_in::<L, R, OP>(p, p1, p2, o) }
+    if eor3() {
+        // SAFETY: NEON is part of the target, and the processor has FEAT_SHA3 ([`eor3`]).
+        unsafe { p3_upper_in_sha3::<L, R, OP>(p, p1, p2, o) }
+    } else {
+        // SAFETY: as for `o_multabs`.
+        unsafe { p3_upper_in::<L, R, OP>(p, p1, p2, o) }
+    }
 }
 
-/// `L` of the expanded secret key ([`p1p1t_times_o_in`]).
+/// `L` of the expanded secret key ([`p1p1t_times_o_body`]).
 pub(crate) fn p1p1t_times_o<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
     o: &[u8],
     l: &mut [[u64; L]],
 ) {
-    // SAFETY: as for `o_multabs`.
-    unsafe { p1p1t_times_o_in::<L, R, OP>(p, p1, o, l) }
+    if eor3() {
+        // SAFETY: NEON is part of the target, and the processor has FEAT_SHA3 ([`eor3`]).
+        unsafe { p1p1t_times_o_in_sha3::<L, R, OP>(p, p1, o, l) }
+    } else {
+        // SAFETY: as for `o_multabs`.
+        unsafe { p1p1t_times_o_in::<L, R, OP>(p, p1, o, l) }
+    }
 }
 
-/// One attempt of signing ([`m_and_vpv_in`]).
+/// One attempt of signing ([`m_and_vpv_body`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn m_and_vpv<const L: usize, const R: usize, const KP: usize, const OP: usize>(
     p: &Params,
@@ -1255,11 +1451,16 @@ pub(crate) fn m_and_vpv<const L: usize, const R: usize, const KP: usize, const O
     lambda: &[[u64; L]],
     buf: &mut crate::matrix::SignBuffers,
 ) {
-    // SAFETY: as for `o_multabs`.
-    unsafe { m_and_vpv_in::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf) }
+    if eor3() {
+        // SAFETY: NEON is part of the target, and the processor has FEAT_SHA3 ([`eor3`]).
+        unsafe { m_and_vpv_in_sha3::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf) }
+    } else {
+        // SAFETY: as for `o_multabs`.
+        unsafe { m_and_vpv_in::<L, R, KP, OP>(p, p1, p2_or_l, use_l, ot, vt, lambda, buf) }
+    }
 }
 
-/// `S P Sᵀ` of verification ([`sps_in`]).
+/// `S P Sᵀ` of verification ([`sps_body`]).
 pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
     p: &Params,
     p1: &[[u64; L]],
@@ -1268,8 +1469,13 @@ pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
     s: &[u8],
     lambda: &[[u64; L]],
 ) -> Vec<[u64; L]> {
-    // SAFETY: as for `o_multabs`.
-    unsafe { sps_in::<L, R, KP>(p, p1, p2, p3, s, lambda) }
+    if eor3() {
+        // SAFETY: NEON is part of the target, and the processor has FEAT_SHA3 ([`eor3`]).
+        unsafe { sps_in_sha3::<L, R, KP>(p, p1, p2, p3, s, lambda) }
+    } else {
+        // SAFETY: as for `o_multabs`.
+        unsafe { sps_in::<L, R, KP>(p, p1, p2, p3, s, lambda) }
+    }
 }
 
 /// `y − A r` of signing ([`subtract_a_times_r_in`]).
@@ -1415,6 +1621,94 @@ mod tests {
         for &p in Params::ALL {
             with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
                 kernels_match::<L, R, K, KP, O, OP>(&p)
+            });
+        }
+    }
+
+    /// The products with two `EOR` and with `EOR3` (where the processor has FEAT_SHA3), each entry
+    /// point called directly, whatever [`eor3`] picks, against the portable ones.
+    fn both_xors_match<
+        const L: usize,
+        const R: usize,
+        const K: usize,
+        const KP: usize,
+        const O: usize,
+        const OP: usize,
+    >(
+        p: &Params,
+        sha3: bool,
+    ) {
+        let mut rng = StdRng::seed_from_u64(0x656f_7233);
+        let (n, m, v, o, k) = (p.n(), p.m(), p.v(), p.o(), p.k());
+        let name = p.name();
+        let p1 = random_mvecs::<L>(&mut rng, m, triangle(v));
+        let p2 = random_mvecs::<L>(&mut rng, m, v * o);
+        let p3 = random_mvecs::<L>(&mut rng, m, triangle(o));
+        let lambda = random_mvecs::<L>(&mut rng, m, n);
+        let o_el = random_elements(&mut rng, v * o);
+        let om = matrix::masks(&o_el);
+        let v_el = random_elements(&mut rng, k * v);
+        let mut vm = vec![gf16::Masks::default(); k * v];
+        matrix::masks_transposed(&v_el, k, &mut vm);
+        let mut vt = Vec::new();
+        v_multabs::<KP>(p, &v_el, &mut vt);
+        let ot = o_multabs::<OP>(p, &o_el);
+        let s = random_elements(&mut rng, k * n);
+
+        let mut p2a = p2.clone();
+        let want_p3 = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
+        let mut want_l = p2.clone();
+        matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut want_l);
+        let want_sps = matrix::sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda);
+        let mut want_sign = buffers(p);
+        matrix::m_and_vpv::<L, K, O>(p, &p1, &p2, false, &om, &vm, &lambda, &mut want_sign);
+
+        for eor3 in [false, true] {
+            if eor3 && !sha3 {
+                continue;
+            }
+            let (mut p2b, mut l, mut sign) = (p2.clone(), p2.clone(), buffers(p));
+            // SAFETY: NEON is part of the target, and the `EOR3` entries run only where the
+            // processor has FEAT_SHA3 (`sha3`).
+            let (got_p3, got_sps) = unsafe {
+                if eor3 {
+                    p1p1t_times_o_in_sha3::<L, R, OP>(p, &p1, &o_el, &mut l);
+                    m_and_vpv_in_sha3::<L, R, KP, OP>(
+                        p, &p1, &p2, false, &ot, &vt, &lambda, &mut sign,
+                    );
+                    (
+                        p3_upper_in_sha3::<L, R, OP>(p, &p1, &mut p2b, &o_el),
+                        sps_in_sha3::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
+                    )
+                } else {
+                    p1p1t_times_o_in::<L, R, OP>(p, &p1, &o_el, &mut l);
+                    m_and_vpv_in::<L, R, KP, OP>(p, &p1, &p2, false, &ot, &vt, &lambda, &mut sign);
+                    (
+                        p3_upper_in::<L, R, OP>(p, &p1, &mut p2b, &o_el),
+                        sps_in::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
+                    )
+                }
+            };
+            assert_eq!(got_p3, want_p3, "P3, EOR3 {eor3}, {name}");
+            assert_eq!(p2b, p2a, "P1 O + P2, EOR3 {eor3}, {name}");
+            assert_eq!(l, want_l, "(P1 + P1ᵀ) O + P2, EOR3 {eor3}, {name}");
+            assert_eq!(got_sps, want_sps, "S P Sᵀ, EOR3 {eor3}, {name}");
+            assert_eq!(*sign.m, *want_sign.m, "M, EOR3 {eor3}, {name}");
+            assert_eq!(*sign.vpv, *want_sign.vpv, "VPV, EOR3 {eor3}, {name}");
+        }
+    }
+
+    #[test]
+    fn both_xors_agree_with_the_portable_products() {
+        let sha3 = cfg!(target_feature = "sha3") || std::arch::is_aarch64_feature_detected!("sha3");
+        eprintln!(
+            "FEAT_SHA3 on this processor: {sha3}, the dispatch takes EOR3: {}",
+            eor3()
+        );
+        assert_eq!(eor3(), sha3 && !cfg!(quadric_mayo_backend = "neon"));
+        for &p in Params::ALL {
+            with_shape!(p, [L = m_vec_limbs, R = m_vec_regs, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
+                both_xors_match::<L, R, K, KP, O, OP>(&p, sha3)
             });
         }
     }
