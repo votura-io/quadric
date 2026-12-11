@@ -561,6 +561,18 @@ impl Params {
         SEED_SK_BYTES
     }
 
+    /// The length of an expanded public key ([`crate::ExpandedPublicKey`], Appendix C):
+    /// `seed_pk`, then P3, P1 and P2 of every equation, a byte a coefficient.
+    pub const fn expanded_pk_bytes(&self) -> usize {
+        SEED_PK_BYTES + self.m * (self.p3_eq_coeffs() + self.n1() + self.n2())
+    }
+
+    /// The length of an expanded secret key ([`crate::ExpandedSecretKey`], Appendix C):
+    /// `seed_sk`, `seed_pk`, S', then P1 and F2 of every equation, a byte a coefficient.
+    pub const fn expanded_sk_bytes(&self) -> usize {
+        SEED_SK_BYTES + SEED_PK_BYTES + self.n2() + self.m * (self.n1() + self.n2())
+    }
+
     /// The length of a signature, `ρ ‖ s`.
     pub const fn signature_bytes(&self) -> usize {
         self.salt_bytes() + packed_bytes(self.q_bits(), self.v + self.m)

@@ -1,6 +1,6 @@
 [package]
 name = "quadric-qruov"
-version = "0.1.2"
+version = "0.1.3"
 description = "The QR-UOV signature scheme of the NIST round-3 specification (version 3.0, the 30 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-qruov"
 readme = "README.md"

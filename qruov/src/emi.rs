@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use side_channel_toolkit::wipe;
 
 use crate::field::Field;
+use crate::layout;
 use crate::params::{Params, SEED_PK_BYTES};
 use crate::qr::Expander;
 use crate::simd::{Dots, Folds, Simd, dispatched};
@@ -429,6 +430,13 @@ static Q7_L10: Tables<23, 10> = Tables {
     ],
 };
 
+/// The most planes of an instance (q = 7), the most rows of a matrix of the transform.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_feature = "sse2")),
+    allow(dead_code)
+)]
+const MAX_ROWS: usize = 23;
+
 /// The transform of an instance: its tables as slices, and the folds of its reductions.
 #[derive(Clone, Copy)]
 pub(crate) struct Emi {
@@ -501,6 +509,31 @@ impl Emi {
         assert_eq!(w.len(), rows * cols);
         assert!(input.len() >= (cols - 1) * in_stride + n);
         assert!(out.len() >= (rows - 1) * out_stride + n);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = self.simd
+            && n >= 32
+            && rows <= MAX_ROWS
+            && cols <= 2 * MAX_ROWS
+        {
+            let groups: [EvalGroup; MAX_ROWS] = core::array::from_fn(EvalGroup::Single);
+            // SAFETY: the token proves AVX2
+            unsafe {
+                avx2::transform(
+                    token,
+                    self,
+                    w,
+                    cols,
+                    &groups[..rows],
+                    false,
+                    input,
+                    in_stride,
+                    out,
+                    out_stride,
+                    n,
+                );
+            }
+            return;
+        }
         let batch = if self.q == 127 { 4 } else { cols };
         for (r, wr) in w.chunks_exact(cols).enumerate() {
             let o = &mut out[r * out_stride..][..n];
@@ -552,6 +585,51 @@ impl Emi {
             _ => neon::combine_pair(self, w, batch, input, in_stride, plus, minus),
             #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
             _ => portable::combine_pair(self, w, batch, input, in_stride, plus, minus),
+        }
+    }
+
+    /// The LL evaluations of the ℓ coefficient planes of `input` (`in_stride` apart, `n` elements
+    /// each, a multiple of 16) into the planes of `out` (`out_stride` apart), reduced below q:
+    /// the rows of the matrix of the evaluation in their `groups` ([`Emi::eval_groups`]), all in
+    /// one pass over the elements on AVX2.
+    fn evaluate(
+        &self,
+        groups: &[EvalGroup],
+        input: &[u8],
+        in_stride: usize,
+        out: &mut [u8],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let ell = self.eval.len() / self.planes;
+        assert!(out.len() >= (self.planes - 1) * out_stride + n);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = self.simd
+            && n >= 32
+        {
+            let parity = groups.iter().any(|g| matches!(g, EvalGroup::Pair(_)));
+            // SAFETY: the token proves AVX2
+            unsafe {
+                avx2::transform(
+                    token, self, self.eval, ell, groups, parity, input, in_stride, out, out_stride,
+                    n,
+                );
+            }
+            return;
+        }
+        for &g in groups {
+            match g {
+                EvalGroup::Single(p) => {
+                    let ep = &self.eval[p * ell..][..ell];
+                    let o = &mut out[p * out_stride..][..n];
+                    self.combine(ep, 1, ell, input, in_stride, o, 0, n, true);
+                }
+                EvalGroup::Pair(p) => {
+                    let ep = &self.eval[p * ell..][..ell];
+                    let (plus, minus) = out[p * out_stride..].split_at_mut(out_stride);
+                    self.combine_pair(ep, input, in_stride, &mut plus[..n], &mut minus[..n]);
+                }
+            }
         }
     }
 
@@ -857,16 +935,19 @@ mod avx2 {
     use core::arch::x86_64::{
         __m128i, __m256i, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_loadu_si128, _mm_packus_epi16,
         _mm_setzero_si128, _mm_storeu_si128, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
-        _mm_unpacklo_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+        _mm_unpacklo_epi16, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
         _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_loadu_si256,
-        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_min_epu16, _mm256_min_epu32,
-        _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permutevar8x32_epi32,
-        _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256,
-        _mm256_srl_epi16, _mm256_srl_epi32, _mm256_storeu_si256, _mm256_sub_epi16,
-        _mm256_sub_epi32,
+        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_min_epu16,
+        _mm256_min_epu32, _mm256_mullo_epi16, _mm256_packus_epi16, _mm256_packus_epi32,
+        _mm256_permutevar8x32_epi32, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_setzero_si256, _mm256_srl_epi16, _mm256_srl_epi32,
+        _mm256_storeu_si256, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_sub_epi32,
+        _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     };
 
-    use super::Emi;
+    use core::mem::MaybeUninit;
+
+    use super::{Emi, EvalGroup};
     use crate::simd::{Avx2Token, Folds};
 
     /// `x ↦ (x & q) + (x >> k)` on 16-bit lanes.
@@ -942,6 +1023,278 @@ mod avx2 {
                 }
                 store(out.as_mut_ptr().add(k), acc);
                 k += 16;
+            }
+        }
+    }
+
+    use super::MAX_ROWS;
+
+    /// The most pairs of planes of [`transform`]: the 23 planes of q = 7.
+    const MAX_PAIRS: usize = 12;
+
+    /// The weights of [`transform`]: for row r and pair p, the two entries of the row for the two
+    /// planes of the pair as the bytes of a 16-bit lane, in every lane, set for the rows and the
+    /// pairs of the call only.
+    type Weights = [[MaybeUninit<__m256i>; MAX_PAIRS]; MAX_ROWS];
+
+    /// 32 bytes at `p`.
+    ///
+    /// # Safety
+    /// AVX2, and `p` valid for reads of 32 bytes.
+    #[inline(always)]
+    unsafe fn load32(p: *const u8) -> __m256i {
+        // SAFETY: the caller's.
+        unsafe { _mm256_loadu_si256(p.cast()) }
+    }
+
+    /// The bounds of [`transform`]: the folds that bring the largest sum below 2q.
+    #[derive(Clone, Copy)]
+    struct Reduction {
+        q: __m256i,
+        shift: __m128i,
+        folds: u32,
+    }
+
+    /// `Σ_p x[p]·wv[p]` over the pairs `from..to` in 16-bit lanes, folded after every two pairs
+    /// with `FOLD_PAIRS` (q = 127), reduced below q and packed to bytes.
+    #[inline(always)]
+    unsafe fn pair_sum<const NP: usize, const FOLD_PAIRS: bool>(
+        x: &[[__m256i; 2]; NP],
+        wv: &[MaybeUninit<__m256i>; MAX_PAIRS],
+        from: usize,
+        to: usize,
+        s: Reduction,
+    ) -> __m256i {
+        // SAFETY: AVX2, the caller's, and the weights of the pairs of the call are set.
+        unsafe {
+            let w = wv[from].assume_init();
+            let mut lo = _mm256_maddubs_epi16(x[from][0], w);
+            let mut hi = _mm256_maddubs_epi16(x[from][1], w);
+            for p in from + 1..to {
+                if FOLD_PAIRS && (p - from).is_multiple_of(2) {
+                    lo = fold(lo, s.q, s.shift);
+                    hi = fold(hi, s.q, s.shift);
+                }
+                let w = wv[p].assume_init();
+                lo = _mm256_add_epi16(lo, _mm256_maddubs_epi16(x[p][0], w));
+                hi = _mm256_add_epi16(hi, _mm256_maddubs_epi16(x[p][1], w));
+            }
+            for _ in 0..s.folds {
+                lo = fold(lo, s.q, s.shift);
+                hi = fold(hi, s.q, s.shift);
+            }
+            _mm256_packus_epi16(below_q(lo, s.q), below_q(hi, s.q))
+        }
+    }
+
+    /// The blocks of [`transform`] for NP pairs of planes (`pairs`), paired by parity (`PARITY`,
+    /// the even ones in the first half) or in order, folded after every two pairs (`FOLD_PAIRS`).
+    ///
+    /// # Safety
+    /// AVX2, and the bounds that [`transform`] checks.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn blocks<const NP: usize, const PARITY: bool, const FOLD_PAIRS: bool>(
+        pairs: &[(usize, Option<usize>); MAX_PAIRS],
+        wv: &Weights,
+        unit: &[Option<usize>; MAX_ROWS],
+        groups: &[EvalGroup],
+        s: Reduction,
+        q: u8,
+        input: *const u8,
+        in_stride: usize,
+        out: *mut u8,
+        out_stride: usize,
+        n: usize,
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            let bq = _mm256_set1_epi8(q as i8);
+            let mut k = 0;
+            loop {
+                let at = k.min(n - 32);
+                let mut x = [[_mm256_setzero_si256(); 2]; NP];
+                for (xp, &(a, b)) in x.iter_mut().zip(pairs) {
+                    let xa = load32(input.add(a * in_stride + at));
+                    let xb = match b {
+                        Some(b) => load32(input.add(b * in_stride + at)),
+                        None => _mm256_setzero_si256(),
+                    };
+                    *xp = [_mm256_unpacklo_epi8(xa, xb), _mm256_unpackhi_epi8(xa, xb)];
+                }
+                for &g in groups {
+                    match g {
+                        EvalGroup::Single(r) => {
+                            let v = match unit[r] {
+                                Some(c) => load32(input.add(c * in_stride + at)),
+                                None => pair_sum::<NP, FOLD_PAIRS>(&x, &wv[r], 0, NP, s),
+                            };
+                            _mm256_storeu_si256(out.add(r * out_stride + at).cast(), v);
+                        }
+                        EvalGroup::Pair(r) if PARITY => {
+                            // bytes below q: their sum and q plus their difference stay below 2q
+                            let e = pair_sum::<NP, FOLD_PAIRS>(&x, &wv[r], 0, NP / 2, s);
+                            let o = pair_sum::<NP, FOLD_PAIRS>(&x, &wv[r], NP / 2, NP, s);
+                            let plus = _mm256_add_epi8(e, o);
+                            let minus = _mm256_sub_epi8(_mm256_add_epi8(e, bq), o);
+                            let plus = _mm256_min_epu8(plus, _mm256_sub_epi8(plus, bq));
+                            let minus = _mm256_min_epu8(minus, _mm256_sub_epi8(minus, bq));
+                            _mm256_storeu_si256(out.add(r * out_stride + at).cast(), plus);
+                            _mm256_storeu_si256(out.add((r + 1) * out_stride + at).cast(), minus);
+                        }
+                        EvalGroup::Pair(_) => {
+                            unreachable!("pairs of points pair the planes by parity")
+                        }
+                    }
+                }
+                if at + 32 >= n {
+                    break;
+                }
+                k += 32;
+            }
+        }
+    }
+
+    /// The rows `groups` of the linear map `w` (`cols` columns) on the planes of `input`
+    /// ([`Emi::combine`], [`Emi::evaluate`]) by `VPMADDUBSW`: the input planes interleaved byte
+    /// by byte in pairs, 32 elements a block, so that one instruction multiplies two planes by
+    /// two entries of a row (public) and adds the products in 16-bit lanes, for every row of the
+    /// block. A pair of opposite points ([`EvalGroup::Pair`]) takes the sums over the even and
+    /// over the odd coefficients once, its planes paired by parity (`parity`, as many pairs of
+    /// each parity), then their sum and their difference. A unit row copies its plane. Compiled
+    /// for each count of pairs of the instances, so that the pairs stay in registers.
+    ///
+    /// A product of a pair is at most 2·126² < 2^15 (no saturation), the sums are taken modulo
+    /// 2^16 and stay below it: folded after every two pairs for q = 127 (to at most 638, then at
+    /// most 64,142), never for q = 31 and 7 (at most 12·2·30² and 12·2·6²). Then folded below 2q
+    /// and reduced by a subtraction where it does not wrap (`VPMINUW`), packed by `VPACKUSWB`,
+    /// whose order of the lanes is that of the interleaving. A last block of fewer than 32
+    /// elements is the 32 ending at `n`, some computed twice.
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn transform(
+        _token: Avx2Token,
+        emi: &Emi,
+        w: &[u8],
+        cols: usize,
+        groups: &[EvalGroup],
+        parity: bool,
+        input: &[u8],
+        in_stride: usize,
+        out: &mut [u8],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let rows = w.len() / cols;
+        assert!(n >= 32 && (1..=2 * MAX_PAIRS).contains(&cols) && rows <= MAX_ROWS);
+        assert_eq!(w.len(), rows * cols);
+        assert!(input.len() >= (cols - 1) * in_stride + n);
+        assert!(out.len() >= (rows - 1) * out_stride + n);
+        for g in groups {
+            match *g {
+                EvalGroup::Single(r) => assert!(r < rows),
+                EvalGroup::Pair(r) => assert!(parity && r + 1 < rows),
+            }
+        }
+        // the planes of each pair: by parity, the even ones first, or in order
+        let mut pairs = [(0usize, None::<usize>); MAX_PAIRS];
+        let mut np = 0;
+        let mut add = |from: usize, step: usize| {
+            let mut c = from;
+            while c < cols {
+                pairs[np] = (c, (c + step < cols).then_some(c + step));
+                np += 1;
+                c += 2 * step;
+            }
+        };
+        if parity {
+            add(0, 2);
+            add(1, 2);
+        } else {
+            add(0, 1);
+        }
+        // a row with a single 1 (the points 0 and ∞) copies its plane
+        let mut unit = [None::<usize>; MAX_ROWS];
+        for (r, u) in unit.iter_mut().enumerate().take(rows) {
+            let row = &w[r * cols..(r + 1) * cols];
+            let mut nonzero = row.iter().enumerate().filter(|&(_, &x)| x != 0);
+            if let (Some((c, 1)), None) = (nonzero.next().map(|(c, &x)| (c, x)), nonzero.next()) {
+                *u = Some(c);
+            }
+        }
+        // the folds that bring the largest sum below 2q
+        let qq = u32::from(emi.q);
+        let top = 2 * (qq - 1) * (qq - 1);
+        let mut bound = if emi.q == 127 {
+            qq + (0xffff >> emi.bits) + 2 * top
+        } else {
+            np as u32 * top
+        };
+        let mut folds = 0;
+        while bound >= 2 * qq {
+            bound = qq + (bound >> emi.bits);
+            folds += 1;
+        }
+        // SAFETY: AVX2 (this function's feature). The kernels load 32 bytes from planes below
+        // `cols` at elements below n − 32 and store to rows below `rows` at such elements, in
+        // bounds (asserted above).
+        unsafe {
+            let mut wv: Weights = [[MaybeUninit::uninit(); MAX_PAIRS]; MAX_ROWS];
+            for (r, wr) in wv.iter_mut().enumerate().take(rows) {
+                for (p, &(a, b)) in pairs.iter().enumerate().take(np) {
+                    let lo = w[r * cols + a];
+                    let hi = b.map_or(0, |b| w[r * cols + b]);
+                    wr[p] = MaybeUninit::new(_mm256_set1_epi16(i16::from_le_bytes([lo, hi])));
+                }
+            }
+            let s = Reduction {
+                q: _mm256_set1_epi16(emi.q as i16),
+                shift: _mm_cvtsi32_si128(emi.bits as i32),
+                folds,
+            };
+            let (i, o) = (input.as_ptr(), out.as_mut_ptr());
+            macro_rules! run {
+                ($np:literal, $parity:literal) => {
+                    if emi.q == 127 {
+                        blocks::<$np, $parity, true>(
+                            &pairs,
+                            &wv,
+                            &unit,
+                            groups,
+                            s,
+                            emi.q as u8,
+                            i,
+                            in_stride,
+                            o,
+                            out_stride,
+                            n,
+                        )
+                    } else {
+                        blocks::<$np, $parity, false>(
+                            &pairs,
+                            &wv,
+                            &unit,
+                            groups,
+                            s,
+                            emi.q as u8,
+                            i,
+                            in_stride,
+                            o,
+                            out_stride,
+                            n,
+                        )
+                    }
+                };
+            }
+            match (np, parity) {
+                (2, true) => run!(2, true),
+                (6, true) => run!(6, true),
+                (2, false) => run!(2, false),
+                (3, false) => run!(3, false),
+                (5, false) => run!(5, false),
+                (10, false) => run!(10, false),
+                (12, false) => run!(12, false),
+                _ => unreachable!("the planes of an instance"),
             }
         }
     }
@@ -1067,14 +1420,44 @@ mod avx2 {
                 while b0 < blocks {
                     let nb = (blocks - b0).min(8);
                     let mut acc = [_mm256_setzero_si256(); 8];
-                    for g in 0..groups {
-                        let w = _mm256_set1_epi32(row.add(4 * g).cast::<i32>().read_unaligned());
-                        let base = layout.as_ptr().add((g * blocks + b0) * 32);
-                        for (k, s) in acc.iter_mut().enumerate().take(nb) {
-                            let x = _mm256_loadu_si256(base.add(32 * k).cast());
-                            let p = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones);
-                            *s = _mm256_add_epi32(*s, p);
+                    // the products of a group summed in 16-bit lanes for `burst` groups, then
+                    // widened by `VPMADDWD` by ones: a lane of `VPMADDUBSW` is at most 2(q − 1)²,
+                    // so 16 groups stay below 2^15 for q = 31 (28,800) and 64 for q = 7 (4,608).
+                    // For q = 127 each group is widened at once
+                    let burst = match folds.q {
+                        7 => 64,
+                        31 => 16,
+                        _ => 1,
+                    };
+                    let mut g0 = 0;
+                    while g0 < groups {
+                        let end = (g0 + burst).min(groups);
+                        if burst == 1 {
+                            let w =
+                                _mm256_set1_epi32(row.add(4 * g0).cast::<i32>().read_unaligned());
+                            let base = layout.as_ptr().add((g0 * blocks + b0) * 32);
+                            for (k, s) in acc.iter_mut().enumerate().take(nb) {
+                                let x = _mm256_loadu_si256(base.add(32 * k).cast());
+                                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(x, w), ones);
+                                *s = _mm256_add_epi32(*s, p);
+                            }
+                        } else {
+                            let mut part = [_mm256_setzero_si256(); 8];
+                            for g in g0..end {
+                                let w = _mm256_set1_epi32(
+                                    row.add(4 * g).cast::<i32>().read_unaligned(),
+                                );
+                                let base = layout.as_ptr().add((g * blocks + b0) * 32);
+                                for (k, s) in part.iter_mut().enumerate().take(nb) {
+                                    let x = _mm256_loadu_si256(base.add(32 * k).cast());
+                                    *s = _mm256_add_epi16(*s, _mm256_maddubs_epi16(x, w));
+                                }
+                            }
+                            for (s, p) in acc.iter_mut().zip(&part).take(nb) {
+                                *s = _mm256_add_epi32(*s, _mm256_madd_epi16(*p, ones));
+                            }
                         }
+                        g0 = end;
                     }
                     for s in acc.iter_mut().take(nb) {
                         for _ in 0..folds.count {
@@ -1217,25 +1600,6 @@ fn products_with<D: Dots>(
     }
 }
 
-/// The coefficient planes of the symmetric V × V matrix of the upper triangle `upper` (row by
-/// row, ℓ coefficients an element): plane t holds coefficient t of every element, V rows of `vp`
-/// bytes, zero past column V.
-fn symmetric_planes<const L: usize>(upper: &[u8], v: usize, vp: usize, out: &mut [u8]) {
-    let plane = v * vp;
-    let (elems, _) = upper.as_chunks::<L>();
-    let mut u = 0;
-    for i in 0..v {
-        for j in i..v {
-            let e = elems[u];
-            u += 1;
-            for (t, &c) in e.iter().enumerate() {
-                out[t * plane + i * vp + j] = c;
-                out[t * plane + j * vp + i] = c;
-            }
-        }
-    }
-}
-
 /// The coefficient planes of the transpose of a `rows × cols` matrix `a` (row by row, ℓ
 /// coefficients an element): plane t holds, row j, coefficient t of `a[i][j]` at column i, rows of
 /// `width` bytes, zero past column `rows`.
@@ -1268,103 +1632,177 @@ macro_rules! with_ell {
     };
 }
 
+/// `out = a − b mod q` elementwise, for bytes below q and a length that is a multiple of 16:
+/// `a + q − b` (below 2q) less q where that does not wrap. On secrets: NEON on AArch64 (`ADD`,
+/// `SUB` and `UMIN`, data-independent-time instructions, DDI 0487 M.d C7.2.2, C7.2.392, C7.2.422),
+/// left to the vectorizer elsewhere (no horizontal sum, so no `FMOV`).
+fn sub_mod(q: u8, a: &[u8], b: &[u8], out: &mut [u8]) {
+    assert!(a.len() == out.len() && b.len() == out.len() && out.len().is_multiple_of(16));
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: NEON is in the target, and every load and store is of 16 bytes below the common
+    // length, a multiple of 16.
+    unsafe {
+        use core::arch::aarch64::{vaddq_u8, vdupq_n_u8, vld1q_u8, vminq_u8, vst1q_u8, vsubq_u8};
+        let qv = vdupq_n_u8(q);
+        for k in (0..out.len()).step_by(16) {
+            let x = vaddq_u8(
+                vld1q_u8(a.as_ptr().add(k)),
+                vsubq_u8(qv, vld1q_u8(b.as_ptr().add(k))),
+            );
+            vst1q_u8(out.as_mut_ptr().add(k), vminq_u8(x, vsubq_u8(x, qv)));
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        let d = x + (q - y);
+        *o = d.min(d.wrapping_sub(q));
+    }
+}
+
 /// The upper triangles of `P_i,3 = −S'ᵀ·P_i,1·S' + P_i,2ᵀ·S' + S'ᵀ·P_i,2` for every equation, as
-/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2), by the transform: per equation,
-/// the planes of P1 and P2ᵀ, then in each plane `A = S'ᵀ·P1` and `X = S'ᵀ·P2`, A reduced modulo f
-/// and evaluated again (R), `B = A·S'` on and above the diagonal, `−B + X + Xᵀ`, interpolated.
+/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2), by the transform. Per equation:
+///
+/// * the upper triangle of P1 in ℓ planes ([`layout::deinterleave`]), evaluated (LL planes of
+///   V(V + 1)/2 elements, half those of the whole matrix), each unfolded into the rows of the
+///   symmetric matrix ([`layout::symmetrize`]), and in each plane `A = S'ᵀ·P1`.
+/// * the planes of P2ᵀ ([`layout::transposed_planes`]), evaluated.
+/// * A reduced modulo f and evaluated again (R), and in each plane the upper triangle of
+///   `−A·S' + S'ᵀ·P2 + P2ᵀ·S'` as one product: its entry (i, j) is
+///   `Σ_e S'ᵀ_ie·P2ᵀ_je + Σ_e (P2ᵀ_ie − A_ie)·S'ᵀ_je`, the dot product of row i of
+///   `[S'ᵀ | P2ᵀ − A]` with row j of `[P2ᵀ | S'ᵀ]`.
+/// * interpolated.
 pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(params.m() * params.p3_eq_coeffs());
+    products_of_keygen(params, seed_pk, s, Some(&mut out), None);
+    out
+}
+
+/// The matrices of the expanded secret key (Appendix C) besides S': P1 of every equation (the
+/// coefficients of its upper triangle as the seed expands them, n1 each), and
+/// `F2 = −P1·S' + P2` (V × M, n2 coefficients each, column by column: its transpose row by
+/// row). P1 being symmetric, P1·S' is the transpose of `A = S'ᵀ·P1` of key generation,
+/// interpolated rather than evaluated again.
+pub(crate) fn expanded_matrices(
+    params: &Params,
+    seed_pk: &[u8; SEED_PK_BYTES],
+    s: &[u8],
+) -> (Vec<u8>, wipe::Secret<Vec<u8>>) {
+    let mut p1 = Vec::with_capacity(params.m() * params.n1());
+    let mut f2 = wipe::Secret::new(vec![0u8; params.m() * params.n2()]);
+    products_of_keygen(params, seed_pk, s, None, Some((&mut p1, &mut f2)));
+    (p1, f2)
+}
+
+/// The products of key generation ([`public_p3`]): the upper triangles of the P3 into `p3_out`,
+/// and P1 and F2 into `expanded` ([`expanded_matrices`]), each if asked for.
+fn products_of_keygen(
+    params: &Params,
+    seed_pk: &[u8; SEED_PK_BYTES],
+    s: &[u8],
+    mut p3_out: Option<&mut Vec<u8>>,
+    mut expanded: Option<(&mut Vec<u8>, &mut [u8])>,
+) {
     let field = Field::new(params);
     let emi = Emi::new(params);
     let (ell, v, m, ll) = (params.ell(), params.big_v(), params.big_m(), emi.planes());
     let vp = padded(v);
     let pairs = m * (m + 1) / 2;
     let pp = padded(pairs);
+    let tri = v * (v + 1) / 2;
+    let tp = tri.div_ceil(32) * 32;
+    let groups = emi.eval_groups();
     // S'ᵀ: M rows of V elements, evaluated once (LL planes of M × vp)
     let mut coeffs = wipe::Secret::new(vec![0u8; ell * m * vp]);
     with_ell!(ell, transposed_planes(s, v, m, vp, &mut coeffs));
     let mut sdt = wipe::Secret::new(vec![0u8; ll * m * vp]);
-    emi.combine(
-        emi.eval,
-        ll,
-        ell,
-        &coeffs,
-        m * vp,
-        &mut sdt,
-        m * vp,
-        m * vp,
-        true,
-    );
+    emi.evaluate(&groups, &coeffs, m * vp, &mut sdt, m * vp, m * vp);
     drop(coeffs);
 
     let mut expander = Expander::new(params, seed_pk);
-    let mut p1c = vec![0u8; ell * v * vp];
+    let mut p1c = vec![0u8; ell * tp];
+    let mut p1e = vec![0u8; ll * tp];
+    let mut p1sym = vec![0u8; v * vp];
     let mut p2c = vec![0u8; ell * m * vp];
-    // the planes of P1 and P2 of a group of points (two for a pair ±x)
-    let groups = emi.eval_groups();
+    let mut p2e = vec![0u8; ll * m * vp];
     // the scratch space of the products by rows on AVX2
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let mut layout = Vec::new();
-    let mut p1e = [vec![0u8; v * vp], vec![0u8; v * vp]];
-    let mut p2e = [vec![0u8; m * vp], vec![0u8; m * vp]];
+    let mut layout_rows = Vec::new();
     let mut a = wipe::Secret::new(vec![0u8; ll * m * vp]);
     let mut are = wipe::Secret::new(vec![0u8; ll * m * vp]);
-    let mut x = wipe::Secret::new(vec![0u8; ll * m * m]);
+    let mut left = wipe::Secret::new(vec![0u8; m * 2 * vp]);
+    let mut right = wipe::Secret::new(vec![0u8; m * 2 * vp]);
     let mut b = wipe::Secret::new(vec![0u8; m * m]);
     let mut p3e = wipe::Secret::new(vec![0u8; ll * pp]);
     let mut p3c = wipe::Secret::new(vec![0u8; ell * pp]);
-    let mut out = Vec::with_capacity(params.m() * params.p3_eq_coeffs());
+    // the coefficient planes of A (for F2)
+    let mut ac = wipe::Secret::new(vec![0u8; if expanded.is_some() { ell * m * vp } else { 0 }]);
+    let n2 = params.n2();
     for eq in 0..params.m() {
-        let upper = expander.p1_coeffs(eq);
-        with_ell!(ell, symmetric_planes(upper, v, vp, &mut p1c));
+        let p1 = expander.p1_coeffs(eq);
+        if let Some((p1_out, _)) = expanded.as_mut() {
+            p1_out.extend_from_slice(p1);
+        }
+        layout::deinterleave(ell, p1, tri, &mut p1c, tp);
+        emi.evaluate(&groups, &p1c, tp, &mut p1e, tp, tp);
         let p2 = expander.p2_coeffs(eq);
-        with_ell!(ell, transposed_planes(p2, v, m, vp, &mut p2c));
-        for &group in &groups {
-            // reduced below q: the products take elements of F_q (see `crate::simd`)
-            let (first, count) = match group {
-                EvalGroup::Single(p) => {
-                    let ep = &emi.eval[p * ell..][..ell];
-                    emi.combine(ep, 1, ell, &p1c, v * vp, &mut p1e[0], 0, v * vp, true);
-                    emi.combine(ep, 1, ell, &p2c, m * vp, &mut p2e[0], 0, m * vp, true);
-                    (p, 1)
+        layout::transposed_planes(ell, p2, v, m, vp, &mut p2c);
+        emi.evaluate(&groups, &p2c, m * vp, &mut p2e, m * vp, m * vp);
+        for p in 0..ll {
+            layout::symmetrize(&p1e[p * tp..][..tri], v, vp, &mut p1sym);
+            let sp = &sdt[p * m * vp..][..m * vp];
+            let ap = &mut a[p * m * vp..][..m * vp];
+            match field.simd() {
+                // P1 is symmetric: its rows are its columns
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                Simd::Avx2(token) => {
+                    let folds = Folds::new(&field, vp);
+                    // SAFETY: the token proves AVX2
+                    unsafe {
+                        avx2::products_rows(
+                            token,
+                            folds,
+                            sp,
+                            m,
+                            &p1sym,
+                            v,
+                            vp,
+                            ap,
+                            &mut layout_rows,
+                        )
+                    };
                 }
-                EvalGroup::Pair(p) => {
-                    let ep = &emi.eval[p * ell..][..ell];
-                    let [p1_plus, p1_minus] = &mut p1e;
-                    emi.combine_pair(ep, &p1c, v * vp, p1_plus, p1_minus);
-                    let [p2_plus, p2_minus] = &mut p2e;
-                    emi.combine_pair(ep, &p2c, m * vp, p2_plus, p2_minus);
-                    (p, 2)
-                }
-            };
-            for (h, (p1h, p2h)) in p1e.iter().zip(&p2e).take(count).enumerate() {
-                let p = first + h;
-                let sp = &sdt[p * m * vp..][..m * vp];
-                let ap = &mut a[p * m * vp..][..m * vp];
-                match field.simd() {
-                    // P1 is symmetric: its rows are its columns
-                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                    Simd::Avx2(token) => {
-                        let folds = Folds::new(&field, vp);
-                        // SAFETY: the token proves AVX2
-                        unsafe {
-                            avx2::products_rows(token, folds, sp, m, p1h, v, vp, ap, &mut layout)
-                        };
-                    }
-                    _ => products(&field, sp, m, p1h, v, vp, ap, vp, false),
-                }
-                products(
-                    &field,
-                    sp,
-                    m,
-                    p2h,
-                    m,
-                    vp,
-                    &mut x[p * m * m..][..m * m],
-                    m,
-                    false,
-                );
+                _ => products(&field, sp, m, &p1sym, v, vp, ap, vp, false),
             }
         }
+        if let Some((_, f2_out)) = expanded.as_mut() {
+            // F2[e][k] = P2[e][k] − A[k][e], coefficient by coefficient, stored column by
+            // column (the rows of F2ᵀ, which signing multiplies)
+            emi.combine(
+                emi.interp,
+                ell,
+                ll,
+                &a,
+                m * vp,
+                &mut ac,
+                m * vp,
+                m * vp,
+                true,
+            );
+            let f2t = &mut f2_out[eq * n2..][..n2];
+            for k in 0..m {
+                for e in 0..v {
+                    for t in 0..ell {
+                        let p2_ek = u32::from(p2[(e * m + k) * ell + t]);
+                        let a_ke = u32::from(ac[(t * m + k) * vp + e]);
+                        f2t[(k * v + e) * ell + t] =
+                            field.reduce16_opaque(p2_ek + field.q() - a_ke);
+                    }
+                }
+            }
+        }
+        let Some(out) = p3_out.as_mut() else {
+            continue;
+        };
         emi.combine(
             emi.reeval,
             ll,
@@ -1376,21 +1814,25 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
             m * vp,
             true,
         );
+        let q = field.q() as u8;
         for p in 0..ll {
-            let sp = &sdt[p * m * vp..][..m * vp];
-            let ap = &are[p * m * vp..][..m * vp];
-            products(&field, ap, m, sp, m, vp, &mut b, m, true);
-            let xp = &x[p * m * m..][..m * m];
-            let mut u = 0;
+            fn plane(x: &[u8], p: usize, m: usize, vp: usize, i: usize) -> &[u8] {
+                &x[(p * m + i) * vp..][..vp]
+            }
+            let plane = |x, i| plane(x, p, m, vp, i);
             for i in 0..m {
-                for j in i..m {
-                    // −B + X + Xᵀ, below 3q, so one reduction
-                    let sum = (field.q() - u32::from(b[i * m + j]))
-                        + u32::from(xp[i * m + j])
-                        + u32::from(xp[j * m + i]);
-                    p3e[p * pp + u] = field.reduce16_opaque(sum);
-                    u += 1;
-                }
+                let (l1, l2) = left[i * 2 * vp..][..2 * vp].split_at_mut(vp);
+                l1.copy_from_slice(plane(&sdt, i));
+                sub_mod(q, plane(&p2e, i), plane(&are, i), l2);
+                let (r1, r2) = right[i * 2 * vp..][..2 * vp].split_at_mut(vp);
+                r1.copy_from_slice(plane(&p2e, i));
+                r2.copy_from_slice(plane(&sdt, i));
+            }
+            products(&field, &left, m, &right, m, 2 * vp, &mut b, m, true);
+            let mut u = p * pp;
+            for i in 0..m {
+                p3e[u..u + m - i].copy_from_slice(&b[i * m + i..(i + 1) * m]);
+                u += m - i;
             }
         }
         emi.combine(emi.interp, ell, ll, &p3e, pp, &mut p3c, pp, pp, true);
@@ -1402,7 +1844,6 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
             }
         }
     }
-    out
 }
 
 #[cfg(test)]

@@ -3,6 +3,69 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- Expanded keys (Appendix C of the specification): `SecretKey::expand` gives an `ExpandedSecretKey`
+  (`seed_sk`, `seed_pk`, S', and P1 and `F2 = −P1·S' + P2` of every equation), which signs as its
+  `SecretKey` does with the same randomness, the same signatures, without expanding the matrices or
+  multiplying by P1. `PublicKey::expand` gives an `ExpandedPublicKey` (`seed_pk`, and P3, P1 and P2
+  of every equation), which verifies as its `PublicKey` does without expanding P1 and P2 or
+  unpacking P3. A coefficient takes a byte: `Params::expanded_sk_bytes` and
+  `Params::expanded_pk_bytes` give the sizes, those of Table 19 for q = 127 (377,724 and 402,586
+  bytes for `QRUOV1_Q127_L3_*`), and every instance expands. The specification gives no order of the
+  bytes: the encodings are the crate's, documented on the types, and decoding checks the lengths and
+  that every coefficient is below q, not the matrices against the seeds. `to_bytes`, `from_bytes`,
+  `ExpandedPublicKey::public_key`, `ExpandedSecretKey::secret_key`, and with the feature
+  `signature`, `RandomizedSigner` and `Verifier`.
+- `Error::InvalidEncoding`, for a coefficient of an expanded key of at least q and for
+  `PublicKey::expand` of a key whose P3 holds the value q or a set padding bit (such a key verifies
+  no signature). `Error` is `#[non_exhaustive]`.
+
+### Changed
+
+- The SHAKE instances expand the streams of P1 and P2 several at a time: four on x86-64 with AVX2,
+  two on AArch64 with the SHA-3 instructions (`EOR3`, `RAX1`, `XAR`, `BCAX`), as Keccak-f[1600] on
+  the lanes of vector registers. The streams are public.
+- Key generation evaluates the upper triangle of P1 rather than the whole symmetric matrix (half the
+  elements), lays out the planes by transposes of 16 × 16 bytes (SSE2, NEON), and computes each
+  plane of P3 as one product on the upper triangle, row i of `[S'ᵀ | P2ᵀ − A]` by row j of
+  `[P2ᵀ | S'ᵀ]`, in place of `S'ᵀ·P2`, `A·S'` and their sum (a third fewer products). On AVX2 the
+  transform multiplies pairs of planes interleaved byte by byte (`VPMADDUBSW`), every row of a block
+  of 32 elements at once, and the products of P1 by rows sum in 16-bit lanes for q = 31 and 7.
+- Signing solves at once when L has rank m: the first salt is hashed first, `[L | t − u]` is brought
+  to echelon form (m + 1 columns rather than 2m, each row operation from the column of the pivot on)
+  and solved by back substitution. The rank is public (Appendix A). Below m signing takes the
+  elimination of `[L | I]` and the salts as before. Both eliminations share one code, with AVX2 row
+  operations. For ℓ = 3 the rows of P1 and P2ᵀ are laid out by transposes of bytes rather than
+  element by element.
+- Rejection sampling of public bytes for q = 7 on AVX2 packs the accepted bytes of the tail first
+  and fills the rejected bytes of the head eight at a time by shuffles. The constant-time sampler of
+  secret bytes alternates its rounds between two buffers rather than copying back after each.
+- Verification on x86-64 unpacks the signature and P3 by `PDEP` (BMI2, detected at run time with the
+  feature `std`), and computes the products of the pairs of elements of the signature 16 at a time
+  on AVX2, as does signing with an expanded key for its vinegar variables.
+- Key generation and signing overwrite 32 KiB of the stack below their frames rather than 16 KiB,
+  with the feature `zeroize`: on x86-64 with AVX2 the transform holds a table of 8.8 KB, and key
+  generation reaches 14,351 bytes of stack there (4,551 on AArch64).
+- The constant-time check under Valgrind (`tests/ctgrind.rs`) also runs the expansion of the secret
+  key, signing with it and the comparison of expanded keys.
+- The same keys and signatures, byte for byte.
+- Against 0.1.2 on the Apple M4, all 30 instances, two runs of each version alternated per instance
+  with the package's optimized build: key generation takes 1.29 to 1.58 times less time, signing
+  with ℓ = 3 1.40 to 1.88 times less, and the SHAKE instances sign with ℓ = 10 in 1.43 to 1.53 times
+  less time and verify in 1.64 to 1.90 times less. With AES, signing with ℓ = 10 and verification
+  take 0.96 to 1.04 times the time of 0.1.2. The package's build takes 2.39 to 7.55, 1.74 to 18.9
+  and 2.33 to 4.03 times as long as this version. On an AMD EPYC (Zen 3, shared, load average 120 to
+  122), all 30 instances, the two versions run alternately in one program: key generation takes 1.49
+  to 2.87 times less time, signing 1.18 to 2.66 times less, verification 1.10 to 2.99 times less.
+  Against the package's AVX2 build there (its medians of 11 runs against the medians of this crate),
+  the SHAKE instances take 0.43 to 0.99 times its time, but 1.06 and 1.19 for key generation of
+  5q127L3 and 1q31L3. With AES the package's build is still faster for key generation (1.06 to 1.69
+  times), for signing with ℓ = 3 (1.74 to 2.02) and for verification with q = 31 and 7 (1.44 to
+  1.66).
+
 ## [0.1.2] - 2026-12-10
 
 ### Added

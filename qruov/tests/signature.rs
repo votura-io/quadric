@@ -170,3 +170,24 @@ fn generic_code_signs_and_verifies() {
         assert!(sign_and_verify(&pair(params, 17), MSG), "{}", params.name());
     }
 }
+
+/// The expanded keys (Appendix C) through the traits: the signatures of the compact secret key
+/// from the same generator, and the verdicts of the compact public key.
+#[test]
+fn expanded_keys_through_the_traits() {
+    for params in [&Params::QRUOV1_Q127_L3_AES, &Params::QRUOV1_Q7_L10_SHAKE] {
+        let pair = pair(params, 5);
+        let esk = pair.secret.expand();
+        let epk = pair.public.expand().unwrap();
+        let inherent = pair
+            .secret
+            .sign(MSG, &mut StdRng::seed_from_u64(6))
+            .unwrap();
+        let by_trait = esk
+            .try_sign_with_rng(&mut StdRng::seed_from_u64(6), MSG)
+            .unwrap();
+        assert_eq!(by_trait, inherent, "{}", params.name());
+        assert!(Verifier::verify(&epk, MSG, &inherent).is_ok());
+        assert!(Verifier::verify(&epk, b"another message", &inherent).is_err());
+    }
+}

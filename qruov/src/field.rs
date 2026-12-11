@@ -59,6 +59,24 @@ impl Field {
         self.ell
     }
 
+    /// fc of f = x^ℓ − fc·x^fe − 1.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    pub(crate) const fn fc(&self) -> u32 {
+        self.fc
+    }
+
+    /// fe of f = x^ℓ − fc·x^fe − 1.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    pub(crate) const fn fe(&self) -> usize {
+        self.fe
+    }
+
     /// k with q = 2^k − 1.
     pub(crate) const fn bits(&self) -> u32 {
         self.bits
@@ -215,6 +233,25 @@ impl Field {
             acc[t - L + self.fe] += self.fc * top;
         }
         core::array::from_fn(|t| self.reduce(acc[t]))
+    }
+
+    /// [`Field::mul_ring`] with the reductions of [`Field::reduce_opaque`], for scalar code on
+    /// secrets.
+    #[inline]
+    pub(crate) fn mul_ring_opaque<const L: usize>(&self, a: &[u8; L], b: &[u8; L]) -> [u8; L] {
+        debug_assert_eq!(L, self.ell);
+        let mut acc = [0u32; 2 * MAX_ELL - 1];
+        for (i, &x) in a.iter().enumerate() {
+            for (j, &y) in b.iter().enumerate() {
+                acc[i + j] += u32::from(x) * u32::from(y);
+            }
+        }
+        for t in (L..2 * L - 1).rev() {
+            let top = acc[t];
+            acc[t - L] += top;
+            acc[t - L + self.fe] += self.fc * top;
+        }
+        core::array::from_fn(|t| self.reduce_opaque(acc[t]))
     }
 
     /// The product `a·b` in the ring: the oracle of the tests for [`Field::mul_ring`].

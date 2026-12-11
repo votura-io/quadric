@@ -57,6 +57,29 @@ keys and signatures implement the traits of the `signature` crate 3.0 (see Featu
 The secret key is 32 bytes in every instance. `Params::name` is the package's algorithm name,
 for example `qruov1q127l3v156m54aes`.
 
+For a key that signs or verifies many times, `SecretKey::expand` and `PublicKey::expand` give the
+expanded keys of Appendix C of the specification: S' and the matrices P1 and F2 = −P1·S' + P2 of
+every equation for signing, P1, P2 and P3 for verification, a byte a coefficient. They sign and
+verify without expanding the public matrices from the seed (and signing without the products by P1),
+with the same signatures, at the cost of their size (`Params::expanded_sk_bytes` and
+`Params::expanded_pk_bytes`: 377,724 and 402,586 bytes for `QRUOV1_Q127_L3_*`, the sizes of Table
+19, up to 26,972,416 bytes for `QRUOV5_Q7_L10_*`). The specification defines no order of their
+bytes: the encodings are this crate's, and decoding one checks its length and that every coefficient
+is below q, not its matrices against its seeds.
+
+```rust
+use quadric_qruov::{Params, keygen, rand_core::UnwrapErr};
+use rand::rngs::SysRng;
+
+let mut rng = UnwrapErr(SysRng);
+let pair = keygen(&Params::QRUOV1_Q127_L3_AES, &mut rng);
+let secret = pair.secret.expand();                    // S', P1 and F2
+let public = pair.public.expand()?;                   // P1, P2 and P3
+let sig = secret.sign(b"message", &mut rng)?;
+assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig));
+# Ok::<(), quadric_qruov::Error>(())
+```
+
 ## What is tested
 
 * **Known answers** (`tests/kat.rs`): all 100 vectors of the NIST generator for each of the 30
@@ -80,7 +103,8 @@ for example `qruov1q127l3v156m54aes`.
 * **The constant-time pieces** (unit tests): the sampler of secret bytes against the branching
   one on streams that draw the rejected value often, and the linear solver against a Gaussian
   elimination with branches, on random systems of every rank from m down to m − ∆ − 2, consistent
-  and not: the rank, the refusal below m − ∆, the consistency and the solution.
+  and not: the rank, the refusal below m − ∆, the consistency and the solution, and the direct
+  solution of the systems of full rank.
 * **The transform of key generation** (unit tests): its tables against the multiplication of the
   ring, for sums of products of random elements of each q and ℓ, and `reeval` against `eval`
   after `interp`. Its sums against the direct ones at the largest inputs, reduced below q or only
@@ -89,28 +113,41 @@ for example `qruov1q127l3v156m54aes`.
   products of planes by tiles against the sums, and on processors with AVX2 the products by rows.
   P3 against that of the dot products of the coefficients (0.1.0) for random secret matrices of one
   instance of each q and ℓ.
-* **Rejection sampling of public bytes** (unit test): against the rule of the specification,
-  byte by byte, for the three q, on streams with few and with many values to reject, tails that
-  run out, and heads and tails around the words of eight bytes and the blocks of 64.
+* **Rejection sampling of public bytes** (unit test): against the rule of the specification, byte by
+  byte, for the three q, on streams with few and with many values to reject, tails that run out, and
+  heads and tails around the words of eight bytes and the blocks of 32 and 64.
 * **AES-128 in counter mode** (unit tests): every backend of the processor against the `aes`
   crate for streams of 0 to 1,000 bytes and several stream numbers, and the FIPS 197 block. CI runs
   the tests, the known answers and the constant-time check also with
   `--cfg quadric_qruov_backend="portable"`, which forces the `aes` crate and the portable products
   (on AArch64 the NEON products without `UDOT`), on x86-64 and arm64 Linux.
+* **Expanded keys** (`tests/expanded.rs`): the sizes of Table 19, and for every instance of category
+  1, the signatures of the expanded secret key equal to those of the compact one with the same
+  randomness (with ranks of L below m among them for q = 7), verification by the expanded public key
+  agreeing with the compact one on honest, tampered and misdirected signatures, the round trips of
+  the encodings and back to the compact keys, and the refusal of coefficients of q and of wrong
+  lengths.
+* **SHAKE128 several streams at a time** (unit test): the streams of the processor's width (four on
+  AVX2, two with the SHA-3 instructions of AArch64) against the `shake` crate, for lengths around
+  the rate of 168 bytes and those of the instances.
+* **The layouts of the public matrices** (unit tests): the 16 × 16 transposes of bytes, the
+  deinterleaving of ring elements into their coefficient planes, the symmetric matrix from its
+  packed upper triangle, and the planes of a transpose, against their definitions.
 * **The `signature` traits** (`tests/signature.rs`, the feature `signature`): randomized signing
   through the trait gives the inherent `sign`'s signature for the same generator, with the secret
   key and with the key pair. Verification through the trait accepts the signatures of the key and
   refuses another message, a flipped byte, another key and the instances of other lengths. A
-  signature decoded from bytes alone verifies under the SHAKE instance's key through the trait,
-  and the inherent `verify` refuses it. The encoding round trips, lengths of no instance are
-  refused, a failing generator gives an error, and generic code signs and verifies. A unit test
-  checks that two instances have signatures of the same length exactly when they share the
-  category, q and ℓ.
+  signature decoded from bytes alone verifies under the SHAKE instance's key through the trait, and
+  the inherent `verify` refuses it. The encoding round trips, lengths of no instance are refused, a
+  failing generator gives an error, and generic code signs and verifies. A unit test checks that two
+  instances have signatures of the same length exactly when they share the category, q and ℓ. The
+  expanded keys through the traits give the signatures and verdicts of the compact ones.
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing and the comparison of secret keys
-  for the 30 instances under Valgrind's Memcheck with every secret marked undefined. CI runs it
-  with the feature `constant-time` on x86-64 and arm64 Linux, and Memcheck must report nothing.
-  CI also builds the crate without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
-  `x86_64-unknown-none`, and runs the tests on 32-bit x86.
+  for the 30 instances under Valgrind's Memcheck with every secret marked undefined, and the
+  expansion of the secret key, signing with it and the comparison of expanded keys. CI runs it with
+  the feature `constant-time` on x86-64, arm64 and 32-bit x86 Linux, and Memcheck must report
+  nothing. CI also builds the crate without `std` for `aarch64-unknown-none`,
+  `thumbv7em-none-eabihf` and `x86_64-unknown-none`, and runs the tests on 32-bit x86.
 
 ## Provenance of the known answers
 
@@ -130,9 +167,9 @@ generators wrote the package's files.
 
 The secrets are the seed, S', the vinegar variables, the linear system of signing (L and u), its
 echelon form, its solution and the free variables of it. The specification treats the rank of L as
-observable (Appendix A), and signing depends on it: it fails below m − ∆, and the number of salts
-it tries until the system is consistent depends on the rank. With the feature `constant-time`,
-nothing else that is secret decides a branch or a memory address:
+observable (Appendix A), and signing depends on it: it fails below m − ∆, the number of salts it
+tries until the system is consistent depends on the rank, and so does the way it solves. With the
+feature `constant-time`, nothing else that is secret decides a branch or a memory address:
 
 * **The linear system** is brought to row echelon form with the identity alongside, by a pivot
   search that examines every candidate row and by masked row operations, so that the pivot columns
@@ -140,7 +177,9 @@ nothing else that is secret decides a branch or a memory address:
   match the zero rows span the left kernel of L, against which each hash t is checked. Whether a
   salt makes the system consistent is declassified: for t uniform, as a hash, the system is
   consistent with probability q^−(m − rank) whatever L and u are, so the number of tries tells only
-  the rank. The back substitution places the free variables and the pivot values by masks.
+  the rank. The back substitution places the free variables and the pivot values by masks. When L
+  has rank m, which the elimination tells first, the first salt is solved at once: the same
+  elimination on `[L | t − u]`, then back substitution with the pivots on the diagonal.
 * **Rejection sampling** of secret bytes (S', the vinegar variables, the free variables, and the
   hashes of the salts tried, which stay secret until one is chosen) runs as two order-preserving
   compactions and an expansion, each a logarithmic number of data-parallel rounds, with the output
@@ -156,21 +195,30 @@ nothing else that is secret decides a branch or a memory address:
   ℓ = 10), a product of matrices over the ring becomes LL products of matrices over F_q, and the
   interpolation folds the reduction modulo f in. The matrices of the transform are public, the
   values of S' and of the products secret: the transform is sums of products and masked folds in
-  16-bit lanes (`UMLAL`, `USHL`, `UMIN`, `UZP1` on NEON, `VPMULLW` and the like on AVX2), and the
-  products of the planes go by tiles of four rows by four, whose sums are reduced modulo q by
-  folds in the vector registers (`UDOT`, `ADDP`, `AND`, `USHL`, `UMIN`, `UZP1` on AArch64) or end
-  with side-channel-toolkit's constant-time selection. On AVX2 the products of the symmetric P1 go
-  by rows: its plane, public, is laid out once by groups of four rows, and the secret rows are
-  broadcast four bytes at a time against it.
+  16-bit lanes (`UMLAL`, `USHL`, `UMIN`, `UZP1` on NEON, `VPMADDUBSW` on pairs of planes interleaved
+  byte by byte on AVX2), and the products of the planes go by tiles of four rows by four, whose sums
+  are reduced modulo q by folds in the vector registers (`UDOT`, `ADDP`, `AND`, `USHL`, `UMIN`,
+  `UZP1` on AArch64) or end with side-channel-toolkit's constant-time selection. On AVX2 the
+  products of the symmetric P1 go by rows: its plane, public, is laid out once by groups of four
+  rows, and the secret rows are broadcast four bytes at a time against it. The planes of P1 and P2
+  are laid out by transposes of bytes, on public values only, and each plane of P3 is one product on
+  its upper triangle, of rows that join S'ᵀ with `P2ᵀ − A` (a subtraction modulo q by `ADD`, `SUB`
+  and `UMIN` on NEON).
 * **The signature** s is brought to its canonical sign (the smaller of s and −s) without a branch,
   then published.
 * **The public matrices** P1 and P2 are public, and so are their streams, so the AES instances
-  expand them on the AES instructions where the processor has them (`AESE` and `AESMC` on
-  AArch64, AES-NI and VAES on x86-64, detected at run time with the feature `std`) and with the
-  `aes` crate elsewhere, and their rejection sampling branches: it finds the rejected bytes of
-  each block of 64 as the bits of a mask, by vector compares (`CMEQ` on NEON, `VPCMPEQB` on AVX2)
-  or eight bytes at a time in a word, and replaces each by the next accepted byte of the tail,
-  which it reads only as far as needed.
+  expand them on the AES instructions where the processor has them (`AESE` and `AESMC` on AArch64,
+  AES-NI and VAES on x86-64, detected at run time with the feature `std`) and with the `aes` crate
+  elsewhere, the SHAKE instances several streams at a time on vector registers (four on AVX2, two
+  with the SHA-3 instructions of AArch64), and their rejection sampling branches: it finds the
+  rejected bytes of each block of 64 as the bits of a mask, by vector compares (`CMEQ` on NEON,
+  `VPCMPEQB` on AVX2) or eight bytes at a time in a word, and replaces each by the next accepted
+  byte of the tail, which it reads only as far as needed (for q = 7 on AVX2, by shuffles from the
+  tail packed first).
+* **Expanded keys** hold S' and F2, secret, and P1, public: signing with them takes the products of
+  F2 by the secret vinegar variables as the other products, and the products of pairs of vinegar
+  variables in the ring (for u) with the constant-time selection of side-channel-toolkit in their
+  reductions.
 
 Key generation and signing run with Arm's DIT set where the processor has it
 ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time of every
@@ -215,7 +263,7 @@ transform's tables), and the branches left in the code on secrets test public le
 the declassified rank and consistency. A new compiler can change this, so CI runs the check under
 Valgrind every week.
 
-The secrets are wiped on drop, and key generation and signing overwrite 16 KiB of the stack below
+The secrets are wiped on drop, and key generation and signing overwrite 32 KiB of the stack below
 their frames, with the feature `zeroize`, on by default. Wiping is best effort: the compiler may
 copy a secret where no wiped object reaches.
 
@@ -230,11 +278,10 @@ assumes at most 2⁶¹ signatures per key. Signing again with fresh randomness s
 `signature`:
 
 * `std`: the standard library, which detects the AES instructions (AArch64, AES-NI, VAES), the
-  dot-product instructions of AArch64 (`UDOT`), AVX2 and DIT at run time (side-channel-toolkit's
-  `std`). Without it the crate is `no_std` and needs only
-  `alloc`, and it uses what the target enables at compile time, for example with
-  `-C target-feature=+aes`. CI builds it for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
-  `x86_64-unknown-none`.
+  dot-product and SHA-3 instructions of AArch64 (`UDOT`, `EOR3`), AVX2, BMI2 and DIT at run time
+  (side-channel-toolkit's `std`). Without it the crate is `no_std` and needs only `alloc`, and it
+  uses what the target enables at compile time, for example with `-C target-feature=+aes`. CI builds
+  it for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
 * `constant-time`: Arm's DIT around key generation and signing, and the comparison of secret keys
   without an early exit (`subtle`).
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
@@ -259,76 +306,87 @@ compiler stable for at least six months.
 
 ## Performance
 
-Against the package's optimized implementation (`Optimized_Implementation/opt`, portable C,
-built with `-O3` as its makefile does, Apple clang 21, OpenSSL 3.5.10 for AES and SHAKE, and
-`-mcpu=native` made no difference) on the Apple M4, in milliseconds. C: the median of 21 runs of
-key generation, signing of 32 bytes and verification. This crate: criterion's estimates of its
-benchmark (`cargo bench -p quadric-qruov --bench qruov -- --warm-up-time 1 --measurement-time 3`),
-rustc 1.100.1, default features. Two runs of each side, alternated per instance with 0.1.1 (C,
-0.1.1, this version, this version, 0.1.1, C, all from one directory), and their mean. Measured on
-2026-12-09 in two passes, the first disturbed by other load near its end: for each cell the table
-takes the pass whose runs agree better, 75 of the 90 from the second (load average 1.7 to 3.7).
-The two runs of each side then agree within 5.1 %. A ratio above 1 means this crate is faster.
+Against the package's optimized implementation (`Optimized_Implementation/opt`, portable C, built
+with `-O3` as its makefile does, Apple clang 21, OpenSSL 3.5.10 for AES and SHAKE, and
+`-mcpu=native` made no difference) on the Apple M4, in milliseconds. C: the median of 21 runs of key
+generation, signing of 32 bytes and verification. This crate: criterion's estimates of its benchmark
+(`cargo bench -p quadric-qruov --bench qruov -- --warm-up-time 1 --measurement-time 3`), rustc
+1.100.1, default features. Two runs of each side, alternated per instance with 0.1.2 (C, 0.1.2, this
+version, this version, 0.1.2, C, all from one directory), and their mean. Measured on 2026-12-10 in
+two passes, the first disturbed by other load near its end, the second (load average 2.0 to 2.6) for
+the 19 instances whose runs differed by more than 5 % in the first: for each cell the table takes
+the pass whose runs agree better, 49 of the 90 from the second. The two runs of each side then agree
+within 5 % in 87 of the 90 cells and within 8.4 % in all. A ratio above 1 means this crate is
+faster.
 
-| instance | keygen, C / this crate (ms) | sign | verify | C ÷ this crate: keygen, sign, verify | speed-up over 0.1.1: keygen, sign, verify |
+| instance | keygen, C / this crate (ms) | sign | verify | C ÷ this crate: keygen, sign, verify | speed-up over 0.1.2: keygen, sign, verify |
 |---|---|---|---|---|---|
-| qruov1q127l3v156m54aes | 1.43 / 0.72 | 0.32 / 0.26 | 0.18 / 0.049 | 2.00, 1.22, 3.66 | 1.43, 1.14, 2.10 |
-| qruov1q127l3v156m54shake | 1.74 / 1.01 | 0.62 / 0.55 | 0.47 / 0.34 | 1.73, 1.12, 1.40 | 1.31, 1.07, 1.15 |
-| qruov1q127l10v540m60aes | 5.12 / 2.08 | 9.01 / 0.54 | 0.54 / 0.18 | 2.47, 16.64, 2.93 | 1.27, 1.43, 1.33 |
-| qruov1q127l10v540m60shake | 5.94 / 2.88 | 10.0 / 1.34 | 1.36 / 0.98 | 2.06, 7.51, 1.38 | 1.19, 1.18, 1.06 |
-| qruov1q31l3v165m60aes | 2.02 / 0.92 | 0.47 / 0.34 | 0.27 / 0.071 | 2.19, 1.39, 3.81 | 1.43, 1.14, 1.89 |
-| qruov1q31l3v165m60shake | 2.40 / 1.30 | 0.85 / 0.71 | 0.65 / 0.45 | 1.85, 1.19, 1.44 | 1.30, 1.07, 1.14 |
-| qruov1q31l10v600m70aes | 7.15 / 2.75 | 13.9 / 0.77 | 0.99 / 0.30 | 2.60, 17.98, 3.32 | 1.31, 1.55, 1.42 |
-| qruov1q31l10v600m70shake | 8.23 / 3.91 | 14.8 / 1.96 | 2.18 / 1.52 | 2.11, 7.59, 1.43 | 1.21, 1.21, 1.06 |
-| qruov1q7l10v740m100aes | 35.5 / 9.01 | 32.6 / 2.37 | 4.53 / 1.14 | 3.94, 13.77, 3.98 | 1.16, 1.36, 1.15 |
-| qruov1q7l10v740m100shake | 38.5 / 12.0 | 35.7 / 5.35 | 7.43 / 4.13 | 3.22, 6.67, 1.80 | 1.12, 1.16, 1.04 |
-| qruov3q127l3v228m78aes | 10.2 / 2.10 | 1.21 / 0.67 | 0.52 / 0.13 | 4.86, 1.80, 3.85 | 1.50, 1.18, 2.06 |
-| qruov3q127l3v228m78shake | 11.1 / 2.95 | 2.06 / 1.53 | 1.36 / 0.99 | 3.76, 1.35, 1.38 | 1.36, 1.08, 1.14 |
-| qruov3q127l10v820m90aes | 18.3 / 7.29 | 31.4 / 1.71 | 1.79 / 0.55 | 2.50, 18.37, 3.26 | 1.25, 1.55, 1.46 |
-| qruov3q127l10v820m90shake | 20.9 / 10.0 | 34.3 / 4.45 | 4.44 / 3.27 | 2.08, 7.71, 1.36 | 1.18, 1.20, 1.08 |
-| qruov3q31l3v246m87aes | 7.80 / 3.26 | 1.43 / 0.95 | 0.88 / 0.22 | 2.39, 1.50, 4.09 | 1.39, 1.18, 1.91 |
-| qruov3q31l3v246m87shake | 8.94 / 4.42 | 2.57 / 2.11 | 2.03 / 1.38 | 2.02, 1.22, 1.48 | 1.29, 1.09, 1.15 |
-| qruov3q31l10v890m100aes | 34.4 / 8.90 | 41.8 / 2.63 | 3.01 / 1.09 | 3.86, 15.87, 2.75 | 1.25, 1.45, 1.27 |
-| qruov3q31l10v890m100shake | 38.0 / 12.7 | 45.7 / 6.34 | 6.61 / 4.81 | 2.99, 7.21, 1.37 | 1.17, 1.18, 1.05 |
-| qruov3q7l10v1100m140aes | 125.5 / 27.5 | 98.8 / 7.06 | 14.4 / 3.56 | 4.56, 13.99, 4.04 | 1.17, 1.35, 1.14 |
-| qruov3q7l10v1100m140shake | 134.3 / 36.4 | 107.7 / 16.0 | 22.7 / 12.5 | 3.69, 6.74, 1.82 | 1.12, 1.15, 1.03 |
-| qruov5q127l3v306m105aes | 15.6 / 5.93 | 2.37 / 1.44 | 1.24 / 0.31 | 2.62, 1.65, 3.98 | 1.45, 1.23, 2.06 |
-| qruov5q127l3v306m105shake | 17.6 / 7.92 | 4.38 / 3.50 | 3.25 / 2.37 | 2.22, 1.25, 1.37 | 1.35, 1.10, 1.14 |
-| qruov5q127l10v1040m110aes | 55.8 / 13.6 | 60.5 / 3.23 | 3.39 / 1.19 | 4.12, 18.74, 2.85 | 1.30, 1.54, 1.38 |
-| qruov5q127l10v1040m110shake | 60.9 / 18.9 | 66.0 / 8.54 | 8.51 / 6.50 | 3.22, 7.73, 1.31 | 1.21, 1.20, 1.06 |
-| qruov5q31l3v324m114aes | 43.9 / 7.56 | 3.42 / 2.09 | 2.04 / 0.63 | 5.80, 1.64, 3.23 | 1.42, 1.18, 1.65 |
-| qruov5q31l3v324m114shake | 46.9 / 10.3 | 5.95 / 4.69 | 4.60 / 3.30 | 4.57, 1.27, 1.39 | 1.32, 1.09, 1.12 |
-| qruov5q31l10v1120m120aes | 50.1 / 16.2 | 78.3 / 4.67 | 5.76 / 2.12 | 3.10, 16.77, 2.71 | 1.23, 1.47, 1.23 |
-| qruov5q31l10v1120m120shake | 56.9 / 23.1 | 85.6 / 11.6 | 12.4 / 9.03 | 2.46, 7.39, 1.37 | 1.17, 1.19, 1.05 |
-| qruov5q7l10v1490m190aes | 249.0 / 73.5 | 242.2 / 17.5 | 34.6 / 8.58 | 3.39, 13.87, 4.03 | 1.26, 1.33, 1.13 |
-| qruov5q7l10v1490m190shake | 271.3 / 95.6 | 272.3 / 39.8 | 55.9 / 30.8 | 2.84, 6.83, 1.81 | 1.20, 1.14, 1.03 |
+| qruov1q127l3v156m54aes | 1.44 / 0.60 | 0.33 / 0.19 | 0.18 / 0.050 | 2.41, 1.74, 3.54 | 1.29, 1.41, 0.98 |
+| qruov1q127l3v156m54shake | 1.76 / 0.73 | 0.62 / 0.33 | 0.47 / 0.18 | 2.39, 1.89, 2.57 | 1.40, 1.73, 1.89 |
+| qruov1q127l10v540m60aes | 5.13 / 1.51 | 9.02 / 0.53 | 0.53 / 0.18 | 3.41, 16.86, 2.89 | 1.38, 1.00, 0.99 |
+| qruov1q127l10v540m60shake | 5.97 / 1.88 | 10.1 / 0.90 | 1.34 / 0.55 | 3.18, 11.21, 2.44 | 1.56, 1.52, 1.80 |
+| qruov1q31l3v165m60aes | 2.02 / 0.74 | 0.47 / 0.24 | 0.27 / 0.074 | 2.74, 1.94, 3.67 | 1.29, 1.40, 0.97 |
+| qruov1q31l3v165m60shake | 2.43 / 0.92 | 0.86 / 0.41 | 0.64 / 0.24 | 2.65, 2.09, 2.65 | 1.42, 1.76, 1.84 |
+| qruov1q31l10v600m70aes | 6.99 / 2.04 | 12.8 / 0.75 | 0.99 / 0.30 | 3.43, 17.14, 3.27 | 1.32, 1.02, 0.97 |
+| qruov1q31l10v600m70shake | 8.25 / 2.57 | 14.9 / 1.32 | 2.16 / 0.84 | 3.20, 11.32, 2.57 | 1.53, 1.52, 1.79 |
+| qruov1q7l10v740m100aes | 35.5 / 6.71 | 31.1 / 2.38 | 4.46 / 1.16 | 5.29, 13.03, 3.85 | 1.34, 1.00, 0.98 |
+| qruov1q7l10v740m100shake | 38.9 / 8.13 | 36.2 / 3.80 | 7.50 / 2.54 | 4.79, 9.53, 2.95 | 1.49, 1.43, 1.64 |
+| qruov3q127l3v228m78aes | 10.1 / 1.63 | 1.18 / 0.43 | 0.52 / 0.14 | 6.22, 2.73, 3.80 | 1.29, 1.56, 0.99 |
+| qruov3q127l3v228m78shake | 11.1 / 2.02 | 2.06 / 0.82 | 1.36 / 0.52 | 5.49, 2.51, 2.62 | 1.46, 1.87, 1.90 |
+| qruov3q127l10v820m90aes | 18.3 / 5.15 | 31.9 / 1.73 | 1.77 / 0.55 | 3.56, 18.40, 3.20 | 1.43, 1.01, 1.00 |
+| qruov3q127l10v820m90shake | 20.9 / 6.33 | 34.5 / 2.99 | 4.39 / 1.79 | 3.30, 11.56, 2.46 | 1.58, 1.49, 1.84 |
+| qruov3q31l3v246m87aes | 7.82 / 2.51 | 1.42 / 0.62 | 0.88 / 0.22 | 3.12, 2.30, 4.03 | 1.32, 1.58, 0.99 |
+| qruov3q31l3v246m87shake | 8.98 / 3.05 | 2.59 / 1.17 | 2.05 / 0.76 | 2.95, 2.21, 2.68 | 1.49, 1.82, 1.83 |
+| qruov3q31l10v890m100aes | 34.5 / 6.47 | 42.6 / 2.65 | 3.00 / 1.12 | 5.33, 16.08, 2.68 | 1.42, 0.99, 0.99 |
+| qruov3q31l10v890m100shake | 38.0 / 8.08 | 45.7 / 4.30 | 6.60 / 2.79 | 4.70, 10.63, 2.37 | 1.55, 1.46, 1.72 |
+| qruov3q7l10v1100m140aes | 125.3 / 20.4 | 103.2 / 7.02 | 14.2 / 3.54 | 6.13, 14.71, 4.01 | 1.36, 1.02, 0.99 |
+| qruov3q7l10v1100m140shake | 134.2 / 24.5 | 104.5 / 11.2 | 22.7 / 7.61 | 5.47, 9.34, 2.98 | 1.49, 1.43, 1.64 |
+| qruov5q127l3v306m105aes | 15.6 / 4.54 | 2.35 / 0.91 | 1.25 / 0.32 | 3.43, 2.59, 3.94 | 1.29, 1.59, 0.98 |
+| qruov5q127l3v306m105shake | 17.4 / 5.47 | 4.34 / 1.87 | 3.24 / 1.25 | 3.18, 2.33, 2.58 | 1.44, 1.88, 1.88 |
+| qruov5q127l10v1040m110aes | 55.9 / 9.51 | 60.6 / 3.21 | 3.39 / 1.21 | 5.88, 18.86, 2.81 | 1.42, 1.01, 0.98 |
+| qruov5q127l10v1040m110shake | 60.9 / 12.0 | 66.8 / 5.61 | 8.51 / 3.60 | 5.09, 11.90, 2.37 | 1.58, 1.53, 1.80 |
+| qruov5q31l3v324m114aes | 43.6 / 5.77 | 3.40 / 1.37 | 2.04 / 0.64 | 7.55, 2.49, 3.17 | 1.31, 1.54, 0.96 |
+| qruov5q31l3v324m114shake | 46.5 / 7.00 | 5.95 / 2.61 | 4.61 / 1.84 | 6.65, 2.28, 2.51 | 1.49, 1.81, 1.78 |
+| qruov5q31l10v1120m120aes | 50.3 / 11.5 | 76.3 / 4.72 | 5.69 / 2.11 | 4.36, 16.16, 2.70 | 1.39, 0.99, 1.01 |
+| qruov5q31l10v1120m120shake | 56.9 / 14.6 | 83.4 / 7.77 | 12.4 / 5.32 | 3.90, 10.73, 2.33 | 1.57, 1.49, 1.70 |
+| qruov5q7l10v1490m190aes | 249.9 / 54.1 | 250.3 / 16.9 | 34.8 / 8.66 | 4.62, 14.82, 4.01 | 1.37, 1.04, 1.00 |
+| qruov5q7l10v1490m190shake | 271.0 / 64.1 | 262.8 / 26.9 | 55.8 / 18.6 | 4.23, 9.77, 3.00 | 1.49, 1.48, 1.65 |
 
-This crate is faster everywhere, and faster than 0.1.1 everywhere: key generation by 1.12 to 1.50
-times, signing by 1.07 to 1.55 and verification by 1.03 to 2.10, with `UDOT` for the dot products
-and the products of the planes, the pairs of opposite points ±x of the evaluation computed at
-once, and the unpacking eight elements a word. Signing with ℓ = 10 is 6.7 to 18.7 times faster
-than the package's: its signing (`qruov_common_sign_scalar`, the same in its reference and
-portable optimized code) multiplies ring elements in scalar loops over their coefficients
-(`fql_dot`), where this crate forms the products as vectorized F_q dot products, which is probably
-the difference. With ℓ = 3 signing is 1.12 to 1.80 times faster. Key generation is 1.73 to 5.80
-times faster, both sides multiplying in the evaluation domain. Verification is 1.31 to 4.09 times
-faster, the most for q = 7 with AES (about 4). The SHAKE instances spend much of their time in
-SHAKE128, which both sides compute one state at a time.
+This crate is faster everywhere. Against 0.1.2, key generation takes 1.29 to 1.58 times less time,
+evaluating the upper triangle of P1 only and each plane of P3 as one product. Signing with ℓ = 3
+takes 1.40 to 1.88 times less, one elimination of m + 1 columns when L has rank m and the rows laid
+out by transposes. The SHAKE instances, whose streams are now expanded two at a time with `EOR3`,
+`RAX1`, `XAR` and `BCAX`, also sign with ℓ = 10 in 1.43 to 1.53 times less time and verify in 1.64
+to 1.90 times less. With AES, signing with ℓ = 10 and verification take 0.96 to 1.04 times the time
+of 0.1.2. Signing with ℓ = 10 is 9.3 to 18.9 times faster than the package's: its signing
+(`qruov_common_sign_scalar`, the same in its reference and portable optimized code) multiplies ring
+elements in scalar loops over their coefficients (`fql_dot`), where this crate forms the products as
+vectorized F_q dot products, which is probably the difference. With ℓ = 3 signing is 1.74 to 2.73
+times faster. Key generation is 2.39 to 7.55 times faster, both sides multiplying in the evaluation
+domain. Verification is 2.33 to 4.03 times faster, 2.68 to 4.03 with AES, the package computing
+SHAKE128 one state at a time.
 
-On x86-64 (AMD EPYC Milan, a shared machine at a load average of 139 to 145, gcc 13.3, measured
-on 2026-12-09), for six instances (1q127L3 with AES and SHAKE, 1q127L10, 1q31L3, 1q7L10 and
-3q31L10 with AES), this version and 0.1.1 interleaved in one program and the medians of their
-alternated runs: key generation takes 2.10 to 3.05 times less time than in 0.1.1, signing 1.13 to
-2.56 times less and verification 1.15 to 2.61 times less, with AVX2 for the dot products, the
-products of the planes, the transform and the sampling. The package's AVX2 build
-(`Optimized_Implementation/avx2`) is still faster there, by 1.8 to 3.3 times at key generation,
-1.4 to 3.3 at signing and 1.1 to 2.5 at verification (3.3 to 8.3, 1.8 to 5.3 and 1.3 to 3.7
-against 0.1.1).
+On x86-64 (AMD EPYC Milan, a shared machine at a load average of 120 to 122, gcc 13.3, measured on
+2026-12-10), for all 30 instances, this version and 0.1.2 interleaved in one program and the medians
+of their alternated runs, glibc's thresholds for `mmap` and for trimming the heap raised as in
+quadric-mayo's measurements: key generation takes 1.49 to 2.87 times less time than in 0.1.2,
+signing 1.18 to 2.66 times less and verification 1.10 to 2.99 times less. Against the package's AVX2
+build (`Optimized_Implementation/avx2`, the median of 11 runs of each operation, before and after
+those of the crate, the two within 5.5 %), the SHAKE instances, whose streams this crate expands
+four at a time with AVX2, take 0.43 to 0.89 times its time for verification, 0.54 to 0.76 for
+signing and 0.71 to 0.99 for key generation, but 1.06 and 1.19 for key generation of 5q127L3 and
+1q31L3. With AES the package's build is still faster for key generation, where this crate takes 1.06
+to 1.69 times its time, for signing with ℓ = 3 (1.74 to 2.02 times) and for verification with q = 31
+and 7 (1.44 to 1.66 times). Signing with ℓ = 10 takes 1.02 to 1.22 times its time, and verification
+with q = 127 0.90 to 1.08.
 
-Key generation uses at most 4,279 bytes of stack on AArch64 and signing 4,239, and 4,295 and
-4,455 on x86-64 with AVX2, in every instance (side-channel-toolkit's `stack_depth`, the most of
-three fresh threads, without `zeroize`), since the matrices are on the heap. The 16 KiB wipe is
-about 3.7 times the largest.
+Key generation uses at most 4,551 bytes of stack on AArch64, signing 5,335, the expansion of the
+secret key 3,671 and signing with it 3,959. On x86-64 with AVX2 key generation reaches 14,351 bytes,
+of which the weights of the transform take 8,832, the expansion, which shares its products, 13,343,
+signing 5,583 and signing with an expanded key 5,679. These are the most over all instances, the
+matrices being on the heap: a separate harness paints 256 KiB of a fresh thread's stack below its
+frame, runs the operation and finds the deepest byte changed, the most of eight threads, without
+`zeroize`. The 32 KiB wipe is about 2.3 times the largest.
 
 ## License
 

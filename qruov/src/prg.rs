@@ -23,7 +23,7 @@ use aes::{
     Aes128,
     cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16},
 };
-use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
 use crate::params::{Params, Prg, SEED_PK_BYTES};
 
@@ -47,12 +47,16 @@ impl PublicPrg {
     pub(crate) fn fill(&self, index: u16, out: &mut [u8]) {
         match self {
             PublicPrg::Aes(backend) => backend.stream(index, out),
-            PublicPrg::Shake(seed) => {
-                let mut h = Shake128::default();
-                h.update(seed);
-                h.update(&index.to_be_bytes());
-                h.finalize_xof().read(out);
-            }
+            PublicPrg::Shake(seed) => crate::keccak::one(seed, index, out),
+        }
+    }
+
+    /// The seed of the SHAKE option, whose streams [`crate::keccak::streams`] computes several at
+    /// a time.
+    pub(crate) fn shake_seed(&self) -> Option<&[u8; SEED_PK_BYTES]> {
+        match self {
+            PublicPrg::Aes(_) => None,
+            PublicPrg::Shake(seed) => Some(seed),
         }
     }
 }

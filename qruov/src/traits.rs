@@ -1,12 +1,13 @@
 //! The traits of the `signature` crate 3.0, with the feature `signature`.
 //!
-//! * [`RandomizedSigner`] for [`SecretKey`] and [`KeyPair`]: the three requests of 32 bytes of the
+//! * [`RandomizedSigner`] for [`SecretKey`], [`ExpandedSecretKey`] and [`KeyPair`]: the three
+//!   requests of 32 bytes of the
 //!   inherent `sign` (`seed_y`, `seed_r`, `seed_sol`, in that order), so the same generator gives
 //!   the same signature. There is no `Signer`: the specification defines no deterministic signing,
 //!   and its section 4.9 asks for the vinegar variables, the salts and the choice of a solution to
 //!   be random, or pseudorandom and indistinguishable from independent samples.
 //! * [`Keypair`] for [`KeyPair`], whose verifying key is its public key.
-//! * [`Verifier`] for [`PublicKey`].
+//! * [`Verifier`] for [`PublicKey`] and [`ExpandedPublicKey`].
 //! * [`SignatureEncoding`] for [`Signature`], with `Vec<u8>` as its representation. The AES and
 //!   SHAKE instances of a category, q and ℓ have the same signatures, and nothing in the bytes
 //!   tells them apart, while every other pair of instances differs in length. So a signature
@@ -25,9 +26,30 @@ use side_channel_toolkit::wipe;
 use signature::{Keypair, RandomizedSigner, SignatureEncoding, Verifier};
 
 use crate::params::SEED_SK_BYTES;
-use crate::{KeyPair, Params, Prg, PublicKey, SecretKey, Signature};
+use crate::{
+    ExpandedPublicKey, ExpandedSecretKey, KeyPair, Params, Prg, PublicKey, SecretKey, Signature,
+};
 
 impl RandomizedSigner<Signature> for SecretKey {
+    fn try_sign_with_rng<R: TryCryptoRng + ?Sized>(
+        &self,
+        rng: &mut R,
+        msg: &[u8],
+    ) -> Result<Signature, signature::Error> {
+        let mut seeds = wipe::Secret::new([0u8; 3 * SEED_SK_BYTES]);
+        for seed in seeds.as_chunks_mut::<SEED_SK_BYTES>().0 {
+            rng.try_fill_bytes(seed).map_err(|e| {
+                signature::Error::from_source(format!("the random number generator failed: {e}"))
+            })?;
+        }
+        let (seed_y, rest) = seeds.split_at(SEED_SK_BYTES);
+        let (seed_r, seed_sol) = rest.split_at(SEED_SK_BYTES);
+        self.sign_with_randomness(msg, seed_y, seed_r, seed_sol)
+            .map_err(signature::Error::from_source)
+    }
+}
+
+impl RandomizedSigner<Signature> for ExpandedSecretKey {
     fn try_sign_with_rng<R: TryCryptoRng + ?Sized>(
         &self,
         rng: &mut R,
@@ -68,6 +90,18 @@ impl Verifier<Signature> for PublicKey {
     /// Checks the signature under the instance of this key whenever it has that instance's
     /// length: the AES and SHAKE instances of a category, q and ℓ share their signatures (see the
     /// module).
+    fn verify(&self, msg: &[u8], signature: &Signature) -> Result<(), signature::Error> {
+        if self.verify_encoding(msg, &signature.bytes) {
+            Ok(())
+        } else {
+            Err(signature::Error::new())
+        }
+    }
+}
+
+impl Verifier<Signature> for ExpandedPublicKey {
+    /// As for [`PublicKey`]: the signature under the instance of this key whenever it has that
+    /// instance's length.
     fn verify(&self, msg: &[u8], signature: &Signature) -> Result<(), signature::Error> {
         if self.verify_encoding(msg, &signature.bytes) {
             Ok(())

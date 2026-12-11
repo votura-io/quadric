@@ -61,26 +61,27 @@
 //!
 //! # Side channels
 //!
-//! The specification treats the rank of L as observable (Appendix A) and asks for everything
-//! else to be constant time: so does this crate. The rank decides whether signing fails (below
-//! m − ∆) and how many salts it tries. The consistency of each salt is declassified, which tells
+//! The specification treats the rank of L as observable (Appendix A) and asks for everything else
+//! to be constant time: so does this crate. The rank decides whether signing fails (below m − ∆),
+//! how many salts it tries, and how it solves: with L of rank m the first salt is solved at once
+//! (an elimination of `[L | t − u]` and back substitution), below that the elimination of `[L | I]`
+//! gives the kernel that tests the salts. The consistency of each salt is declassified, which tells
 //! nothing more than the rank, the hash of a salt being uniform. The elimination examines every
 //! candidate row and uses masked row operations and inverses by exponentiation, so the pivot
 //! columns stay secret. Rejection sampling of secret bytes (S', the vinegar variables, the free
-//! variables and the hashes of the salts tried) runs as data-parallel compactions without
-//! branches. The reductions modulo q are multiplications. Key generation computes P3 by the
-//! evaluation and interpolation transform of the package's optimized code (EMI): LL products of
-//! matrices over F_q in place of the products over the ring, the transform sums of products and
-//! masked folds, the products dot products whose sums end with side-channel-toolkit's
-//! constant-time selection. P1 and P2 are public, so the AES
-//! instances expand them with the AES instructions where the processor has them (`AESE` on
-//! AArch64, AES-NI on x86-64, detected at run time with the feature `std`), and with the `aes`
-//! crate elsewhere. With the feature `constant-time`, key generation and signing run with Arm's
-//! DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys compare
-//! without an early exit. Every instruction that the AArch64 release build applies to secrets is
-//! one that DIT covers (DDI 0487 M.d): the dot products are NEON code whose sums leave the vector
-//! registers by `UMOV` (assembly) and the multipliers of the row operations enter them from
-//! memory, rather than by `FMOV`, the masks of the echelon form pass through optimization
+//! variables and the hashes of the salts tried) runs as data-parallel compactions without branches.
+//! The reductions modulo q are multiplications. Key generation computes P3 by the evaluation and
+//! interpolation transform of the package's optimized code (EMI): LL products of matrices over F_q
+//! in place of the products over the ring, the transform sums of products and masked folds, the
+//! products dot products whose sums end with side-channel-toolkit's constant-time selection. P1 and
+//! P2 are public, so the AES instances expand them with the AES instructions where the processor
+//! has them (`AESE` on AArch64, AES-NI on x86-64, detected at run time with the feature `std`), and
+//! with the `aes` crate elsewhere. With the feature `constant-time`, key generation and signing run
+//! with Arm's DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret
+//! keys compare without an early exit. Every instruction that the AArch64 release build applies to
+//! secrets is one that DIT covers (DDI 0487 M.d): the dot products are NEON code whose sums leave
+//! the vector registers by `UMOV` (assembly) and the multipliers of the row operations enter them
+//! from memory, rather than by `FMOV`, the masks of the echelon form pass through optimization
 //! barriers, and two scalar reductions end with [`ct::Mask`](side_channel_toolkit::ct::Mask), both
 //! of which keep the compiler from turning them into branches.
 //!
@@ -94,20 +95,37 @@
 //! does: about 1.2·10⁻¹⁹ per signature for q = 127 under the random-matrix heuristic of the
 //! specification (section 6.2), which assumes at most 2⁶¹ signatures per key for its proof.
 //!
+//! # Expanded keys
+//!
+//! Appendix C of the specification describes expanded keys, for keys that sign or verify many
+//! times: [`SecretKey::expand`] stores S' and, for every equation, $`\bar P_{i,1}`$ and
+//! $`\bar F_{i,2} = -\bar P_{i,1} \bar S' + \bar P_{i,2}`$, with which signing needs neither the
+//! expansion of the matrices nor the products by $`\bar P_{i,1}`$ (`L_i` is
+//! $`2 \bar F_{i,2}^\top y`$ read through W). [`PublicKey::expand`] stores $`\bar P_{i,1}`$,
+//! $`\bar P_{i,2}`$ and $`\bar P_{i,3}`$, with which verification needs neither the expansion nor
+//! the unpacking. A coefficient takes a byte, so the keys are large ([`Params::expanded_sk_bytes`],
+//! [`Params::expanded_pk_bytes`]: 377,724 and 402,586 bytes for `QRUOV1_Q127_L3_*`, as Table 19).
+//! The signatures are those of the compact keys: an [`ExpandedSecretKey`] signs as its
+//! [`SecretKey`] with the same randomness, and an [`ExpandedPublicKey`] accepts what its
+//! [`PublicKey`] accepts. The specification defines the components and their sizes but no order of
+//! their bytes, so the encodings are this crate's (see the types), and decoding an expanded key
+//! does not check its matrices against its seeds. The appendix shows the instances with q = 127,
+//! and the crate expands every instance the same way.
+//!
 //! # The `signature` crate
 //!
 //! With the feature `signature`, the keys and signatures implement the traits of the `signature`
-//! crate 3.0, re-exported as `quadric_qruov::signature`: `RandomizedSigner` for [`SecretKey`] and
-//! [`KeyPair`], `Keypair` for [`KeyPair`], `Verifier` for [`PublicKey`] and `SignatureEncoding`
-//! for [`Signature`]. Randomized signing makes the inherent `sign`'s three requests to the
-//! generator, so the same generator gives the same signature. There is no deterministic `Signer`:
-//! the specification asks for random or pseudorandom values in signing (section 4.9) and defines
-//! no deterministic variant. A signature decoded from bytes alone takes the AES instance of its
-//! length, since the AES and SHAKE instances of a category, q and ℓ have the same signatures, and
-//! the trait's verification checks a signature under the instance of the public key when its
-//! length is that instance's. The inherent `sign`, `verify` and `to_bytes` keep their names, so
-//! the trait methods of those names are called through the trait, as
-//! `Verifier::verify(&public, msg, &sig)`.
+//! crate 3.0, re-exported as `quadric_qruov::signature`: `RandomizedSigner` for [`SecretKey`],
+//! [`ExpandedSecretKey`] and [`KeyPair`], `Keypair` for [`KeyPair`], `Verifier` for [`PublicKey`]
+//! and [`ExpandedPublicKey`], and `SignatureEncoding` for [`Signature`]. Randomized signing makes
+//! the inherent `sign`'s three requests to the generator, so the same generator gives the same
+//! signature. There is no deterministic `Signer`: the specification asks for random or pseudorandom
+//! values in signing (section 4.9) and defines no deterministic variant. A signature decoded from
+//! bytes alone takes the AES instance of its length, since the AES and SHAKE instances of a
+//! category, q and ℓ have the same signatures, and the trait's verification checks a signature
+//! under the instance of the public key when its length is that instance's. The inherent `sign`,
+//! `verify` and `to_bytes` keep their names, so the trait methods of those names are called through
+//! the trait, as `Verifier::verify(&public, msg, &sig)`.
 //!
 //! # `no_std`
 //!
@@ -172,6 +190,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 mod emi;
 mod field;
+mod keccak;
+mod layout;
 mod pack;
 mod params;
 mod prg;
@@ -210,6 +230,9 @@ pub enum Error {
     /// The rank of the linear system is below m − ∆ for these vinegar variables (Algorithm 2,
     /// line 11): signing again with fresh randomness succeeds.
     SigningFailed,
+    /// An expanded key with a coefficient of at least q, or a public key to expand whose P3 holds
+    /// the value q or a set padding bit (such a key verifies no signature).
+    InvalidEncoding,
 }
 
 impl core::fmt::Display for Error {
@@ -219,6 +242,7 @@ impl core::fmt::Display for Error {
                 write!(f, "input of {actual} bytes, expected {expected}")
             }
             Self::SigningFailed => write!(f, "the linear system of signing has too low a rank"),
+            Self::InvalidEncoding => write!(f, "a coefficient of a key out of the range of F_q"),
         }
     }
 }
@@ -290,28 +314,151 @@ impl PublicKey {
     /// instance.
     fn verify_encoding(&self, msg: &[u8], bytes: &[u8]) -> bool {
         let params = &self.params;
-        if bytes.len() != params.signature_bytes() {
-            return false;
-        }
-        let q = params.q() as u8;
-        let (salt, packed) = bytes.split_at(params.salt_bytes());
-        let Some(s) = pack::unpack_checked(packed, params.v() + params.m(), params.q_bits(), q)
-        else {
+        let Some((salt, s)) = decode_signature(params, bytes) else {
             return false;
         };
-        if !is_canonical(&s, q) {
-            return false;
-        }
-        let p3_count = params.m() * params.p3_eq_coeffs();
-        let Some(p3) =
-            pack::unpack_checked(&self.bytes[SEED_PK_BYTES..], p3_count, params.q_bits(), q)
-        else {
+        let Some(p3) = self.p3() else {
             return false;
         };
         let seed_pk = self.seed_pk();
         let mu = message_representative(&seed_pk, msg);
         let t = salted_hash(params, &mu, salt, sample::public);
         qr::evaluate(params, &seed_pk, &p3, &s) == t[..]
+    }
+
+    /// The coefficients of P3, if it holds neither the value q nor a set padding bit.
+    fn p3(&self) -> Option<Vec<u8>> {
+        let params = &self.params;
+        let count = params.m() * params.p3_eq_coeffs();
+        let bytes = &self.bytes[SEED_PK_BYTES..];
+        pack::unpack_checked(bytes, count, params.q_bits(), params.q() as u8)
+    }
+
+    /// The expanded form of this key (Appendix C of the specification): P1 and P2 of every
+    /// equation expanded from `seed_pk` once, and P3 unpacked, with which verification skips both.
+    ///
+    /// # Errors
+    /// [`Error::InvalidEncoding`] if P3 holds the value q or a set padding bit: such a key
+    /// verifies no signature.
+    pub fn expand(&self) -> Result<ExpandedPublicKey, Error> {
+        let params = &self.params;
+        let p3 = self.p3().ok_or(Error::InvalidEncoding)?;
+        let mut bytes = Vec::with_capacity(params.expanded_pk_bytes());
+        bytes.extend_from_slice(&self.bytes[..SEED_PK_BYTES]);
+        bytes.extend_from_slice(&p3);
+        let mut expander = qr::Expander::new(params, &self.seed_pk());
+        for eq in 0..params.m() {
+            bytes.extend_from_slice(expander.p1_coeffs(eq));
+        }
+        for eq in 0..params.m() {
+            bytes.extend_from_slice(expander.p2_coeffs(eq));
+        }
+        Ok(ExpandedPublicKey {
+            params: *params,
+            bytes,
+        })
+    }
+}
+
+/// The salt and s of the encoding `ρ ‖ s` of a signature of the instance `params`, if s is
+/// encoded without the value q and canonical.
+fn decode_signature<'a>(params: &Params, bytes: &'a [u8]) -> Option<(&'a [u8], Vec<u8>)> {
+    if bytes.len() != params.signature_bytes() {
+        return None;
+    }
+    let q = params.q() as u8;
+    let (salt, packed) = bytes.split_at(params.salt_bytes());
+    let s = pack::unpack_checked(packed, params.v() + params.m(), params.q_bits(), q)?;
+    is_canonical(&s, q).then_some((salt, s))
+}
+
+/// An expanded public key (Appendix C of the specification): `seed_pk`, then the upper
+/// triangles of P3, the upper triangles of P1 and P2 of every equation, a byte a coefficient,
+/// for verification without expanding P1 and P2 or unpacking P3, at the cost of the size
+/// ([`Params::expanded_pk_bytes`], from 402,586 bytes for `qruov1q127l3v156m54*`). The
+/// specification gives the components and the sizes but no order of the bytes: this one is the
+/// crate's, the order of the components in Appendix C and of the coefficients in the expansion.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExpandedPublicKey {
+    params: Params,
+    bytes: Vec<u8>,
+}
+
+impl core::fmt::Debug for ExpandedPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExpandedPublicKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExpandedPublicKey {
+    /// Decodes an expanded public key: the length, and every coefficient below q. P1 and P2 are
+    /// not checked against `seed_pk` (that would cost the expansion this form saves): decode
+    /// keys of a source you trust, or compare with the [`PublicKey::expand`] of the key.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`], [`Error::InvalidEncoding`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.expanded_pk_bytes())?;
+        let q = params.q() as u8;
+        if bytes[SEED_PK_BYTES..].iter().any(|&x| x >= q) {
+            return Err(Error::InvalidEncoding);
+        }
+        Ok(Self {
+            params: *params,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The encoding.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.bytes.clone()
+    }
+
+    /// The encoding, borrowed.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The instance.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The public key `seed_pk ‖ P3` of this expanded key.
+    pub fn public_key(&self) -> PublicKey {
+        let params = &self.params;
+        let p3 = &self.bytes[SEED_PK_BYTES..][..params.m() * params.p3_eq_coeffs()];
+        let mut bytes = self.bytes[..SEED_PK_BYTES].to_vec();
+        pack::pack(p3, params.q_bits(), &mut bytes);
+        PublicKey {
+            params: *params,
+            bytes,
+        }
+    }
+
+    /// Verifies a signature of `msg` as [`PublicKey::verify`] does, with the stored matrices.
+    pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
+        sig.params == self.params && self.verify_encoding(msg, &sig.bytes)
+    }
+
+    /// [`ExpandedPublicKey::verify`] of the encoding `ρ ‖ s` of a signature.
+    fn verify_encoding(&self, msg: &[u8], bytes: &[u8]) -> bool {
+        let params = &self.params;
+        let Some((salt, s)) = decode_signature(params, bytes) else {
+            return false;
+        };
+        let (n1, n2) = (params.n1(), params.n2());
+        let m = params.m();
+        let (seed_pk, rest) = self.bytes.split_at(SEED_PK_BYTES);
+        let (p3, rest) = rest.split_at(m * params.p3_eq_coeffs());
+        let (p1, p2) = rest.split_at(m * n1);
+        let seed_pk: [u8; SEED_PK_BYTES] = seed_pk.try_into().expect("16 bytes");
+        let mu = message_representative(&seed_pk, msg);
+        let t = salted_hash(params, &mu, salt, sample::public);
+        let mut stored = qr::Stored { p1, p2, n1, n2 };
+        qr::evaluate_with(params, &mut stored, p3, &s) == t[..]
     }
 }
 
@@ -552,52 +699,269 @@ impl SecretKey {
         let _dit = side_channel_toolkit::dit::DitGuard::new();
         let params = &self.params;
         let field = Field::new(params);
-        let m = params.m();
         let (seed_pk, s) = expand_sk(params, &self.seed);
         let zs = qr::column_phis(&field, params, &s);
-        let y = secret_elements(params, seed_y, params.tau_v(), params.v());
-        let mut l = wipe::Secret::new(vec![0u8; m * m]);
-        let mut u = wipe::Secret::new(vec![0u8; m]);
-        qr::sign_system(params, &seed_pk, &zs, &y, &mut l, &mut u);
-        let echelon = Echelon::new(field, &l, m, params.delta()).ok_or(Error::SigningFailed)?;
-        let ku = echelon.kernel_products(&u);
-        let mu = message_representative(&seed_pk, msg);
-        let free = secret_elements(params, seed_sol, params.tau_m(), m);
-        // the salts, consecutive pieces of SHAKE256(seed_r), until the system is consistent
-        let mut salts = prg::shake256_reader(seed_r);
-        let mut salt = vec![0u8; params.salt_bytes()];
-        let mut tries = 0u32;
-        let t = loop {
-            salts.read(&mut salt);
-            let t = salted_hash(params, &mu, &salt, sample::secret);
-            if echelon.is_consistent(&t, &ku) {
-                break t;
-            }
-            // each salt succeeds with probability at least q^−∆
-            tries += 1;
-            if tries == 1 << 24 {
-                return Err(Error::SigningFailed);
-            }
-        };
-        let b: wipe::Secret<Vec<u8>> = wipe::Secret::new(
+        let seeds = [seed_y, seed_r, seed_sol];
+        sign_with(params, &seed_pk, &s, msg, seeds, |y, l, u| {
+            qr::sign_system(params, &seed_pk, &zs, y, l, u);
+        })
+    }
+
+    /// The expanded form of this key (Appendix C of the specification): S', and P1 and
+    /// `F2 = −P1·S' + P2` of every equation, computed once, with which signing skips the
+    /// expansion of the matrices and the products by P1.
+    pub fn expand(&self) -> ExpandedSecretKey {
+        let pair = self.expand_inner();
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        pair
+    }
+
+    #[inline(never)]
+    fn expand_inner(&self) -> ExpandedSecretKey {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let params = &self.params;
+        let (seed_pk, s) = expand_sk(params, &self.seed);
+        let (p1, f2t) = emi::expanded_matrices(params, &seed_pk, &s);
+        let mut bytes = Vec::with_capacity(params.expanded_sk_bytes());
+        bytes.extend_from_slice(&self.seed);
+        bytes.extend_from_slice(&seed_pk);
+        bytes.extend_from_slice(&s);
+        bytes.extend_from_slice(&p1);
+        bytes.extend_from_slice(&f2t);
+        ExpandedSecretKey {
+            params: *params,
+            bytes,
+        }
+    }
+}
+
+/// Signs `msg` (Algorithm 2) with S' (`s`), the seed `seed_pk` and the seeds of the randomness
+/// (`seed_y`, `seed_r`, `seed_sol`), the linear system of the vinegar variables given by `system`
+/// (`L`, m × m, and u): the vinegar variables, the system, the salts and the solution, the
+/// signature.
+fn sign_with(
+    params: &Params,
+    seed_pk: &[u8; SEED_PK_BYTES],
+    s: &[u8],
+    msg: &[u8],
+    seeds: [&[u8]; 3],
+    system: impl FnOnce(&[u8], &mut [u8], &mut [u8]),
+) -> Result<Signature, Error> {
+    let [seed_y, seed_r, seed_sol] = seeds;
+    let field = Field::new(params);
+    let m = params.m();
+    let y = secret_elements(params, seed_y, params.tau_v(), params.v());
+    let mut l = wipe::Secret::new(vec![0u8; m * m]);
+    let mut u = wipe::Secret::new(vec![0u8; m]);
+    system(&y, &mut l, &mut u);
+    let mu = message_representative(seed_pk, msg);
+    // the salts, consecutive pieces of SHAKE256(seed_r): when L has full rank (the rank is
+    // public, Appendix A) the first one gives a consistent system, solved at once
+    let mut salts = prg::shake256_reader(seed_r);
+    let mut salt = vec![0u8; params.salt_bytes()];
+    salts.read(&mut salt);
+    let t = salted_hash(params, &mu, &salt, sample::secret);
+    let difference = |t: &[u8]| -> wipe::Secret<Vec<u8>> {
+        wipe::Secret::new(
             t.iter()
                 .zip(u.iter())
                 .map(|(&a, &c)| field.sub(a, c))
                 .collect(),
-        );
-        let mut sig_s = wipe::Secret::new(vec![0u8; params.v() + m]);
-        let (vinegar, oil) = sig_s.split_at_mut(params.v());
-        echelon.solve(&b, &free, oil);
-        qr::vinegar_part(params, &s, &y, oil, vinegar);
-        canonicalize(&field, &mut sig_s);
-        // the salt and s are the signature (`ctgrind`)
-        ctgrind::public(&mut salt[..]);
-        ctgrind::public(&mut sig_s[..]);
-        let mut bytes = salt;
-        pack::pack(&sig_s, params.q_bits(), &mut bytes);
-        Ok(Signature {
+        )
+    };
+    let mut sig_s = wipe::Secret::new(vec![0u8; params.v() + m]);
+    let (vinegar, oil) = sig_s.split_at_mut(params.v());
+    match solve::solve_full_rank(field, &l, &difference(&t), m, params.delta()) {
+        Some(x) => oil.copy_from_slice(&x),
+        None => {
+            // the rank is below m: the kernel of L, and the salts from the first again until
+            // the system is consistent, the free variables from `seed_sol`
+            let echelon = Echelon::new(field, &l, m, params.delta()).ok_or(Error::SigningFailed)?;
+            let ku = echelon.kernel_products(&u);
+            let free = secret_elements(params, seed_sol, params.tau_m(), m);
+            let mut salts = prg::shake256_reader(seed_r);
+            let mut tries = 0u32;
+            let t = loop {
+                salts.read(&mut salt);
+                let t = salted_hash(params, &mu, &salt, sample::secret);
+                if echelon.is_consistent(&t, &ku) {
+                    break t;
+                }
+                // each salt succeeds with probability at least q^−∆
+                tries += 1;
+                if tries == 1 << 24 {
+                    return Err(Error::SigningFailed);
+                }
+            };
+            echelon.solve(&difference(&t), &free, oil);
+        }
+    }
+    qr::vinegar_part(params, s, &y, oil, vinegar);
+    canonicalize(&field, &mut sig_s);
+    // the salt and s are the signature (`ctgrind`)
+    ctgrind::public(&mut salt[..]);
+    ctgrind::public(&mut sig_s[..]);
+    let mut bytes = salt;
+    pack::pack(&sig_s, params.q_bits(), &mut bytes);
+    Ok(Signature {
+        params: *params,
+        bytes,
+    })
+}
+
+/// An expanded secret key (Appendix C of the specification): `seed_sk`, `seed_pk`, S', then the
+/// upper triangles of P1 and the matrices `F2 = −P1·S' + P2` of every equation, a byte a
+/// coefficient, wiped on drop ([`wipe`]). Signing with it skips the expansion of S', P1 and P2
+/// and the products by P1, at the cost of the size ([`Params::expanded_sk_bytes`], from 377,724
+/// bytes for `qruov1q127l3v156m54*`), and gives the signatures of the [`SecretKey`] with the same
+/// randomness. The specification gives no order of the bytes: this one is the crate's, the order
+/// of the components in Appendix C, F2 column by column (its transpose row by row, as signing
+/// takes it).
+#[derive(Clone)]
+pub struct ExpandedSecretKey {
+    params: Params,
+    bytes: Vec<u8>,
+}
+
+impl Zeroize for ExpandedSecretKey {
+    fn zeroize(&mut self) {
+        wipe::wipe_vec(&mut self.bytes);
+    }
+}
+
+impl Drop for ExpandedSecretKey {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            self.zeroize();
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl ZeroizeOnDrop for ExpandedSecretKey {}
+
+impl PartialEq for ExpandedSecretKey {
+    /// Compares the instances, then the encodings without an early exit with the feature
+    /// `constant-time`.
+    fn eq(&self, other: &Self) -> bool {
+        if self.params != other.params {
+            return false;
+        }
+        #[cfg(feature = "constant-time")]
+        {
+            bool::from(self.bytes.ct_eq(&other.bytes))
+        }
+        #[cfg(not(feature = "constant-time"))]
+        {
+            self.bytes == other.bytes
+        }
+    }
+}
+
+impl Eq for ExpandedSecretKey {}
+
+impl core::fmt::Debug for ExpandedSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExpandedSecretKey")
+            .field("params", &self.params.name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExpandedSecretKey {
+    /// Decodes an expanded secret key: the length, and every coefficient below q (checked
+    /// without an early exit). S', P1 and F2 are not checked against the seeds (that would cost
+    /// the expansion this form saves): decode keys of a source you trust, or compare with the
+    /// [`SecretKey::expand`] of the key.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`], [`Error::InvalidEncoding`].
+    pub fn from_bytes(params: &Params, bytes: &[u8]) -> Result<Self, Error> {
+        check_length(bytes, params.expanded_sk_bytes())?;
+        let q = params.q() as u8;
+        let mut large = 0u8;
+        for &x in &bytes[SEED_SK_BYTES + SEED_PK_BYTES..] {
+            large |= u8::from(x >= q);
+        }
+        if large != 0 {
+            return Err(Error::InvalidEncoding);
+        }
+        Ok(Self {
             params: *params,
-            bytes,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    /// The encoding.
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.bytes.clone())
+    }
+
+    /// The instance.
+    pub fn params(&self) -> &Params {
+        &self.params
+    }
+
+    /// The secret key, the seed `seed_sk`.
+    pub fn secret_key(&self) -> SecretKey {
+        SecretKey {
+            params: self.params,
+            seed: self.bytes[..SEED_SK_BYTES].to_vec(),
+        }
+    }
+
+    /// Signs `msg` as [`SecretKey::sign`] does (the same three requests to `rng`), with the
+    /// stored matrices.
+    ///
+    /// # Errors
+    /// [`Error::SigningFailed`] if the rank of the system is below m − ∆ (see the crate docs).
+    pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
+        let mut seeds = wipe::Secret::new(vec![0u8; 3 * SEED_SK_BYTES]);
+        for seed in seeds.as_chunks_mut::<SEED_SK_BYTES>().0 {
+            rng.fill_bytes(seed);
+        }
+        let (seed_y, rest) = seeds.split_at(SEED_SK_BYTES);
+        let (seed_r, seed_sol) = rest.split_at(SEED_SK_BYTES);
+        self.sign_with_randomness(msg, seed_y, seed_r, seed_sol)
+    }
+
+    /// Signs `msg` with the given seeds of 32 bytes as [`SecretKey::sign_with_randomness`]
+    /// does: the same signature. A set of seeds must never sign twice.
+    ///
+    /// # Errors
+    /// [`Error::InvalidLength`], [`Error::SigningFailed`].
+    pub fn sign_with_randomness(
+        &self,
+        msg: &[u8],
+        seed_y: &[u8],
+        seed_r: &[u8],
+        seed_sol: &[u8],
+    ) -> Result<Signature, Error> {
+        check_length(seed_y, SEED_SK_BYTES)?;
+        check_length(seed_r, SEED_SK_BYTES)?;
+        check_length(seed_sol, SEED_SK_BYTES)?;
+        let sig = self.sign_inner(msg, [seed_y, seed_r, seed_sol]);
+        wipe::wipe_stack_after::<STACK_WIPE>();
+        sig
+    }
+
+    #[inline(never)]
+    fn sign_inner(&self, msg: &[u8], seeds: [&[u8]; 3]) -> Result<Signature, Error> {
+        #[cfg(feature = "constant-time")]
+        let _dit = side_channel_toolkit::dit::DitGuard::new();
+        let params = &self.params;
+        let (n1, n2) = (params.n1(), params.n2());
+        let m = params.m();
+        let rest = &self.bytes[SEED_SK_BYTES..];
+        let (seed_pk, rest) = rest.split_at(SEED_PK_BYTES);
+        let (s, rest) = rest.split_at(n2);
+        let (p1, f2t) = rest.split_at(m * n1);
+        let mut seed_pk: [u8; SEED_PK_BYTES] = seed_pk.try_into().expect("16 bytes");
+        // the public seed goes into the hash of the message (`ctgrind`)
+        ctgrind::public(&mut seed_pk[..]);
+        sign_with(params, &seed_pk, s, msg, seeds, |y, l, u| {
+            qr::sign_system_expanded(params, p1, &f2t[..m * n2], y, l, u);
         })
     }
 }
@@ -630,8 +994,9 @@ pub fn keygen_from_randomness(params: &Params, seed_sk: &[u8]) -> Result<KeyPair
 }
 
 /// The bytes of stack that key generation and signing overwrite below their frames once they
-/// return, with the feature `zeroize` ([`wipe::wipe_stack`]).
-const STACK_WIPE: usize = 16 * 1024;
+/// return, with the feature `zeroize` ([`wipe::wipe_stack`]): about twice the deepest, 14,351 bytes
+/// for key generation on x86-64 with AVX2 (whose transform holds a table of 8.8 KB).
+const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]
 fn keygen_inner(params: &Params, seed_sk: &[u8]) -> KeyPair {

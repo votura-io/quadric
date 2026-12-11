@@ -54,6 +54,57 @@ pub(crate) fn unpack_checked(bytes: &[u8], count: usize, bits: u32, q: u8) -> Op
 fn unpack_by<const B: usize>(bytes: &[u8], out: &mut [u8]) {
     let mask = (1u64 << B) - 1;
     let (groups, rest) = out.as_chunks_mut::<8>();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if has_x86_feature!("bmi2") {
+        // SAFETY: BMI2 is present
+        unsafe { groups_pdep::<B>(bytes, groups) };
+    } else {
+        groups_by_shifts::<B>(bytes, groups);
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    groups_by_shifts::<B>(bytes, groups);
+    let mut acc = 0u64;
+    let mut have = 0;
+    let mut src = bytes[groups.len() * B..].iter();
+    for e in rest.iter_mut() {
+        while have < B {
+            acc |= u64::from(*src.next().expect("enough bytes")) << have;
+            have += 8;
+        }
+        *e = (acc & mask) as u8;
+        acc >>= B;
+        have -= B;
+    }
+}
+
+/// The groups of eight elements of [`unpack_by`] by `PDEP` (BMI2): the B bytes that hold them, read
+/// as a word, deposited into the low B bits of eight bytes.
+///
+/// # Safety
+/// BMI2.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "bmi2")]
+fn groups_pdep<const B: usize>(bytes: &[u8], groups: &mut [[u8; 8]]) {
+    use core::arch::x86_64::_pdep_u64;
+    let spread = u64::from_le_bytes([((1u16 << B) - 1) as u8; 8]);
+    for (g, o) in groups.iter_mut().enumerate() {
+        let src = &bytes[g * B..];
+        let x = match src.first_chunk::<8>() {
+            Some(word) => u64::from_le_bytes(*word),
+            None => {
+                let mut word = [0u8; 8];
+                word[..B].copy_from_slice(&src[..B]);
+                u64::from_le_bytes(word)
+            }
+        };
+        *o = _pdep_u64(x, spread).to_le_bytes();
+    }
+}
+
+/// The groups of eight elements of [`unpack_by`] by shifts and masks.
+#[inline(always)]
+fn groups_by_shifts<const B: usize>(bytes: &[u8], groups: &mut [[u8; 8]]) {
+    let mask = (1u64 << B) - 1;
     for (g, o) in groups.iter_mut().enumerate() {
         let src = &bytes[g * B..];
         let x = match src.first_chunk::<8>() {
@@ -67,18 +118,6 @@ fn unpack_by<const B: usize>(bytes: &[u8], out: &mut [u8]) {
         for (k, e) in o.iter_mut().enumerate() {
             *e = ((x >> (k * B)) & mask) as u8;
         }
-    }
-    let mut acc = 0u64;
-    let mut have = 0;
-    let mut src = bytes[groups.len() * B..].iter();
-    for e in rest.iter_mut() {
-        while have < B {
-            acc |= u64::from(*src.next().expect("enough bytes")) << have;
-            have += 8;
-        }
-        *e = (acc & mask) as u8;
-        acc >>= B;
-        have -= B;
     }
 }
 

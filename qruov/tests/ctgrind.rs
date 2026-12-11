@@ -11,7 +11,8 @@
 //! CTGRIND_REQUIRED=1 valgrind --error-exitcode=1 --track-origins=yes <the binary that cargo names>
 //! ```
 //!
-//! For each instance it runs key generation, signing, and the comparison of two secret keys.
+//! For each instance it runs key generation, signing, the comparison of two secret keys, and
+//! the expansion of the secret key (Appendix C), signing with it and the comparison of two such.
 //! `CTGRIND_PARAMS` names the instances (comma-separated names, all 30 by default). Without the
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
@@ -114,4 +115,21 @@ fn check(params: &Params, rng: &mut SecretRng) {
     );
     assert!(declassify(same), "the decoding of the key is the key");
     sk.iter_mut().for_each(|b| *b = 0);
+    // the expanded secret key (Appendix C): its expansion, signing, the comparison
+    let expanded = step(&format!("{name}: the expansion of the secret key"), || {
+        pair.secret.expand()
+    });
+    let sig = step(&format!("{name}: signing with the expanded key"), || {
+        expanded.sign(msg, rng).expect("signature")
+    });
+    let mut bytes = sig.to_bytes();
+    public(&mut bytes[..]);
+    let sig = quadric_qruov::Signature::from_bytes(params, &bytes).expect("length");
+    assert!(pair.public.verify(msg, &sig), "the signature verifies");
+    let other = pair.secret.expand();
+    let same = step(
+        &format!("{name}: the comparison of two expanded secret keys"),
+        || other == expanded,
+    );
+    assert!(declassify(same), "the expansion is deterministic");
 }
