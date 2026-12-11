@@ -68,7 +68,8 @@ jobs:
 
   # 32-bit x86, where the vector paths are compiled out: the portable arithmetic against the known
   # answers, and the constant-time check of that portable code under Valgrind's 32-bit Memcheck,
-  # which no other job runs.
+  # which no other job runs. The binary of the check is linked statically: Memcheck must redirect
+  # functions of the dynamic linker, and the runner's 32-bit `ld-linux.so.2` has no symbols.
   i686:
     runs-on: ubuntu-latest
     strategy:
@@ -87,9 +88,12 @@ jobs:
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time
       - run: cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time,ctgrind --test ctgrind --no-run
+        env:
+          RUSTFLAGS: '-C target-feature=+crt-static -C relocation-model=static'
       - name: valgrind --tool=memcheck
         env:
           CTGRIND_REQUIRED: "1"
+          RUSTFLAGS: '-C target-feature=+crt-static -C relocation-model=static'
         run: |
           bin=$(cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time,ctgrind --test ctgrind --no-run \
             --message-format=json \
