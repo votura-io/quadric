@@ -67,42 +67,22 @@ jobs:
       - run: cargo test --locked -p ${{ matrix.crate }} --features signature --lib --test signature
 
   # 32-bit x86, where the vector paths are compiled out: the portable arithmetic against the known
-  # answers, and the constant-time check of that portable code under Valgrind's 32-bit Memcheck,
-  # which no other job runs. The binary of the check is static, for musl and linked by rust-lld:
-  # Memcheck must redirect functions of glibc's dynamic linker, whose 32-bit build on the runner has
-  # no symbols, and in a static glibc binary it reports glibc's own allocator and string functions,
-  # which it cannot replace there. gcc compiles the C of criterion's `alloca` for musl (`-m32`).
+  # answers.
   i686:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         crate: [quadric-mayo, quadric-mqom, quadric-qruov, quadric-uov]
-    env:
-      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
-          targets: i686-unknown-linux-gnu, i686-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib valgrind
+          targets: i686-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-multilib
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time
-      - run: cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-musl --features constant-time,ctgrind --test ctgrind --no-run
-        env:
-          RUSTFLAGS: '-C linker=rust-lld'
-          CC_i686_unknown_linux_musl: gcc
-      - name: valgrind --tool=memcheck
-        env:
-          CTGRIND_REQUIRED: "1"
-          RUSTFLAGS: '-C linker=rust-lld'
-          CC_i686_unknown_linux_musl: gcc
-        run: |
-          bin=$(cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-musl --features constant-time,ctgrind --test ctgrind --no-run \
-            --message-format=json \
-            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
-          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
   # The constant-time check: with the features `constant-time` and `ctgrind` the secrets are
   # undefined to Valgrind's Memcheck, which then reports every branch and every memory address

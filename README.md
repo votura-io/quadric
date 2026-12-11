@@ -14,8 +14,8 @@ Every crate follows the same rules:
 
 - Known answers from the scheme's reference implementation, with the scripts that generated them.
 - A feature `constant-time` for the measures against timing side channels that cost time, and a
-  check under Valgrind's Memcheck in CI, on x86-64, arm64 and 32-bit x86 Linux, that no branch and
-  no memory address depends on a secret in that build.
+  check under Valgrind's Memcheck in CI, on x86-64 and arm64 Linux, that no branch and no memory
+  address depends on a secret in that build.
 - A feature `zeroize`, on by default, that wipes secrets on drop and on the stack.
 - [side-channel-toolkit](https://github.com/votura-io/side-channel-toolkit) for Arm's
   data-independent timing, the wiping of secrets and the hooks of the check.
