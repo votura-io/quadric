@@ -50,8 +50,12 @@
 //! gives one field element a byte in both: over GF(16) an element is a byte below 16, in the
 //! vectors of [`PublicKey::row`], [`PublicKey::entry`], [`PublicKey::eval`], [`target`] and
 //! [`Signature::s`]. The encodings (`to_bytes`, `from_bytes`) are the reference's, which pack two
-//! GF(16) elements a byte, the element of even index in the low nibble. Inside, the crate keeps one
-//! element a byte too, so both fields share the layouts and the vector code.
+//! GF(16) elements a byte, the element of even index in the low nibble. Inside, the secret keys
+//! and the compressed public keys of uov-Is keep their encodings, and key generation, signing and
+//! the public map of the compressed key work on vectors packed the same way, whose products look
+//! a byte up by its two nibbles as over GF(256), in tables that give the products of both its
+//! elements at once. The expanded public key keeps its rows one element a byte, as
+//! [`PublicKey::row`] gives them.
 //!
 //! Beyond the standard API, [`PublicKey::row`] exposes the coefficients of $`P`$ for proof
 //! systems that constrain the map, [`PublicKey::eval`] evaluates it, and every randomized function
@@ -63,19 +67,21 @@
 //!
 //! With the feature `constant-time`, no branch and no memory address depends on a secret. The
 //! scalar field arithmetic is that of the reference, and the Gaussian elimination that of the
-//! package's NEON build: whole vectors of padded rows, with the pivot search under masks. Vector
-//! products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and on x86-64
-//! AVX2's `VPSHUFB` or else SSSE3's `PSHUFB`, detected at run time with the feature `std` (see
-//! `no_std` below), and the elimination builds
-//! the table of each multiplier in registers too (`PMUL` and `TBL` with NEON, masks and `PSHUFB`
-//! on x86-64). Over GF(16) one lookup of each byte, an element below 16, takes the place of the
-//! two lookups by nibbles. The portable path of other targets multiplies without tables, eight
-//! bytes at a time, and its elimination is the reference's. Its masks pass through an optimization
-//! barrier, without which LLVM made the mask of the top bit a branch on x86-64. Building with
-//! `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces the portable path and the `aes`
-//! crate on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration of the
-//! final build, for the tests and the constant-time check of these paths on processors that have
-//! more. All paths compute the same bytes.
+//! package's NEON build over GF(256), whole vectors of padded rows with the pivot search under
+//! masks, and over GF(16) that of its AVX2 build, rows of 64 elements packed in 32 bytes,
+//! transposed from the columns, whose pivot search takes its masks for a whole column at once.
+//! Vector products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and on
+//! x86-64 AVX2's `VPSHUFB` or else SSSE3's `PSHUFB`, detected at run time with the feature `std`
+//! (see `no_std` below), and the elimination builds the table of each multiplier in registers too
+//! (`PMUL` and `TBL` with NEON, masks and `PSHUFB` on x86-64 over GF(256), logarithms looked up by
+//! `PSHUFB` over GF(16)). The public map of an expanded uov-Is key, whose rows hold one element a
+//! byte, looks each byte up once. The portable path of other targets multiplies without tables,
+//! eight bytes at a time, and its elimination is the reference's. Its masks pass through an
+//! optimization barrier, without which LLVM made the mask of the top bit a branch on x86-64.
+//! Building with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces the portable path and
+//! the `aes` crate on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration
+//! of the final build, for the tests and the constant-time check of these paths on processors that
+//! have more. All paths compute the same bytes.
 //! Secret keys compare without an early exit. Key generation, the expansion of a seed, signing and
 //! the comparison of secret keys run with Arm's DIT set where the processor has it
 //! ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of every
@@ -154,13 +160,14 @@ macro_rules! has_aarch64_feature {
     }};
 }
 
-/// `$body` with the type `$f` naming the field of the parameter set `$params` (`gf256::Gf16` for
-/// uov-Is, `gf256::Gf256` for the others), for the code generic over the field: one test of a
+/// `$body` with the type `$f` naming the field of the parameter set `$params` and the layout of
+/// its vectors inside the keys (`gf256::Gf16Packed` for uov-Is, two elements a byte as in the
+/// encodings, `gf256::Gf256` for the others), for the code generic over the field: one test of a
 /// public value, then the code of that field.
 macro_rules! with_field {
     ($params:expr, $f:ident => $body:expr) => {
         if $params.gf16() {
-            type $f = $crate::gf256::Gf16;
+            type $f = $crate::gf256::Gf16Packed;
             $body
         } else {
             type $f = $crate::gf256::Gf256;
@@ -169,6 +176,7 @@ macro_rules! with_field {
     };
 }
 
+mod aligned;
 mod gf16;
 mod gf256;
 mod matrix;
@@ -189,6 +197,7 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::aligned::Aligned;
 use crate::gf256::Field;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SALT_BYTES, SK_SEED_BYTES, triangle};
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
@@ -368,24 +377,6 @@ fn read_elements(params: &Params, reader: &mut impl XofReader, out: &mut [u8], p
     }
 }
 
-/// Appends `count` elements of the AES-128-CTR stream to `out`: `count` bytes over GF(256), and
-/// over GF(16) `count / 2` bytes unpacked (through `tmp`). The stream is public.
-fn append_elements(
-    params: &Params,
-    stream: &mut prng::Ctr,
-    out: &mut Vec<u8>,
-    count: usize,
-    tmp: &mut Vec<u8>,
-) {
-    if params.gf16() {
-        tmp.clear();
-        stream.append(tmp, count / 2);
-        gf16::unpack_append(out, tmp);
-    } else {
-        stream.append(out, count);
-    }
-}
-
 /// `SHAKE256(msg ‖ salt)` cut to `m` field elements (`m` bytes, or `m / 2` bytes unpacked over
 /// GF(16)), the target of a signature (`_ov_verify`).
 pub fn target(params: &Params, msg: &[u8], salt: &[u8; SALT_BYTES]) -> Vec<u8> {
@@ -398,28 +389,35 @@ pub fn target(params: &Params, msg: &[u8], salt: &[u8; SALT_BYTES]) -> Vec<u8> {
     t
 }
 
-/// `pk_seed ‖ O = SHAKE256(sk_seed)`, `O` as `v·m` elements.
-fn expand_seed(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> ([u8; PK_SEED_BYTES], Vec<u8>) {
+/// `pk_seed ‖ O = SHAKE256(sk_seed)`, `O` as its encoding (`o_bytes`), the layout of the keys.
+fn expand_seed(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> ([u8; PK_SEED_BYTES], Aligned) {
     let mut h = Shake256::default();
     h.update(seed);
     let mut reader = h.finalize_xof();
     let mut pk_seed = [0u8; PK_SEED_BYTES];
     reader.read(&mut pk_seed);
-    let mut o = vec![0u8; params.o_len()];
-    // the packed bytes of O are as secret as O
-    let mut packed = wipe::Secret::new(vec![0u8; params.o_bytes() * usize::from(params.gf16())]);
-    read_elements(params, &mut reader, &mut o, &mut packed);
+    let mut o = Aligned::zeroed(params.o_bytes());
+    reader.read(&mut o);
     (pk_seed, o)
 }
 
-/// `P1` and `P2`, expanded from the public seed, each written in place.
-fn expand_p1_p2(params: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Vec<u8>, Vec<u8>) {
+/// The elements of `O` from its encoding `o`, the scalars of the products by `O`: one a byte, in
+/// a buffer wiped on drop.
+fn oil_elements(params: &Params, o: &[u8]) -> wipe::Secret<Vec<u8>> {
+    wipe::Secret::new(if params.gf16() {
+        gf16::unpack(o)
+    } else {
+        o.to_vec()
+    })
+}
+
+/// `P1` and `P2`, expanded from the public seed as their encodings, the layout of the keys.
+fn expand_p1_p2(params: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> (Aligned, Aligned) {
     let mut stream = prng::Ctr::new(pk_seed);
-    let mut tmp = Vec::new();
-    let mut p1 = Vec::with_capacity(params.p1_len());
-    append_elements(params, &mut stream, &mut p1, params.p1_len(), &mut tmp);
-    let mut p2 = Vec::with_capacity(params.p2_len());
-    append_elements(params, &mut stream, &mut p2, params.p2_len(), &mut tmp);
+    let mut p1 = Aligned::with_capacity(params.p1_bytes());
+    stream.append(p1.vec(), params.p1_bytes());
+    let mut p2 = Aligned::with_capacity(params.p2_bytes());
+    stream.append(p2.vec(), params.p2_bytes());
     (p1, p2)
 }
 
@@ -442,11 +440,11 @@ pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
 /// they return ([`wipe::wipe_stack`]): two and a half to three times what they use in an optimized
-/// build, which was at most 2,896 bytes on AArch64 macOS and 3,064 on x86-64 Linux with AVX2, both
-/// for signing uov-Is from the seed (rustc 1.100, 2026-12-09, side-channel-toolkit's
-/// `stack_depth` over the four operations of uov-Ip, uov-Is and uov-III, the most of three fresh
-/// threads, without the feature `zeroize`). A larger wipe would only cost stack: a thread that
-/// runs these needs about this much more.
+/// build, which was at most 2,992 bytes on AArch64 macOS and 3,176 on x86-64 Linux with AVX2, both
+/// for signing uov-Is from the seed (rustc 1.100, 2026-12-10, side-channel-toolkit's
+/// `stack_depth` over the four operations of the four sets with the feature `constant-time`, the
+/// most of three fresh threads, without the feature `zeroize`). A larger wipe would only cost
+/// stack: a thread that runs these needs about this much more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -464,9 +462,12 @@ fn keygen_inner(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
     // the public seed and `P3` are the public key, derived from the secret seed (`ctgrind`)
     ctgrind::public(&mut pk_seed);
     let (p1, p2) = expand_p1_p2(params, &pk_seed);
-    let mut p3 = vec![0u8; params.p3_len()];
+    let mut p3 = Aligned::zeroed(params.p3_bytes());
     let b = gf256::Backend::detect();
-    let s = with_field!(params, F => matrix::s_and_p3::<F>(b, params, &p1, p2, &o, Some(&mut p3)));
+    let elements = oil_elements(params, &o);
+    let s = with_field!(params, F => {
+        matrix::s_and_p3::<F>(b, params, &p1, p2, &elements, Some(&mut *p3))
+    });
     ctgrind::public(&mut p3[..]);
     KeyPair {
         secret: SecretKey {
@@ -484,16 +485,16 @@ fn keygen_inner(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
     }
 }
 
-/// An expanded secret key `(sk_seed, O, P1, S)` (`sk_t`). Wiped on drop, eight bytes at a time
-/// ([`wipe`]): about 280 KB for uov-Ip, and 700 KB for uov-Is, whose elements take a byte each
-/// in memory.
+/// An expanded secret key `(sk_seed, O, P1, S)` (`sk_t`), kept as its encoding (two elements a
+/// byte over GF(16)). Wiped on drop, eight bytes at a time ([`wipe`]): about 280 KB for uov-Ip and
+/// 350 KB for uov-Is.
 #[derive(Clone)]
 pub struct SecretKey {
     params: Params,
     seed: [u8; SK_SEED_BYTES],
-    o: Vec<u8>,
-    p1: Vec<u8>,
-    s: Vec<u8>,
+    o: Aligned,
+    p1: Aligned,
+    s: Aligned,
 }
 
 impl core::fmt::Debug for SecretKey {
@@ -514,9 +515,9 @@ impl Zeroize for Signature {
 impl Zeroize for SecretKey {
     fn zeroize(&mut self) {
         wipe::wipe(&mut self.seed);
-        wipe::wipe_vec(&mut self.o);
-        wipe::wipe_vec(&mut self.p1);
-        wipe::wipe_vec(&mut self.s);
+        self.o.zeroize();
+        self.p1.zeroize();
+        self.s.zeroize();
     }
 }
 
@@ -573,7 +574,9 @@ impl SecretKey {
         ctgrind::public(&mut pk_seed);
         let (p1, p2) = expand_p1_p2(params, &pk_seed);
         let b = gf256::Backend::detect();
-        let s = with_field!(params, F => matrix::s_and_p3::<F>(b, params, &p1, p2, &o, None));
+        let elements = oil_elements(params, &o);
+        let s =
+            with_field!(params, F => matrix::s_and_p3::<F>(b, params, &p1, p2, &elements, None));
         Self {
             params: *params,
             seed: *seed,
@@ -597,9 +600,9 @@ impl SecretKey {
         Ok(Self {
             params: *params,
             seed: seed.try_into().expect("32 bytes"),
-            o: decode(params, o).into_owned(),
-            p1: decode(params, p1).into_owned(),
-            s: decode(params, s).into_owned(),
+            o: Aligned::from_slice(o),
+            p1: Aligned::from_slice(p1),
+            s: Aligned::from_slice(s),
         })
     }
 
@@ -607,9 +610,9 @@ impl SecretKey {
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut out = Vec::with_capacity(self.params.expanded_sk_bytes());
         out.extend_from_slice(&self.seed);
-        encode_into(&self.params, &self.o, &mut out);
-        encode_into(&self.params, &self.p1, &mut out);
-        encode_into(&self.params, &self.s, &mut out);
+        out.extend_from_slice(&self.o);
+        out.extend_from_slice(&self.p1);
+        out.extend_from_slice(&self.s);
         Zeroizing::new(out)
     }
 
@@ -673,9 +676,12 @@ impl SecretKey {
 
 /// The signing loop of `ov_sign_core` over the field `F`, for a key whose linear part
 /// `linear(backend, tables)` is the matrix `vinegarᵀ S` of the linear system, given the tables of
-/// the vinegar values. Called with DIT set. Not inlined: the callers hold a copy for each field,
-/// and inlined both shared one frame, 672 bytes deeper for signing from the seed (AArch64,
-/// `wipe::stack_depth`, 2026-12-09).
+/// the vinegar values. `p1` and `o` are in the layout of the keys, the encoding: over GF(16) the
+/// vectors (the target, the vinegar, the entries of `P1`, the columns of `O`, the partial sums)
+/// keep two elements a byte, and only the scalars (the vinegar values that the tables are made
+/// of, the solution `x`) and the signature take one a byte. Called with DIT set. Not inlined: the
+/// callers hold a copy for each field, and inlined both shared one frame, 672 bytes deeper for
+/// signing from the seed (AArch64, `wipe::stack_depth`, 2026-12-09).
 #[inline(never)]
 fn sign_core<F: Field>(
     p: &Params,
@@ -686,28 +692,32 @@ fn sign_core<F: Field>(
     salt: &[u8; SALT_BYTES],
     linear: impl Fn(gf256::Backend, &[gf256::MulTable]) -> Vec<u8>,
 ) -> Result<Signature, Error> {
+    debug_assert!(!F::ONE_LOOKUP, "the keys keep GF(16) packed");
     let (v, m) = (p.v(), p.m());
     let b = gf256::Backend::detect();
     let mut h = Shake256::default();
     h.update(msg);
     h.update(salt);
     let mut h_vinegar = h.clone();
-    let t = {
-        let mut t = vec![0u8; m];
-        let mut packed = vec![0u8; if F::GF16 { m / 2 } else { 0 }];
-        read_elements(p, &mut h.finalize_xof(), &mut t, &mut packed);
-        t
-    };
+    // the target as its encoding, the first bytes of the hash
+    let mut t = vec![0u8; F::bytes(m)];
+    h.finalize_xof().read(&mut t);
     h_vinegar.update(seed);
-    let mut vinegar = wipe::Secret::new(vec![0u8; v]);
-    // over GF(16) the vinegar's packed bytes, as secret as the vinegar
-    let mut packed = wipe::Secret::new(vec![0u8; if F::GF16 { v / 2 } else { 0 }]);
+    // the vinegar as its encoding, and over GF(16) also one element a byte for the tables
+    let mut encoded = wipe::Secret::new(vec![0u8; F::bytes(v)]);
+    let mut vinegar = wipe::Secret::new(vec![0u8; if F::PACKED { v } else { 0 }]);
     for attempt in 0..MAX_ATTEMPTS {
         let mut hv = h_vinegar.clone();
         // MAX_ATTEMPTS = 256: the counter is one byte
         hv.update(&[attempt as u8]);
-        read_elements(p, &mut hv.finalize_xof(), &mut vinegar, &mut packed);
-        let vt = wipe::Secret::new(b.tables::<F>(&vinegar));
+        hv.finalize_xof().read(&mut encoded);
+        let values: &[u8] = if F::PACKED {
+            gf16::unpack_into(&encoded, &mut vinegar);
+            &vinegar
+        } else {
+            &encoded
+        };
+        let vt = wipe::Secret::new(b.tables::<F>(values));
         let l = wipe::Scratch::from_vec(linear(b, &vt));
         let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part::<F>(b, p, p1, &vt));
         field::add(&mut rhs, &t);
@@ -715,9 +725,11 @@ fn sign_core<F: Field>(
             continue;
         };
         let x = wipe::Secret::new(x);
-        // s = vinegar + O x, column j of O being o[j·v..(j + 1)·v]
-        let mut s = vinegar.to_vec();
-        b.dot_scalars::<F>(&mut s, o, v, &x);
+        // s = vinegar + O x, column j of O being the vector o[j·v..(j + 1)·v] of the layout, the
+        // encoding of the first v elements of the signature
+        let mut sv = encoded.to_vec();
+        b.dot_scalars::<F>(&mut sv, o, F::bytes(v), &x);
+        let mut s = if F::PACKED { gf16::unpack(&sv) } else { sv };
         s.extend_from_slice(&x);
         return Ok(Signature {
             params: *p,
@@ -856,22 +868,23 @@ impl CompressedSecretKey {
         let p = &self.params;
         let (mut pk_seed, o) = expand_seed(p, &self.seed);
         let o = wipe::Secret::new(o);
+        let elements = oil_elements(p, &o);
         // P1 and P2 come from the public seed: public, like the public key (`ctgrind`)
         ctgrind::public(&mut pk_seed);
         let (p1, p2) = expand_p1_p2(p, &pk_seed);
         with_field!(p, F => sign_core::<F>(p, &self.seed, &p1, &o, msg, salt, |b, vt| {
-            matrix::linear_part_implicit::<F>(b, p, &p1, &p2, &o, vt)
+            matrix::linear_part_implicit::<F>(b, p, &p1, &p2, &elements, vt)
         }))
     }
 }
 
 /// A compressed public key `pk_seed ‖ P3` (`cpk_t`), the public key of the pkc and pkc-skc
-/// formats.
+/// formats, kept as its encoding (two elements a byte over GF(16)).
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompressedPublicKey {
     params: Params,
     pk_seed: [u8; PK_SEED_BYTES],
-    p3: Vec<u8>,
+    p3: Aligned,
 }
 
 impl core::fmt::Debug for CompressedPublicKey {
@@ -894,7 +907,7 @@ impl CompressedPublicKey {
         Ok(Self {
             params: *params,
             pk_seed: seed.try_into().expect("16 bytes"),
-            p3: decode(params, p3).into_owned(),
+            p3: Aligned::from_slice(p3),
         })
     }
 
@@ -902,7 +915,7 @@ impl CompressedPublicKey {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.params.compressed_pk_bytes());
         out.extend_from_slice(&self.pk_seed);
-        encode_into(&self.params, &self.p3, &mut out);
+        out.extend_from_slice(&self.p3);
         out
     }
 
@@ -917,29 +930,28 @@ impl CompressedPublicKey {
     }
 
     /// The expanded public key (`expand_pk`): `P1 ‖ P2` from the seed, then `P3`. The stream
-    /// goes straight into the rows of the key.
+    /// goes straight into the rows of the key, as their encodings.
     pub fn expand(&self) -> PublicKey {
         let p = &self.params;
-        let (n, v, m) = (p.n(), p.v(), p.m());
+        let (n, v, mb) = (p.n(), p.v(), p.bytes_of(p.m()));
         let mut p1 = prng::Ctr::new(&self.pk_seed);
         let mut p2 = prng::Ctr::at(&self.pk_seed, p.p1_bytes());
-        let mut tmp = Vec::new();
-        let mut upper = Vec::with_capacity(p.expanded_pk_len());
+        let mut rows = Aligned::with_capacity(p.expanded_pk_bytes());
         for j in 0..v {
-            append_elements(p, &mut p1, &mut upper, (v - j) * m, &mut tmp);
-            append_elements(p, &mut p2, &mut upper, m * m, &mut tmp);
+            p1.append(rows.vec(), (v - j) * mb);
+            p2.append(rows.vec(), p.m() * mb);
         }
         for j in v..n {
-            upper.extend_from_slice(self.p3_row(j));
+            rows.vec().extend_from_slice(self.p3_row(j));
         }
-        debug_assert_eq!(upper.len(), p.expanded_pk_len());
-        PublicKey { params: *p, upper }
+        PublicKey::from_rows(p, rows)
     }
 
-    /// Row `j ≥ v` of the upper triangle of the public map, a row of `P3`.
+    /// Row `j ≥ v` of the upper triangle of the public map, a row of `P3`, as its encoding.
     fn p3_row(&self, j: usize) -> &[u8] {
-        let (n, v, m) = (self.params.n(), self.params.v(), self.params.m());
-        &self.p3[matrix::tri_offset(j - v, j - v, m, m)..][..(n - j) * m]
+        let p = &self.params;
+        let (n, v, mb) = (p.n(), p.v(), p.bytes_of(p.m()));
+        &self.p3[matrix::tri_offset(j - v, j - v, p.m(), mb)..][..(n - j) * mb]
     }
 
     /// Verifies a signature (`ov_expand_and_verify`). The rows of `P1 ‖ P2` are expanded one at a
@@ -955,20 +967,20 @@ impl CompressedPublicKey {
     }
 
     /// The public map at `x`, a point of `n` elements, as [`PublicKey::eval`] of the expanded key,
-    /// with the rows of `P1 ‖ P2` expanded one at a time.
+    /// with the rows of `P1 ‖ P2` expanded one at a time, as their encodings (two elements a byte
+    /// over GF(16), the layout of [`with_field!`]).
     fn eval(&self, x: &[u8]) -> Vec<u8> {
         let p = &self.params;
         with_field!(p, F => {
-            let (n, v, m) = (p.n(), p.v(), p.m());
+            let (n, v, mb) = (p.n(), p.v(), F::bytes(p.m()));
             let mut eval = Evaluation::<F>::new(p, x);
             let mut p1 = prng::Ctr::new(&self.pk_seed);
             let mut p2 = prng::Ctr::at(&self.pk_seed, p.p1_bytes());
-            let mut tmp = Vec::new();
-            let mut row = Vec::with_capacity(n * m);
+            let mut row = Vec::with_capacity(n * mb);
             for j in 0..v {
                 row.clear();
-                append_elements(p, &mut p1, &mut row, (v - j) * m, &mut tmp);
-                append_elements(p, &mut p2, &mut row, m * m, &mut tmp);
+                p1.append(&mut row, (v - j) * mb);
+                p2.append(&mut row, p.m() * mb);
                 eval.add_row(j, &row);
             }
             for j in v..n {
@@ -991,20 +1003,21 @@ struct Evaluation<F: Field> {
 }
 
 impl<F: Field> Evaluation<F> {
-    /// The sum over no rows at `x`, a point of `n` elements.
+    /// The sum over no rows at `x`, a point of `n` elements (one a byte).
     fn new(params: &Params, x: &[u8]) -> Self {
-        let m = params.m();
+        let mb = F::bytes(params.m());
         let b = gf256::Backend::detect();
         Self {
             b,
             xt: wipe::Secret::new(b.tables::<F>(x)),
-            y: vec![0u8; m],
-            tmp: wipe::Scratch::zeroed(m),
+            y: vec![0u8; mb],
+            tmp: wipe::Scratch::zeroed(mb),
             field: PhantomData,
         }
     }
 
-    /// Adds row `j`: the entries `(j, k)`, `k = j, …, n − 1`, each `m` elements.
+    /// Adds row `j`: the entries `(j, k)`, `k = j, …, n − 1`, each `m` elements in the layout of
+    /// `F`.
     fn add_row(&mut self, j: usize, row: &[u8]) {
         self.tmp.fill(0);
         self.b
@@ -1012,9 +1025,13 @@ impl<F: Field> Evaluation<F> {
         self.b.madd_table::<F>(&mut self.y, &self.tmp, &self.xt[j]);
     }
 
-    /// `P(x)`, once every row is added.
+    /// `P(x)`, `m` elements one a byte, once every row is added.
     fn finish(self) -> Vec<u8> {
-        self.y
+        if F::PACKED {
+            gf16::unpack(&self.y)
+        } else {
+            self.y
+        }
     }
 }
 
@@ -1027,7 +1044,7 @@ impl<F: Field> Evaluation<F> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
     params: Params,
-    upper: Vec<u8>,
+    upper: Aligned,
 }
 
 impl core::fmt::Debug for PublicKey {
@@ -1039,21 +1056,18 @@ impl core::fmt::Debug for PublicKey {
 }
 
 impl PublicKey {
-    /// The key of the blocks `P1`, `P2`, `P3`, as elements.
-    fn from_blocks(params: &Params, p1: &[u8], p2: &[u8], p3: &[u8]) -> Self {
-        let (n, v, m) = (params.n(), params.v(), params.m());
-        let mut upper = Vec::with_capacity(params.expanded_pk_len());
-        for j in 0..v {
-            upper.extend_from_slice(&p1[matrix::tri_offset(j, j, v, m)..][..(v - j) * m]);
-            upper.extend_from_slice(&p2[j * m * m..][..m * m]);
-        }
-        for j in v..n {
-            upper.extend_from_slice(&p3[matrix::tri_offset(j - v, j - v, m, m)..][..(n - j) * m]);
-        }
-        debug_assert_eq!(upper.len(), params.expanded_pk_len());
+    /// The key of the rows of the upper triangle as their encodings (packed over GF(16)).
+    fn from_rows(params: &Params, rows: Aligned) -> Self {
+        debug_assert_eq!(rows.len(), params.expanded_pk_bytes());
         Self {
             params: *params,
-            upper,
+            upper: if params.gf16() {
+                let mut upper = Aligned::with_capacity(2 * rows.len());
+                gf16::unpack_append(upper.vec(), &rows);
+                upper
+            } else {
+                rows
+            },
         }
     }
 
@@ -1066,34 +1080,47 @@ impl PublicKey {
         check_length(bytes, params.expanded_pk_bytes())?;
         let (p1, rest) = bytes.split_at(params.p1_bytes());
         let (p2, p3) = rest.split_at(params.p2_bytes());
-        Ok(Self::from_blocks(
-            params,
-            &decode(params, p1),
-            &decode(params, p2),
-            &decode(params, p3),
-        ))
+        let (n, v, m) = (params.n(), params.v(), params.m());
+        let mb = params.bytes_of(m);
+        let mut rows = Aligned::with_capacity(params.expanded_pk_bytes());
+        for j in 0..v {
+            rows.vec()
+                .extend_from_slice(&p1[matrix::tri_offset(j, j, v, mb)..][..(v - j) * mb]);
+            rows.vec().extend_from_slice(&p2[j * m * mb..][..m * mb]);
+        }
+        for j in v..n {
+            rows.vec()
+                .extend_from_slice(&p3[matrix::tri_offset(j - v, j - v, m, mb)..][..(n - j) * mb]);
+        }
+        Ok(Self::from_rows(params, rows))
     }
 
     /// The classic format `P1 ‖ P2 ‖ P3`.
     pub fn to_bytes(&self) -> Vec<u8> {
         let p = &self.params;
         let (n, v, m) = (p.n(), p.v(), p.m());
-        let mut p1 = Vec::with_capacity(p.p1_len() + p.p2_len() + p.p3_len());
+        let mut out = Vec::with_capacity(p.expanded_pk_len());
         let mut p2 = Vec::with_capacity(p.p2_len());
-        let mut p3 = Vec::with_capacity(p.p3_len());
         for j in 0..n {
             let row = self.row(j);
             if j < v {
                 let (left, right) = row.split_at((v - j) * m);
-                p1.extend_from_slice(left);
+                out.extend_from_slice(left);
                 p2.extend_from_slice(right);
             } else {
-                p3.extend_from_slice(row);
+                if j == v {
+                    out.extend_from_slice(&p2);
+                }
+                out.extend_from_slice(row);
             }
         }
-        p1.extend_from_slice(&p2);
-        p1.extend_from_slice(&p3);
-        if p.gf16() { gf16::pack(&p1) } else { p1 }
+        if p.gf16() {
+            let mut packed = vec![0u8; out.len() / 2];
+            gf16::pack_into(&out, &mut packed);
+            packed
+        } else {
+            out
+        }
     }
 
     /// The parameter set.
@@ -1132,13 +1159,20 @@ impl PublicKey {
         );
         // the point may be secret (a signature that its holder keeps secret and checks): its
         // tables and the partial sums are wiped
-        with_field!(p, F => {
-            let mut eval = Evaluation::<F>::new(p, x);
-            for j in 0..n {
-                eval.add_row(j, self.row(j));
+        fn eval_rows<F: Field>(key: &PublicKey, x: &[u8]) -> Vec<u8> {
+            let mut eval = Evaluation::<F>::new(&key.params, x);
+            for j in 0..key.params.n() {
+                eval.add_row(j, key.row(j));
             }
             eval.finish()
-        })
+        }
+        // the rows hold one element a byte, also over GF(16), whose products then take one
+        // lookup of each byte
+        if p.gf16() {
+            eval_rows::<gf256::Gf16>(self, x)
+        } else {
+            eval_rows::<gf256::Gf256>(self, x)
+        }
     }
 
     /// Verifies a signature (`ov_verify`): `P(s) = SHAKE256(msg ‖ salt)` cut to `m` elements.
@@ -1500,15 +1534,19 @@ mod tests {
         }
     }
 
-    /// Over GF(16) every element inside is below 16, the encodings pack two to a byte and
-    /// decode back, the target is the hash's nibbles, and a byte above 15 is refused.
+    /// Over GF(16) the keys keep their encodings, two elements a byte, the expanded public key
+    /// and the API one element a byte, below 16, the encodings decode back, the target is the
+    /// hash's nibbles, and a byte above 15 is refused.
     #[test]
     fn gf16_elements_and_encodings() {
         let p = Params::IS;
         let pair = keygen_from_seed(&p, &[5u8; 32]);
         let below_16 = |v: &[u8]| v.iter().all(|&e| e < 16);
-        assert!(below_16(&pair.secret.o) && below_16(&pair.secret.p1) && below_16(&pair.secret.s));
-        assert!(below_16(&pair.public.p3));
+        let inside = [&pair.secret.o[..], &pair.secret.p1, &pair.secret.s].concat();
+        assert_eq!(inside, pair.secret.to_bytes()[SK_SEED_BYTES..]);
+        assert_eq!(pair.public.p3[..], pair.public.to_bytes()[PK_SEED_BYTES..]);
+        // some byte of the packed keys is above 15
+        assert!(!below_16(&inside) && !below_16(&pair.public.p3));
         let expanded = pair.public.expand();
         assert!(below_16(&expanded.upper));
         let sk = pair.secret.to_bytes();

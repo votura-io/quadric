@@ -61,10 +61,26 @@ pub(crate) const fn table(c: u8) -> MulTable {
     MulTable::from_halves(lo, [0; 16])
 }
 
+/// The table of `c` for vectors packed two elements a byte: `lo[i] = c · i` and
+/// `hi[i] = (c · i) << 4`, so that the lookups of GF(256) by the two nibbles of a byte give the
+/// products of its two elements, each in its own nibble (`gf256::Gf16Packed`).
+pub(crate) const fn packed_table(c: u8) -> MulTable {
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    let mut i = 1;
+    while i < 16 {
+        lo[i] = mul(c, i as u8);
+        hi[i] = lo[i] << 4;
+        i += 1;
+    }
+    MulTable::from_halves(lo, hi)
+}
+
 /// Products of elements by a scalar without lookup tables, eight elements (bytes below 16) at a
 /// time in a `u64`, as the module `swar` of `gf256`: the vector is doubled three times (`xtime` on
 /// every byte at once, without a multiplication) and each multiple is added under a mask made from
-/// one bit of the scalar.
+/// one bit of the scalar. The `_packed` functions do the same on vectors packed two elements a
+/// byte, sixteen elements a word, with `xtime` on every nibble.
 #[cfg_attr(not(feature = "constant-time"), allow(dead_code))]
 pub(crate) mod swar {
     /// The bits 0 to 2 of every byte.
@@ -141,6 +157,64 @@ pub(crate) mod swar {
             x_tail.copy_from_slice(&r[..n]);
         }
     }
+
+    /// Bits 0 to 2 of every nibble.
+    const LOW3_NIBBLES: u64 = 0x7777_7777_7777_7777;
+    /// The lowest bit of every nibble.
+    const ONES_NIBBLES: u64 = 0x1111_1111_1111_1111;
+
+    /// `xtime` on each of the sixteen elements of `v`, packed two a byte: bit 3 of a nibble,
+    /// shifted out, comes back as $`x + 1`$ within the nibble (`t · 3` for the bits `t` that stay
+    /// one apart, so nothing carries into the next nibble).
+    #[inline(always)]
+    fn xtime16(v: u64) -> u64 {
+        ((v & LOW3_NIBBLES) << 1) ^ (((v >> 3) & ONES_NIBBLES) * 3)
+    }
+
+    /// `c` times each of the sixteen elements of `v`, packed two a byte, for the masks `m` of `c`.
+    #[inline(always)]
+    pub(crate) fn mul16(v: u64, m: &[u64; 4]) -> u64 {
+        let mut v = v;
+        let mut r = v & m[0];
+        let mut i = 1;
+        while i < 4 {
+            v = xtime16(v);
+            r ^= v & m[i];
+            i += 1;
+        }
+        r
+    }
+
+    /// `acc += c · x` over the common length of the two slices, packed two elements a byte.
+    #[inline]
+    pub(crate) fn madd_packed(acc: &mut [u8], x: &[u8], c: u8) {
+        let n = acc.len().min(x.len());
+        let m = masks(c);
+        let (acc8, acc_tail) = acc[..n].as_chunks_mut::<8>();
+        let (x8, x_tail) = x[..n].as_chunks::<8>();
+        for (a, b) in acc8.iter_mut().zip(x8) {
+            *a = (u64::from_le_bytes(*a) ^ mul16(u64::from_le_bytes(*b), &m)).to_le_bytes();
+        }
+        if !acc_tail.is_empty() {
+            let r = load_tail(acc_tail) ^ mul16(load_tail(x_tail), &m);
+            acc_tail.copy_from_slice(&r.to_le_bytes()[..x_tail.len()]);
+        }
+    }
+
+    /// `x = c · x`, packed two elements a byte.
+    #[inline]
+    pub(crate) fn scale_packed(x: &mut [u8], c: u8) {
+        let m = masks(c);
+        let (x8, x_tail) = x.as_chunks_mut::<8>();
+        for b in x8.iter_mut() {
+            *b = mul16(u64::from_le_bytes(*b), &m).to_le_bytes();
+        }
+        if !x_tail.is_empty() {
+            let r = mul16(load_tail(x_tail), &m).to_le_bytes();
+            let n = x_tail.len();
+            x_tail.copy_from_slice(&r[..n]);
+        }
+    }
 }
 
 /// Packs `elements` two to a byte into `out` (half as long), the element of even index in the low
@@ -153,6 +227,7 @@ pub(crate) fn pack_into(elements: &[u8], out: &mut [u8]) {
 }
 
 /// `elements` packed two to a byte.
+#[cfg(test)]
 pub(crate) fn pack(elements: &[u8]) -> Vec<u8> {
     let mut out = alloc::vec![0u8; elements.len() / 2];
     pack_into(elements, &mut out);

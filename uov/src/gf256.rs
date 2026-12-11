@@ -134,21 +134,36 @@ impl MulTable {
     }
 }
 
-/// The field of a parameter set, for the code that serves both: GF(256), or GF(16) with one element
-/// a byte ([`crate::gf16`]). The vector code takes the tables of either, and the GF(16) kernels
-/// look each byte up once, by itself, as an element is its own low nibble.
+/// The field of a parameter set and the layout of its vectors, for the code that serves all:
+/// GF(256), GF(16) with one element a byte ([`crate::gf16`]), or GF(16) packed two elements a
+/// byte, the layout of the reference. The vector code takes the tables of each. The kernels of
+/// GF(16) one a byte look each byte up once, by itself, as an element is its own low nibble. Those
+/// of GF(16) packed look a byte up by its two nibbles as GF(256) does, in a table whose low half
+/// holds the products `c · i` and whose high half holds them shifted to the high nibble, so that a
+/// byte gives the products of both its elements at once (`linear_transform_8x8` of the package).
+/// Scalars are single elements in every layout.
 pub(crate) trait Field: Copy + core::fmt::Debug + 'static {
     /// Whether the field is GF(16).
     const GF16: bool;
-    /// `"GF(256)"` or `"GF(16)"`, for the messages of the tests.
+    /// Whether vectors pack two elements a byte (GF(16) only).
+    const PACKED: bool;
+    /// Whether a product looks each byte up once (GF(16) one element a byte), rather than by its
+    /// two nibbles.
+    const ONE_LOOKUP: bool = Self::GF16 && !Self::PACKED;
+    /// `"GF(256)"`, `"GF(16)"` or `"GF(16) packed"`, for the messages of the tests.
     #[cfg(test)]
     const NAME: &'static str;
-    /// $`a \cdot b`$, constant time.
+    /// $`a \cdot b`$ for single elements, constant time.
     fn mul(a: u8, b: u8) -> u8;
-    /// $`a^{-1}`$, with $`0^{-1} = 0`$, constant time.
+    /// $`a^{-1}`$ of a single element, with $`0^{-1} = 0`$, constant time.
     fn inv(a: u8) -> u8;
-    /// The table of `c`.
+    /// The table of the scalar `c`.
     fn table(c: u8) -> MulTable;
+    /// The bytes that `count` elements take in a vector of this layout.
+    #[inline(always)]
+    fn bytes(count: usize) -> usize {
+        if Self::PACKED { count / 2 } else { count }
+    }
 }
 
 /// GF(256), the field of uov-Ip, uov-III and uov-V.
@@ -159,8 +174,15 @@ pub(crate) struct Gf256;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Gf16;
 
+/// GF(16) packed two elements a byte, the element of even index in the low nibble: the layout of
+/// the reference, which this crate keeps inside the secret keys and the compressed public keys of
+/// uov-Is ([`crate::gf16::packed_table`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Gf16Packed;
+
 impl Field for Gf256 {
     const GF16: bool = false;
+    const PACKED: bool = false;
     #[cfg(test)]
     const NAME: &'static str = "GF(256)";
 
@@ -182,6 +204,7 @@ impl Field for Gf256 {
 
 impl Field for Gf16 {
     const GF16: bool = true;
+    const PACKED: bool = false;
     #[cfg(test)]
     const NAME: &'static str = "GF(16)";
 
@@ -201,11 +224,35 @@ impl Field for Gf16 {
     }
 }
 
+impl Field for Gf16Packed {
+    const GF16: bool = true;
+    const PACKED: bool = true;
+    #[cfg(test)]
+    const NAME: &'static str = "GF(16) packed";
+
+    #[inline(always)]
+    fn mul(a: u8, b: u8) -> u8 {
+        crate::gf16::mul(a, b)
+    }
+
+    #[inline(always)]
+    fn inv(a: u8) -> u8 {
+        crate::gf16::inv(a)
+    }
+
+    #[inline(always)]
+    fn table(c: u8) -> MulTable {
+        crate::gf16::packed_table(c)
+    }
+}
+
 /// `x = c · x` in the field `F`, as [`scale`] for GF(256).
 #[inline]
 pub(crate) fn scale_in<F: Field>(x: &mut [u8], c: u8) {
     #[cfg(feature = "constant-time")]
-    if F::GF16 {
+    if F::PACKED {
+        crate::gf16::swar::scale_packed(x, c);
+    } else if F::GF16 {
         crate::gf16::swar::scale(x, c);
     } else {
         swar::scale(x, c);
@@ -528,10 +575,172 @@ pub const fn is_nonzero(a: u8) -> u8 {
 pub(crate) trait Rows: Copy {
     /// `dst ^= src & mask` for a mask of `0` or `0xff`.
     fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8);
-    /// `x = c · x` in the field `F`.
-    fn scale<F: Field>(self, x: &mut [u8], c: u8);
+    /// `x = c⁻¹ · x` in the field `F` (`0` for `c = 0`), the inverse looked up in registers: the
+    /// pivot's, whose scalar inverse, a chain of some 150 dependent operations, held up every step
+    /// of the elimination.
+    fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8);
     /// `acc += c · x` in the field `F`.
     fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8);
+}
+
+/// `INV256[k] = k⁻¹` in GF(256), `INV256[0] = 0`: the inverse of a pivot by lookups in registers
+/// (`TBL` and `TBX` over its four quarters with NEON, `PSHUFB` of its sixteen rows on x86-64).
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )),
+    allow(dead_code)
+)]
+static INV256: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut k = 1;
+    while k < 256 {
+        t[k] = inv(k as u8);
+        k += 1;
+    }
+    t
+};
+
+/// The operations of the elimination of uov-Is ([`crate::matrix`]'s `solve_packed`) on rows of
+/// 64 elements of GF(16) packed two a byte, 32 bytes, in registers: two vectors of sixteen bytes
+/// with NEON and SSSE3, one of 32 with AVX2. A multiplier comes from a byte in memory, broadcast,
+/// so that no memory address depends on it: NEON and SSSE3 build its table in registers and look
+/// the nibbles of the row up, AVX2 adds the multiples of the row by the powers of `x` under masks
+/// made from its bits (`VPBLENDVB`).
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )),
+    allow(dead_code)
+)]
+pub(crate) trait Packed16: Copy {
+    /// A row of 32 bytes.
+    type Row: Copy;
+    /// A row prepared to be multiplied: its nibbles, or its multiples by `1`, `x`, `x²`, `x³`.
+    type Prepared: Copy;
+    /// The row at `src`.
+    fn load(self, src: &[u8; 32]) -> Self::Row;
+    /// Stores `row` at `dst`.
+    fn store(self, dst: &mut [u8; 32], row: Self::Row);
+    /// `a + b`.
+    fn xor(self, a: Self::Row, b: Self::Row) -> Self::Row;
+    /// `row & mask` in every byte, for a mask of `0` or `0xff`.
+    fn masked(self, row: Self::Row, mask: u8) -> Self::Row;
+    /// `row` prepared for products.
+    fn prepare(self, row: Self::Row) -> Self::Prepared;
+    /// `e · row` for the element `e` in bits 0 to 3 of `*c` (bits 4 to 6 zero, bit 7 ignored).
+    fn product(self, c: &u8, row: Self::Prepared) -> Self::Row;
+    /// `e⁻¹ · row` for the element `e = *c`, below 16 (`0` for `0`).
+    fn scale_by_inverse(self, c: &u8, row: Self::Row) -> Self::Row;
+    /// One row of a step of the elimination and of the search of the next step: `r + e · p` for
+    /// the element `e` in bits 0 to 3 of `*c` (bits 4 to 6 zero) and the prepared pivot row `p`,
+    /// and `acc` plus that row if bit 7 of `*c` is set.
+    fn eliminate(
+        self,
+        r: Self::Row,
+        c: &u8,
+        p: Self::Prepared,
+        acc: Self::Row,
+    ) -> (Self::Row, Self::Row);
+    /// The elements `col[d]` (below 16) of a column from the pivot's row on, with the masks of
+    /// the pivot search in bit 7: `out[d] = col[d] + 0x80` for `1 ≤ d` up to the first `d` with
+    /// `col[d] ≠ 0` (every `d` if there is none), else `col[d]`. `out[0]` is unspecified.
+    fn search(self, col: &[u8; 64], out: &mut [u8; 64]);
+    /// `dst = srcᵀ` for 64 × 64 matrices of elements, each 64 rows of 32 bytes, through `tmp`.
+    fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]);
+}
+
+/// `INV16[k] = k⁻¹` in GF(16), `INV16[0] = 0`: the inverse by one lookup in registers (NEON).
+#[cfg_attr(
+    not(all(target_arch = "aarch64", target_feature = "neon")),
+    allow(dead_code)
+)]
+static INV16: [u8; 16] = {
+    let mut t = [0u8; 16];
+    let mut k = 0;
+    while k < 16 {
+        t[k] = crate::gf16::inv(k as u8);
+        k += 1;
+    }
+    t
+};
+
+/// `EXP16[u] = xᵘ` for `u < 15` (`x` generates the multiplicative group of GF(16)), `LOG16[c]` the
+/// `u` with `xᵘ = c` for `c ≠ 0`, and `LOGINV16[c]` that of `c⁻¹`, `(15 − LOG16[c]) mod 15`. Both
+/// logarithms of `0` are `0xf0`: added with saturation to a logarithm below 15, or to itself, it
+/// leaves a sum from `0xf0` on, whose reduction keeps bit 7 set, so that the lookup in `EXP16`
+/// (`PSHUFB`) gives `0`. The x86 tables of GF(16) are `EXP16[(LOG16[c] + LOG16[i]) mod 15]`.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_feature = "sse2")),
+    allow(dead_code)
+)]
+static EXP16: [u8; 16] = {
+    let mut t = [0u8; 16];
+    t[0] = 1;
+    let mut u = 1;
+    while u < 15 {
+        t[u] = crate::gf16::xtime(t[u - 1]);
+        u += 1;
+    }
+    t
+};
+
+/// See [`EXP16`].
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_feature = "sse2")),
+    allow(dead_code)
+)]
+static LOG16: [u8; 16] = {
+    let mut t = [0xf0u8; 16];
+    let mut u = 0;
+    while u < 15 {
+        t[EXP16[u] as usize] = u as u8;
+        u += 1;
+    }
+    t
+};
+
+/// See [`EXP16`].
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_feature = "sse2")),
+    allow(dead_code)
+)]
+static LOGINV16: [u8; 16] = {
+    let mut t = [0xf0u8; 16];
+    let mut c = 1;
+    while c < 16 {
+        t[c] = (15 - LOG16[c]) % 15;
+        c += 1;
+    }
+    t
+};
+
+/// The masks of [`Packed16::search`] from `z`, whose bit `d` says that `col[d]` is zero:
+/// bits 1 to the lowest clear bit of `z`, all from 1 on if every bit is set.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", target_feature = "sse2")),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn search_bits(z: u64) -> u64 {
+    let first = !z & z.wrapping_add(1);
+    first.wrapping_sub(1) << 1
+}
+
+/// The nibble transpose of 64 × 64 matrices of GF(16) elements, 64 rows of 32 bytes, one element
+/// at a time: the reference of the vector transposes.
+#[cfg(test)]
+pub(crate) fn transpose64_reference(dst: &mut [u8; 2048], src: &[u8; 2048]) {
+    let get = |m: &[u8; 2048], r: usize, c: usize| (m[r * 32 + c / 2] >> (4 * (c % 2))) & 15;
+    let mut out = [0u8; 2048];
+    for r in 0..64 {
+        for c in 0..64 {
+            out[c * 32 + r / 2] |= get(src, r, c) << (4 * (r % 2));
+        }
+    }
+    *dst = out;
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -658,7 +867,9 @@ pub mod portable {
     #[inline]
     pub(crate) fn madd_table_in<F: Field>(acc: &mut [u8], x: &[u8], table: &MulTable) {
         #[cfg(feature = "constant-time")]
-        if F::GF16 {
+        if F::PACKED {
+            crate::gf16::swar::madd_packed(acc, x, table.scalar());
+        } else if F::GF16 {
             crate::gf16::swar::madd(acc, x, table.scalar());
         } else {
             super::swar::madd(acc, x, table.scalar());
@@ -996,7 +1207,7 @@ macro_rules! dot_kernels {
         #[inline]
         #[target_feature(enable = $feature)]
         fn product<F: Field>(tl: Vector, th: Vector, x: Vector) -> Vector {
-            if F::GF16 {
+            if F::ONE_LOOKUP {
                 lookup1(tl, x)
             } else {
                 let (lo, hi) = nibbles(x);
@@ -1049,7 +1260,7 @@ macro_rules! dot_kernels {
                 for v in 0..V {
                     // SAFETY: as above.
                     let x = unsafe { load(ptr.add(W * v)) };
-                    if F::GF16 {
+                    if F::ONE_LOOKUP {
                         lo[v] = x;
                     } else {
                         (lo[v], hi[v]) = nibbles(x);
@@ -1058,7 +1269,7 @@ macro_rules! dot_kernels {
                 for (s, t) in sum.iter_mut().zip(tab) {
                     let (tl, th) = table(&t[i]);
                     for v in 0..V {
-                        let product = if F::GF16 {
+                        let product = if F::ONE_LOOKUP {
                             lookup1(tl, lo[v])
                         } else {
                             lookup(tl, th, lo[v], hi[v])
@@ -1080,16 +1291,22 @@ macro_rules! dot_kernels {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128,
-        _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16,
-        _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
-        _mm256_loadu_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
-        _mm256_storeu_si256, _mm256_xor_si256,
+        __m128i, __m256i, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8,
+        _mm_cmpgt_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16,
+        _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
+        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+        _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_adds_epu8, _mm256_and_si256,
+        _mm256_broadcastsi128_si256, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_min_epu8,
+        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
+        _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
     };
 
     use alloc::vec::Vec;
 
-    use super::{Field, MulTable, REDUCE, Rows};
+    use super::{
+        EXP16, Field, INV256, LOG16, LOGINV16, MulTable, Packed16, REDUCE, Rows, search_bits,
+    };
 
     /// A token that SSSE3 is available: only [`Ssse3::detect`] makes one, so that the row
     /// operations, safe functions, may use SSSE3.
@@ -1136,8 +1353,14 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "ssse3")]
     fn multab(c: u8) -> (__m128i, __m128i) {
+        multab_v(_mm_set1_epi8(c as i8))
+    }
+
+    /// [`multab`] of the element in every byte of `c0`.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn multab_v(c0: __m128i) -> (__m128i, __m128i) {
         let nibble = _mm_set1_epi8(0x0f);
-        let c0 = _mm_set1_epi8(c as i8);
         let c1 = xtime16(c0);
         let c2 = xtime16(c1);
         let c3 = xtime16(c2);
@@ -1160,43 +1383,75 @@ mod x86 {
         (lo, _mm_xor_si128(shifted, _mm_shuffle_epi8(reduce, out)))
     }
 
-    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: `lo` from the
-    /// multiples `c·xᵇ`, `b < 4` (`gf16::xtime`, without branches), each in the lanes whose index
-    /// has bit `b`, and `hi` zero.
+    /// The products `c·i`, `i < 16`, of the GF(16) element `c` in every byte of `c` (one
+    /// broadcast), or of its inverse with `LOGINV16` for `log`: `EXP16[(log[c] + LOG16[i]) mod 15]`
+    /// by a lookup of the logarithm, a saturating addition, the reduction as the smaller of the sum
+    /// and the sum less 15, and a lookup in `EXP16` (`PSHUFB` each), which gives `0` where either
+    /// factor is `0` ([`EXP16`]).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn multab16_by(c: __m128i, log: &[u8; 16]) -> __m128i {
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (logs, logs_of_c, exps) = unsafe {
+            (
+                _mm_loadu_si128(LOG16.as_ptr().cast()),
+                _mm_loadu_si128(log.as_ptr().cast()),
+                _mm_loadu_si128(EXP16.as_ptr().cast()),
+            )
+        };
+        let sum = _mm_adds_epu8(_mm_shuffle_epi8(logs_of_c, c), logs);
+        let reduced = _mm_min_epu8(sum, _mm_sub_epi8(sum, _mm_set1_epi8(15)));
+        _mm_shuffle_epi8(exps, reduced)
+    }
+
+    /// The products `c·i`, `i < 16`, of the GF(16) element `c` in every byte of `c`.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn multab16_of(c: __m128i) -> __m128i {
+        multab16_by(c, &LOG16)
+    }
+
+    /// [`multab16_by`] in both lanes of AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn multab16_by256(c: __m256i, log: &[u8; 16]) -> __m256i {
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (logs, logs_of_c, exps) = unsafe {
+            (
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(LOG16.as_ptr().cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(log.as_ptr().cast())),
+                _mm256_broadcastsi128_si256(_mm_loadu_si128(EXP16.as_ptr().cast())),
+            )
+        };
+        let sum = _mm256_adds_epu8(_mm256_shuffle_epi8(logs_of_c, c), logs);
+        let reduced = _mm256_min_epu8(sum, _mm256_sub_epi8(sum, _mm256_set1_epi8(15)));
+        _mm256_shuffle_epi8(exps, reduced)
+    }
+
+    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: `lo` from
+    /// [`multab16_of`], `hi` zero.
     #[inline]
     #[target_feature(enable = "ssse3")]
     fn multab16(c: u8) -> (__m128i, __m128i) {
-        let c0 = c & 0x0f;
-        let c1 = crate::gf16::xtime(c0);
-        let c2 = crate::gf16::xtime(c1);
-        let c3 = crate::gf16::xtime(c2);
-        // SAFETY: the loads read the static tables of sixteen bytes.
-        let (b0, b1, b2, b3) = unsafe {
-            (
-                _mm_loadu_si128(BITS[0].as_ptr().cast()),
-                _mm_loadu_si128(BITS[1].as_ptr().cast()),
-                _mm_loadu_si128(BITS[2].as_ptr().cast()),
-                _mm_loadu_si128(BITS[3].as_ptr().cast()),
-            )
-        };
-        let lo = _mm_xor_si128(
-            _mm_xor_si128(
-                _mm_and_si128(b0, _mm_set1_epi8(c0 as i8)),
-                _mm_and_si128(b1, _mm_set1_epi8(c1 as i8)),
-            ),
-            _mm_xor_si128(
-                _mm_and_si128(b2, _mm_set1_epi8(c2 as i8)),
-                _mm_and_si128(b3, _mm_set1_epi8(c3 as i8)),
-            ),
-        );
-        (lo, _mm_setzero_si128())
+        (
+            multab16_of(_mm_set1_epi8((c & 0x0f) as i8)),
+            _mm_setzero_si128(),
+        )
     }
 
     /// The table of `c` in the field `F`, built in registers.
     #[inline]
     #[target_feature(enable = "ssse3")]
     pub(super) fn multab_of<F: Field>(c: u8) -> (__m128i, __m128i) {
-        if F::GF16 { multab16(c) } else { multab(c) }
+        if F::PACKED {
+            // the products below 16 shift to the high nibble within their bytes
+            let (lo, _) = multab16(c);
+            (lo, _mm_slli_epi16::<4>(lo))
+        } else if F::GF16 {
+            multab16(c)
+        } else {
+            multab(c)
+        }
     }
 
     /// `c · x` for the sixteen bytes of `x` and the table `(lo, hi)` of `c` in the field `F`:
@@ -1204,7 +1459,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "ssse3")]
     fn product_of<F: Field>(lo: __m128i, hi: __m128i, nibble: __m128i, x: __m128i) -> __m128i {
-        if F::GF16 {
+        if F::ONE_LOOKUP {
             _mm_shuffle_epi8(lo, x)
         } else {
             product(lo, hi, nibble, x)
@@ -1234,12 +1489,47 @@ mod x86 {
         }
     }
 
-    /// [`Rows::scale`].
+    /// The inverse of the GF(256) element in every byte of `c`: the sixteen rows of `INV256`
+    /// looked up by the low nibble (`PSHUFB`), each kept where the high nibble is its row
+    /// (`PCMPEQB`).
     #[inline]
     #[target_feature(enable = "ssse3")]
-    fn scale<F: Field>(x: &mut [u8], c: u8) {
+    fn inverse256(c: __m128i) -> __m128i {
+        let nibble = _mm_set1_epi8(0x0f);
+        let low = _mm_and_si128(c, nibble);
+        let high = _mm_and_si128(_mm_srli_epi16::<4>(c), nibble);
+        let mut r = _mm_setzero_si128();
+        for (h, row) in INV256.as_chunks::<16>().0.iter().enumerate() {
+            // SAFETY: a load of sixteen bytes of the static table.
+            let row = unsafe { _mm_loadu_si128(row.as_ptr().cast()) };
+            let here = _mm_cmpeq_epi8(high, _mm_set1_epi8(h as i8));
+            r = _mm_xor_si128(r, _mm_and_si128(here, _mm_shuffle_epi8(row, low)));
+        }
+        r
+    }
+
+    /// The table of `c⁻¹` in the field `F`, built in registers ([`Rows::scale_inverse`]).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn inverse_multab_of<F: Field>(c: u8) -> (__m128i, __m128i) {
+        if F::GF16 {
+            let lo = multab16_by(_mm_set1_epi8((c & 0x0f) as i8), &LOGINV16);
+            let hi = if F::PACKED {
+                _mm_slli_epi16::<4>(lo)
+            } else {
+                _mm_setzero_si128()
+            };
+            (lo, hi)
+        } else {
+            multab_v(inverse256(_mm_set1_epi8(c as i8)))
+        }
+    }
+
+    /// `x = c · x` for the table `(lo, hi)` of `c` in the field `F`.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn scale_with<F: Field>(x: &mut [u8], (lo, hi): (__m128i, __m128i)) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab_of::<F>(c);
         let nibble = _mm_set1_epi8(0x0f);
         for d in x.as_chunks_mut::<16>().0 {
             // SAFETY: one chunk of sixteen bytes.
@@ -1280,8 +1570,8 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
-            unsafe { scale::<F>(x, c) }
+        fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale_with::<F>(x, inverse_multab_of::<F>(c)) }
         }
 
         #[inline(always)]
@@ -1368,7 +1658,7 @@ mod x86 {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn product256_of<F: Field>(lo: __m256i, hi: __m256i, nibble: __m256i, x: __m256i) -> __m256i {
-        if F::GF16 {
+        if F::ONE_LOOKUP {
             _mm256_shuffle_epi8(lo, x)
         } else {
             product256(lo, hi, nibble, x)
@@ -1603,12 +1893,11 @@ mod x86 {
         xor_masked(d16, s16, mask);
     }
 
-    /// [`Rows::scale`] with AVX2.
+    /// `x = c · x` with AVX2 for the table `(lo, hi)` of `c` in the field `F`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn scale256<F: Field>(x: &mut [u8], c: u8) {
+    fn scale256_with<F: Field>(x: &mut [u8], (lo, hi): (__m128i, __m128i)) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab_of::<F>(c);
         let (lo2, hi2) = (
             _mm256_broadcastsi128_si256(lo),
             _mm256_broadcastsi128_si256(hi),
@@ -1685,8 +1974,8 @@ mod x86 {
         }
 
         #[inline(always)]
-        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
-            unsafe { scale256::<F>(x, c) }
+        fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale256_with::<F>(x, inverse_multab_of::<F>(c)) }
         }
 
         #[inline(always)]
@@ -1694,18 +1983,393 @@ mod x86 {
             unsafe { madd256::<F>(acc, x, c) }
         }
     }
+
+    /// 16 × 16 bytes: the rows at `src + k·ss`, `k < 16`, become the columns of the rows at
+    /// `dst + k·ds`, by `PUNPCKL` and `PUNPCKH` on bytes, pairs, quadruples and halves.
+    ///
+    /// # Safety
+    /// The sixteen rows of sixteen bytes at each are readable at `src` and writable at `dst`.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn transpose16(src: *const u8, ss: usize, dst: *mut u8, ds: usize) {
+        // SAFETY: the caller's.
+        let r: [__m128i; 16] =
+            core::array::from_fn(|k| unsafe { _mm_loadu_si128(src.add(k * ss).cast()) });
+        // a[2k], a[2k + 1]: columns 0 to 7 and 8 to 15 of rows 2k and 2k + 1, interleaved
+        let mut a = [_mm_setzero_si128(); 16];
+        for k in 0..8 {
+            a[2 * k] = _mm_unpacklo_epi8(r[2 * k], r[2 * k + 1]);
+            a[2 * k + 1] = _mm_unpackhi_epi8(r[2 * k], r[2 * k + 1]);
+        }
+        // b[4g + q]: columns 4q to 4q + 3 of rows 4g to 4g + 3
+        let mut b = [_mm_setzero_si128(); 16];
+        for g in 0..4 {
+            b[4 * g] = _mm_unpacklo_epi16(a[4 * g], a[4 * g + 2]);
+            b[4 * g + 1] = _mm_unpackhi_epi16(a[4 * g], a[4 * g + 2]);
+            b[4 * g + 2] = _mm_unpacklo_epi16(a[4 * g + 1], a[4 * g + 3]);
+            b[4 * g + 3] = _mm_unpackhi_epi16(a[4 * g + 1], a[4 * g + 3]);
+        }
+        // c[8h + k]: columns 2k and 2k + 1 of rows 8h to 8h + 7
+        let mut c = [_mm_setzero_si128(); 16];
+        for h in 0..2 {
+            for q in 0..4 {
+                c[8 * h + 2 * q] = _mm_unpacklo_epi32(b[8 * h + q], b[8 * h + 4 + q]);
+                c[8 * h + 2 * q + 1] = _mm_unpackhi_epi32(b[8 * h + q], b[8 * h + 4 + q]);
+            }
+        }
+        for k in 0..8 {
+            // SAFETY: the caller's.
+            unsafe {
+                _mm_storeu_si128(
+                    dst.add(2 * k * ds).cast(),
+                    _mm_unpacklo_epi64(c[k], c[k + 8]),
+                );
+                _mm_storeu_si128(
+                    dst.add((2 * k + 1) * ds).cast(),
+                    _mm_unpackhi_epi64(c[k], c[k + 8]),
+                );
+            }
+        }
+    }
+
+    /// [`Packed16::transpose`], as NEON's: the 32 × 32 bytes of the even rows of `src` and those
+    /// of its odd rows transposed into the halves of `tmp`, then rows `2b` and `2b + 1` of `dst`
+    /// made of the nibbles of rows `b` of both halves.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn transpose64(dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+        for parity in 0..2 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    // SAFETY: rows 2·(16a + k) + parity, k < 16, of src from byte 16b, and rows
+                    // 16b + k of the half `parity` of tmp from byte 16a, all inside.
+                    unsafe {
+                        transpose16(
+                            src.as_ptr().add((32 * a + parity) * 32 + 16 * b),
+                            64,
+                            tmp.as_mut_ptr().add(1024 * parity + 16 * b * 32 + 16 * a),
+                            32,
+                        );
+                    }
+                }
+            }
+        }
+        let low = _mm_set1_epi8(0x0f);
+        let high = _mm_set1_epi8(0xf0u8 as i8);
+        let (even, odd) = tmp.split_at(1024);
+        for (h, (e, o)) in even
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(odd.as_chunks::<16>().0)
+            .enumerate()
+        {
+            // half h % 2 of row h / 2 of both halves: rows 2·(h / 2) and 2·(h / 2) + 1 of dst
+            let at = (h / 2) * 64 + (h % 2) * 16;
+            // SAFETY: loads and stores of sixteen bytes inside the arrays.
+            unsafe {
+                let e = _mm_loadu_si128(e.as_ptr().cast());
+                let o = _mm_loadu_si128(o.as_ptr().cast());
+                let first = _mm_or_si128(
+                    _mm_and_si128(e, low),
+                    _mm_slli_epi16::<4>(_mm_and_si128(o, low)),
+                );
+                let second = _mm_or_si128(
+                    _mm_and_si128(_mm_srli_epi16::<4>(e), low),
+                    _mm_and_si128(o, high),
+                );
+                _mm_storeu_si128(dst.as_mut_ptr().add(at).cast(), first);
+                _mm_storeu_si128(dst.as_mut_ptr().add(at + 32).cast(), second);
+            }
+        }
+    }
+
+    /// The table `(lo, hi = lo·x⁴)` of the element in bits 0 to 3 of every byte of `c`, the
+    /// products moved to the high nibbles by `PSLLW`, which keeps each in its byte.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn table16(c: __m128i) -> (__m128i, __m128i) {
+        let lo = multab16_of(_mm_and_si128(c, _mm_set1_epi8(0x0f)));
+        (lo, _mm_slli_epi16::<4>(lo))
+    }
+
+    /// [`table16`] of the inverse of the element in the byte at `c`, below 16, by its logarithm.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn table16_of_inverse(c: &u8) -> (__m128i, __m128i) {
+        let lo = multab16_by(_mm_set1_epi8(*c as i8), &LOGINV16);
+        (lo, _mm_slli_epi16::<4>(lo))
+    }
+
+    /// The nibbles of a row of two vectors.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn nibbles16(row: (__m128i, __m128i)) -> [__m128i; 4] {
+        let low = _mm_set1_epi8(0x0f);
+        [
+            _mm_and_si128(row.0, low),
+            _mm_and_si128(_mm_srli_epi16::<4>(row.0), low),
+            _mm_and_si128(row.1, low),
+            _mm_and_si128(_mm_srli_epi16::<4>(row.1), low),
+        ]
+    }
+
+    /// `t · n` for the table `t` and the nibbles `n` of a row of two vectors.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn product16(t: (__m128i, __m128i), n: [__m128i; 4]) -> (__m128i, __m128i) {
+        (
+            _mm_xor_si128(_mm_shuffle_epi8(t.0, n[0]), _mm_shuffle_epi8(t.1, n[1])),
+            _mm_xor_si128(_mm_shuffle_epi8(t.0, n[2]), _mm_shuffle_epi8(t.1, n[3])),
+        )
+    }
+
+    /// `SELECT[b] = b / 8` and `BIT[b] = 1 << (b % 8)`, `b < 16`: byte `b` of a vector picks the
+    /// byte of a `u64` that holds bit `b` (or `b + 16`, from the second byte pair on) and tests it.
+    static SELECT: [[u8; 16]; 4] = {
+        let mut t = [[0u8; 16]; 4];
+        let mut q = 0;
+        while q < 4 {
+            let mut b = 0;
+            while b < 16 {
+                t[q][b] = (2 * q + b / 8) as u8;
+                b += 1;
+            }
+            q += 1;
+        }
+        t
+    };
+    static BIT: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    /// [`Packed16::search`]: the zero tests of `col` as the bits of a `u64` (`PCMPEQB`,
+    /// `PMOVMSKB`), [`search_bits`] of them, and the bits spread back to bytes (`PSHUFB` of the
+    /// byte of each bit, tested against it) and merged into bit 7 of the elements.
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn search16(col: &[u8; 64], out: &mut [u8; 64]) {
+        let zero = _mm_setzero_si128();
+        let mut z = 0u64;
+        for (k, chunk) in col.as_chunks::<16>().0.iter().enumerate() {
+            // SAFETY: a load of sixteen bytes.
+            let v = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
+            let bits = _mm_movemask_epi8(_mm_cmpeq_epi8(v, zero)) as u16;
+            z |= u64::from(bits) << (16 * k);
+        }
+        let bits = _mm_set1_epi64x(search_bits(z) as i64);
+        let top = _mm_set1_epi8(0x80u8 as i8);
+        // SAFETY: loads of the static tables of sixteen bytes and of sixteen bytes of col, stores
+        // of sixteen bytes inside out.
+        unsafe {
+            let bit = _mm_loadu_si128(BIT.as_ptr().cast());
+            for (q, (chunk, elements)) in out
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(col.as_chunks::<16>().0)
+                .enumerate()
+            {
+                let select = _mm_loadu_si128(SELECT[q].as_ptr().cast());
+                let tested = _mm_and_si128(_mm_shuffle_epi8(bits, select), bit);
+                let masks = _mm_and_si128(_mm_cmpeq_epi8(tested, bit), top);
+                let elements = _mm_loadu_si128(elements.as_ptr().cast());
+                _mm_storeu_si128(chunk.as_mut_ptr().cast(), _mm_or_si128(elements, masks));
+            }
+        }
+    }
+
+    // SAFETY (of each block below): an `Ssse3` token exists only where the processor has SSSE3,
+    // and the loads and stores stay inside their arrays.
+    impl Packed16 for Ssse3 {
+        type Row = (__m128i, __m128i);
+        type Prepared = [__m128i; 4];
+
+        #[inline(always)]
+        fn load(self, src: &[u8; 32]) -> Self::Row {
+            unsafe {
+                (
+                    _mm_loadu_si128(src.as_ptr().cast()),
+                    _mm_loadu_si128(src.as_ptr().add(16).cast()),
+                )
+            }
+        }
+
+        #[inline(always)]
+        fn store(self, dst: &mut [u8; 32], row: Self::Row) {
+            unsafe {
+                _mm_storeu_si128(dst.as_mut_ptr().cast(), row.0);
+                _mm_storeu_si128(dst.as_mut_ptr().add(16).cast(), row.1);
+            }
+        }
+
+        #[inline(always)]
+        fn xor(self, a: Self::Row, b: Self::Row) -> Self::Row {
+            unsafe { (_mm_xor_si128(a.0, b.0), _mm_xor_si128(a.1, b.1)) }
+        }
+
+        #[inline(always)]
+        fn masked(self, row: Self::Row, mask: u8) -> Self::Row {
+            unsafe {
+                let m = _mm_set1_epi8(mask as i8);
+                (_mm_and_si128(row.0, m), _mm_and_si128(row.1, m))
+            }
+        }
+
+        #[inline(always)]
+        fn prepare(self, row: Self::Row) -> Self::Prepared {
+            unsafe { nibbles16(row) }
+        }
+
+        #[inline(always)]
+        fn product(self, c: &u8, row: Self::Prepared) -> Self::Row {
+            unsafe { product16(table16(_mm_set1_epi8(*c as i8)), row) }
+        }
+
+        #[inline(always)]
+        fn scale_by_inverse(self, c: &u8, row: Self::Row) -> Self::Row {
+            unsafe { product16(table16_of_inverse(c), nibbles16(row)) }
+        }
+
+        #[inline(always)]
+        fn eliminate(
+            self,
+            r: Self::Row,
+            c: &u8,
+            p: Self::Prepared,
+            acc: Self::Row,
+        ) -> (Self::Row, Self::Row) {
+            unsafe {
+                let c = _mm_set1_epi8(*c as i8);
+                let product = product16(table16(c), p);
+                let row = (_mm_xor_si128(r.0, product.0), _mm_xor_si128(r.1, product.1));
+                // bit 7 of c, spread over its byte (a signed comparison with zero)
+                let m = _mm_cmpgt_epi8(_mm_setzero_si128(), c);
+                let acc = (
+                    _mm_xor_si128(acc.0, _mm_and_si128(row.0, m)),
+                    _mm_xor_si128(acc.1, _mm_and_si128(row.1, m)),
+                );
+                (row, acc)
+            }
+        }
+
+        #[inline(always)]
+        fn search(self, col: &[u8; 64], out: &mut [u8; 64]) {
+            unsafe { search16(col, out) }
+        }
+
+        #[inline(always)]
+        fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+            unsafe { transpose64(dst, src, tmp) }
+        }
+    }
+
+    // SAFETY (of each block below): an `Avx2` token exists only where the processor has AVX2,
+    // and with it SSSE3, and the loads and stores stay inside their arrays.
+    impl Packed16 for Avx2 {
+        type Row = __m256i;
+        type Prepared = [__m256i; 2];
+
+        #[inline(always)]
+        fn load(self, src: &[u8; 32]) -> Self::Row {
+            unsafe { _mm256_loadu_si256(src.as_ptr().cast()) }
+        }
+
+        #[inline(always)]
+        fn store(self, dst: &mut [u8; 32], row: Self::Row) {
+            unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), row) }
+        }
+
+        #[inline(always)]
+        fn xor(self, a: Self::Row, b: Self::Row) -> Self::Row {
+            unsafe { _mm256_xor_si256(a, b) }
+        }
+
+        #[inline(always)]
+        fn masked(self, row: Self::Row, mask: u8) -> Self::Row {
+            unsafe { _mm256_and_si256(row, _mm256_set1_epi8(mask as i8)) }
+        }
+
+        #[inline(always)]
+        fn prepare(self, row: Self::Row) -> Self::Prepared {
+            unsafe {
+                let low = _mm256_set1_epi8(0x0f);
+                [
+                    _mm256_and_si256(row, low),
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(row), low),
+                ]
+            }
+        }
+
+        #[inline(always)]
+        fn product(self, c: &u8, row: Self::Prepared) -> Self::Row {
+            unsafe {
+                let c = _mm256_and_si256(_mm256_set1_epi8(*c as i8), _mm256_set1_epi8(0x0f));
+                let lo = multab16_by256(c, &LOG16);
+                let hi = _mm256_slli_epi16::<4>(lo);
+                _mm256_xor_si256(
+                    _mm256_shuffle_epi8(lo, row[0]),
+                    _mm256_shuffle_epi8(hi, row[1]),
+                )
+            }
+        }
+
+        #[inline(always)]
+        fn scale_by_inverse(self, c: &u8, row: Self::Row) -> Self::Row {
+            unsafe {
+                let lo = multab16_by256(_mm256_set1_epi8(*c as i8), &LOGINV16);
+                let hi = _mm256_slli_epi16::<4>(lo);
+                let n = self.prepare(row);
+                _mm256_xor_si256(_mm256_shuffle_epi8(lo, n[0]), _mm256_shuffle_epi8(hi, n[1]))
+            }
+        }
+
+        #[inline(always)]
+        fn eliminate(
+            self,
+            r: Self::Row,
+            c: &u8,
+            p: Self::Prepared,
+            acc: Self::Row,
+        ) -> (Self::Row, Self::Row) {
+            unsafe {
+                let c = _mm256_set1_epi8(*c as i8);
+                let lo = multab16_by256(_mm256_and_si256(c, _mm256_set1_epi8(0x0f)), &LOG16);
+                let hi = _mm256_slli_epi16::<4>(lo);
+                let product =
+                    _mm256_xor_si256(_mm256_shuffle_epi8(lo, p[0]), _mm256_shuffle_epi8(hi, p[1]));
+                let row = _mm256_xor_si256(r, product);
+                // bit 7 of c, spread over its byte (a signed comparison with zero)
+                let m = _mm256_cmpgt_epi8(_mm256_setzero_si256(), c);
+                (row, _mm256_xor_si256(acc, _mm256_and_si256(row, m)))
+            }
+        }
+
+        #[inline(always)]
+        fn search(self, col: &[u8; 64], out: &mut [u8; 64]) {
+            unsafe { search16(col, out) }
+        }
+
+        #[inline(always)]
+        fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+            unsafe { transpose64(dst, src, tmp) }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
     use core::arch::aarch64::{
-        uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vmulq_p8, vqtbl1q_u8,
-        vreinterpretq_p8_u8, vreinterpretq_u8_p8, vshlq_n_u8, vshrq_n_u8, vst1q_u8,
+        uint8x16_t, vandq_u8, vceqzq_u8, vdupq_laneq_u8, vdupq_n_u8, veorq_u8, vextq_u8,
+        vld1q_dup_u8, vld1q_u8, vld1q_u8_x4, vmulq_p8, vorrq_u8, vqtbl1q_u8, vqtbl4q_u8,
+        vqtbx4q_u8, vreinterpretq_p8_u8, vreinterpretq_s8_u8, vreinterpretq_u8_p8,
+        vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
+        vreinterpretq_u16_u8, vreinterpretq_u32_u8, vreinterpretq_u64_u8, vshlq_n_u8, vshrq_n_s8,
+        vshrq_n_u8, vsliq_n_u8, vsriq_n_u8, vst1q_u8, vsubq_u8, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32,
+        vtrn1q_u64, vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
     };
 
     use alloc::vec::Vec;
 
-    use super::{Field, MulTable, REDUCE, Rows};
+    use super::{Field, INV16, INV256, MulTable, Packed16, REDUCE, Rows};
 
     /// The NEON row operations (NEON is part of every target this module is compiled for).
     #[derive(Clone, Copy, Debug)]
@@ -1722,9 +2386,15 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     fn multab(c: u8) -> (uint8x16_t, uint8x16_t) {
+        multab_v(vdupq_n_u8(c))
+    }
+
+    /// [`multab`] of the element in every byte of `a`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn multab_v(a: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
         // SAFETY: the loads read the static tables of sixteen bytes.
         let (index, reduce) = unsafe { (vld1q_u8(INDEX.as_ptr()), vld1q_u8(REDUCE.as_ptr())) };
-        let a = vdupq_n_u8(c);
         let low = vreinterpretq_u8_p8(vmulq_p8(
             vreinterpretq_p8_u8(vandq_u8(a, vdupq_n_u8(0x0f))),
             vreinterpretq_p8_u8(index),
@@ -1751,42 +2421,51 @@ mod neon {
         )
     }
 
-    /// `REDUCE16[k] = k·x⁴` modulo x⁴ + x + 1, `k < 16`: the reduction of the bits from `x⁴` on
-    /// of a carry-less product of two elements of GF(16), which reach `x⁶`.
+    /// `REDUCE16[k] = k·x⁴ + k·x⁴` for `k < 16`, the first modulo x⁴ + x + 1, the second as the
+    /// polynomial: added to a carry-less product of two elements of GF(16), whose bits reach `x⁶`
+    /// and `k` of which are those from `x⁴` on, it gives the product reduced, below 16.
     static REDUCE16: [u8; 16] = {
         let mut t = [0u8; 16];
         let mut k = 0;
         while k < 16 {
-            t[k] = crate::gf16::mul(k as u8, 3);
+            t[k] = crate::gf16::mul(k as u8, 3) ^ ((k as u8) << 4);
             k += 1;
         }
         t
     };
 
-    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: the carry-less
-    /// products `c·i` by `PMUL`, their bits from `x⁴` on reduced by `REDUCE16` (`TBL`), and `hi`
-    /// zero.
+    /// The products `c·i`, `i < 16`, of the GF(16) element `c` in every byte of `c`: the
+    /// carry-less products by `PMUL`, their bits from `x⁴` on reduced by `REDUCE16` (`TBL`).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn multab16_of(c: uint8x16_t) -> uint8x16_t {
+        // SAFETY: the loads read the static tables of sixteen bytes.
+        let (index, reduce) = unsafe { (vld1q_u8(INDEX.as_ptr()), vld1q_u8(REDUCE16.as_ptr())) };
+        let product =
+            vreinterpretq_u8_p8(vmulq_p8(vreinterpretq_p8_u8(c), vreinterpretq_p8_u8(index)));
+        veorq_u8(product, vqtbl1q_u8(reduce, vshrq_n_u8::<4>(product)))
+    }
+
+    /// The table of the GF(16) element `c` in registers, as [`crate::gf16::table`]: `lo` from
+    /// [`multab16_of`], `hi` zero.
     #[inline]
     #[target_feature(enable = "neon")]
     fn multab16(c: u8) -> (uint8x16_t, uint8x16_t) {
-        // SAFETY: the loads read the static tables of sixteen bytes.
-        let (index, reduce) = unsafe { (vld1q_u8(INDEX.as_ptr()), vld1q_u8(REDUCE16.as_ptr())) };
-        let product = vreinterpretq_u8_p8(vmulq_p8(
-            vreinterpretq_p8_u8(vdupq_n_u8(c & 0x0f)),
-            vreinterpretq_p8_u8(index),
-        ));
-        let lo = veorq_u8(
-            vandq_u8(product, vdupq_n_u8(0x0f)),
-            vqtbl1q_u8(reduce, vshrq_n_u8::<4>(product)),
-        );
-        (lo, vdupq_n_u8(0))
+        (multab16_of(vdupq_n_u8(c & 0x0f)), vdupq_n_u8(0))
     }
 
     /// The table of `c` in the field `F`, built in registers.
     #[inline]
     #[target_feature(enable = "neon")]
     pub(super) fn multab_of<F: Field>(c: u8) -> (uint8x16_t, uint8x16_t) {
-        if F::GF16 { multab16(c) } else { multab(c) }
+        if F::PACKED {
+            let (lo, _) = multab16(c);
+            (lo, vshlq_n_u8::<4>(lo))
+        } else if F::GF16 {
+            multab16(c)
+        } else {
+            multab(c)
+        }
     }
 
     /// `c · x` for the sixteen bytes of `x` and the table `(lo, hi)` of `c` in the field `F`:
@@ -1794,7 +2473,7 @@ mod neon {
     #[inline]
     #[target_feature(enable = "neon")]
     fn product_of<F: Field>(lo: uint8x16_t, hi: uint8x16_t, x: uint8x16_t) -> uint8x16_t {
-        if F::GF16 {
+        if F::ONE_LOOKUP {
             vqtbl1q_u8(lo, x)
         } else {
             product(lo, hi, x)
@@ -1821,12 +2500,44 @@ mod neon {
         }
     }
 
-    /// [`Rows::scale`].
+    /// The inverse of the GF(256) element in every byte of `c`: `INV256` looked up by `TBL` in its
+    /// first quarter and `TBX` in the three others, each with the index less the quarter's start,
+    /// which leaves the lanes outside that quarter as they are.
     #[inline]
     #[target_feature(enable = "neon")]
-    fn scale<F: Field>(x: &mut [u8], c: u8) {
+    fn inverse256(c: uint8x16_t) -> uint8x16_t {
+        // SAFETY: loads of 64 bytes inside the static table of 256.
+        let quarter = |k: usize| unsafe { vld1q_u8_x4(INV256.as_ptr().add(64 * k)) };
+        let r = vqtbl4q_u8(quarter(0), c);
+        let r = vqtbx4q_u8(r, quarter(1), vsubq_u8(c, vdupq_n_u8(64)));
+        let r = vqtbx4q_u8(r, quarter(2), vsubq_u8(c, vdupq_n_u8(128)));
+        vqtbx4q_u8(r, quarter(3), vsubq_u8(c, vdupq_n_u8(192)))
+    }
+
+    /// The table of `c⁻¹` in the field `F`, built in registers ([`Rows::scale_inverse`]).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn inverse_multab_of<F: Field>(c: u8) -> (uint8x16_t, uint8x16_t) {
+        if F::GF16 {
+            // SAFETY: a load of the static table of sixteen bytes.
+            let inverses = unsafe { vld1q_u8(INV16.as_ptr()) };
+            let lo = multab16_of(vqtbl1q_u8(inverses, vdupq_n_u8(c & 0x0f)));
+            let hi = if F::PACKED {
+                vshlq_n_u8::<4>(lo)
+            } else {
+                vdupq_n_u8(0)
+            };
+            (lo, hi)
+        } else {
+            multab_v(inverse256(vdupq_n_u8(c)))
+        }
+    }
+
+    /// `x = c · x` for the table `(lo, hi)` of `c` in the field `F`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn scale_with<F: Field>(x: &mut [u8], (lo, hi): (uint8x16_t, uint8x16_t)) {
         debug_assert!(x.len().is_multiple_of(16));
-        let (lo, hi) = multab_of::<F>(c);
         for d in x.as_chunks_mut::<16>().0 {
             // SAFETY: one chunk of sixteen bytes.
             unsafe {
@@ -1866,13 +2577,235 @@ mod neon {
         }
 
         #[inline(always)]
-        fn scale<F: Field>(self, x: &mut [u8], c: u8) {
-            unsafe { scale::<F>(x, c) }
+        fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale_with::<F>(x, inverse_multab_of::<F>(c)) }
         }
 
         #[inline(always)]
         fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
             unsafe { madd::<F>(acc, x, c) }
+        }
+    }
+
+    /// 16 × 16 bytes: the rows at `src + k·ss`, `k < 16`, become the columns of the rows at
+    /// `dst + k·ds`, by `TRN1` and `TRN2` on bytes, pairs, quadruples and halves.
+    ///
+    /// # Safety
+    /// The sixteen rows of sixteen bytes at each are readable at `src` and writable at `dst`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn transpose16(src: *const u8, ss: usize, dst: *mut u8, ds: usize) {
+        // SAFETY: the caller's.
+        let mut r: [uint8x16_t; 16] =
+            core::array::from_fn(|k| unsafe { vld1q_u8(src.add(k * ss)) });
+        for k in (0..16).step_by(2) {
+            let (a, b) = (r[k], r[k + 1]);
+            r[k] = vtrn1q_u8(a, b);
+            r[k + 1] = vtrn2q_u8(a, b);
+        }
+        for g in (0..16).step_by(4) {
+            for k in g..g + 2 {
+                let (a, b) = (vreinterpretq_u16_u8(r[k]), vreinterpretq_u16_u8(r[k + 2]));
+                r[k] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                r[k + 2] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+            }
+        }
+        for g in (0..16).step_by(8) {
+            for k in g..g + 4 {
+                let (a, b) = (vreinterpretq_u32_u8(r[k]), vreinterpretq_u32_u8(r[k + 4]));
+                r[k] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                r[k + 4] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+            }
+        }
+        for k in 0..8 {
+            let (a, b) = (vreinterpretq_u64_u8(r[k]), vreinterpretq_u64_u8(r[k + 8]));
+            r[k] = vreinterpretq_u8_u64(vtrn1q_u64(a, b));
+            r[k + 8] = vreinterpretq_u8_u64(vtrn2q_u64(a, b));
+        }
+        for (k, row) in r.iter().enumerate() {
+            // SAFETY: the caller's.
+            unsafe { vst1q_u8(dst.add(k * ds), *row) };
+        }
+    }
+
+    /// [`Packed16::transpose`]: the 32 × 32 bytes of the even rows of `src` and those of its odd
+    /// rows transposed into the halves of `tmp`, sixteen bytes square at a time, then rows `2b`
+    /// and `2b + 1` of `dst` made of the nibbles of rows `b` of both halves (`SLI`, `SRI`).
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn transpose64(dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+        for parity in 0..2 {
+            for a in 0..2 {
+                for b in 0..2 {
+                    // SAFETY: rows 2·(16a + k) + parity, k < 16, of src from byte 16b, and rows
+                    // 16b + k of the half `parity` of tmp from byte 16a, all inside.
+                    unsafe {
+                        transpose16(
+                            src.as_ptr().add((32 * a + parity) * 32 + 16 * b),
+                            64,
+                            tmp.as_mut_ptr().add(1024 * parity + 16 * b * 32 + 16 * a),
+                            32,
+                        );
+                    }
+                }
+            }
+        }
+        let (even, odd) = tmp.split_at(1024);
+        for (h, (e, o)) in even
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(odd.as_chunks::<16>().0)
+            .enumerate()
+        {
+            // half h % 2 of row h / 2 of both halves: rows 2·(h / 2) and 2·(h / 2) + 1 of dst
+            let at = (h / 2) * 64 + (h % 2) * 16;
+            // SAFETY: loads and stores of sixteen bytes inside the arrays.
+            unsafe {
+                let (e, o) = (vld1q_u8(e.as_ptr()), vld1q_u8(o.as_ptr()));
+                vst1q_u8(dst.as_mut_ptr().add(at), vsliq_n_u8::<4>(e, o));
+                vst1q_u8(dst.as_mut_ptr().add(at + 32), vsriq_n_u8::<4>(o, e));
+            }
+        }
+    }
+
+    /// The table `(lo, hi = lo·x⁴)` of the element in bits 0 to 3 of every byte of `c`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn table16(c: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
+        let lo = multab16_of(vandq_u8(c, vdupq_n_u8(0x0f)));
+        (lo, vshlq_n_u8::<4>(lo))
+    }
+
+    /// `t · n` for the table `t` and the nibbles `n` of a row.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn product16(t: (uint8x16_t, uint8x16_t), n: [uint8x16_t; 4]) -> (uint8x16_t, uint8x16_t) {
+        (
+            veorq_u8(vqtbl1q_u8(t.0, n[0]), vqtbl1q_u8(t.1, n[1])),
+            veorq_u8(vqtbl1q_u8(t.0, n[2]), vqtbl1q_u8(t.1, n[3])),
+        )
+    }
+
+    /// The nibbles of a row.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn nibbles16(row: (uint8x16_t, uint8x16_t)) -> [uint8x16_t; 4] {
+        let low = vdupq_n_u8(0x0f);
+        [
+            vandq_u8(row.0, low),
+            vshrq_n_u8::<4>(row.0),
+            vandq_u8(row.1, low),
+            vshrq_n_u8::<4>(row.1),
+        ]
+    }
+
+    // SAFETY (of each block below): NEON is part of every target this module is compiled for,
+    // and the loads and stores stay inside their arrays.
+    impl Packed16 for Neon {
+        type Row = (uint8x16_t, uint8x16_t);
+        type Prepared = [uint8x16_t; 4];
+
+        #[inline(always)]
+        fn load(self, src: &[u8; 32]) -> Self::Row {
+            unsafe { (vld1q_u8(src.as_ptr()), vld1q_u8(src.as_ptr().add(16))) }
+        }
+
+        #[inline(always)]
+        fn store(self, dst: &mut [u8; 32], row: Self::Row) {
+            unsafe {
+                vst1q_u8(dst.as_mut_ptr(), row.0);
+                vst1q_u8(dst.as_mut_ptr().add(16), row.1);
+            }
+        }
+
+        #[inline(always)]
+        fn xor(self, a: Self::Row, b: Self::Row) -> Self::Row {
+            unsafe { (veorq_u8(a.0, b.0), veorq_u8(a.1, b.1)) }
+        }
+
+        #[inline(always)]
+        fn masked(self, row: Self::Row, mask: u8) -> Self::Row {
+            unsafe {
+                let m = vdupq_n_u8(mask);
+                (vandq_u8(row.0, m), vandq_u8(row.1, m))
+            }
+        }
+
+        #[inline(always)]
+        fn prepare(self, row: Self::Row) -> Self::Prepared {
+            unsafe { nibbles16(row) }
+        }
+
+        #[inline(always)]
+        fn product(self, c: &u8, row: Self::Prepared) -> Self::Row {
+            unsafe { product16(table16(vld1q_dup_u8(c)), row) }
+        }
+
+        #[inline(always)]
+        fn scale_by_inverse(self, c: &u8, row: Self::Row) -> Self::Row {
+            unsafe {
+                let inverse = vqtbl1q_u8(vld1q_u8(INV16.as_ptr()), vld1q_dup_u8(c));
+                product16(table16(inverse), nibbles16(row))
+            }
+        }
+
+        #[inline(always)]
+        fn eliminate(
+            self,
+            r: Self::Row,
+            c: &u8,
+            p: Self::Prepared,
+            acc: Self::Row,
+        ) -> (Self::Row, Self::Row) {
+            unsafe {
+                let c = vld1q_dup_u8(c);
+                let product = product16(table16(c), p);
+                let row = (veorq_u8(r.0, product.0), veorq_u8(r.1, product.1));
+                // bit 7 of c, spread over its byte
+                let m = vreinterpretq_u8_s8(vshrq_n_s8::<7>(vreinterpretq_s8_u8(c)));
+                let acc = (
+                    veorq_u8(acc.0, vandq_u8(row.0, m)),
+                    veorq_u8(acc.1, vandq_u8(row.1, m)),
+                );
+                (row, acc)
+            }
+        }
+
+        /// The masks as the AND of the zero tests over each prefix, sixteen bytes at a time by
+        /// `EXT` (shifts of 1, 2, 4 and 8 bytes, `0xff` shifted in), then across the vectors,
+        /// each mask one byte after the prefix it closes, merged into bit 7 of the elements.
+        #[inline(always)]
+        fn search(self, col: &[u8; 64], out: &mut [u8; 64]) {
+            unsafe {
+                let ones = vdupq_n_u8(0xff);
+                let top = vdupq_n_u8(0x80);
+                // the AND over the chunks before, in every byte
+                let mut carry = ones;
+                for (chunk, out) in col
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(out.as_chunks_mut::<16>().0)
+                {
+                    let elements = vld1q_u8(chunk.as_ptr());
+                    let mut v = vceqzq_u8(elements);
+                    v = vandq_u8(v, vextq_u8::<15>(ones, v));
+                    v = vandq_u8(v, vextq_u8::<14>(ones, v));
+                    v = vandq_u8(v, vextq_u8::<12>(ones, v));
+                    v = vandq_u8(v, vextq_u8::<8>(ones, v));
+                    v = vandq_u8(v, carry);
+                    // the mask of byte t closes the prefix up to the byte before it
+                    let masks = vextq_u8::<15>(carry, v);
+                    vst1q_u8(out.as_mut_ptr(), vorrq_u8(elements, vandq_u8(masks, top)));
+                    carry = vdupq_laneq_u8::<15>(v);
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+            unsafe { transpose64(dst, src, tmp) }
         }
     }
 
@@ -2041,17 +2974,30 @@ mod tests {
         product
     }
 
-    /// The schoolbook product of the field `F`.
+    /// The schoolbook product of the scalar `a` and the byte `b` of a vector of the field `F`:
+    /// over GF(16) packed, the products of both elements of `b`, each in its nibble.
     fn reference<F: Field>(a: u8, b: u8) -> u8 {
-        if F::GF16 {
+        if F::PACKED {
+            mul16_reference(a, b & 15) | (mul16_reference(a, b >> 4) << 4)
+        } else if F::GF16 {
             mul16_reference(a, b)
         } else {
             mul_reference(a, b)
         }
     }
 
-    /// A random element of the field `F`.
+    /// A random byte of a vector of the field `F`: any byte, but below 16 for GF(16) one element
+    /// a byte.
     fn element<F: Field>(rng: &mut StdRng) -> u8 {
+        if F::ONE_LOOKUP {
+            rng.random_range(0..16)
+        } else {
+            rng.random()
+        }
+    }
+
+    /// A random scalar of the field `F`, a single element.
+    fn scalar<F: Field>(rng: &mut StdRng) -> u8 {
         if F::GF16 {
             rng.random_range(0..16)
         } else {
@@ -2059,7 +3005,7 @@ mod tests {
         }
     }
 
-    /// Every element of the field `F`.
+    /// Every scalar of the field `F`.
     fn elements<F: Field>() -> Vec<u8> {
         if F::GF16 {
             (0..16).collect()
@@ -2121,6 +3067,18 @@ mod tests {
         }
         check::<Gf256>();
         check::<Gf16>();
+        check::<Gf16Packed>();
+        // the packed table of every scalar gives the packed products of every byte
+        for a in 0..16u8 {
+            let table = Gf16Packed::table(a);
+            for b in 0..=255u8 {
+                assert_eq!(
+                    table.mul(b),
+                    reference::<Gf16Packed>(a, b),
+                    "{a} * {b:#04x} packed"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2157,7 +3115,7 @@ mod tests {
                 for count in [1, 2, 3, 7, 20] {
                     for extra in [0, 5, 64] {
                         let stride = len + extra;
-                        let scalars: Vec<u8> = (0..count).map(|_| element::<F>(rng)).collect();
+                        let scalars: Vec<u8> = (0..count).map(|_| scalar::<F>(rng)).collect();
                         let tables: Vec<MulTable> = scalars.iter().map(|&c| F::table(c)).collect();
                         let src: Vec<u8> = (0..(count - 1) * stride + len)
                             .map(|_| element::<F>(rng))
@@ -2190,6 +3148,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x646f_7400);
         check::<Gf256>(&mut rng);
         check::<Gf16>(&mut rng);
+        check::<Gf16Packed>(&mut rng);
     }
 
     /// Several outputs over the same entries ([`Backend::dot_multi`]) against the sums one by one,
@@ -2208,7 +3167,7 @@ mod tests {
                         .map(|_| element::<F>(rng))
                         .collect();
                     let tables: Vec<MulTable> = (0..(outputs - 1) * tstride + count)
-                        .map(|_| F::table(element::<F>(rng)))
+                        .map(|_| F::table(scalar::<F>(rng)))
                         .collect();
                     let accs: Vec<u8> = (0..outputs * len).map(|_| element::<F>(rng)).collect();
                     let mut expected = accs.clone();
@@ -2226,6 +3185,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x6d75_6c74);
         check::<Gf256>(&mut rng);
         check::<Gf16>(&mut rng);
+        check::<Gf16Packed>(&mut rng);
     }
 
     /// The public products, which run on the backend of the processor, equal the schoolbook
@@ -2316,6 +3276,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x6d61_6464);
         check::<Gf256>(&mut rng);
         check::<Gf16>(&mut rng);
+        check::<Gf16Packed>(&mut rng);
     }
 
     /// The row operations of the vector elimination on every backend that has them, against the
@@ -2335,10 +3296,15 @@ mod tests {
                     let mut a = acc.clone();
                     rows.madd::<F>(&mut a, &x, c);
                     assert_eq!(a, expected, "{name} {field} madd, len {len}, c {c}");
-                    let mut y = x.clone();
-                    rows.scale::<F>(&mut y, c);
                     let scaled: Vec<u8> = x.iter().map(|&t| reference::<F>(c, t)).collect();
-                    assert_eq!(y, scaled, "{name} {field} scale, len {len}, c {c}");
+                    let mut y = x.clone();
+                    rows.scale_inverse::<F>(&mut y, c);
+                    let by_inverse: Vec<u8> =
+                        x.iter().map(|&t| reference::<F>(F::inv(c), t)).collect();
+                    assert_eq!(
+                        y, by_inverse,
+                        "{name} {field} scale_inverse, len {len}, c {c}"
+                    );
                     let mut y = x.clone();
                     scale_in::<F>(&mut y, c);
                     assert_eq!(y, scaled, "scale_in {field}, len {len}, c {c}");
@@ -2355,16 +3321,116 @@ mod tests {
         {
             check::<_, Gf256>(neon::Neon, "NEON");
             check::<_, Gf16>(neon::Neon, "NEON");
+            check::<_, Gf16Packed>(neon::Neon, "NEON");
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
             if let Some(token) = x86::Ssse3::detect() {
                 check::<_, Gf256>(token, "SSSE3");
                 check::<_, Gf16>(token, "SSSE3");
+                check::<_, Gf16Packed>(token, "SSSE3");
             }
             if let Some(token) = x86::Avx2::detect() {
                 check::<_, Gf256>(token, "AVX2");
                 check::<_, Gf16>(token, "AVX2");
+                check::<_, Gf16Packed>(token, "AVX2");
+            }
+        }
+    }
+
+    /// The packed row operations of every vector backend: the transpose of random 64 × 64
+    /// matrices against the scalar one (twice gives the matrix back), the products of rows by
+    /// every element and by its inverse against the portable products, the fused step of the
+    /// elimination with and without bit 7, the masks, and the search.
+    #[test]
+    fn packed_row_operations_agree() {
+        fn check<P: Packed16>(p: P, name: &str) {
+            let mut rng = StdRng::seed_from_u64(0x7472_616e);
+            let product = |c: u8, row: &[u8; 32]| {
+                let mut out = [0u8; 32];
+                portable::madd_table_in::<Gf16Packed>(&mut out, row, &Gf16Packed::table(c));
+                out
+            };
+            let get = |row: P::Row| {
+                let mut out = [0u8; 32];
+                p.store(&mut out, row);
+                out
+            };
+            let xor =
+                |a: [u8; 32], b: [u8; 32]| -> [u8; 32] { core::array::from_fn(|k| a[k] ^ b[k]) };
+            for _ in 0..20 {
+                let src: [u8; 2048] = core::array::from_fn(|_| rng.random());
+                let (mut dst, mut back, mut tmp) = ([0u8; 2048], [0u8; 2048], [0u8; 2048]);
+                let mut expected = [0u8; 2048];
+                transpose64_reference(&mut expected, &src);
+                p.transpose(&mut dst, &src, &mut tmp);
+                assert_eq!(dst, expected, "{name} transpose");
+                p.transpose(&mut back, &dst, &mut tmp);
+                assert_eq!(back, src, "{name} transpose twice");
+                let row: [u8; 32] = core::array::from_fn(|_| rng.random());
+                let other: [u8; 32] = core::array::from_fn(|_| rng.random());
+                let acc: [u8; 32] = core::array::from_fn(|_| rng.random());
+                let prepared = p.prepare(p.load(&row));
+                for c in 0..16u8 {
+                    assert_eq!(
+                        get(p.product(&c, prepared)),
+                        product(c, &row),
+                        "{name} by {c}"
+                    );
+                    let with_bit = c | 0x80;
+                    assert_eq!(
+                        get(p.product(&with_bit, prepared)),
+                        product(c, &row),
+                        "{name} bit 7"
+                    );
+                    assert_eq!(
+                        get(p.scale_by_inverse(&c, p.load(&row))),
+                        product(crate::gf16::inv(c), &row),
+                        "{name} by the inverse of {c}"
+                    );
+                    let sum = xor(other, product(c, &row));
+                    for (byte, added) in [(c, false), (with_bit, true)] {
+                        let (r, a) = p.eliminate(p.load(&other), &byte, prepared, p.load(&acc));
+                        assert_eq!(get(r), sum, "{name} eliminate by {byte:#x}");
+                        let expected = if added { xor(acc, sum) } else { acc };
+                        assert_eq!(get(a), expected, "{name} search by {byte:#x}");
+                    }
+                }
+                for mask in [0, 0xff] {
+                    assert_eq!(
+                        get(p.masked(p.load(&row), mask)),
+                        row.map(|b| b & mask),
+                        "{name}"
+                    );
+                }
+            }
+            // the search: columns with zeros up to a position, then a nonzero element and random
+            // ones, or zeros only
+            for first in 0..=64 {
+                for _ in 0..4 {
+                    let col: [u8; 64] = core::array::from_fn(|d| match d.cmp(&first) {
+                        core::cmp::Ordering::Less => 0,
+                        core::cmp::Ordering::Equal => rng.random_range(1..16),
+                        core::cmp::Ordering::Greater => rng.random_range(0..16),
+                    });
+                    let mut out = [0u8; 64];
+                    p.search(&col, &mut out);
+                    for (d, &byte) in out.iter().enumerate().skip(1) {
+                        let expected = col[d] | if d <= first { 0x80 } else { 0 };
+                        assert_eq!(byte, expected, "{name} search, first {first}, d {d}");
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        check(neon::Neon, "NEON");
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            if let Some(token) = x86::Ssse3::detect() {
+                check(token, "SSSE3");
+            }
+            if let Some(token) = x86::Avx2::detect() {
+                check(token, "AVX2");
             }
         }
     }

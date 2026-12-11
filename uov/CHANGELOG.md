@@ -3,6 +3,68 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- uov-Is keeps GF(16) two elements a byte inside, as the encodings do: the secret key (`O`, `P1`,
+  `S`) and the compressed public key (`P3`) hold their encodings, which `from_bytes` and `to_bytes`
+  copy, and key generation, signing and the public map of the compressed key work on vectors packed
+  the same way. `P1` and `P2` come from AES-128-CTR without unpacking, and the products look a byte
+  up by its two nibbles as over GF(256), in tables that give the products of both its elements at
+  once. Only the scalars (the vinegar values, the solution of the linear system, the point of the
+  public map), the expanded public key (`PublicKey::row`) and the API take one element a byte. A
+  uov-Is secret key takes about 350 KB of memory instead of 700 KB. The outputs are unchanged, byte
+  for byte: all 1,200 known answers pass as before.
+- The linear systems of uov-Is are solved on packed rows, as the package's AVX2 `gf16mat_GE_64x64`
+  does: the 64 × 64 matrix transposed from its columns (`TRN1`/`TRN2` with NEON, `PUNPCK` on
+  x86-64), rows of 64 elements in 32 bytes held in registers, the right-hand side apart in the first
+  step and then in column 0, and a back substitution on the transposed triangle. The masks of the
+  pivot search are computed at once for a whole column (a prefix AND by `EXT` with NEON, `PMOVMSKB`
+  and the lowest clear bit on x86-64), from the second step on before the products of the step
+  before, which add their rows to the search while they are in registers. The table of each
+  multiplier is built in registers from a copy of it in memory (`PMUL` and `TBL` with NEON,
+  logarithms and `PSHUFB` on x86-64). Without the feature `constant-time` the search runs only where
+  the pivot is zero, as over GF(256).
+- With the feature `constant-time`, the pivot search of the GF(256) elimination computes its masks
+  for the whole column at once (the zero tests as the bits of a `u128`, the rows added up to the
+  first nonzero element from the lowest clear bit), where each row of the search waited on the one
+  before.
+- On x86-64 the table of a GF(16) element is built from one broadcast by logarithms, `EXP[(LOG c +
+  LOG i) mod 15]` in five instructions with zero handled by saturation, where 0.2.2 doubled the
+  element three times in a general register and broadcast four values.
+- The elimination over GF(256) scales the pivot row by the inverse of the pivot looked up in
+  registers (`TBL` and `TBX` over the four quarters of a 256-byte table with NEON, sixteen `PSHUFB`
+  selected by the high nibble on x86-64), where the scalar inverse, a chain of some 150 dependent
+  operations, held up every step.
+- The matrices of the keys (`O`, `P1`, `S`, `P3` and the rows of the expanded public key) start at a
+  multiple of 128 bytes. Where they start relative to the cache lines decides how many vector loads
+  of the products straddle two lines: on an AMD EPYC (Zen 3), over eight placements of the key,
+  signing with an expanded key took 60 to 69 µs for uov-III and 114 to 134 µs for uov-V
+  (2026-12-10), and glibc's allocator, which by default puts such blocks 16 bytes past a page, chose
+  one of the slowest. With the alignment every placement signs in 59 to 61 µs and 111 to 119 µs, in
+  the same runs. macOS's allocator already gave these blocks whole pages, so builds for Apple's
+  processors sign as before.
+- On an AMD EPYC (Zen 3), against the package's AVX2 build (the README's x86-64 table, now of all
+  four sets): every operation takes 1.15 to 1.86 times less time but the verification of uov-Is with
+  the expanded key, 1.25 times as long, as the package's public map uses addresses that depend on
+  the point (README, "Performance"). uov-Is signs in 1.17 times less time than the package's build
+  (0.2.2: 1.35 times as long), from the seed in 1.49 times less, and verifies with the compressed
+  key in 1.40 times less. Against 0.2.2 in the same runs, signing takes 1.15, 1.58, 1.07 and 1.05
+  times less time for uov-Ip, uov-Is, uov-III and uov-V, and key generation 1.28 times less for
+  uov-Is and 1.13 for uov-III.
+- On the Apple M4, against 0.2.2 (two runs of each alternated, both from one directory): uov-Is
+  signs in 1.36 times less time (1.37 from the seed), verifies with the compressed key in 1.24 times
+  less, expands a secret key and generates keys in 1.14 times less, verification with the expanded
+  key unchanged (1.02) and the expansion of the public key 1.10 times as long. Signing takes 1.18
+  times less time for uov-Ip, 1.09 for uov-III and 1.06 for uov-V, whose other operations take 0.96
+  to 1.03 times the time of 0.2.2. Against the package's NEON build, uov-Is now signs in 1.56 times
+  less time and verifies in 1.18 times less (1.19 with the compressed key).
+- The `Field` trait of the kernels tells the layout of the vectors (`PACKED`, `ONE_LOOKUP`), and the
+  tests check the packed layout against one element a byte on every backend: the products, `S`,
+  `P3`, both linear parts and the vinegar part, the row operations, the transposes, the search masks
+  and the elimination for 2 to 64 unknowns.
+
 ## [0.2.2] - 2026-12-10
 
 ### Added

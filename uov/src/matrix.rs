@@ -1,13 +1,15 @@
 //! The batched matrix operations of key generation and signing (`parallel_matrix_op.c`,
-//! `blas_matrix_ref.c`), generic over the field (`F`, GF(256) or GF(16) one element a byte).
+//! `blas_matrix_ref.c`), generic over the field and the layout of its vectors (`F`: GF(256), or
+//! GF(16) two elements a byte as the keys keep it, [`gf256::Gf16Packed`]).
 //!
 //! Layouts, as in the reference: a *batched* matrix has entries of `m` elements, entry `e` of
-//! which belongs to equation `e`. `P1` (`v × v`) and `P3` (`m × m`) are upper triangular and
-//! stored row by row over the upper triangle. `P2` and `S` (`v × m`) are stored row by row.
-//! The oil matrix `O` (`v × m`, one element per entry) is stored column by column: `O[k][j]` is
-//! element `j·v + k`. Over GF(16) these are the reference's layouts unpacked, one element a byte
-//! where the reference packs two: every vector of the reference starts on a byte, as `v` and `m`
-//! are even.
+//! which belongs to equation `e`, in `F::bytes(m)` bytes. `P1` (`v × v`) and `P3` (`m × m`) are
+//! upper triangular and stored row by row over the upper triangle. `P2` and `S` (`v × m`) are
+//! stored row by row. The oil matrix `O` (`v × m`, one element per entry) is stored column by
+//! column: `O[k][j]` is element `j·v + k`, and its elements, the scalars of the products by `O`,
+//! come one a byte. Over GF(16) these are the reference's layouts, two elements a byte, the
+//! element of even index in the low nibble: every vector of the reference starts on a byte, as
+//! `v` and `m` are even.
 
 use alloc::{vec, vec::Vec};
 
@@ -17,7 +19,8 @@ use side_channel_toolkit::{
 };
 
 use crate::{
-    gf256::{self, Backend, Field, MulTable, Rows},
+    aligned::Aligned,
+    gf256::{self, Backend, Field, MulTable, Packed16, Rows},
     params::Params,
 };
 
@@ -40,44 +43,54 @@ pub(crate) fn s_and_p3<F: Field>(
     b: Backend,
     params: &Params,
     p1: &[u8],
-    p2: Vec<u8>,
+    p2: Aligned,
     o: &[u8],
     p3: Option<&mut [u8]>,
-) -> Vec<u8> {
+) -> Aligned {
     let (v, m) = (params.v(), params.m());
+    // the bytes of an entry
+    let mb = F::bytes(m);
     // O[k][j] is element j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v]
     let o_tables = Secret::new(b.tables::<F>(o));
     let mut s = p2;
     // the entries (k, i) of P1, k ≤ i, or every entry of row i of P1 + P1ᵀ, one after another
-    let mut row = vec![0u8; v * m];
+    let mut row = vec![0u8; v * mb];
     match p3 {
         Some(p3) => {
             // S[i][j] += Σ_{k ≥ i} P1[i][k] O[k][j], for every j at once
             for i in 0..v {
-                let p1_row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
-                let s_row = &mut s[i * m * m..][..m * m];
-                b.dot_multi::<F>(s_row, m, p1_row, m, &o_tables[i..], v, v - i);
+                let p1_row = &p1[tri_offset(i, i, v, mb)..][..(v - i) * mb];
+                let s_row = &mut s[i * m * mb..][..m * mb];
+                b.dot_multi::<F>(s_row, mb, p1_row, mb, &o_tables[i..], v, v - i);
             }
             upper_ot_times::<F>(b, params, p3, &o_tables, &s);
             // S[i][j] += Σ_{k ≤ i} P1[k][i] O[k][j]
             for i in 0..v {
                 for k in 0..=i {
-                    row[k * m..][..m].copy_from_slice(&p1[tri_offset(k, i, v, m)..][..m]);
+                    row[k * mb..][..mb].copy_from_slice(&p1[tri_offset(k, i, v, mb)..][..mb]);
                 }
-                let s_row = &mut s[i * m * m..][..m * m];
-                b.dot_multi::<F>(s_row, m, &row[..(i + 1) * m], m, &o_tables, v, i + 1);
+                let s_row = &mut s[i * m * mb..][..m * mb];
+                b.dot_multi::<F>(s_row, mb, &row[..(i + 1) * mb], mb, &o_tables, v, i + 1);
             }
         }
         None => {
             // S[i][j] += Σ_k (P1 + P1ᵀ)[i][k] O[k][j]
             for i in 0..v {
                 for k in 0..i {
-                    row[k * m..][..m].copy_from_slice(&p1[tri_offset(k, i, v, m)..][..m]);
+                    row[k * mb..][..mb].copy_from_slice(&p1[tri_offset(k, i, v, mb)..][..mb]);
                 }
-                row[i * m..][..m].fill(0);
-                row[(i + 1) * m..]
-                    .copy_from_slice(&p1[tri_offset(i, i, v, m) + m..][..(v - i - 1) * m]);
-                b.dot_multi::<F>(&mut s[i * m * m..][..m * m], m, &row, m, &o_tables, v, v);
+                row[i * mb..][..mb].fill(0);
+                row[(i + 1) * mb..]
+                    .copy_from_slice(&p1[tri_offset(i, i, v, mb) + mb..][..(v - i - 1) * mb]);
+                b.dot_multi::<F>(
+                    &mut s[i * m * mb..][..m * mb],
+                    mb,
+                    &row,
+                    mb,
+                    &o_tables,
+                    v,
+                    v,
+                );
             }
         }
     }
@@ -99,18 +112,22 @@ fn upper_ot_times<F: Field>(
 ) {
     const ROWS: usize = 4;
     let (v, m) = (params.v(), params.m());
-    let mut rows = Scratch::zeroed(ROWS * m * m);
+    let mb = F::bytes(m);
+    let mut rows = Scratch::zeroed(ROWS * m * mb);
     for first in (0..m).step_by(ROWS) {
         let n = ROWS.min(m - first);
-        let rows = &mut rows[..n * m * m];
+        let rows = &mut rows[..n * m * mb];
         rows.fill(0);
-        b.dot_multi::<F>(rows, m * m, t, m * m, &o_tables[first * v..], v, v);
-        for (i, row) in (first..).zip(rows.chunks_exact(m * m)) {
+        b.dot_multi::<F>(rows, m * mb, t, m * mb, &o_tables[first * v..], v, v);
+        for (i, row) in (first..).zip(rows.chunks_exact(m * mb)) {
             for j in 0..i {
-                gf256::add(&mut p3[tri_offset(j, i, m, m)..][..m], &row[j * m..][..m]);
+                gf256::add(
+                    &mut p3[tri_offset(j, i, m, mb)..][..mb],
+                    &row[j * mb..][..mb],
+                );
             }
             for j in i..m {
-                p3[tri_offset(i, j, m, m)..][..m].copy_from_slice(&row[j * m..][..m]);
+                p3[tri_offset(i, j, m, mb)..][..mb].copy_from_slice(&row[j * mb..][..mb]);
             }
         }
     }
@@ -126,8 +143,9 @@ pub(crate) fn linear_part<F: Field>(
     vt: &[MulTable],
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
-    let mut l = vec![0u8; m * m];
-    b.dot::<F>(&mut l, s, m * m, &vt[..v]);
+    let len = m * F::bytes(m);
+    let mut l = vec![0u8; len];
+    b.dot::<F>(&mut l, s, len, &vt[..v]);
     l
 }
 
@@ -145,18 +163,19 @@ pub(crate) fn linear_part_implicit<F: Field>(
     vt: &[MulTable],
 ) -> Vec<u8> {
     let (v, m) = (params.v(), params.m());
+    let mb = F::bytes(m);
     let mut l = linear_part::<F>(b, params, p2, vt);
     // p_j = Σ_{k > j} P1[j][k] v_k + Σ_{k < j} P1[k][j] v_k: row j of P1 above the diagonal both
     // gives p_j (times v_k) and adds v_j times its entries to the p_k with k > j
-    let mut p = Scratch::zeroed(v * m);
+    let mut p = Scratch::zeroed(v * mb);
     for j in 0..v {
-        let above = &p1[tri_offset(j, j, v, m) + m..][..(v - j - 1) * m];
-        b.dot::<F>(&mut p[j * m..][..m], above, m, &vt[j + 1..v]);
-        b.madd_table::<F>(&mut p[(j + 1) * m..], above, &vt[j]);
+        let above = &p1[tri_offset(j, j, v, mb) + mb..][..(v - j - 1) * mb];
+        b.dot::<F>(&mut p[j * mb..][..mb], above, mb, &vt[j + 1..v]);
+        b.madd_table::<F>(&mut p[(j + 1) * mb..], above, &vt[j]);
     }
     // O[k][j] is element j·v + k: each element enters one sum, its table built in registers
-    for (j, column) in l.chunks_exact_mut(m).enumerate() {
-        b.dot_scalars::<F>(column, &p, m, &o[j * v..(j + 1) * v]);
+    for (j, column) in l.chunks_exact_mut(mb).enumerate() {
+        b.dot_scalars::<F>(column, &p, mb, &o[j * v..(j + 1) * v]);
     }
     l
 }
@@ -169,13 +188,13 @@ pub(crate) fn vinegar_part<F: Field>(
     p1: &[u8],
     vt: &[MulTable],
 ) -> Vec<u8> {
-    let (v, m) = (params.v(), params.m());
-    let mut y = vec![0u8; m];
-    let mut tmp = Scratch::zeroed(m);
+    let (v, mb) = (params.v(), F::bytes(params.m()));
+    let mut y = vec![0u8; mb];
+    let mut tmp = Scratch::zeroed(mb);
     for i in 0..v {
         tmp.fill(0);
-        let row = &p1[tri_offset(i, i, v, m)..][..(v - i) * m];
-        b.dot::<F>(&mut tmp, row, m, &vt[i..v]);
+        let row = &p1[tri_offset(i, i, v, mb)..][..(v - i) * mb];
+        b.dot::<F>(&mut tmp, row, mb, &vt[i..v]);
         b.madd_table::<F>(&mut y, &tmp, &vt[i]);
     }
     y
@@ -187,6 +206,24 @@ pub(crate) fn vinegar_part<F: Field>(
 /// solved. With NEON, AVX2 or SSSE3, the elimination of the package's optimized builds
 /// ([`solve_rows`]), with the portable backend that of the reference ([`solve_scalar`]).
 pub(crate) fn solve<F: Field>(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+    if F::PACKED {
+        if m <= 64 && m.is_multiple_of(2) {
+            match b {
+                Backend::Portable => {}
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                Backend::Neon => return solve_packed_neon(m, l, rhs),
+                // SAFETY (of both): the token says that the processor has the instructions.
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                Backend::Ssse3(token) => return unsafe { solve_packed_ssse3(token, m, l, rhs) },
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                Backend::Avx2(token) => return unsafe { solve_packed_avx2(token, m, l, rhs) },
+            }
+        }
+        // the portable path, and sizes that uov-Is does not have: one element a byte
+        let l = Scratch::from_vec(crate::gf16::unpack(l));
+        let rhs = Scratch::from_vec(crate::gf16::unpack(rhs));
+        return solve::<gf256::Gf16>(b, m, &l, &rhs);
+    }
     match b {
         Backend::Portable => solve_scalar::<F>(m, l, rhs),
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -262,32 +299,40 @@ fn solve_rows<R: Rows, F: Field>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Optio
         }
         row[w - 1] = b[e];
     }
+    debug_assert!(m < 128, "the zero tests of a column fit a u128");
     let mut ok = 1u8;
     for i in 0..m {
         let col = offset + i;
         let start = col / 16 * 16;
         let (upper, lower) = a.split_at_mut((i + 1) * w);
         let row_i = &mut upper[i * w + start..];
-        let mut pivot = row_i[col - start];
-        for row_j in lower.chunks_exact(w) {
-            let row_j = &row_j[start..];
-            #[cfg(feature = "constant-time")]
-            {
-                let mask = 0u8.wrapping_sub(1 ^ gf256::is_nonzero(pivot));
-                rows.xor_masked(row_i, row_j, mask);
-                pivot ^= mask & row_j[col - start];
+        #[cfg(feature = "constant-time")]
+        {
+            // the zero tests of column `col` from row i on as the bits of z, then the rows added
+            // to row i: those up to the first whose element is not zero (all if none is), from
+            // the lowest clear bit of z, each mask apart from the others, where the pivot as it
+            // grew made a chain of dependent steps from row to row
+            let mut z = u128::from(1 ^ gf256::is_nonzero(row_i[col - start]));
+            for (d, row_j) in (1..).zip(lower.chunks_exact(w)) {
+                z |= u128::from(1 ^ gf256::is_nonzero(row_j[col])) << d;
             }
-            #[cfg(not(feature = "constant-time"))]
-            {
-                if pivot != 0 {
-                    break;
-                }
-                rows.xor_masked(row_i, row_j, 0xff);
-                pivot ^= row_j[col - start];
+            let first = !z & z.wrapping_add(1);
+            let added = core::hint::black_box(first.wrapping_sub(1) << 1);
+            for (d, row_j) in (1..).zip(lower.chunks_exact(w)) {
+                let mask = 0u8.wrapping_sub(((added >> d) & 1) as u8);
+                rows.xor_masked(row_i, &row_j[start..], mask);
             }
         }
+        #[cfg(not(feature = "constant-time"))]
+        for row_j in lower.chunks_exact(w) {
+            if row_i[col - start] != 0 {
+                break;
+            }
+            rows.xor_masked(row_i, &row_j[start..], 0xff);
+        }
+        let pivot = row_i[col - start];
         ok &= gf256::is_nonzero(pivot);
-        rows.scale::<F>(row_i, F::inv(pivot));
+        rows.scale_inverse::<F>(row_i, pivot);
         for row_j in lower.chunks_exact_mut(w) {
             let row_j = &mut row_j[start..];
             let factor = row_j[col - start];
@@ -316,6 +361,247 @@ fn solve_rows<R: Rows, F: Field>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Optio
         rows.madd::<F>(&mut x[..n], &column[..n], xi);
     }
     Some(x[..m].to_vec())
+}
+
+/// [`solve_packed`] with NEON.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(never)]
+fn solve_packed_neon(m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+    solve_packed(gf256::Neon, m, l, rhs)
+}
+
+/// [`solve_packed`] compiled with SSSE3, so that its row operations inline.
+///
+/// # Safety
+/// The processor has SSSE3 (the token's own guarantee, repeated for the attribute).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "ssse3")]
+#[inline(never)]
+unsafe fn solve_packed_ssse3(
+    token: gf256::Ssse3,
+    m: usize,
+    l: &[u8],
+    rhs: &[u8],
+) -> Option<Vec<u8>> {
+    solve_packed(token, m, l, rhs)
+}
+
+/// [`solve_packed`] compiled with AVX2, so that its row operations inline.
+///
+/// # Safety
+/// The processor has AVX2 (the token's own guarantee, repeated for the attribute).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn solve_packed_avx2(token: gf256::Avx2, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+    solve_packed(token, m, l, rhs)
+}
+
+/// Solves `A x = b` over GF(16) for `m ≤ 64` (even), `A[e][j]` element `e` of the vector
+/// `l[j·m/2..(j + 1)·m/2]` and `b = rhs`, both packed two elements a byte, as the package's AVX2
+/// `gf16mat_GE_64x64` and `gf16mat_BS_64x64` do, on rows of 64 elements (32 bytes) in registers:
+///
+/// - The columns of `l` are transposed into the rows of `A`, zero beyond `m`.
+/// - Step `i` adds to row `i` the rows below it while its pivot is zero, under masks computed at
+///   once from the elements of column `i` ([`Packed16::search_masks`]): the rows up to the first
+///   whose element is not zero (every row if all are, as the reference's search). Then row `i` is
+///   scaled by the inverse of its pivot, and each row below gains the product of row `i` by its
+///   own element in column `i`, the table of that element built in registers from a copy of it in
+///   memory.
+/// - From step 1 on, the search of step `i + 1` adds the rows of step `i` as they leave its
+///   products, still in registers, under masks computed before them: column `i + 1` after step
+///   `i` is, as a vector one element a byte, column `i + 1` before it plus column `i` times the
+///   element of row `i` in column `i + 1`, and the elements before it come from the bytes that the
+///   products of step `i − 1` stored, read a step later.
+/// - The first step carries the right-hand side apart, one element a byte, and then puts it in
+///   column 0, which the step has made `1, 0, …, 0` and no later step reads.
+/// - The back substitution transposes the triangle back, so that column `k` above the diagonal is
+///   a row, and adds `x_k` times it to column 0, for `k` from the last down.
+///
+/// Constant time but for the result, `None` exactly when `A` is singular, as [`solve_rows`]. The
+/// buffers are wiped on drop.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Option<Vec<u8>> {
+    debug_assert!(m <= 64 && m.is_multiple_of(2));
+    let mb = m / 2;
+    let mut buf = Scratch::zeroed(3 * 2048 + 7 * 80 + 32);
+    let (cols, rest) = buf.split_at_mut(2048);
+    let (a, rest) = rest.split_at_mut(2048);
+    let (tmp, rest) = rest.split_at_mut(2048);
+    let (col, rest) = rest.split_at_mut(80);
+    let (next, rest) = rest.split_at_mut(80);
+    let (bytes, rest) = rest.split_at_mut(80);
+    let (later, rest) = rest.split_at_mut(80);
+    let (searched, rest) = rest.split_at_mut(80);
+    let (multipliers, rest) = rest.split_at_mut(80);
+    let (r, x) = rest.split_at_mut(80);
+    let cols: &mut [u8; 2048] = cols.try_into().expect("2048 bytes");
+    let a: &mut [u8; 2048] = a.try_into().expect("2048 bytes");
+    let tmp: &mut [u8; 2048] = tmp.try_into().expect("2048 bytes");
+    // col[d], next[d]: the elements of rows i + d in column i, and of rows i + 1 + d in column
+    // i + 1. bytes[d]: the bytes of rows i + 1 + d that hold column i + 1, before step i.
+    let mut col: &mut [u8; 80] = col.try_into().expect("80 bytes");
+    let mut next: &mut [u8; 80] = next.try_into().expect("80 bytes");
+    let mut bytes: &mut [u8; 80] = bytes.try_into().expect("80 bytes");
+    let mut later: &mut [u8; 80] = later.try_into().expect("80 bytes");
+    // a column with the masks of its search in bit 7 ([`Packed16::search`]), and the multipliers
+    // of a step with the masks of the next search in bit 7
+    let searched: &mut [u8; 80] = searched.try_into().expect("80 bytes");
+    let multipliers: &mut [u8; 80] = multipliers.try_into().expect("80 bytes");
+    let r: &mut [u8; 80] = r.try_into().expect("80 bytes");
+    let x: &mut [u8; 32] = x.try_into().expect("32 bytes");
+    for (j, column) in l.chunks_exact(mb).take(m).enumerate() {
+        cols[j * 32..][..mb].copy_from_slice(column);
+    }
+    p.transpose(a, cols, tmp);
+    crate::gf16::unpack_into(&rhs[..mb], &mut r[..m]);
+    let search = |col: &[u8; 80], out: &mut [u8; 80]| {
+        let (col, out) = (&col[..64], &mut out[..64]);
+        p.search(col.try_into().expect("64"), out.try_into().expect("64"));
+    };
+    // the mask of the search in bit 7 of `searched[d]`, as a byte
+    let mask = |s: u8| 0u8.wrapping_sub(s >> 7);
+    let mut ok = 1u8;
+    let mut pivot = [0u8];
+    let mut element = [0u8];
+
+    // step 0, the right-hand side apart
+    for (c, row) in col.iter_mut().zip(&a.as_chunks::<32>().0[..m]) {
+        *c = row[0] & 0x0f;
+    }
+    search(col, searched);
+    {
+        let (first, lower) = a.split_at_mut(32);
+        let row_0: &mut [u8; 32] = first.try_into().expect("32 bytes");
+        let lower = &mut lower.as_chunks_mut::<32>().0[..m - 1];
+        let mut acc = p.load(row_0);
+        for (row_j, &s) in lower.iter().zip(&searched[1..]) {
+            acc = p.xor(acc, p.masked(p.load(row_j), mask(s)));
+        }
+        p.store(row_0, acc);
+        pivot[0] = row_0[0] & 0x0f;
+        ok &= gf256::is_nonzero(pivot[0]);
+        let scaled = p.scale_by_inverse(&pivot[0], acc);
+        p.store(row_0, scaled);
+        let prepared = p.prepare(scaled);
+        for (row_j, e) in lower.iter_mut().zip(&col[1..]) {
+            p.store(row_j, p.xor(p.load(row_j), p.product(e, prepared)));
+        }
+    }
+    // the right-hand side as the rows: plus the rows added, scaled in row 0, less its multiples
+    // below by the vector products (whose tables are built in registers: as a loop of scalar
+    // products, LLVM branched on the bits of r[0]), then in column 0, 1 in row 0 and zero below
+    for d in 1..m {
+        r[0] ^= mask(searched[d]) & r[d];
+    }
+    gf256::scale_in::<gf256::Gf16>(&mut r[..1], crate::gf16::inv(pivot[0]));
+    let r0 = r[0];
+    p.madd::<gf256::Gf16>(&mut r[1..65], &col[1..65], r0);
+    for (row, &b) in a.as_chunks_mut::<32>().0.iter_mut().zip(&r[..m]) {
+        row[0] = (row[0] & 0xf0) | b;
+    }
+    if m == 2 {
+        // step 1 alone
+        pivot[0] = a[32] >> 4;
+        ok &= gf256::is_nonzero(pivot[0]);
+        let row_1: &mut [u8; 32] = (&mut a[32..64]).try_into().expect("32 bytes");
+        let scaled = p.scale_by_inverse(&pivot[0], p.load(row_1));
+        p.store(row_1, scaled);
+    }
+    if m > 2 {
+        // the search of step 1 over the rows in memory, and the bytes of column 2
+        for ((c, b), row) in col
+            .iter_mut()
+            .zip(bytes.iter_mut())
+            .zip(&a.as_chunks::<32>().0[1..m])
+        {
+            *c = row[0] >> 4;
+            *b = row[1];
+        }
+        // bytes[d] is of row 2 + d
+        bytes.copy_within(1..65, 0);
+        search(col, searched);
+        let mut acc = p.load((&a[32..64]).try_into().expect("32 bytes"));
+        for (row_j, &s) in a.as_chunks::<32>().0[2..m].iter().zip(&searched[1..]) {
+            acc = p.xor(acc, p.masked(p.load(row_j), mask(s)));
+        }
+
+        // steps 1 to m − 1: acc is row i after its search, col its column i
+        for i in 1..m {
+            let (upper, lower) = a.split_at_mut((i + 1) * 32);
+            let row_i: &mut [u8; 32] = (&mut upper[i * 32..]).try_into().expect("32 bytes");
+            let lower = &mut lower.as_chunks_mut::<32>().0[..m - i - 1];
+            p.store(row_i, acc);
+            pivot[0] = (row_i[(i / 2) % 32] >> (4 * (i % 2))) & 0x0f;
+            ok &= gf256::is_nonzero(pivot[0]);
+            let scaled = p.scale_by_inverse(&pivot[0], acc);
+            p.store(row_i, scaled);
+            let prepared = p.prepare(scaled);
+            let Some((row_next, rest)) = lower.split_first_mut() else {
+                break;
+            };
+            // column i + 1 after this step, and the search of step i + 1 over it
+            let shift = 4 * ((i + 1) % 2);
+            for (e, &b) in next[..64].iter_mut().zip(&bytes[..64]) {
+                *e = (b >> shift) & 0x0f;
+            }
+            element[0] = (row_i[i.div_ceil(2) % 32] >> shift) & 0x0f;
+            p.madd::<gf256::Gf16>(&mut next[..64], &col[1..65], element[0]);
+            // without the feature `constant-time`, no search where the next pivot is not zero,
+            // as in `solve_rows`
+            let searching = cfg!(feature = "constant-time") || next[0] == 0;
+            if searching {
+                search(next, searched);
+                // the multipliers of rows i + 1 + d with the masks of the search of step i + 1
+                // (of the same rows)
+                for (c, (&e, &s)) in multipliers[1..65]
+                    .iter_mut()
+                    .zip(col[1..65].iter().zip(&searched[..64]))
+                {
+                    *c = e | (s & 0x80);
+                }
+            } else {
+                multipliers[1..65].copy_from_slice(&col[1..65]);
+            }
+            // the products, the search of step i + 1, and the bytes of column i + 2
+            acc = p.xor(p.load(row_next), p.product(&col[1], prepared));
+            p.store(row_next, acc);
+            let byte = (i / 2 + 1) % 32;
+            for ((row_j, c), b) in rest.iter_mut().zip(&multipliers[2..]).zip(later.iter_mut()) {
+                let (row, sum) = p.eliminate(p.load(row_j), c, prepared, acc);
+                p.store(row_j, row);
+                acc = sum;
+                *b = row_j[byte];
+            }
+            core::mem::swap(&mut col, &mut next);
+            core::mem::swap(&mut bytes, &mut later);
+        }
+    }
+    // the one decision on secrets, which signing reveals by its retry (`ct`)
+    if ctgrind::declassify(ok) == 0 {
+        return None;
+    }
+    // the columns of the triangle, column 0 being the right-hand side, now that of x_0
+    p.transpose(cols, a, tmp);
+    x.copy_from_slice(&cols[..32]);
+    for k in (1..m).rev() {
+        let column: &mut [u8; 32] = (&mut cols[k * 32..][..32]).try_into().expect("32 bytes");
+        // above the diagonal only: its element k, 1, cleared
+        column[k / 2] &= 0xf0u8 >> (4 * (k % 2));
+        let xk = [(x[k / 2] >> (4 * (k % 2))) & 0x0f];
+        let sum = p.xor(p.load(x), p.product(&xk[0], p.prepare(p.load(column))));
+        p.store(x, sum);
+    }
+    let mut solution = vec![0u8; m];
+    crate::gf16::unpack_into(&x[..mb], &mut solution);
+    Some(solution)
 }
 
 /// The Gaussian elimination of the reference (`gf256mat_gaussian_elim_ref`, then
@@ -399,10 +685,31 @@ mod tests {
 
     use super::*;
 
-    /// `count` random elements of the field of `params`.
+    /// `count` random elements of the field of `params`, one a byte.
     fn random(rng: &mut StdRng, params: &Params, count: usize) -> Vec<u8> {
         let mask = if params.gf16() { 0x0f } else { 0xff };
         (0..count).map(|_| rng.random::<u8>() & mask).collect()
+    }
+
+    /// A random vector of `count` elements in the layout of `F`: `F::bytes(count)` bytes, any
+    /// byte but over GF(16) one element a byte.
+    fn random_vector<F: Field>(rng: &mut StdRng, count: usize) -> Vec<u8> {
+        let mask = if F::ONE_LOOKUP { 0x0f } else { 0xff };
+        (0..F::bytes(count))
+            .map(|_| rng.random::<u8>() & mask)
+            .collect()
+    }
+
+    /// [`s_and_p3`] of a copy of `p2`, as a vector.
+    fn s_of<F: Field>(
+        b: Backend,
+        p: &Params,
+        p1: &[u8],
+        p2: &[u8],
+        o: &[u8],
+        p3: Option<&mut [u8]>,
+    ) -> Vec<u8> {
+        s_and_p3::<F>(b, p, p1, Aligned::from_slice(p2), o, p3).to_vec()
     }
 
     #[test]
@@ -425,16 +732,16 @@ mod tests {
         for &p in Params::ALL {
             with_field!(p, F => {
                 let (v, m) = (p.v(), p.m());
-                let p1 = random(&mut rng, &p, p.p1_len());
-                let p2 = random(&mut rng, &p, p.p2_len());
+                let p1 = random_vector::<F>(&mut rng, p.p1_len());
+                let p2 = random_vector::<F>(&mut rng, p.p2_len());
                 let o = random(&mut rng, &p, p.o_len());
                 let b = Backend::detect();
-                let s = s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, None);
+                let s = s_of::<F>(b, &p, &p1, &p2, &o, None);
                 for _ in 0..3 {
                     let vinegar = random(&mut rng, &p, v);
                     let vt = b.tables::<F>(&vinegar);
                     let expected = linear_part::<F>(b, &p, &s, &vt);
-                    assert_eq!(expected.len(), m * m);
+                    assert_eq!(expected.len(), m * F::bytes(m));
                     assert_eq!(
                         linear_part_implicit::<F>(b, &p, &p1, &p2, &o, &vt),
                         expected,
@@ -454,28 +761,69 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x6261_636b);
         for &p in Params::ALL {
             with_field!(p, F => {
-                let p1 = random(&mut rng, &p, p.p1_len());
-                let p2 = random(&mut rng, &p, p.p2_len());
+                let p1 = random_vector::<F>(&mut rng, p.p1_len());
+                let p2 = random_vector::<F>(&mut rng, p.p2_len());
                 let o = random(&mut rng, &p, p.o_len());
                 let vinegar = random(&mut rng, &p, p.v());
                 let vt = Backend::Portable.tables::<F>(&vinegar);
                 let run = |b: Backend| {
-                    let mut p3 = vec![0u8; p.p3_len()];
-                    let s = s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, Some(&mut p3));
-                    assert_eq!(s, s_and_p3::<F>(b, &p, &p1, p2.clone(), &o, None), "{b:?}");
+                    let mut p3 = vec![0u8; F::bytes(p.p3_len())];
+                    let s = s_of::<F>(b, &p, &p1, &p2, &o, Some(&mut p3));
+                    assert_eq!(s, s_of::<F>(b, &p, &p1, &p2, &o, None), "{b:?}");
                     let l = linear_part::<F>(b, &p, &s, &vt);
                     let implicit = linear_part_implicit::<F>(b, &p, &p1, &p2, &o, &vt);
                     (s, p3, l, implicit, vinegar_part::<F>(b, &p, &p1, &vt))
                 };
                 let expected = run(Backend::Portable);
-                if p.gf16() {
-                    // every output is a vector of elements below 16
-                    assert!(expected.0.iter().chain(&expected.1).all(|&e| e < 16));
-                }
                 for b in Backend::all() {
                     assert!(run(b) == expected, "{} with {b:?}", p.name());
                 }
             });
+        }
+    }
+
+    /// Over GF(16) the products of the vectors packed two elements a byte, the layout of the
+    /// keys, are the packed products of the vectors one element a byte, the layout of 0.2.2, on
+    /// every backend: `S`, `P3`, both linear parts and the vinegar part.
+    #[test]
+    fn packed_layout_agrees_with_one_element_a_byte() {
+        use crate::gf16::pack;
+        use gf256::{Gf16, Gf16Packed};
+        let mut rng = StdRng::seed_from_u64(0x7061_636b);
+        let p = Params::IS;
+        let p1 = random(&mut rng, &p, p.p1_len());
+        let p2 = random(&mut rng, &p, p.p2_len());
+        let o = random(&mut rng, &p, p.o_len());
+        let vinegar = random(&mut rng, &p, p.v());
+        for b in Backend::all() {
+            let mut p3 = vec![0u8; p.p3_len()];
+            let vt = b.tables::<Gf16>(&vinegar);
+            let s = s_of::<Gf16>(b, &p, &p1, &p2, &o, Some(&mut p3));
+            let l = linear_part::<Gf16>(b, &p, &s, &vt);
+            let implicit = linear_part_implicit::<Gf16>(b, &p, &p1, &p2, &o, &vt);
+            let y = vinegar_part::<Gf16>(b, &p, &p1, &vt);
+            let (p1_packed, p2_packed) = (pack(&p1), pack(&p2));
+            let mut p3_packed = vec![0u8; p.p3_len() / 2];
+            let vt = b.tables::<Gf16Packed>(&vinegar);
+            let s_packed =
+                s_of::<Gf16Packed>(b, &p, &p1_packed, &p2_packed, &o, Some(&mut p3_packed));
+            assert_eq!(s_packed, pack(&s), "S, {b:?}");
+            assert_eq!(p3_packed, pack(&p3), "P3, {b:?}");
+            assert_eq!(
+                linear_part::<Gf16Packed>(b, &p, &s_packed, &vt),
+                pack(&l),
+                "L, {b:?}"
+            );
+            assert_eq!(
+                linear_part_implicit::<Gf16Packed>(b, &p, &p1_packed, &p2_packed, &o, &vt),
+                pack(&implicit),
+                "implicit L, {b:?}"
+            );
+            assert_eq!(
+                vinegar_part::<Gf16Packed>(b, &p, &p1_packed, &vt),
+                pack(&y),
+                "{b:?}"
+            );
         }
     }
 
@@ -487,6 +835,13 @@ mod tests {
     fn vector_solver_agrees_with_the_reference() {
         fn check<F: Field>(rng: &mut StdRng, mask: u8, sizes: &[usize]) {
             let field = F::NAME;
+            let layout = |v: &[u8]| {
+                if F::PACKED {
+                    crate::gf16::pack(v)
+                } else {
+                    v.to_vec()
+                }
+            };
             for &m in sizes {
                 for trial in 0..60 {
                     let mut l: Vec<u8> = (0..m * m).map(|_| rng.random::<u8>() & mask).collect();
@@ -516,10 +871,17 @@ mod tests {
                         _ => {}
                     }
                     let b: Vec<u8> = (0..m).map(|_| rng.random::<u8>() & mask).collect();
+                    // the reference on one element a byte, the solver on the layout of `F`
+                    let expected = if F::GF16 {
+                        solve_scalar::<gf256::Gf16>(m, &l, &b)
+                    } else {
+                        solve_scalar::<F>(m, &l, &b)
+                    };
+                    let (l, b) = (layout(&l), layout(&b));
                     for backend in Backend::all() {
                         assert_eq!(
                             solve::<F>(backend, m, &l, &b),
-                            solve_scalar::<F>(m, &l, &b),
+                            expected,
                             "{field}, m = {m}, trial {trial}, {backend:?}"
                         );
                     }
@@ -529,6 +891,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(0x7665_6373);
         check::<gf256::Gf256>(&mut rng, 0xff, &[1, 2, 3, 15, 16, 17, 31, 44, 72, 96]);
         check::<gf256::Gf16>(&mut rng, 0x0f, &[1, 2, 3, 15, 16, 17, 31, 64]);
+        check::<gf256::Gf16Packed>(&mut rng, 0x0f, &[2, 4, 14, 16, 18, 30, 32, 34, 62, 64]);
     }
 
     /// The solver returns the solution of random invertible systems and refuses a singular one,
