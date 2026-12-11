@@ -346,12 +346,14 @@ pub(crate) fn solve_full_rank(
         return None;
     }
     // x_i = b'_i − Σ_(j > i) U_ij·x_j from the last row up: U is 1 at (i, i) and 0 before, and
-    // x is still 0 from i down
+    // x is still 0 from i down. Scalar code on secrets, so the reductions end in
+    // side-channel-toolkit's masks ([`Field::reduce16_opaque`]): with `Field::sub` LLVM branched
+    // on the sign bit here (`TBNZ` for aarch64-unknown-linux-gnu, rustc 1.100, CI's Memcheck).
     let mut x = wipe::Secret::new(vec![0u8; m]);
     for i in (0..m).rev() {
         let row = &rows[i * stride..][..m + 1];
-        let s = field.reduce(field.dot(&row[..m], &x));
-        x[i] = field.sub(row[m], s);
+        let s = field.reduce_opaque(field.dot(&row[..m], &x));
+        x[i] = field.reduce16_opaque(u32::from(row[m]) + field.q() - u32::from(s));
     }
     Some(x)
 }
