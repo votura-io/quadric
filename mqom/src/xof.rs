@@ -106,6 +106,294 @@ impl Reader {
     }
 }
 
+/// How many trees the low-memory mode walks at once, the calls of [`WalkSponges`] that hash their
+/// commitments in lockstep: two with the SHA-3 instructions of AArch64 and on x86-64 with AVX2
+/// (there on 128-bit registers, `keccak4::Sponge2`), else one. On x86-64 four walks at once took
+/// more heap than 0.1.4's one, 7 to 21 KiB more for the correlated trees.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn walk_width() -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::keccak4::available() {
+        return 2;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if crate::keccak2::available() {
+        return 2;
+    }
+    1
+}
+
+/// How many calls of the matrices Γ [`GammaReaders`] reads in lockstep on this processor: four on
+/// AVX2 (x86-64), two with the SHA-3 instructions of AArch64, else one.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn lockstep_width() -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::keccak4::available() {
+        return 4;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    if crate::keccak2::available() {
+        return 2;
+    }
+    1
+}
+
+/// The calls of `XOF_7` (`Hash_7`) of the commitments `com1[e]` of the repetitions whose trees the
+/// low-memory mode walks together, in batches of [`walk_width`] calls (or one) that absorb the same
+/// number of bytes at every step on one Keccak state of as many lanes, and then give their
+/// outputs. Each variant keeps the sponges of one width in a vector of their own type, so that a
+/// sponge takes its own size, whatever the widths the processor could take: one call a batch keeps
+/// the `Xof` objects of 0.1.4. Public data only (not wiped).
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) enum WalkSponges {
+    /// Two calls a batch on 128-bit registers (AVX2 processors).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Two(Vec<crate::keccak4::Sponge2>),
+    /// Two calls a batch by the SHA-3 instructions.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Two(Vec<crate::keccak2::Sponge2>),
+    /// One call a batch.
+    One(Vec<Xof>),
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl WalkSponges {
+    /// `batches` batches of `width` calls of `XOF_domain` for λ bytes ([`walk_width`], or one),
+    /// their domain byte absorbed.
+    pub(crate) fn new(lambda: usize, domain: u8, width: usize, batches: usize) -> Self {
+        assert!(
+            width == 1 || width == walk_width(),
+            "one call or the processor's width"
+        );
+        match width {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            2 => Self::Two(
+                (0..batches)
+                    .map(|_| {
+                        let mut s = crate::keccak4::Sponge2::new(lambda);
+                        s.update([&[domain][..]; 2]);
+                        s
+                    })
+                    .collect(),
+            ),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            2 => Self::Two(
+                (0..batches)
+                    .map(|_| {
+                        let mut s = crate::keccak2::Sponge2::new(lambda);
+                        s.update([&[domain][..]; 2]);
+                        s
+                    })
+                    .collect(),
+            ),
+            _ => Self::One((0..batches).map(|_| Xof::new(lambda, domain)).collect()),
+        }
+    }
+
+    /// The number of calls a batch (for the tests).
+    #[cfg(test)]
+    fn width(&self) -> usize {
+        match self {
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                )
+            ))]
+            Self::Two(_) => 2,
+            Self::One(_) => 1,
+        }
+    }
+
+    /// Absorbs `parts[i]` into call `i` of batch `b`: a part a call, all of one length.
+    pub(crate) fn update(&mut self, b: usize, parts: &[&[u8]]) {
+        match self {
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                )
+            ))]
+            Self::Two(s) => s[b].update([parts[0], parts[1]]),
+            Self::One(s) => s[b].update(parts[0]),
+        }
+    }
+
+    /// Ends the calls of batch `b` and gives the first `outs[i].len()` bytes of call `i`: an output
+    /// a call, all of one length.
+    pub(crate) fn finish(&mut self, b: usize, outs: &mut [&mut [u8]]) {
+        match self {
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little"
+                )
+            ))]
+            Self::Two(s) => {
+                let [o0, o1] = outs else {
+                    unreachable!("two outputs")
+                };
+                s[b].finalize();
+                s[b].read([&mut o0[..], &mut o1[..]]);
+            }
+            Self::One(s) => {
+                // the call ends in place, a placeholder after it
+                core::mem::replace(&mut s[b], Xof::raw(16)).finalize_into(&mut *outs[0]);
+            }
+        }
+    }
+}
+
+/// The calls of `XOF_8` of the matrices Γ, `XOF_domain(inputs[i])` for every input, in batches of
+/// [`lockstep_width`] calls (or one) that read the same number of bytes at every step on one Keccak
+/// state of as many lanes, a row of every Γ at a time. As [`WalkSponges`], each variant keeps the
+/// sponges of one width in a vector of their own type: one call a batch keeps the readers of 0.1.4.
+/// Public data only (not wiped).
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) enum GammaReaders {
+    /// Four calls a batch on AVX2.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Four(Vec<crate::keccak4::Sponge4>),
+    /// Two calls a batch by the SHA-3 instructions.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Two(Vec<crate::keccak2::Sponge2>),
+    /// One call a batch.
+    One(Vec<Reader>),
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl GammaReaders {
+    /// The calls `XOF_domain(inputs[i])` for λ bytes, of inputs of one length, `width` a batch
+    /// ([`lockstep_width`], or one), ended: batch `b` the inputs `b·width..`, its spare calls
+    /// repeating its last one (their outputs dropped).
+    pub(crate) fn new(lambda: usize, domain: u8, inputs: &[&[u8]], width: usize) -> Self {
+        assert!(
+            width == 1 || width == lockstep_width(),
+            "one call or the processor's width"
+        );
+        // call k of batch b: the input b·width + k, or the batch's last
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        ))]
+        let (input, batches) = (
+            |b: usize, k: usize| inputs[(b * width + k).min(inputs.len() - 1)],
+            inputs.len().div_ceil(width),
+        );
+        match width {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            4 => Self::Four(
+                (0..batches)
+                    .map(|b| {
+                        let mut s = crate::keccak4::Sponge4::new(lambda);
+                        s.update([&[domain][..]; 4]);
+                        s.update(core::array::from_fn(|k| input(b, k)));
+                        s.finalize();
+                        s
+                    })
+                    .collect(),
+            ),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            2 => Self::Two(
+                (0..batches)
+                    .map(|b| {
+                        let mut s = crate::keccak2::Sponge2::new(lambda);
+                        s.update([&[domain][..]; 2]);
+                        s.update(core::array::from_fn(|k| input(b, k)));
+                        s.finalize();
+                        s
+                    })
+                    .collect(),
+            ),
+            _ => Self::One(
+                inputs
+                    .iter()
+                    .map(|i| {
+                        let mut h = Xof::new(lambda, domain);
+                        h.update(i);
+                        h.reader()
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The number of calls a batch (for the tests).
+    #[cfg(test)]
+    fn width(&self) -> usize {
+        match self {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Four(_) => 4,
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            Self::Two(_) => 2,
+            Self::One(_) => 1,
+        }
+    }
+
+    /// The next `outs[i].len()` bytes of call `i` of batch `b`: an output a call, all of one length.
+    pub(crate) fn read(&mut self, b: usize, outs: &mut [&mut [u8]]) {
+        match self {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Four(s) => {
+                let [o0, o1, o2, o3] = outs else {
+                    unreachable!("four outputs")
+                };
+                s[b].read([&mut o0[..], &mut o1[..], &mut o2[..], &mut o3[..]]);
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            Self::Two(s) => {
+                let [o0, o1] = outs else {
+                    unreachable!("two outputs")
+                };
+                s[b].read([&mut o0[..], &mut o1[..]]);
+            }
+            Self::One(s) => s[b].read(&mut *outs[0]),
+        }
+    }
+}
+
 /// `XOF_domain(parts, len)`.
 pub(crate) fn xof(lambda: usize, domain: u8, parts: &[&[u8]], len: usize) -> Vec<u8> {
     let mut h = Xof::new(lambda, domain);
@@ -192,5 +480,118 @@ pub(crate) fn xof_of_inputs(lambda: usize, inputs: &[&[u8]], outs: &mut [Vec<u8>
         let mut h = Xof::raw(lambda);
         h.update(input);
         h.finalize_into(out);
+    }
+}
+
+#[cfg(all(test, quadric_mqom_memory = "low"))]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    /// The calls of [`WalkSponges`] and [`GammaReaders`] against one [`Xof`] each, for both
+    /// rates, with one call a batch and with the processor's widths: the walks' calls absorbing in
+    /// pieces of lengths around the rates and giving outputs of 2λ and of 200 bytes, the readers'
+    /// inputs around the rates and their outputs read in pieces.
+    #[test]
+    fn lockstep_is_one_xof_per_call() {
+        let mut state = 0x6c6f_636bu64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        };
+        let expected = |lambda: usize, pieces: &[Vec<u8>], len: usize| {
+            let mut h = Xof::new(lambda, domain::COM1);
+            for piece in pieces {
+                h.update(piece);
+            }
+            h.finalize(len)
+        };
+        for width in [1, walk_width()] {
+            for lambda in [16, 24, 32] {
+                for pieces in [
+                    &[0usize, 1, 7][..],
+                    &[135, 1, 168, 2],
+                    &[136, 136, 33],
+                    &[167, 169, 1000],
+                ] {
+                    for out_len in [2 * lambda, 200] {
+                        // two batches, the second one with one call when the width is two
+                        let calls = 2 * width - 1;
+                        let msgs: Vec<Vec<Vec<u8>>> = (0..calls)
+                            .map(|_| {
+                                pieces
+                                    .iter()
+                                    .map(|&n| (0..n).map(|_| next()).collect())
+                                    .collect()
+                            })
+                            .collect();
+                        let mut s = WalkSponges::new(lambda, domain::COM1, width, 2);
+                        assert_eq!(s.width(), width);
+                        for b in 0..2 {
+                            for (p, _) in pieces.iter().enumerate() {
+                                let parts: Vec<&[u8]> = (0..width)
+                                    .map(|k| msgs[(b * width + k).min(calls - 1)][p].as_slice())
+                                    .collect();
+                                s.update(b, &parts);
+                            }
+                        }
+                        for b in 0..2 {
+                            let mut outs: Vec<Vec<u8>> =
+                                (0..width).map(|_| vec![0u8; out_len]).collect();
+                            {
+                                let mut refs: Vec<&mut [u8]> =
+                                    outs.iter_mut().map(Vec::as_mut_slice).collect();
+                                s.finish(b, &mut refs);
+                            }
+                            for (k, out) in outs.iter().enumerate() {
+                                let m = &msgs[(b * width + k).min(calls - 1)];
+                                assert_eq!(
+                                    *out,
+                                    expected(lambda, m, out_len),
+                                    "walks of {width}, λ {lambda}, pieces {pieces:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for width in [1, lockstep_width()] {
+            for lambda in [16, 24, 32] {
+                for len in [0usize, 1, 135, 136, 168, 200, 1000] {
+                    let calls = width + 1;
+                    let msgs: Vec<Vec<u8>> = (0..calls)
+                        .map(|_| (0..len).map(|_| next()).collect())
+                        .collect();
+                    let inputs: Vec<&[u8]> = msgs.iter().map(Vec::as_slice).collect();
+                    let mut s = GammaReaders::new(lambda, domain::COM1, &inputs, width);
+                    assert_eq!(s.width(), width);
+                    let reads = [1usize, 31, 136, 168, 200];
+                    let mut got: Vec<Vec<u8>> = (0..calls).map(|_| Vec::new()).collect();
+                    for &n in &reads {
+                        for b in 0..calls.div_ceil(width) {
+                            let mut outs: Vec<Vec<u8>> = (0..width).map(|_| vec![0u8; n]).collect();
+                            {
+                                let mut refs: Vec<&mut [u8]> =
+                                    outs.iter_mut().map(Vec::as_mut_slice).collect();
+                                s.read(b, &mut refs);
+                            }
+                            for (k, o) in outs.iter().enumerate() {
+                                if b * width + k < calls {
+                                    got[b * width + k].extend_from_slice(o);
+                                }
+                            }
+                        }
+                    }
+                    for (m, g) in msgs.iter().zip(&got) {
+                        let want = expected(lambda, core::slice::from_ref(m), g.len());
+                        assert_eq!(*g, want, "readers of {width}, λ {lambda}, {len} bytes");
+                    }
+                }
+            }
+        }
     }
 }

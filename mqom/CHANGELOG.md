@@ -3,6 +3,102 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The vectors of secrets that were side-channel-toolkit's `wipe::Secret<Vec<_>>` are its
+  `wipe::SecretVec`, wiped eight bytes a write rather than one element at a time: the shares and the
+  folded vectors of the leaves, the lanes of the products, the tables of 256 multiples, the master
+  seed and δ of the opening key, and the seeds and x drawn by `sign`, `pre_sign` and `keygen`. The
+  folded shares move into the commitment rather than being copied. The tables of multiples are
+  indexed as arrays of 256, with no bounds check on a byte. A test holds the 32 KiB of stack that
+  key generation, signing, a pre-signature and its completion wipe to the stack that they use, with
+  8 KiB to spare, in both memory modes (`stack_wipe_covers_the_operations`, in an optimized build
+  without `zeroize`). In the default mode the instructions a call change by −2.6 % to +2.4 %
+  (Cachegrind, x86-64, the most where glibc now keeps the heap, below: its `calloc` then zeroes
+  reused memory with `memset`, which counts, where the kernel zeroed fresh pages at their faults)
+  and the time by 0.99 to 1.02 times on the Apple M4.
+- Signing expands the equations once the commitment has freed its trees and the inputs of its
+  hashes, so that the two do not take the heap together. The peak of signing falls from 778 to 506
+  KiB for L1-gf2-shorter-ct, from 303 to 202 KiB for L1-gf16-short-ct and from 1,874 to 1,589 KiB
+  for L3-gf2-shorter-ct (Apple M4), by less or not at all elsewhere.
+- On Linux with glibc, signing, pre-signatures and verification keep their heap from one call to the
+  next: each call first takes and gives back at once one block of a lower bound of its peak heap,
+  which glibc's `malloc` serves by `mmap(2)` the first time and then takes as its thresholds of
+  `mmap` and of trimming the heap (the dynamic mmap threshold of `mallopt(3)`), so that the heap
+  that a call frees is no longer given back to the system. The largest buffers of a call were often
+  a little above the 128 KiB of glibc's defaults and the rest of the heap a few times that, and
+  every call faulted its pages in again: on an AMD EPYC L1-gf2-shorter-ct took 183 minor faults a
+  signature and signed in 1.05 times the time of the package's AVX2 build. It now takes 0.1 faults
+  a signature, as with the thresholds raised, and 0.95 times the time. With glibc's defaults this
+  crate now signs in 0.59 to 0.98 times the time of the package's build and verifies in 0.74 to
+  0.96 (0.1.4: 0.65 to 1.06 and 0.74 to 0.96), within 2.8 % of its times with the thresholds
+  raised. The block is never written, so its pages are not touched, and the peak that a counting
+  allocator sees does not change. Nothing is reserved elsewhere or in the low-memory mode.
+- The block cipher keeps its bitsliced round keys compressed in place, two words a round for
+  AES-128 and four for Rijndael-256, 480 bytes at most (the `comp_skey` of BearSSL: a key copied
+  into every block of a state repeats each bit over the lanes of a nibble or of a pair of bits),
+  and expands them into the 960 bytes of round keys on the stack once a call: a cipher takes 512
+  bytes on every backend rather than 992, and its schedule allocates nothing. The keys of one
+  block each, which the derivations of the big tree take, are scheduled in place for each state,
+  without copies of their words or of the schedule. The bitsliced rounds on NEON encrypt two
+  states at once, so the cipher takes eight AES or four Rijndael-256 blocks at a time there: the
+  grinding, four blocks a call, had left the second state empty, and with the portable backend
+  L1-gf2-shorter-ct (w = 18) signed in 1.10 times the time of 0.1.4. On x86-64 they run on SSE2
+  the same way, two states a 128-bit register (the 64-bit words of one state at a time before).
+  The rounds are compiled once for each width of the block, so that the row shifts take their
+  masks and shifts as constants: the compiler had selected them at every call and shifted by
+  vectors of counts, which SSE2 does in two shifts and a blend.
+- The low-memory mode hashes the commitments of the repetitions in lockstep, as the default mode
+  does with whole inputs, sponges whose calls absorb the same number of bytes at every step, the
+  bytes of an unfinished block straight into the Keccak state. The trees of two repetitions are
+  walked together, a piece of each at a time, with the SHA-3 instructions of AArch64 and on x86-64
+  with AVX2, there by a sponge of two lanes on 128-bit registers (as fast as the four-way
+  permutation with two lanes in use, 557 against 555 ns, and half its size): each walk of a
+  correlated tree keeps the ciphers of its pieces' levels and schedules those of its path's levels
+  when it derives a node there, and the windows of the big tree hand on the groups of two
+  repetitions together. The matrices Γ are read a row at a time from sponges in lockstep as well,
+  four at a time on AVX2. A piece of the big tree's walk is 32 leaves (64 before), and the buffers
+  of the groups have the size of the largest group of the walk. Four walks at a time on AVX2 took
+  7.2 to 21.1 KiB more heap than 0.1.4 for the `ct` instances and up to 2.0 KiB more for some `ot`
+  ones: with two, every call of every instance takes at most the heap of 0.1.4, on the Apple M4 and
+  on an AMD EPYC alike (signing 0.8 to 5.5 KiB less, verification 0.3 to 6.3 KiB less, key
+  generation and the completion of a pre-signature the same), and so it does with the bitsliced
+  cipher of the portable backend (on the M4 signing 0.8 to 6.4 KiB less and verification 0.4 to 6.5
+  KiB less than 0.1.4's mode with that backend, the same on the EPYC), with about as many
+  allocations (2,896 a verification of L1-gf2-shorter-ot against 2,882). Signing and verification in
+  the mode take 0.80 to 0.97 times the time of 0.1.4's mode on the Apple M4 and 0.84 to 0.96 on the
+  AMD EPYC, for 0.03 to 8.4 % fewer instructions (Cachegrind, x86-64), and with the portable backend
+  0.79 to 0.86 on the M4 and 0.63 to 0.76 on the EPYC.
+
+### Fixed
+
+- The DIT gaps on AArch64. The bitsliced block cipher, which runs on processors without the AES
+  instructions and with `--cfg quadric_mqom_backend="portable"`: the compiler had vectorized parts
+  of its rounds and of the interleaving of the blocks, and moved the S-box's outputs and the words
+  of the plaintexts between general and vector registers with `FMOV` (general), which Arm's DIT does
+  not cover. Its rounds now run on NEON, two bitsliced states at once (word i of each in one
+  register), the blocks loaded into the vector registers and stored from them, the round keys too,
+  and every instruction on the blocks is one that DIT covers (DDI 0487 M.d, rustc 1.100 on Linux:
+  `EOR`, `AND`, `ORR`, `BIC`, `MVN`, `BSL`, `BIT`, `BIF`, `SHL`, `USHR`, `USRA`, `REV64`, `USHLL`,
+  `USHLL2`, `UZP1`, `ZIP1`, `ZIP2`, `LDR`, `LDP`, `STR`, `STP`, on macOS also `EOR3` and `XAR`). In
+  the low-memory mode, the products of the PIOP by the factors that are the same in every lane
+  (`lift(x_k)` and the coefficients of `t1`, secret when signing) moved them from general
+  registers by `FMOV` (general) as well: they are broadcast from memory by `LD1R`. On Linux
+  the compiler also copied 64-bit vector registers that held secrets with `FMOV` (register)
+  (C7.2.156), which DIT does not cover either: the masks of the bits of x that key generation
+  doubles for the two bytes of GF(2¹⁶), and in the low-memory mode two words of lanes in the
+  products by those factors. Key generation now doubles the masks by `LD1` and `ST2` of a 128-bit
+  register, and the products load and multiply the words of the lanes in assembly, only 128-bit
+  registers passing in and out (the compiler copies a 128-bit register with `ORR` (vector), which
+  DIT covers). In the assembly of the crate built with `constant-time` by rustc 1.100 for AArch64
+  macOS and Linux, in both memory modes and with the portable backend, no instruction outside
+  Arm's list of data-independent-time instructions touches a secret (the README gives the audit).
+  With the portable backend, signing takes 0.74 to 0.79 times the time of 0.1.4 on the Apple M4
+  (one disturbed run aside, in the README), verification 0.74 to 0.80 and key generation 0.74 to
+  0.76, and in the low-memory mode signing and verification 0.79 to 0.86.
+
 ## [0.1.4] - 2026-12-11
 
 ### Added

@@ -82,13 +82,43 @@ const fn com1_input_bytes(params: &Params) -> usize {
     2 + params.lambda() + 2 * params.lambda() * params.n_evals() + dx_bytes(params)
 }
 
+/// The bytes of the largest buffers of [`commit`] and [`eval`] that live together, a lower bound
+/// of their heap: the nodes of a correlated tree, or the leaves gathered from the big tree and the
+/// big tree ([`tree_bytes`]), and the inputs of one call of the hashes of `com1` ([`Com1Hashes`]).
+#[cfg(all(
+    not(quadric_mqom_memory = "low"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+pub(crate) fn heap_bytes(params: &Params) -> usize {
+    let seeds = params.n_evals() * params.lambda();
+    let leaves = match params.variant() {
+        Variant::Ct => 2 * seeds,
+        Variant::Ot { .. } => seeds,
+    };
+    leaves + tree_bytes(params) + com1_width() * com1_input_bytes(params)
+}
+
+/// The bytes of the big tree (`ot`, 2τN nodes), which signing keeps until the opening, or 0.
+#[cfg(all(
+    not(quadric_mqom_memory = "low"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+pub(crate) fn tree_bytes(params: &Params) -> usize {
+    match params.variant() {
+        Variant::Ct => 0,
+        Variant::Ot { .. } => 2 * params.tau() * params.n_evals() * params.lambda(),
+    }
+}
+
 /// The outputs of one repetition's leaves: the folded shares.
 pub(crate) struct Folded {
     /// `Σ_i raw_i`, `|x| + |u|` bytes: `x̄_Acc ‖ ū_Acc`.
     pub(crate) acc: wipe::Scratch,
     /// `x̄_Fold ∈ K^n` and `ū_Fold ∈ K^η`.
-    pub(crate) x_fold: wipe::Secret<Vec<u16>>,
-    pub(crate) u_fold: wipe::Secret<Vec<u16>>,
+    pub(crate) x_fold: wipe::SecretVec<u16>,
+    pub(crate) u_fold: wipe::SecretVec<u16>,
     /// The commitment of the hidden leaf, in the verifier's call (`out_ls_com[e]`).
     hidden_slot: usize,
 }
@@ -470,8 +500,8 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
     // of bucket j in place j, for GF(16) the images under (1 << j)·lift of the bits of each nibble,
     // public constants under the masks of secret bits (lift is GF(2)-linear)
     let (ext, base, n, eta) = (params.ext(), params.base(), params.n(), params.eta());
-    let mut x_fold = wipe::Secret::new(vec![0u16; n]);
-    let mut u_fold = wipe::Secret::new(vec![0u16; eta]);
+    let mut x_fold = wipe::SecretVec::from_vec(vec![0u16; n]);
+    let mut u_fold = wipe::SecretVec::from_vec(vec![0u16; eta]);
     let mut nibbles = wipe::Scratch::zeroed(if base == Base::Gf16 { n } else { 0 });
     for j in 0..log2_n {
         let fdj = &fd[j * raw_bytes..(j + 1) * raw_bytes];
@@ -539,8 +569,8 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
 /// of section 4.2): the salt, the master seed, δ, the auxiliary values ∆x, and for `ot` the tree.
 pub(crate) struct Key {
     salt: Vec<u8>,
-    mseed: wipe::Secret<Vec<u8>>,
-    delta: wipe::Secret<Vec<u8>>,
+    mseed: wipe::SecretVec<u8>,
+    delta: wipe::SecretVec<u8>,
     /// `∆x[e]` serialized, τ of them.
     delta_x: Vec<Vec<u8>>,
     tree: Option<BigTree>,
@@ -578,8 +608,8 @@ impl Key {
         let (mseed, dx) = ckey.split_at(lambda);
         Self {
             salt: salt.to_vec(),
-            mseed: wipe::Secret::new(mseed.to_vec()),
-            delta: wipe::Secret::new(delta.to_vec()),
+            mseed: wipe::SecretVec::from_vec(mseed.to_vec()),
+            delta: wipe::SecretVec::from_vec(delta.to_vec()),
             delta_x: dx
                 .chunks_exact(params.delta_x_bytes())
                 .map(<[u8]>::to_vec)
@@ -596,8 +626,8 @@ pub(crate) struct Commitment {
     /// `x0[e] ∈ K^n` in τ lanes.
     pub(crate) x0: Lanes,
     /// `u0[e]`, `u1[e] ∈ K^η`.
-    pub(crate) u0: Vec<wipe::Secret<Vec<u16>>>,
-    pub(crate) u1: Vec<wipe::Secret<Vec<u16>>>,
+    pub(crate) u0: Vec<wipe::SecretVec<u16>>,
+    pub(crate) u1: Vec<wipe::SecretVec<u16>>,
     pub(crate) key: Key,
 }
 
@@ -607,7 +637,7 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
     let (lambda, tau, n_leaves) = (params.lambda(), params.tau(), params.n_evals());
     let (ext, n, eta) = (params.ext(), params.n(), params.eta());
     let x_bytes = params.x_bytes();
-    let delta = wipe::Secret::new(x[..lambda].to_vec());
+    let delta = wipe::SecretVec::from_vec(x[..lambda].to_vec());
     let tree = match params.variant() {
         Variant::Ct => None,
         Variant::Ot { .. } => Some(BigTree::expand(params, salt, mseed)),
@@ -652,12 +682,12 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         for k in 0..n {
             x0.set(k, e, folded.x_fold[k]);
         }
-        u0.push(wipe::Secret::new(folded.u_fold.to_vec()));
-        let mut u1e = wipe::Secret::new(vec![0u16; eta]);
+        let mut u1e = wipe::SecretVec::from_vec(vec![0u16; eta]);
         for k in 0..eta {
             u1e[k] = ext.get(&folded.acc[x_bytes..], k);
         }
         u1.push(u1e);
+        u0.push(folded.u_fold);
     }
     Commitment {
         com1: com1.finish(),
@@ -666,7 +696,7 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         u1,
         key: Key {
             salt: salt.to_vec(),
-            mseed: wipe::Secret::new(mseed.to_vec()),
+            mseed: wipe::SecretVec::from_vec(mseed.to_vec()),
             delta,
             delta_x,
             tree,
@@ -867,69 +897,71 @@ fn evaluate(
 }
 
 // The low-memory mode (`--cfg quadric_mqom_memory="low"`): the leaves come from the walks of the
-// trees a piece at a time (`ggm::ct_walk`, `BigTree::walk`), each repetition's commitments go into
-// its sponge as they come and its tapes into its folding buffer, and no tree, array of leaves or
-// input of `com1` is ever whole.
+// trees a piece at a time (`ggm::CtWalk`, `BigTree::walk`), each repetition's commitments go into
+// its sponge as they come, the sponges of a batch of repetitions in lockstep, and its tapes into
+// its folding buffer, and no tree, array of leaves or input of `com1` is ever whole.
 
-/// One repetition in the low-memory mode: the sponge of `com1[e] = Hash_7(e, salt, ls_com[e], …)`,
-/// which absorbs the leaf commitments as they come, the folding buffer of its leaves, and its
-/// hidden leaf (the verifier's `i*[e]`, or [`NO_LEAF`]).
+/// One repetition in the low-memory mode: the folding buffer of its leaves and its hidden leaf
+/// (the verifier's `i*[e]`, or [`NO_LEAF`]).
 #[cfg(quadric_mqom_memory = "low")]
 struct Repetition {
-    sponge: crate::xof::Xof,
     fold: wipe::Scratch,
     hidden: usize,
 }
 
 #[cfg(quadric_mqom_memory = "low")]
 impl Repetition {
-    fn new(params: &Params, salt: &[u8], e: usize, hidden: usize) -> Self {
-        let mut sponge = crate::xof::Xof::new(params.lambda(), domain::COM1);
-        sponge.update(&[e as u8]);
-        sponge.update(salt);
+    fn new(params: &Params, hidden: usize) -> Self {
         let raw_bytes = params.x_bytes() + params.u_bytes();
         Self {
-            sponge,
             fold: wipe::Scratch::zeroed((1 + params.log2_n() as usize) * raw_bytes),
             hidden,
         }
     }
 }
 
-/// The scratch of the low-memory leaf processing: the blocks of a group and its commitments.
+/// The scratch of the low-memory leaf processing: the blocks of a group, and the commitments of a
+/// group of each of the repetitions whose sponges absorb in lockstep.
 #[cfg(quadric_mqom_memory = "low")]
 struct Groups {
     cur: wipe::Scratch,
     base: wipe::Scratch,
-    coms: wipe::Scratch,
+    coms: Vec<wipe::Scratch>,
 }
 
 #[cfg(quadric_mqom_memory = "low")]
 impl Groups {
-    fn new(params: &Params) -> Self {
-        let group = GROUP.min(params.n_evals()) * params.lambda();
+    /// The buffers for groups of at most `leaves` leaves (the walk's piece or the window's run of a
+    /// repetition) and `lanes` repetitions in lockstep.
+    fn new(params: &Params, lanes: usize, leaves: usize) -> Self {
+        let group = leaves * params.lambda();
         Self {
             cur: wipe::Scratch::zeroed(group),
             base: wipe::Scratch::zeroed(group),
-            coms: wipe::Scratch::zeroed(2 * group),
+            coms: (0..lanes)
+                .map(|_| wipe::Scratch::zeroed(2 * group))
+                .collect(),
         }
     }
 
     /// Commits, expands and folds the leaves `first..` of a repetition whose seeds `seeds` holds
-    /// (at most [`GROUP`]) into `rep` ([`process_group`]), and absorbs their commitments into its
-    /// sponge, the hidden leaf's replaced by `hidden_com` (the verifier's, from the opening).
+    /// (at most [`GROUP`]) into `rep` ([`process_group`]), their commitments into `coms[lane]`,
+    /// the hidden leaf's replaced by `hidden_com` (the verifier's, from the opening). Returns the
+    /// bytes of the commitments.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
         params: &Params,
         ciphers: &LeafCiphers,
         rep: &mut Repetition,
+        lane: usize,
         first: usize,
         seeds: &[u8],
         hidden_com: Option<&[u8]>,
-    ) {
+    ) -> usize {
         let lambda = params.lambda();
         let count = seeds.len() / lambda;
-        let coms = &mut self.coms[..2 * lambda * count];
+        let coms = &mut self.coms[lane][..2 * lambda * count];
         process_group(
             params,
             ciphers,
@@ -946,7 +978,68 @@ impl Groups {
             coms[at..at + 2 * lambda]
                 .copy_from_slice(hidden_com.expect("the hidden leaf's commitment"));
         }
-        rep.sponge.update(coms);
+        coms.len()
+    }
+}
+
+/// The sponges of `com1[e] = Hash_7(e, salt, ls_com[e], …)` of every repetition, in batches of
+/// [`crate::xof::walk_width`] whose calls absorb in lockstep ([`crate::xof::WalkSponges`]): the
+/// repetitions `b·w..b·w + w` in batch `b`, the last batch's spare calls repeating its last
+/// repetition (their outputs dropped).
+#[cfg(quadric_mqom_memory = "low")]
+struct Com1Sponges {
+    lambda: usize,
+    tau: usize,
+    width: usize,
+    batches: crate::xof::WalkSponges,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Com1Sponges {
+    /// The sponges of the repetitions `first..first + count` (a batch each `width`), the prefix
+    /// `e ‖ salt` absorbed.
+    fn new(params: &Params, salt: &[u8], first: usize, count: usize, width: usize) -> Self {
+        let lambda = params.lambda();
+        let mut batches =
+            crate::xof::WalkSponges::new(lambda, domain::COM1, width, count.div_ceil(width));
+        for b in 0..count.div_ceil(width) {
+            let es: [[u8; 1]; 2] =
+                core::array::from_fn(|k| [(first + (b * width + k).min(count - 1)) as u8]);
+            let es: [&[u8]; 2] = [&es[0], &es[1]];
+            batches.update(b, &es[..width]);
+            batches.update(b, &[salt; 2][..width]);
+        }
+        Self {
+            lambda,
+            tau: count,
+            width,
+            batches,
+        }
+    }
+
+    /// Absorbs the lanes' parts of batch `b`: `part(k)` for each of its repetitions `k`, the
+    /// last one's again in the spare calls.
+    fn update<'p>(&mut self, b: usize, part: impl Fn(usize) -> &'p [u8]) {
+        let live = (self.tau - b * self.width).min(self.width);
+        let parts: [&[u8]; 2] = core::array::from_fn(|k| part(k.min(live - 1)));
+        self.batches.update(b, &parts[..self.width]);
+    }
+
+    /// The commitments of batch `b`'s repetitions, its sponges finalized, pushed onto `com1`: one
+    /// allocation a repetition, the spare call's output on the stack.
+    fn finish(&mut self, b: usize, com1: &mut Vec<Vec<u8>>) {
+        let live = (self.tau - b * self.width).min(self.width);
+        let len = 2 * self.lambda;
+        let mut outs: [Vec<u8>; 2] =
+            core::array::from_fn(|k| vec![0u8; if k < live { len } else { 0 }]);
+        let mut spare = [0u8; 64];
+        {
+            let [o0, o1] = &mut outs;
+            let second: &mut [u8] = if live == 2 { o1 } else { &mut spare[..len] };
+            let mut refs: [&mut [u8]; 2] = [o0, second];
+            self.batches.finish(b, &mut refs[..self.width]);
+        }
+        com1.extend(outs.into_iter().take(live));
     }
 }
 
@@ -1019,11 +1112,13 @@ impl Window {
 }
 
 /// The leaves of every repetition from the walks of the trees, a group at a time into the
-/// repetitions' states, which `done(e, state)` then takes: one correlated tree after another
-/// (one state at a time), or the big tree regrouped by repetition ([`Window`], every state at
-/// once). `hidden` gives the hidden leaf of a repetition (or [`NO_LEAF`]), `known_ct` and
-/// `known_ot` the walk's start (the signer's or the verifier's), `hidden_com` the verifier's
-/// commitment of a repetition's hidden leaf.
+/// repetitions' folding buffers and the sponges of their commitments, and `com1[e]` of every
+/// repetition: one correlated tree after another, or the big tree regrouped by repetition
+/// ([`Window`]), the sponges of a batch of repetitions absorbing in lockstep
+/// ([`Com1Sponges`]). Once a repetition's leaves are all in, `tail(e, fold)` takes its folding
+/// buffer and gives the bytes its sponge absorbs last (∆x). `hidden` gives the hidden leaf of a
+/// repetition (or [`NO_LEAF`]), `known_ct` and `known_ot` the walk's start (the signer's or the
+/// verifier's), `hidden_com` the verifier's commitment of a repetition's hidden leaf.
 #[cfg(quadric_mqom_memory = "low")]
 fn walk_leaves<'a>(
     params: &Params,
@@ -1032,37 +1127,99 @@ fn walk_leaves<'a>(
     known_ct: impl Fn(usize) -> crate::ggm::CtKnown<'a>,
     known_ot: crate::ggm::OtKnown<'_>,
     hidden_com: impl Fn(usize) -> Option<&'a [u8]>,
-    mut done: impl FnMut(usize, Repetition),
-) {
+    mut tail: impl FnMut(usize, &[u8]) -> Vec<u8>,
+) -> Vec<Vec<u8>> {
     let tau = params.tau();
-    let mut groups = Groups::new(params);
+    let mut com1 = Vec::with_capacity(tau);
     match params.variant() {
         Variant::Ct => {
-            for e in 0..tau {
-                let ciphers = LeafCiphers::new(params, salt, e);
-                let mut rep = Repetition::new(params, salt, e, hidden(e));
-                ggm::ct_walk(params, salt, e, &known_ct(e), |first, seeds| {
-                    groups.add(params, &ciphers, &mut rep, first, seeds, hidden_com(e));
-                });
-                done(e, rep);
+            // the trees of a batch of repetitions walked in lockstep, a piece of each at a time,
+            // so that their sponges absorb together
+            let width = crate::xof::walk_width();
+            let mut groups = Groups::new(params, width, ggm::ct_piece_leaves(params));
+            for first_e in (0..tau).step_by(width) {
+                let es = first_e..(first_e + width).min(tau);
+                let known: Vec<crate::ggm::CtKnown<'a>> = es.clone().map(&known_ct).collect();
+                let mut walks: Vec<ggm::CtWalk> = es
+                    .clone()
+                    .zip(&known)
+                    .map(|(e, k)| ggm::CtWalk::new(params, salt, e, k))
+                    .collect();
+                let ciphers: Vec<LeafCiphers> = es
+                    .clone()
+                    .map(|e| LeafCiphers::new(params, salt, e))
+                    .collect();
+                let mut reps: Vec<Repetition> = es
+                    .clone()
+                    .map(|e| Repetition::new(params, hidden(e)))
+                    .collect();
+                let mut sponges = Com1Sponges::new(params, salt, first_e, es.len(), width);
+                'pieces: loop {
+                    let mut n = 0;
+                    for (k, walk) in walks.iter_mut().enumerate() {
+                        let Some((first, seeds)) = walk.next_piece() else {
+                            break 'pieces;
+                        };
+                        let e = first_e + k;
+                        n = groups.add(
+                            params,
+                            &ciphers[k],
+                            &mut reps[k],
+                            k,
+                            first,
+                            seeds,
+                            hidden_com(e),
+                        );
+                    }
+                    sponges.update(0, |k| &groups.coms[k][..n]);
+                }
+                let mut tails: [Vec<u8>; 2] = Default::default();
+                for ((t, e), rep) in tails.iter_mut().zip(es).zip(&reps) {
+                    *t = tail(e, &rep.fold);
+                }
+                sponges.update(0, |k| &tails[k]);
+                sponges.finish(0, &mut com1);
             }
         }
         Variant::Ot { .. } => {
-            let mut reps: Vec<Repetition> = (0..tau)
-                .map(|e| Repetition::new(params, salt, e, hidden(e)))
-                .collect();
+            let width = crate::xof::walk_width();
             let mut window = Window::new(params);
+            let mut groups = Groups::new(params, width, window.per);
+            let mut sponges = Com1Sponges::new(params, salt, 0, tau, width);
+            let mut reps: Vec<Repetition> = (0..tau)
+                .map(|e| Repetition::new(params, hidden(e)))
+                .collect();
             BigTree::walk(params, salt, &known_ot, &mut |first, seeds| {
                 window.push(first, seeds, &mut |e, j, group| {
                     let ciphers = LeafCiphers::new(params, salt, e);
-                    groups.add(params, &ciphers, &mut reps[e], j, group, hidden_com(e));
+                    let lane = e % width;
+                    let n = groups.add(
+                        params,
+                        &ciphers,
+                        &mut reps[e],
+                        lane,
+                        j,
+                        group,
+                        hidden_com(e),
+                    );
+                    // a batch's groups in, its sponges absorb them together
+                    if lane == width - 1 || e == tau - 1 {
+                        sponges.update(e / width, |k| &groups.coms[k][..n]);
+                    }
                 });
             });
-            for (e, rep) in reps.into_iter().enumerate() {
-                done(e, rep);
+            for b in 0..tau.div_ceil(width) {
+                let es = b * width..(b * width + width).min(tau);
+                let mut tails: [Vec<u8>; 2] = Default::default();
+                for (t, e) in tails.iter_mut().zip(es) {
+                    *t = tail(e, &reps[e].fold);
+                }
+                sponges.update(b, |k| &tails[k]);
+                sponges.finish(b, &mut com1);
             }
         }
     }
+    com1
 }
 
 /// `BLC.Commit(mseed, salt, x)` in the low-memory mode: the outputs of the default commitment,
@@ -1073,12 +1230,11 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
     let (lambda, tau) = (params.lambda(), params.tau());
     let (ext, n, eta) = (params.ext(), params.n(), params.eta());
     let x_bytes = params.x_bytes();
-    let delta = wipe::Secret::new(x[..lambda].to_vec());
+    let delta = wipe::SecretVec::from_vec(x[..lambda].to_vec());
     let mut x0 = Lanes::zeroed(ext, n, tau + 1);
     let (mut u0, mut u1) = (Vec::with_capacity(tau), Vec::with_capacity(tau));
     let mut delta_x = Vec::with_capacity(tau);
-    let mut com1 = Vec::with_capacity(tau);
-    walk_leaves(
+    let com1 = walk_leaves(
         params,
         salt,
         |_| NO_LEAF,
@@ -1088,8 +1244,8 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         },
         crate::ggm::OtKnown::Signer { mseed },
         |_| None,
-        |e, mut rep| {
-            let folded = finish_fold(params, &rep.fold, NO_LEAF);
+        |e, fold| {
+            let folded = finish_fold(params, fold, NO_LEAF);
             // ∆x[e] = x − x̄_Acc, public once signed
             let mut dx: Vec<u8> = x
                 .iter()
@@ -1100,18 +1256,17 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
                 debug_assert!(dx[..lambda].iter().all(|&b| b == 0), "correlated trees");
                 dx.drain(..lambda);
             }
-            rep.sponge.update(&dx);
-            com1.push(rep.sponge.finalize(2 * lambda));
-            delta_x.push(dx);
+            delta_x.push(dx.clone());
             for k in 0..n {
                 x0.set(k, e, folded.x_fold[k]);
             }
-            u0.push(wipe::Secret::new(folded.u_fold.to_vec()));
-            let mut u1e = wipe::Secret::new(vec![0u16; eta]);
+            let mut u1e = wipe::SecretVec::from_vec(vec![0u16; eta]);
             for k in 0..eta {
                 u1e[k] = ext.get(&folded.acc[x_bytes..], k);
             }
             u1.push(u1e);
+            u0.push(folded.u_fold);
+            dx
         },
     );
     Commitment {
@@ -1121,7 +1276,7 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         u1,
         key: Key {
             salt: salt.to_vec(),
-            mseed: wipe::Secret::new(mseed.to_vec()),
+            mseed: wipe::SecretVec::from_vec(mseed.to_vec()),
             delta,
             delta_x,
             tree: None,
@@ -1185,7 +1340,7 @@ pub(crate) fn eval(params: &Params, salt: &[u8], opening: &[u8], i_star: &[usize
         u_eval: Vec::with_capacity(tau),
         alpha1: Vec::with_capacity(tau),
     };
-    walk_leaves(
+    out.com1 = walk_leaves(
         params,
         salt,
         |e| i_star[e],
@@ -1198,12 +1353,10 @@ pub(crate) fn eval(params: &Params, salt: &[u8], opening: &[u8], i_star: &[usize
             hidden_leaves: &hidden,
         },
         |e| Some(part(e).1),
-        |e, mut rep| {
+        |e, fold| {
             let (_, _, dx_hashed, alpha1) = part(e);
-            let folded = finish_fold(params, &rep.fold, i_star[e]);
+            let folded = finish_fold(params, fold, i_star[e]);
             debug_assert_eq!(folded.hidden_slot, i_star[e]);
-            rep.sponge.update(dx_hashed);
-            out.com1.push(rep.sponge.finalize(2 * lambda));
             // ∆x whole: for ct its λ first bytes are zero and left out of the opening
             let dx_at = |k: usize| -> u8 {
                 match params.variant() {
@@ -1232,6 +1385,7 @@ pub(crate) fn eval(params: &Params, salt: &[u8], opening: &[u8], i_star: &[usize
                     .collect(),
             );
             out.alpha1.push(alpha1.to_vec());
+            dx_hashed.to_vec()
         },
     );
     out

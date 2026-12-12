@@ -101,6 +101,17 @@ const fn column_start(n: usize, k: usize) -> usize {
 
 #[cfg(not(quadric_mqom_memory = "low"))]
 impl Equations {
+    /// The bytes of the expanded equations ([`Equations::expand`]).
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    pub(crate) fn heap_bytes(params: &Params) -> usize {
+        let (n, m_hat) = (params.n(), params.m_hat());
+        let arrays = match params.ext() {
+            Ext::Gf256 => 1,
+            Ext::Gf65536 => 3,
+        };
+        arrays * m_hat * triangle(n) + 2 * m_hat * n
+    }
+
     /// `ExpandEquations(mseed_eq)` (Algorithm 2), for the products of [`Equations::rows`] (key
     /// generation streams the equations instead, [`public_values`]).
     pub(crate) fn expand(params: &Params, mseed_eq: &[u8]) -> Self {
@@ -191,13 +202,16 @@ impl Equations {
         let (n, m_hat) = (self.n, self.m_hat);
         let tri = triangle(n);
         let mut out = Lanes::zeroed(self.ext, m_hat * n, x.lanes);
-        let mut mul = wipe::Secret::new(vec![[0u64; W]; 256]);
+        // the tables of multiples as arrays of 256, so that a byte selects one without a bounds
+        // check
+        let mut mul_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 256]);
+        let mul: &mut [[u64; W]; 256] = (&mut mul_store[..]).try_into().expect("256 multiples");
         let word = |v: &[u64], k: usize| *v[k * W..].first_chunk::<W>().unwrap();
         match self.ext {
             Ext::Gf256 => {
                 let (out_lo, _) = out.lo.as_chunks_mut::<W>();
                 for k in 0..n {
-                    multiples::<W>(&word(&x.lo, k), &mut mul);
+                    multiples::<W>(&word(&x.lo, k), mul);
                     for i in 0..m_hat {
                         let column = &self.a_lo[i * tri + column_start(n, k)..][..n - k];
                         for (t, &a) in out_lo[i * n + k..i * n + n].iter_mut().zip(column) {
@@ -210,16 +224,20 @@ impl Equations {
                 }
             }
             Ext::Gf65536 => {
-                let mut mul_hi = wipe::Secret::new(vec![[0u64; W]; 256]);
-                let mut mul_sum = wipe::Secret::new(vec![[0u64; W]; 256]);
+                let mut hi_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 256]);
+                let mut sum_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 256]);
+                let mul_hi: &mut [[u64; W]; 256] =
+                    (&mut hi_store[..]).try_into().expect("256 multiples");
+                let mul_sum: &mut [[u64; W]; 256] =
+                    (&mut sum_store[..]).try_into().expect("256 multiples");
                 let (out_lo, _) = out.lo.as_chunks_mut::<W>();
                 let (out_hi, _) = out.hi.as_chunks_mut::<W>();
                 for k in 0..n {
                     let (lo, hi) = (word(&x.lo, k), word(&x.hi, k));
                     let sum: [u64; W] = core::array::from_fn(|w| lo[w] ^ hi[w]);
-                    multiples::<W>(&lo, &mut mul);
-                    multiples::<W>(&hi, &mut mul_hi);
-                    multiples::<W>(&sum, &mut mul_sum);
+                    multiples::<W>(&lo, mul);
+                    multiples::<W>(&hi, mul_hi);
+                    multiples::<W>(&sum, mul_sum);
                     for i in 0..m_hat {
                         let at = i * tri + column_start(n, k);
                         let (lo, hi, hi5) = (
@@ -417,12 +435,44 @@ fn keygen_masks(base: Base, n: usize, kb: usize, x: &[u8], chunks: usize) -> wip
         if kb == 1 {
             out.copy_from_slice(m);
         } else {
-            for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(m) {
-                *o = [v, v];
-            }
+            double_masks(out, m);
         }
     }
     planes
+}
+
+/// The masks `m` with each byte doubled into `out` (`m_0, m_0, m_1, m_1, …`), for the two bytes
+/// of an element of GF(2¹⁶). On NEON sixteen masks a step, loaded by `LD1` and stored by `ST2` of
+/// one 128-bit register twice (C7.2.204, C7.2.367): the compiler had loaded eight masks into a
+/// 64-bit register and copied it into a second one for `ST2` by `FMOV` (register) (C7.2.156,
+/// AArch64 Linux), which DIT does not cover, where the copy of a 128-bit register is `ORR`
+/// (vector) (C7.2.256), which it does. The masks past the last sixteen (none for the instances,
+/// whose n is a multiple of 16) are doubled one by one.
+#[cfg(not(quadric_mqom_memory = "low"))]
+#[inline(always)]
+fn double_masks(out: &mut [u8], m: &[u8]) {
+    debug_assert_eq!(out.len(), 2 * m.len());
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    let (out, m) = {
+        use core::arch::aarch64::{uint8x16x2_t, vld1q_u8, vst2q_u8};
+        let (chunks, rest) = m.as_chunks::<16>();
+        let (head, tail) = out.split_at_mut(32 * chunks.len());
+        for (o, s) in head.as_chunks_mut::<32>().0.iter_mut().zip(chunks) {
+            // SAFETY: NEON is in the target, sixteen bytes read and 32 written.
+            unsafe {
+                let v = vld1q_u8(s.as_ptr());
+                vst2q_u8(o.as_mut_ptr(), uint8x16x2_t(v, v));
+            }
+        }
+        (tail, rest)
+    };
+    for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(m) {
+        *o = [v, v];
+    }
 }
 
 /// The rows of the triangle of [`keygen_masks`] on NEON, sixteen elements a step: the masks of
@@ -663,8 +713,8 @@ pub(crate) struct Lanes {
     vectors: usize,
     lanes: usize,
     words: usize,
-    lo: wipe::Secret<Vec<u64>>,
-    hi: wipe::Secret<Vec<u64>>,
+    lo: wipe::SecretVec<u64>,
+    hi: wipe::SecretVec<u64>,
 }
 
 impl Lanes {
@@ -679,8 +729,8 @@ impl Lanes {
             vectors,
             lanes,
             words,
-            lo: wipe::Secret::new(vec![0u64; vectors * words]),
-            hi: wipe::Secret::new(hi),
+            lo: wipe::SecretVec::from_vec(vec![0u64; vectors * words]),
+            hi: wipe::SecretVec::from_vec(hi),
         }
     }
 
@@ -925,6 +975,11 @@ pub(crate) fn transposed_products(
     }
 }
 
+/// The tables of the high bytes and of the sums of the two bytes of the multiples of GF(2¹⁶), as
+/// arrays of 256.
+#[cfg(quadric_mqom_memory = "low")]
+type WideTables<'a, const W: usize> = (&'a mut [[u64; W]; 256], &'a mut [[u64; W]; 256]);
+
 /// [`transposed_products`] for `W` words of lanes.
 #[cfg(quadric_mqom_memory = "low")]
 fn transposed_of<const W: usize>(
@@ -941,25 +996,36 @@ fn transposed_of<const W: usize>(
     // ξ⁵·e1 of a row's entries over GF(2¹⁶), public
     let mut hi5 = vec![0u8; if wide { n.next_multiple_of(8) } else { 0 }];
     let tables = if wide { 256 } else { 0 };
-    let mut mul = wipe::Secret::new(vec![[0u64; W]; 256]);
-    let mut mul_hi = wipe::Secret::new(vec![[0u64; W]; tables]);
-    let mut mul_sum = wipe::Secret::new(vec![[0u64; W]; tables]);
+    // the tables of multiples as arrays of 256, so that a byte selects one without a bounds check,
+    // the two of GF(2¹⁶) empty over GF(256)
+    let mut mul_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 256]);
+    let mut hi_store = wipe::SecretVec::from_vec(vec![[0u64; W]; tables]);
+    let mut sum_store = wipe::SecretVec::from_vec(vec![[0u64; W]; tables]);
+    let mul: &mut [[u64; W]; 256] = (&mut mul_store[..]).try_into().expect("256 multiples");
+    let mut wide_tables: Option<WideTables<'_, W>> = if wide {
+        Some((
+            (&mut hi_store[..]).try_into().expect("256 multiples"),
+            (&mut sum_store[..]).try_into().expect("256 multiples"),
+        ))
+    } else {
+        None
+    };
     let word = |v: &[u64], k: usize| *v[k * W..].first_chunk::<W>().unwrap();
     for j in 0..n {
         let lo = word(&x.lo, j);
-        multiples::<W>(&lo, &mut mul);
-        if wide {
+        multiples::<W>(&lo, mul);
+        if let Some((mul_hi, mul_sum)) = wide_tables.as_mut() {
             let hi = word(&x.hi, j);
             let sum: [u64; W] = core::array::from_fn(|w| lo[w] ^ hi[w]);
-            multiples::<W>(&hi, &mut mul_hi);
-            multiples::<W>(&sum, &mut mul_sum);
+            multiples::<W>(&hi, &mut mul_hi[..]);
+            multiples::<W>(&sum, &mut mul_sum[..]);
         }
         for (stream, acc) in streams.iter_mut().zip(accs.iter_mut()) {
             debug_assert_eq!(acc.words, W);
             let entries = &mut row[..(j + 1) * kb];
             stream.read(entries);
             let (acc_lo, _) = acc.lo.as_chunks_mut::<W>();
-            if wide {
+            if let Some((mul_hi, mul_sum)) = wide_tables.as_ref() {
                 // (a0 + a1ν)(c0 + c1ν) = a0c0 + (ξ⁵a1)c1 + (a0c1 + a1(c0 + c1))ν
                 let (acc_hi, _) = acc.hi.as_chunks_mut::<W>();
                 let (pairs, _) = entries.as_chunks::<2>();

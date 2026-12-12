@@ -120,6 +120,122 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 2], mut outs: [&mut [u8]; 2]) {
     }
 }
 
+/// Two SHAKE calls absorbed and then squeezed in lockstep, the same number of bytes into or out
+/// of each at every step, as the module `keccak4`'s `Sponge4`: the low-memory mode's commitments
+/// `com1[e]` and matrices Γ. Bytes that do not fill a block go straight into the state, so that the
+/// state is the sponge's only memory. Public data only (not wiped).
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) struct Sponge2 {
+    a: [uint64x2_t; 25],
+    rate: usize,
+    /// The bytes of the current block absorbed (absorbing) or read (squeezing).
+    pos: usize,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Sponge2 {
+    /// Two empty calls of SHAKE-128 (`lambda` = 16) or SHAKE-256.
+    ///
+    /// # Panics
+    /// If the processor lacks the SHA-3 instructions.
+    pub(crate) fn new(lambda: usize) -> Self {
+        assert!(available(), "the SHA-3 instructions");
+        Self {
+            // SAFETY: the target enables NEON (the module's cfg).
+            a: [unsafe { vdupq_n_u64(0) }; 25],
+            rate: if lambda == 16 { 168 } else { 136 },
+            pos: 0,
+        }
+    }
+
+    /// Byte `at` of the rate of call `k`: the state as bytes, lane `x + 5y` of the two calls side
+    /// by side, the first call's in the low eight bytes.
+    fn byte(&mut self, k: usize, at: usize) -> &mut u8 {
+        // SAFETY: the state is 400 initialized bytes of plain data.
+        let bytes: &mut [u8; 400] = unsafe { &mut *self.a.as_mut_ptr().cast::<[u8; 400]>() };
+        &mut bytes[16 * (at / 8) + 8 * k + at % 8]
+    }
+
+    /// Absorbs `parts[i]` into call `i`, two parts of one length.
+    pub(crate) fn update(&mut self, parts: [&[u8]; 2]) {
+        let len = parts[0].len();
+        assert_eq!(parts[1].len(), len, "parts of one length");
+        let rate = self.rate;
+        let mut off = 0;
+        while off < len {
+            if self.pos == 0 && len - off >= rate {
+                // a whole block straight from the parts, a word of both calls at a time
+                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                unsafe { absorb(&mut self.a, rate, &parts, off) };
+                off += rate;
+                continue;
+            }
+            let take = (rate - self.pos).min(len - off);
+            for (k, part) in parts.iter().enumerate() {
+                for (i, &b) in part[off..off + take].iter().enumerate() {
+                    *self.byte(k, self.pos + i) ^= b;
+                }
+            }
+            self.pos += take;
+            off += take;
+            if self.pos == rate {
+                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                unsafe { permute(&mut self.a) };
+                self.pos = 0;
+            }
+        }
+    }
+
+    /// Ends the input of the two calls (SHAKE's domain bits 1111 and the padding 10*1): the
+    /// output follows ([`Sponge2::read`]).
+    pub(crate) fn finalize(&mut self) {
+        let (rate, pos) = (self.rate, self.pos);
+        for k in 0..2 {
+            *self.byte(k, pos) ^= 0x1f;
+            *self.byte(k, rate - 1) ^= 0x80;
+        }
+        // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+        unsafe { permute(&mut self.a) };
+        self.pos = 0;
+    }
+
+    /// The next `outs[i].len()` bytes of the output of call `i`, two outputs of one length.
+    pub(crate) fn read(&mut self, mut outs: [&mut [u8]; 2]) {
+        let len = outs[0].len();
+        assert_eq!(outs[1].len(), len, "outputs of one length");
+        let rate = self.rate;
+        let mut done = 0;
+        while done < len {
+            if self.pos == rate {
+                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                unsafe { permute(&mut self.a) };
+                self.pos = 0;
+            }
+            let take = (rate - self.pos).min(len - done);
+            for (k, out) in outs.iter_mut().enumerate() {
+                for (i, o) in out[done..done + take].iter_mut().enumerate() {
+                    *o = *self.byte(k, self.pos + i);
+                }
+            }
+            self.pos += take;
+            done += take;
+        }
+    }
+}
+
+/// XORs the rate's words at byte `at` of the two sources into the state, then the permutation.
+///
+/// # Safety
+/// The processor has the SHA-3 instructions.
+#[cfg(quadric_mqom_memory = "low")]
+#[target_feature(enable = "sha3")]
+unsafe fn absorb(a: &mut [uint64x2_t; 25], rate: usize, src: &[&[u8]; 2], at: usize) {
+    for (i, lane) in a.iter_mut().enumerate().take(rate / 8) {
+        *lane = veorq_u64(*lane, pair(src, at + 8 * i));
+    }
+    permute(a);
+}
+
 /// The words at byte `at` of the two messages, the first message's in the low lane: two loads
 /// (`LD1`), no move from a general register.
 #[target_feature(enable = "neon")]

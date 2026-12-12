@@ -84,8 +84,11 @@
 //! detected at run time with the feature `std`), Rijndael-256 as two halves with a fixed byte
 //! permutation per round. Elsewhere, and with
 //! `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced (the "ct64"
-//! representation of BearSSL, after the package's `rijndael_ct64`). Neither reads a table or
-//! branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
+//! representation of BearSSL, after the package's `rijndael_ct64`), on AArch64 on NEON and on
+//! x86-64 on SSE2, two states at once, the blocks loaded into and stored from the vector
+//! registers, so that on AArch64 no secret moves between general and vector registers by `FMOV`
+//! (general), which DIT does not cover.
+//! Neither reads a table or branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
 //! equations), so the bitsliced key schedule reads the S-box, and on the AES instructions the
 //! key schedules run on them (`AESE` or `AESENCLAST` of a state of four equal columns). The
 //! products of the public matrices by secret vectors form, for each secret vector, its 256
@@ -102,7 +105,15 @@
 //! instructions, AVX2 and VAES off too. Every other product of secrets is branch-free, on AArch64 a
 //! carry-less product in assembly whose instructions are all data-independent-time ones (the
 //! compiler's form of shift and add moved operands with `FMOV` (general), which DIT does not
-//! cover). With the feature `constant-time`, key generation, signing and pre-signatures run with
+//! cover). In the low-memory mode the products of the PIOP by factors that are the same in every
+//! lane broadcast them from memory (`LD1R`) and load and multiply the words of the lanes in
+//! assembly, only 128-bit registers passing in and out, and key generation doubles the masks of
+//! GF(2¹⁶) by `ST2` of a 128-bit register: the compiler had copied 64-bit vector registers holding
+//! secrets by `FMOV` (register), which DIT does not cover either, where its copy of a 128-bit one
+//! is `ORR` (vector). In the assembly of this version for AArch64 (macOS and Linux, both memory
+//! modes, the portable backend, with `constant-time`, rustc 1.100) no instruction outside Arm's
+//! list of data-independent-time instructions touches a secret (the README gives the audit).
+//! With the feature `constant-time`, key generation, signing and pre-signatures run with
 //! Arm's DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys
 //! compare without an early exit. The grinding works on public values: its number of trials,
 //! which the signature shows, depends on nothing secret (spec, section 4.5).
@@ -140,17 +151,20 @@
 //! rather than a feature, signing, pre-signatures and verification take a few dozen kilobytes of
 //! heap instead of up to a few megabytes, as section 4.2 of the specification describes, and key
 //! generation a few kilobytes instead of up to 205. The trees are walked depth first and derived a
-//! piece of 32 or 64 leaves at a time, each leaf committed, expanded and folded as it comes, the
-//! commitments of each repetition absorbed into a sponge of its own, the openings derived again
-//! from the master seed (Algorithms 40 and 42), and the verifier's big tree expanded along the
-//! opening (Algorithm 43). The PIOP reads each equation row by row from its PRG and applies it to
-//! every repetition at once, the sums of its columns standing in for the products of its rows, and
-//! reads the batching matrices Γ a row at a time. Key generation reads each equation row by row as
-//! well, as the package's memory-efficient key generation does, each row against planes of masks of
-//! the bits of x that serve every row (the lift of GF(16) into the extension being a field
-//! embedding, the products `x_j·x_k` need no masks of their own). The keys and the signatures are
-//! the same bytes, the signatures made more slowly (the README gives the memory and the time of
-//! each instance). The completion of a pre-signature is the same in both modes.
+//! piece of 32 leaves at a time, each leaf committed, expanded and folded as it comes, the
+//! commitments of each repetition absorbed into a sponge of its own, the trees of two repetitions
+//! walked together and their sponges in lockstep (AArch64 with the SHA-3 instructions, and x86-64
+//! with AVX2, there on 128-bit registers), the openings derived again from the master seed
+//! (Algorithms 40 and 42), and the verifier's big tree expanded along the opening (Algorithm 43).
+//! The PIOP reads each equation row by row from its PRG and applies it to every repetition at once,
+//! the sums of its columns standing in for the products of its rows, and reads the batching
+//! matrices Γ a row at a time, those of four repetitions at once on AVX2. Key generation reads each
+//! equation row by row as well, as the package's memory-efficient key generation does, each row
+//! against planes of masks of the bits of x that serve every row (the lift of GF(16) into the
+//! extension being a field embedding, the products `x_j·x_k` need no masks of their own). The keys
+//! and the signatures are the same bytes, the signatures made more slowly (the README gives the
+//! memory and the time of each instance). The completion of a pre-signature is the same in both
+//! modes.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -338,6 +352,12 @@ impl PublicKey {
             return false;
         };
         let y = &self.bytes[2 * lambda..];
+        #[cfg(all(
+            not(quadric_mqom_memory = "low"),
+            target_os = "linux",
+            target_env = "gnu"
+        ))]
+        keep_heap(params, false);
         #[cfg(not(quadric_mqom_memory = "low"))]
         let (com1, alpha0, alpha1) = {
             let evals = blc::eval(params, salt, opening, &i_star);
@@ -389,6 +409,37 @@ impl Signature {
     pub fn params(&self) -> &Params {
         &self.params
     }
+}
+
+/// Keeps the heap of signing and verification between calls under glibc's `malloc`. It gives a
+/// freed block of `M_MMAP_THRESHOLD` bytes or more back to the system at once, and the top of its
+/// heap once `M_TRIM_THRESHOLD` bytes or more are free there, 128 KiB each unless the program set
+/// them, and it raises both by itself: when a block that `mmap(2)` served is freed, the first to
+/// the size of that block and the second to twice that (`mallopt(3)`, "dynamic mmap threshold").
+/// The default mode frees buffers of a few hundred kilobytes at the end of every call, the
+/// largest of them often only a little above 128 KiB, so the heap shrank at every call and its
+/// pages were faulted in again in the next one (183 minor faults a signature of
+/// L1-gf2-shorter-ct on an AMD EPYC, which then signed in 1.05 times the time of the package's
+/// build, against 0.1 with the thresholds raised). So both first take and give back at
+/// once one block of a lower bound of their peak (the buffers of the commitment,
+/// [`blc::heap_bytes`], or the expanded equations and the vectors of their products,
+/// [`piop::heap_bytes`]): in the first call `mmap(2)` serves it and the thresholds rise to
+/// its size, later calls take it from the heap, and the heap that a call frees then stays below
+/// the threshold of trimming. No byte of the block is written, so no page of it is touched but
+/// the one of its header, and a counting allocator sees no higher peak. Elsewhere than on glibc
+/// nothing is reserved.
+#[cfg(all(
+    not(quadric_mqom_memory = "low"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+fn keep_heap(params: &Params, signing: bool) {
+    // signing keeps the big tree (`ot`) for the opening, through the products
+    let tree = if signing { blc::tree_bytes(params) } else { 0 };
+    let bytes = blc::heap_bytes(params)
+        .max(tree + Equations::heap_bytes(params) + piop::heap_bytes(params));
+    // `black_box`: the compiler may remove an allocation that nothing uses
+    drop(core::hint::black_box(Vec::<u8>::with_capacity(bytes)));
 }
 
 /// `com2 = Hash_1(α0[0], α1[0], α0[1], …)`.
@@ -520,7 +571,8 @@ fn derive_challenge(
 
 /// `SampleChallenge(sig_id)` (Algorithm 10): the first nonce, from 0, with a valid challenge.
 /// The nonces are tried as many at a time as the block cipher encrypts together
-/// ([`Cipher::batch`]): one bitsliced state, or several groups on the AES instructions.
+/// ([`Cipher::batch`]): one bitsliced state (two on NEON), or several groups on the AES
+/// instructions.
 fn sample_challenge(params: &Params, sig_id: &[u8]) -> Result<(Vec<usize>, u32), Error> {
     let lambda = params.lambda();
     let grinding = Grinding::new(params, sig_id);
@@ -637,7 +689,7 @@ impl SecretKey {
     /// [`Error::SigningFailed`] if the grinding finds no challenge (probability below 2⁻¹⁰⁰⁰).
     pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
         let lambda = self.params.lambda();
-        let mut mseed = wipe::Secret::new(vec![0u8; lambda]);
+        let mut mseed = wipe::SecretVec::from_vec(vec![0u8; lambda]);
         rng.fill_bytes(&mut mseed);
         let mut salt = vec![0u8; lambda];
         rng.fill_bytes(&mut salt);
@@ -680,10 +732,18 @@ impl SecretKey {
     fn commit_and_prove(&self, mseed: &[u8], salt: &[u8]) -> (blc::Key, Vec<Vec<u8>>, Vec<u8>) {
         let params = &self.params;
         let x = &self.x[..];
+        #[cfg(all(
+            not(quadric_mqom_memory = "low"),
+            target_os = "linux",
+            target_env = "gnu"
+        ))]
+        keep_heap(params, true);
         #[cfg(not(quadric_mqom_memory = "low"))]
         let (mut com, alpha0, mut alpha1) = {
-            let eqs = Equations::expand(params, self.public.mseed_eq());
+            // the equations expanded once the commitment has freed its trees and the inputs of
+            // its hashes, so that the two never take the heap together
             let com = blc::commit(params, mseed, salt, x);
+            let eqs = Equations::expand(params, self.public.mseed_eq());
             let (alpha0, alpha1) = piop::compute_alpha(params, &eqs, x, &com);
             (com, alpha0, alpha1)
         };
@@ -738,7 +798,7 @@ impl SecretKey {
     /// bits each, then `rnd`, 256 bits, which masks the pre-signature ([`PreSignature`]).
     pub fn pre_sign<R: CryptoRng + ?Sized>(&self, rng: &mut R) -> PreSignature {
         let lambda = self.params.lambda();
-        let mut mseed = wipe::Secret::new(vec![0u8; lambda]);
+        let mut mseed = wipe::SecretVec::from_vec(vec![0u8; lambda]);
         rng.fill_bytes(&mut mseed);
         let mut salt = vec![0u8; lambda];
         rng.fill_bytes(&mut salt);
@@ -928,7 +988,7 @@ pub struct KeyPair {
 /// Generates a key pair (`KeyGen`, Algorithm 1): two requests to `rng`, `bitstr_x` of
 /// `n·log2|F|` bits, then `mseed_eq` of 2λ bits.
 pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
-    let mut x = wipe::Secret::new(vec![0u8; params.x_bytes()]);
+    let mut x = wipe::SecretVec::from_vec(vec![0u8; params.x_bytes()]);
     rng.fill_bytes(&mut x);
     let mut mseed_eq = vec![0u8; 2 * params.lambda()];
     rng.fill_bytes(&mut mseed_eq);
@@ -981,4 +1041,111 @@ fn keygen_inner(params: &Params, x: &[u8], mseed_eq: &[u8]) -> KeyPair {
         },
         public,
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`STACK_WIPE`] covers the stack that key generation, signing, a pre-signature and its
+    /// completion use, with [`STACK_MARGIN`] to spare: the deepest byte that each writes below its
+    /// caller, measured by side-channel-toolkit's paint ([`wipe::stack_depth`]), each in a new
+    /// thread (a first call in a thread can go deeper), for every instance, in the memory mode of
+    /// the build. Only in an optimized build, and without the feature `zeroize`, whose own
+    /// overwriting of `STACK_WIPE` bytes the paint would count:
+    /// `cargo test --release -p quadric-mqom --no-default-features --features std --lib
+    /// stack_wipe_covers_the_operations -- --nocapture`, which keeps the run-time detection of the
+    /// AES instructions and the vector units (`std`) and prints the depths, and the same with
+    /// `RUSTFLAGS='--cfg quadric_mqom_memory="low"'` for the low-memory mode.
+    #[test]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))]
+    #[cfg_attr(
+        any(debug_assertions, feature = "zeroize"),
+        ignore = "a release build without the feature zeroize only: a build with debug assertions \
+                  uses more stack, and the stack wipe of zeroize writes STACK_WIPE bytes itself"
+    )]
+    fn stack_wipe_covers_the_operations() {
+        use core::hint::black_box;
+        let depth_of = |f: &(dyn Fn() + Sync)| {
+            std::thread::scope(|s| s.spawn(|| wipe::stack_depth::<65536>(f)).join().unwrap())
+        };
+        let mut deepest = 0;
+        for &p in Params::ALL {
+            let lambda = p.lambda();
+            let x = vec![0x5au8; p.x_bytes()];
+            let mseed_eq = vec![0x33u8; 2 * lambda];
+            let pair = keygen_from_randomness(&p, &x, &mseed_eq).expect("lengths");
+            let (mseed, salt, rnd) = (vec![7u8; lambda], vec![5u8; lambda], [9u8; 32]);
+            let msg = [0x42u8; 32];
+            let presig = pair
+                .secret
+                .pre_sign_with_randomness(&mseed, &salt, &rnd)
+                .expect("lengths")
+                .to_bytes();
+            let depths = [
+                (
+                    "key generation",
+                    depth_of(&|| {
+                        drop(black_box(keygen_from_randomness(
+                            black_box(&p),
+                            black_box(&x),
+                            &mseed_eq,
+                        )))
+                    }),
+                ),
+                (
+                    "signing",
+                    depth_of(&|| {
+                        drop(black_box(pair.secret.sign_with_randomness(
+                            black_box(&msg),
+                            &mseed,
+                            &salt,
+                        )))
+                    }),
+                ),
+                (
+                    "a pre-signature",
+                    depth_of(&|| {
+                        drop(black_box(pair.secret.pre_sign_with_randomness(
+                            black_box(&mseed),
+                            &salt,
+                            &rnd,
+                        )))
+                    }),
+                ),
+                (
+                    "the signature from a pre-signature",
+                    depth_of(&|| {
+                        let presig = PreSignature::from_bytes(&p, &presig).expect("length");
+                        drop(black_box(
+                            pair.secret.finalize_sign(presig, black_box(&msg)),
+                        ))
+                    }),
+                ),
+            ];
+            for (name, depth) in depths {
+                std::println!("{} {name}: {depth} bytes", p.name());
+                assert!(
+                    depth + STACK_MARGIN <= STACK_WIPE,
+                    "{} {name}: {depth} bytes of stack, more than {} − {STACK_MARGIN}",
+                    p.name(),
+                    STACK_WIPE
+                );
+                deepest = deepest.max(depth);
+            }
+        }
+        std::println!("deepest: {deepest} bytes, of {STACK_WIPE} wiped");
+    }
+
+    /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`]: a quarter
+    /// of it.
+    const STACK_MARGIN: usize = 8 * 1024;
 }

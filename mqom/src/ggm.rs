@@ -677,6 +677,12 @@ pub(crate) fn hidden_leaf_indexes(params: &Params, i_star: &[usize]) -> Vec<usiz
 #[cfg(quadric_mqom_memory = "low")]
 const CT_PIECE_LOG2: usize = 5;
 
+/// The leaves of a piece of the low-memory walk of a correlated tree ([`CtWalk::next_piece`]).
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn ct_piece_leaves(params: &Params) -> usize {
+    1 << CT_PIECE_LOG2.min(params.log2_n() as usize)
+}
+
 /// What the low-memory walk of a correlated tree starts from: the signer's master seed and δ, or
 /// the verifier's sibling path (`log2 N` nodes from the leaf level up) and hidden leaf.
 #[cfg(quadric_mqom_memory = "low")]
@@ -692,67 +698,133 @@ fn changed_bit(r: usize) -> usize {
     (usize::BITS - 1 - (r ^ (r - 1)).leading_zeros()) as usize
 }
 
-/// The leaves of the correlated tree of repetition `e` in their order, `2^CT_PIECE_LOG2` at a time
-/// (`visit(first, leaves)`, λ bytes a leaf), with the nodes of [`ct_expand`] for the signer and of
-/// [`ct_partially_expand`] for the verifier, but one piece at a time: the walk keeps the nodes of
-/// its path down to the pieces' depth and the left child of each of their parents (whose right
-/// child is the left one ⊕ the parent, or ⊕ δ below the root), and derives each piece whole below
-/// it. Every derivation of the whole tree happens once. For the verifier the hidden leaf's
-/// ancestors are unknown, their siblings come from the path, and the hidden leaf itself comes out
-/// wrong (no caller reads it). The keys of the levels are public and so is the walk's order.
+/// The walk of the correlated tree of repetition `e`: its leaves in their order,
+/// `2^CT_PIECE_LOG2` at a time ([`CtWalk::next_piece`], λ bytes a leaf), with the nodes of
+/// [`ct_expand`] for the signer and of [`ct_partially_expand`] for the verifier, but a piece at a
+/// time, so that the trees of several repetitions can walk in lockstep. It keeps the ciphers of the
+/// pieces' levels, and those of its path's levels only while it derives a node there (about one
+/// node a piece, the shallower levels ever more rarely), for the memory of the walks in lockstep.
+/// It keeps the nodes of its path down to the pieces'
+/// depth and the left child of each of their parents (whose right child is the left one ⊕ the
+/// parent, or ⊕ δ below the root), and derives each piece whole below it. Every derivation of the
+/// whole tree happens once. For the verifier the hidden leaf's ancestors are unknown, their
+/// siblings come from the path, and the hidden leaf itself comes out wrong (no caller reads it).
+/// The keys of the levels are public and so is the walk's order.
 #[cfg(quadric_mqom_memory = "low")]
-pub(crate) fn ct_walk(
-    params: &Params,
-    salt: &[u8],
+pub(crate) struct CtWalk<'a> {
+    params: Params,
+    salt: &'a [u8],
     e: usize,
-    known: &CtKnown,
-    mut visit: impl FnMut(usize, &[u8]),
-) {
-    let lambda = params.lambda();
-    let log2_n = params.log2_n() as usize;
-    let s = CT_PIECE_LOG2.min(log2_n);
-    let d = log2_n - s;
-    let ciphers: Vec<Cipher> = (0..log2_n)
-        .map(|j| tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j)))
-        .collect();
-    // the verifier's hidden leaf (as a node) and its sibling path
-    let (hidden, opened): (Option<usize>, &[u8]) = match known {
-        CtKnown::Signer { .. } => (None, &[]),
-        CtKnown::Verifier { path, i_star } => (Some(params.n_evals() + i_star), path),
-    };
-    let ancestor = |depth: usize| hidden.map(|h| h >> (log2_n - depth));
-    let sibling = |depth: usize| &opened[(log2_n - depth) * lambda..(log2_n - depth + 1) * lambda];
-    // path[t], the walk's node at depth t, and lefts[t], the left child of path[t − 1]
-    let mut path = wipe::Scratch::zeroed((d + 1) * lambda);
-    let mut lefts = wipe::Scratch::zeroed((d + 1) * lambda);
-    if let CtKnown::Signer { mseed, .. } = known {
-        path[..lambda].copy_from_slice(mseed);
+    lambda: usize,
+    log2_n: usize,
+    /// `log2` of the leaves of a piece.
+    s: usize,
+    /// The depth of the pieces' roots.
+    d: usize,
+    /// The ciphers of the levels of the pieces, `d..d + s`.
+    ciphers: Vec<Cipher>,
+    /// The verifier's hidden leaf as a node, and its sibling path.
+    hidden: Option<usize>,
+    opened: &'a [u8],
+    /// The signer's δ, the difference of the root's children.
+    delta: Option<&'a [u8]>,
+    /// `path[t]`, the walk's node at depth t, and `lefts[t]`, the left child of `path[t − 1]`.
+    path: wipe::Scratch,
+    lefts: wipe::Scratch,
+    piece: wipe::Scratch,
+    scratch: wipe::Scratch,
+    /// The next piece.
+    r: usize,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl<'a> CtWalk<'a> {
+    pub(crate) fn new(params: &Params, salt: &'a [u8], e: usize, known: &CtKnown<'a>) -> Self {
+        let lambda = params.lambda();
+        let log2_n = params.log2_n() as usize;
+        let s = CT_PIECE_LOG2.min(log2_n);
+        let d = log2_n - s;
+        let ciphers: Vec<Cipher> = (d..log2_n)
+            .map(|j| tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j)))
+            .collect();
+        let (hidden, opened, delta): (Option<usize>, &'a [u8], Option<&'a [u8]>) = match known {
+            CtKnown::Signer { delta, .. } => (None, &[], Some(delta)),
+            CtKnown::Verifier { path, i_star } => (Some(params.n_evals() + i_star), path, None),
+        };
+        let mut path = wipe::Scratch::zeroed((d + 1) * lambda);
+        if let CtKnown::Signer { mseed, .. } = known {
+            path[..lambda].copy_from_slice(mseed);
+        }
+        Self {
+            params: *params,
+            salt,
+            e,
+            lambda,
+            log2_n,
+            s,
+            d,
+            ciphers,
+            hidden,
+            opened,
+            delta,
+            path,
+            lefts: wipe::Scratch::zeroed((d + 1) * lambda),
+            piece: wipe::Scratch::zeroed((2 << s) * lambda),
+            scratch: wipe::Scratch::zeroed(LEVEL_CHUNK.min(1 << (s - 1)) * lambda),
+            r: 0,
+        }
     }
-    let mut piece = wipe::Scratch::zeroed((2 << s) * lambda);
-    let mut scratch = wipe::Scratch::zeroed(LEVEL_CHUNK.min(1 << (s - 1)) * lambda);
-    for r in 0..1usize << d {
+
+    /// The hidden leaf's ancestor at `depth`, for the verifier.
+    fn ancestor(&self, depth: usize) -> Option<usize> {
+        self.hidden.map(|h| h >> (self.log2_n - depth))
+    }
+
+    /// The sibling of the hidden leaf's ancestor at `depth`, from the verifier's path.
+    fn sibling(&self, depth: usize) -> &'a [u8] {
+        let (lambda, log2_n) = (self.lambda, self.log2_n);
+        &self.opened[(log2_n - depth) * lambda..(log2_n - depth + 1) * lambda]
+    }
+
+    /// The next piece's first leaf and its leaves (λ bytes a leaf), or `None` once the walk is
+    /// done.
+    pub(crate) fn next_piece(&mut self) -> Option<(usize, &[u8])> {
+        let (lambda, s, d, r) = (self.lambda, self.s, self.d, self.r);
+        if r == 1 << d {
+            return None;
+        }
+        self.r += 1;
         let start = if r == 0 { 1 } else { d - changed_bit(r) };
         for t in start..=d {
             let node = (1 << t) + (r >> (d - t));
-            let (done, rest) = path.split_at_mut(t * lambda);
+            let ancestor = self.ancestor(t);
+            let opened = (Some(node ^ 1) == ancestor).then(|| self.sibling(t));
+            let (done, rest) = self.path.split_at_mut(t * lambda);
             let out = &mut rest[..lambda];
             let parent = &done[(t - 1) * lambda..];
-            if Some(node) == ancestor(t) {
+            if Some(node) == ancestor {
                 // unknown to the verifier: below it only the siblings of the path are read
                 continue;
             }
-            if Some(node ^ 1) == ancestor(t) {
-                out.copy_from_slice(sibling(t));
+            if let Some(sibling) = opened {
+                out.copy_from_slice(sibling);
                 continue;
             }
-            let left = &mut lefts[t * lambda..(t + 1) * lambda];
+            let left = &mut self.lefts[t * lambda..(t + 1) * lambda];
             if node & 1 == 0 {
-                encrypt_ff(&ciphers[t - 1], parent, left);
+                // the cipher of the path's level t − 1, scheduled for this node (public key)
+                let cipher = tweaked_cipher(
+                    &self.params,
+                    self.salt,
+                    sel::DERIVE,
+                    index_identifier(self.e, t - 1),
+                );
+                encrypt_ff(&cipher, parent, left);
                 out.copy_from_slice(left);
             } else {
                 // the right child: the left one ⊕ δ below the root, ⊕ the parent below
-                let other: &[u8] = match (t, known) {
-                    (1, CtKnown::Signer { delta, .. }) => delta,
+                let other: &[u8] = match (t, self.delta) {
+                    (1, Some(delta)) => delta,
                     _ => parent,
                 };
                 for ((o, l), p) in out.iter_mut().zip(left.iter()).zip(other) {
@@ -762,32 +834,35 @@ pub(crate) fn ct_walk(
         }
         // the piece below path[d], level by level, as ct_expand and ct_partially_expand do
         let root = (1 << d) + r;
-        piece[lambda..2 * lambda].copy_from_slice(&path[d * lambda..(d + 1) * lambda]);
-        let hidden_here = Some(root) == ancestor(d);
+        self.piece[lambda..2 * lambda].copy_from_slice(&self.path[d * lambda..(d + 1) * lambda]);
+        let hidden_here = Some(root) == self.ancestor(d);
         for t in 0..s {
             derive_level(
-                &ciphers[d + t],
-                &mut piece,
+                &self.ciphers[t],
+                &mut self.piece,
                 1 << t,
                 1 << (t + 1),
                 lambda,
-                &mut scratch,
+                &mut self.scratch,
             );
             if hidden_here {
                 // the sibling of the hidden ancestor one level down, put back from the path
                 let depth = d + t + 1;
-                let sib = ancestor(depth).expect("the verifier's walk") ^ 1;
+                let sib = self.ancestor(depth).expect("the verifier's walk") ^ 1;
                 let local = (1 << (t + 1)) + sib - (root << (t + 1));
-                piece[local * lambda..(local + 1) * lambda].copy_from_slice(sibling(depth));
+                let sibling = self.sibling(depth);
+                self.piece[local * lambda..(local + 1) * lambda].copy_from_slice(sibling);
             }
         }
-        visit(r << s, &piece[(1 << s) * lambda..(2 << s) * lambda]);
+        Some((r << s, &self.piece[(1 << s) * lambda..(2 << s) * lambda]))
     }
 }
 
-/// `log2` of the leaves of the pieces of the big tree that the low-memory walk derives whole.
+/// `log2` of the leaves of the pieces of the big tree that the low-memory walk derives whole: 32,
+/// as a group of the leaf processing (`blc::GROUP`), whose blocks under one key are in flight
+/// together, the memory of a piece of 64 going to the walks in lockstep of the leaf commitments.
 #[cfg(quadric_mqom_memory = "low")]
-const OT_PIECE_LOG2: usize = 6;
+const OT_PIECE_LOG2: usize = 5;
 
 /// What the low-memory walk of the big tree starts from: the signer's master seed, or the
 /// verifier's opening (`T_open` nodes in the order of [`BigTree::path_nodes`]) and hidden leaves.

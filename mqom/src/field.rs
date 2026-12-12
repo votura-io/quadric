@@ -205,6 +205,17 @@ pub(crate) const fn times_xi5_word(x: u64) -> u64 {
     xtime_word(xtime_word(xtime_word(xtime_word(xtime_word(x)))))
 }
 
+/// The word of eight copies of `v`: a scalar broadcast to the eight lanes of a word (outside
+/// NEON, whose broadcasts load from memory).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    not(all(target_arch = "aarch64", target_feature = "neon"))
+))]
+#[inline(always)]
+pub(crate) const fn splat_byte(v: u8) -> u64 {
+    v as u64 * 0x0101_0101_0101_0101
+}
+
 /// Sums of lane-by-lane products over the extension field K, `Σ a_k ⊙ b_k` for vectors of
 /// lanes packed eight bytes a word (`mq::Lanes`), `W` words a vector: the low bytes `e0` and,
 /// for GF(2¹⁶), the high bytes `e1` in words of their own. A product of GF(2¹⁶) is three of
@@ -277,6 +288,64 @@ impl<const W: usize> LaneDot<W> {
             self.acc[0][w] ^= mul_word(a0[w], b0[w]);
             self.acc[1][w] ^= mul_word(a1[w], b1[w]);
             self.acc[2][w] ^= mul_word(a0[w] ^ a1[w], b0[w] ^ b1[w]);
+        }
+    }
+
+    /// Adds the products of GF(256) of the low words of `a` (W words) and the element `s` in every
+    /// lane. On NEON its byte is broadcast from memory (`LD1R`), never moved from a general
+    /// register, and the words of `a` are loaded and multiplied in assembly ([`neon::mul_add_by`]):
+    /// the low-memory mode's products by scalars, whose two factors are secret in signing.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(crate) fn add256_scalar(&mut self, a: &[u64], s: &u16) {
+        let a = a.first_chunk::<W>().unwrap();
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, every load reads one of the W words, and the broadcast
+        // reads the low byte of `s` (`neon::bytes_of`).
+        unsafe {
+            let b = neon::dup(neon::bytes_of(s).0);
+            for w in 0..W {
+                self.acc[0][w] = neon::mul_add_by(self.acc[0][w], &a[w], b);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let b = splat_byte(*s as u8);
+            for w in 0..W {
+                self.acc[0][w] ^= mul_word(a[w], b);
+            }
+        }
+    }
+
+    /// Adds the products of GF(2¹⁶) of `(a_lo, a_hi)` (W words each) and the element `s` in every
+    /// lane, its bytes broadcast as [`LaneDot::add256_scalar`]'s.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(crate) fn add65536_scalar(&mut self, a_lo: &[u64], a_hi: &[u64], s: &u16) {
+        let (a0, a1) = (
+            a_lo.first_chunk::<W>().unwrap(),
+            a_hi.first_chunk::<W>().unwrap(),
+        );
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        // SAFETY: NEON is in the target, every load reads one of the W words, and the broadcasts
+        // read the two bytes of `s`.
+        unsafe {
+            let (lo, hi) = neon::bytes_of(s);
+            let (y0, y1) = (neon::dup(lo), neon::dup(hi));
+            let y = (y0, y1, core::arch::aarch64::veorq_u8(y0, y1));
+            for w in 0..W {
+                let [c, l, m] = &mut self.acc;
+                (c[w], l[w], m[w]) = neon::mul_add16_by((c[w], l[w], m[w]), &a0[w], &a1[w], y);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let (b0, b1) = (splat_byte(*s as u8), splat_byte((*s >> 8) as u8));
+            for w in 0..W {
+                self.acc[0][w] ^= mul_word(a0[w], b0);
+                self.acc[1][w] ^= mul_word(a1[w], b1);
+                self.acc[2][w] ^= mul_word(a0[w] ^ a1[w], b0 ^ b1);
+            }
         }
     }
 
@@ -474,6 +543,26 @@ pub(crate) mod avx2 {
             }
         }
 
+        /// [`LaneDot::add256_scalar`](super::LaneDot::add256_scalar): `s` in every lane.
+        #[cfg(quadric_mqom_memory = "low")]
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        pub(crate) fn add256_scalar(&mut self, a: &[u64], s: &u16) {
+            self.add256(a, &[super::splat_byte(*s as u8); W]);
+        }
+
+        /// [`LaneDot::add65536_scalar`](super::LaneDot::add65536_scalar): `s` in every lane.
+        #[cfg(quadric_mqom_memory = "low")]
+        #[target_feature(enable = "avx2")]
+        #[inline]
+        pub(crate) fn add65536_scalar(&mut self, a_lo: &[u64], a_hi: &[u64], s: &u16) {
+            let (b0, b1) = (
+                [super::splat_byte(*s as u8); W],
+                [super::splat_byte((*s >> 8) as u8); W],
+            );
+            self.add65536(a_lo, a_hi, &b0, &b1);
+        }
+
         /// The sums of GF(256), into the W words of `out`.
         #[target_feature(enable = "avx2")]
         #[inline]
@@ -502,6 +591,8 @@ pub(crate) mod avx2 {
 /// The NEON steps of [`LaneDot`].
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon {
+    #[cfg(quadric_mqom_memory = "low")]
+    use core::arch::aarch64::uint8x16_t;
     use core::arch::aarch64::{
         uint8x8_t, uint16x8_t, vdup_n_p8, veor_u8, veorq_u16, vld1_u8, vmovn_u16, vmul_p8,
         vmull_p8, vreinterpret_p8_u8, vreinterpret_u8_p8, vreinterpretq_u16_p16, vshrn_n_u16,
@@ -536,6 +627,97 @@ mod neon {
     pub(super) unsafe fn mul_add(acc: uint16x8_t, a: &u64, b: &u64) -> uint16x8_t {
         // SAFETY: the caller's NEON.
         unsafe { veorq_u16(acc, clmul(load(a), load(b))) }
+    }
+
+    /// The addresses of the low and of the high byte of `s` (`e0` and `e1` of an element of
+    /// GF(2¹⁶), `e0` alone of GF(256)), on either byte order: the NEON code of this module does not
+    /// assume little endian, unlike the rest of the crate's.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(super) fn bytes_of(s: &u16) -> (*const u8, *const u8) {
+        let p = (s as *const u16).cast::<u8>();
+        if cfg!(target_endian = "little") {
+            (p, p.wrapping_add(1))
+        } else {
+            (p.wrapping_add(1), p)
+        }
+    }
+
+    /// The byte at `p` in all sixteen lanes of a 128-bit register, broadcast from memory (`LD1R`).
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(super) unsafe fn dup(p: *const u8) -> uint8x16_t {
+        // SAFETY: a readable byte (the caller's NEON).
+        unsafe { core::arch::aarch64::vld1q_dup_u8(p) }
+    }
+
+    /// `acc + a ⊙ y` for the lanes of a broadcast `y` ([`dup`]), unreduced. The word of `a` is
+    /// loaded and multiplied in assembly (`LD1`, `PMULL`, `EOR`, data-independent-time
+    /// instructions, DDI 0487 M.d C7.2.204, C7.2.258, C7.2.43), and only 128-bit registers pass in
+    /// and out: on AArch64 Linux the compiler had copied a 64-bit register holding a word of
+    /// lanes into another by `FMOV` (register) (C7.2.156), which DIT does not cover, where a copy
+    /// of a 128-bit register is `ORR` (vector) (C7.2.256), which it does.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(super) unsafe fn mul_add_by(mut acc: uint16x8_t, a: &u64, y: uint8x16_t) -> uint16x8_t {
+        // SAFETY: NEON instructions on registers and one load of the eight bytes of `a` (the
+        // caller's NEON), no flags, no stack.
+        unsafe {
+            core::arch::asm!(
+                "ld1 {{ {x:v}.8b }}, [{a}]",
+                "pmull {x:v}.8h, {x:v}.8b, {y:v}.8b",
+                "eor {acc:v}.16b, {acc:v}.16b, {x:v}.16b",
+                a = in(reg) a,
+                y = in(vreg) y,
+                acc = inout(vreg) acc,
+                x = out(vreg) _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        acc
+    }
+
+    /// [`mul_add16`] for the second factor broadcast, `(y0, y1, y0 + y1)` ([`dup`]), in assembly
+    /// as [`mul_add_by`]: the words `a0` and `a1` loaded, their sum and the three products, `LD1`,
+    /// `EOR` and `PMULL`.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    pub(super) unsafe fn mul_add16_by(
+        (mut c, mut l, mut m): (uint16x8_t, uint16x8_t, uint16x8_t),
+        a0: &u64,
+        a1: &u64,
+        (y0, y1, y01): (uint8x16_t, uint8x16_t, uint8x16_t),
+    ) -> (uint16x8_t, uint16x8_t, uint16x8_t) {
+        // SAFETY: NEON instructions on registers and loads of the eight bytes of `a0` and `a1`
+        // (the caller's NEON), no flags, no stack.
+        unsafe {
+            core::arch::asm!(
+                "ld1 {{ {x0:v}.8b }}, [{a0}]",
+                "ld1 {{ {x1:v}.8b }}, [{a1}]",
+                "pmull {p0:v}.8h, {x0:v}.8b, {y0:v}.8b",
+                "pmull {p1:v}.8h, {x1:v}.8b, {y1:v}.8b",
+                "eor {x0:v}.8b, {x0:v}.8b, {x1:v}.8b",
+                "eor {c:v}.16b, {c:v}.16b, {p0:v}.16b",
+                "pmull {p2:v}.8h, {x0:v}.8b, {y01:v}.8b",
+                "eor {l:v}.16b, {l:v}.16b, {p1:v}.16b",
+                "eor {m:v}.16b, {m:v}.16b, {p2:v}.16b",
+                a0 = in(reg) a0,
+                a1 = in(reg) a1,
+                y0 = in(vreg) y0,
+                y1 = in(vreg) y1,
+                y01 = in(vreg) y01,
+                c = inout(vreg) c,
+                l = inout(vreg) l,
+                m = inout(vreg) m,
+                x0 = out(vreg) _,
+                x1 = out(vreg) _,
+                p0 = out(vreg) _,
+                p1 = out(vreg) _,
+                p2 = out(vreg) _,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        (c, l, m)
     }
 
     /// The three unreduced sums of a GF(2¹⁶) product added: `a0b0`, `a1b1`, `(a0 + a1)(b0 + b1)`.

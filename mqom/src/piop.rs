@@ -181,7 +181,9 @@ macro_rules! lane_kernels {
         /// `acc_k = Σ_{j ≥ k} Â[j][k]·xl_j` (`mq::transposed_products`): `z0 = Σ_k x0_k ⊙ acc_k`
         /// and `z1 = Σ_k acc_k ⊙ lift(x_k) + t1_k ⊙ x0_k`, with `t1_k = acc_k(lane τ) + b̂_k`, into
         /// vector `v` of `z0` and `z1`, lane by lane. The scalars `lift(x_k)` and `t1_k` are the
-        /// same in every lane, broadcast here rather than stored.
+        /// same in every lane, broadcast here rather than stored, on NEON from memory (`LD1R`): a
+        /// secret moved from a general register into the vector registers would take `FMOV`
+        /// (general), which DIT does not cover.
         $(#[$attr])*
         #[cfg(quadric_mqom_memory = "low")]
         #[allow(clippy::too_many_arguments)]
@@ -197,22 +199,22 @@ macro_rules! lane_kernels {
         ) {
             let n = lifted.len();
             lane_dot::<W>(ext, (0..n).map(|k| (k, k)), x0, acc, z0, v);
+            // the scalars by reference: on NEON broadcast from memory
             let mut d = $dot::<W>::new();
             match ext {
                 Ext::Gf256 => {
                     for k in 0..n {
-                        d.add256(acc.vector(k).0, &[splat(lifted[k]); W]);
-                        d.add256(&[splat(t1[k]); W], x0.vector(k).0);
+                        d.add256_scalar(acc.vector(k).0, &lifted[k]);
+                        d.add256_scalar(x0.vector(k).0, &t1[k]);
                     }
                     d.finish256(z1.vector_mut(v).0);
                 }
                 Ext::Gf65536 => {
                     for k in 0..n {
                         let (a_lo, a_hi) = acc.vector(k);
-                        let (l, t) = (lifted[k], t1[k]);
-                        d.add65536(a_lo, a_hi, &[splat(l); W], &[splat(l >> 8); W]);
+                        d.add65536_scalar(a_lo, a_hi, &lifted[k]);
                         let (x_lo, x_hi) = x0.vector(k);
-                        d.add65536(&[splat(t); W], &[splat(t >> 8); W], x_lo, x_hi);
+                        d.add65536_scalar(x_lo, x_hi, &t1[k]);
                     }
                     let (lo, hi) = z1.vector_mut(v);
                     d.finish65536(lo, hi);
@@ -222,7 +224,7 @@ macro_rules! lane_kernels {
 
         /// The low-memory mode's [`lane_vz`] for one equation, from its column sums
         /// `acc_k = Σ_{j ≥ k} Â[j][k]·v_x,j`: `Σ_k acc_k ⊙ v_x,k + r·Σ_j b̂_j·v_x,j + ŷ·r²` into
-        /// vector `v` of `out`, lane by lane, `b̂` and `ŷ` broadcast here.
+        /// vector `v` of `out`, lane by lane, `b̂` and `ŷ` broadcast here (as [`lane_z_row`]'s).
         $(#[$attr])*
         #[cfg(quadric_mqom_memory = "low")]
         #[allow(clippy::too_many_arguments)]
@@ -248,19 +250,19 @@ macro_rules! lane_kernels {
             match ext {
                 Ext::Gf256 => {
                     for j in 0..n {
-                        d.add256(&[splat(b[j]); W], vx.vector(j).0);
+                        d.add256_scalar(vx.vector(j).0, &b[j]);
                     }
                     d.finish256(sums.vector_mut(1).0);
-                    e.add256(&[splat(y); W], r2_lo);
+                    e.add256_scalar(r2_lo, &y);
                 }
                 Ext::Gf65536 => {
                     for j in 0..n {
                         let (v_lo, v_hi) = vx.vector(j);
-                        d.add65536(&[splat(b[j]); W], &[splat(b[j] >> 8); W], v_lo, v_hi);
+                        d.add65536_scalar(v_lo, v_hi, &b[j]);
                     }
                     let (lo, hi) = sums.vector_mut(1);
                     d.finish65536(lo, hi);
-                    e.add65536(&[splat(y); W], &[splat(y >> 8); W], r2_lo, r2_hi);
+                    e.add65536_scalar(r2_lo, r2_hi, &y);
                 }
             }
             let mut acc2 = Lanes::zeroed(ext, 2, lanes);
@@ -298,13 +300,6 @@ macro_rules! lane_kernels {
             lane_dot::<W>(ext, (0..m_hat).map(|i| (i, i)), g, z, out, v);
         }
     };
-}
-
-/// The word of eight copies of the byte `v as u8`: a scalar broadcast to every lane of a word.
-#[cfg(quadric_mqom_memory = "low")]
-#[inline(always)]
-fn splat(v: u16) -> u64 {
-    u64::from(v as u8) * 0x0101_0101_0101_0101
 }
 
 /// The kernels on [`LaneDot`].
@@ -418,6 +413,21 @@ fn lane_vz<const W: usize>(
     portable::lane_vz::<W>(ext, t, vx, b, y, r, r2, n, m_hat, tau)
 }
 
+/// The bytes that [`compute_alpha`] and [`recompute_alpha0`] hold beside the expanded equations,
+/// a lower bound: two vectors of lanes for every row of every equation (in τ lanes: `t0` and the
+/// broadcast `t1`, or the products and the broadcast `b̂`), one for every unknown (`lift(x)`, or
+/// `v_x`), and an element for every row (`t1`, or `b̂`).
+#[cfg(all(
+    not(quadric_mqom_memory = "low"),
+    target_os = "linux",
+    target_env = "gnu"
+))]
+pub(crate) fn heap_bytes(params: &Params) -> usize {
+    let (n, rows) = (params.n(), params.m_hat() * params.n());
+    let vector = params.tau().div_ceil(8) * 8 * params.ext_bytes();
+    (2 * rows + n) * vector + 2 * rows
+}
+
 /// `ComputePAlpha` (Algorithm 5): the serialized `α0[e]` and `α1[e]` of every repetition, `x`
 /// serialized. The products run over the τ repetitions at once, lane by lane ([`LaneDot`]).
 #[cfg(not(quadric_mqom_memory = "low"))]
@@ -434,8 +444,8 @@ pub(crate) fn compute_alpha(
         params.m_hat(),
         params.tau(),
     );
-    let lifted_x: wipe::Secret<Vec<u16>> =
-        wipe::Secret::new((0..n).map(|j| base.lift(base.get(x, j))).collect());
+    let lifted_x: wipe::SecretVec<u16> =
+        wipe::SecretVec::from_vec((0..n).map(|j| base.lift(base.get(x, j))).collect());
     // the lanes x0[e] and, in lane τ, lift(x): one product by the equations gives t0[e] = Âx0[e]
     // and Â·lift(x), so t1 = Âx + b̂ (one more lane is one more word only for τ = 16)
     let mut xl = com.x0.relaned(tau + 1);
@@ -443,7 +453,7 @@ pub(crate) fn compute_alpha(
         xl.set(k, tau, v);
     }
     let t = eqs.rows(&xl);
-    let t1: wipe::Secret<Vec<u16>> = wipe::Secret::new(
+    let t1: wipe::SecretVec<u16> = wipe::SecretVec::from_vec(
         (0..m_hat * n)
             .map(|v| t.get(v, tau) ^ eqs.b(v / n, v % n))
             .collect(),
@@ -462,8 +472,8 @@ pub(crate) fn compute_alpha(
     let s0 = with_words!(words, lane_batch(ext, &g, &z0, eta, m_hat, tau));
     let s1 = with_words!(words, lane_batch(ext, &g, &z1, eta, m_hat, tau));
     (
-        batched(params, &s0, com.u0.iter().map(|u| u.as_slice())),
-        batched(params, &s1, com.u1.iter().map(|u| u.as_slice())),
+        batched(params, &s0, com.u0.iter().map(|u| &u[..])),
+        batched(params, &s1, com.u1.iter().map(|u| &u[..])),
     )
 }
 
@@ -587,17 +597,22 @@ fn lane_row<const W: usize>(
 const PASS_BYTES: usize = 16 * 1024;
 
 /// The number of equations of a pass, their column sums and streams within [`PASS_BYTES`], at
-/// least one. A stream holds a key schedule and a batch of blocks (at most 32).
+/// least one. A stream holds a key schedule and a batch of blocks (at most 32), its cipher counted
+/// as the 992 bytes of 0.1.4's ([`crate::rijndael::CIPHER_ROOM`]), so that a pass takes as many
+/// equations as in 0.1.4 whatever the backend, for a stream smaller by the difference.
 #[cfg(quadric_mqom_memory = "low")]
 fn equations_per_pass(params: &Params, words: usize) -> usize {
     let sums = params.n() * words * 8 * params.ext_bytes();
-    let stream = core::mem::size_of::<crate::mq::EquationStream>() + 32 * params.lambda();
+    let stream = core::mem::size_of::<crate::mq::EquationStream>()
+        - core::mem::size_of::<crate::rijndael::Cipher>()
+        + crate::rijndael::CIPHER_ROOM
+        + 32 * params.lambda();
     (PASS_BYTES / (sums + stream)).clamp(1, params.m_hat())
 }
 
 /// The η sums `Σ_i Γ[e][r][i]·z_i[e]` of every repetition (in lanes) for each batch of `zs` (m̂
-/// vectors each): `Γ[e] = XOF_8(com1[e])` read a row at a time from τ sponges, so that no Γ is
-/// ever whole.
+/// vectors each): `Γ[e] = XOF_8(com1[e])` read a row at a time from the τ calls, so that no Γ is
+/// ever whole, the calls of a batch of repetitions in lockstep ([`crate::xof::GammaReaders`]).
 #[cfg(quadric_mqom_memory = "low")]
 fn gammas_streamed<'a>(
     params: &Params,
@@ -606,23 +621,35 @@ fn gammas_streamed<'a>(
     lanes: usize,
 ) -> Vec<Lanes> {
     let (ext, eta, m_hat) = (params.ext(), params.eta(), params.m_hat());
-    let mut readers: Vec<crate::xof::Reader> = com1
-        .map(|c| {
-            let mut h = crate::xof::Xof::new(params.lambda(), domain::GAMMA);
-            h.update(c);
-            h.reader()
-        })
-        .collect();
-    let mut row = vec![0u8; m_hat * params.ext_bytes()];
+    let com1: Vec<&[u8]> = com1.map(Vec::as_slice).collect();
+    let tau = com1.len();
+    let width = crate::xof::lockstep_width();
+    // the calls of batch b are the repetitions b·w.., its spare calls repeating its last one
+    let mut readers = crate::xof::GammaReaders::new(params.lambda(), domain::GAMMA, &com1, width);
+    let row_bytes = m_hat * params.ext_bytes();
+    // a row of each call of a batch, side by side
+    let mut rows = vec![0u8; width * row_bytes];
     let mut g = Lanes::zeroed(ext, m_hat, lanes);
     let words = g.words();
     let mut outs: Vec<Lanes> = zs.iter().map(|_| Lanes::zeroed(ext, eta, lanes)).collect();
     for r in 0..eta {
         g.clear();
-        for (e, reader) in readers.iter_mut().enumerate() {
-            reader.read(&mut row);
-            for i in 0..m_hat {
-                g.set(i, e, ext.get(&row, i));
+        for b in 0..tau.div_ceil(width) {
+            {
+                // the rows as an array of slices: no allocation a read
+                let mut each = rows.chunks_exact_mut(row_bytes);
+                let mut refs: [&mut [u8]; 4] =
+                    core::array::from_fn(|_| each.next().unwrap_or_default());
+                readers.read(b, &mut refs[..width]);
+            }
+            for (k, row) in rows
+                .chunks_exact(row_bytes)
+                .enumerate()
+                .take((tau - b * width).min(width))
+            {
+                for i in 0..m_hat {
+                    g.set(i, b * width + k, ext.get(row, i));
+                }
             }
         }
         for (z, out) in zs.iter().zip(outs.iter_mut()) {
@@ -650,8 +677,8 @@ pub(crate) fn compute_alpha(
         params.m_hat(),
         params.tau(),
     );
-    let lifted_x: wipe::Secret<Vec<u16>> =
-        wipe::Secret::new((0..n).map(|j| base.lift(base.get(x, j))).collect());
+    let lifted_x: wipe::SecretVec<u16> =
+        wipe::SecretVec::from_vec((0..n).map(|j| base.lift(base.get(x, j))).collect());
     // lift(x) in lane τ, so that the column sums of the lanes give those of lift(x) too
     for (k, &v) in lifted_x.iter().enumerate() {
         com.x0.set(k, tau, v);
@@ -661,7 +688,7 @@ pub(crate) fn compute_alpha(
     let mut z0 = Lanes::zeroed(ext, m_hat, lanes);
     let mut z1 = Lanes::zeroed(ext, m_hat, lanes);
     let per = equations_per_pass(params, words);
-    let mut t1 = wipe::Secret::new(vec![0u16; n]);
+    let mut t1 = wipe::SecretVec::from_vec(vec![0u16; n]);
     for first in (0..m_hat).step_by(per) {
         let count = per.min(m_hat - first);
         // the seeds of this pass's equations only
@@ -687,8 +714,8 @@ pub(crate) fn compute_alpha(
     // α0[e] = u0[e] + Γ[e]·z0[e] and α1[e] = u1[e] + Γ[e]·z1[e], the lane τ left out
     let sums = gammas_streamed(params, com.com1.iter(), &[&z0, &z1], lanes);
     (
-        batched(params, &sums[0], com.u0.iter().map(|u| u.as_slice())),
-        batched(params, &sums[1], com.u1.iter().map(|u| u.as_slice())),
+        batched(params, &sums[0], com.u0.iter().map(|u| &u[..])),
+        batched(params, &sums[1], com.u1.iter().map(|u| &u[..])),
     )
 }
 
