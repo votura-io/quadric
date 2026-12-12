@@ -50,7 +50,8 @@ pub(crate) fn s_and_p3<F: Field>(
     let (v, m) = (params.v(), params.m());
     // the bytes of an entry
     let mb = F::bytes(m);
-    // O[k][j] is element j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v]
+    // O[k][j] is element j·v + k: the tables of column j are o_tables[j·v..(j + 1)·v], in
+    // `wipe::Secret`, which wipes each table by its two halves of 16 bytes (as `Evaluation` says)
     let o_tables = Secret::new(b.tables::<F>(o));
     let mut s = p2;
     // the entries (k, i) of P1, k ≤ i, or every entry of row i of P1 + P1ᵀ, one after another

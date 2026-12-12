@@ -403,8 +403,8 @@ fn expand_seed(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> ([u8; PK_SEED_BYT
 
 /// The elements of `O` from its encoding `o`, the scalars of the products by `O`: one a byte, in
 /// a buffer wiped on drop.
-fn oil_elements(params: &Params, o: &[u8]) -> wipe::Secret<Vec<u8>> {
-    wipe::Secret::new(if params.gf16() {
+fn oil_elements(params: &Params, o: &[u8]) -> wipe::SecretVec<u8> {
+    wipe::SecretVec::from_vec(if params.gf16() {
         gf16::unpack(o)
     } else {
         o.to_vec()
@@ -440,11 +440,13 @@ pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
 /// they return ([`wipe::wipe_stack`]): two and a half to three times what they use in an optimized
-/// build, which was at most 2,992 bytes on AArch64 macOS and 3,176 on x86-64 Linux with AVX2, both
-/// for signing uov-Is from the seed (rustc 1.100, 2026-12-10, side-channel-toolkit's
-/// `stack_depth` over the four operations of the four sets with the feature `constant-time`, the
-/// most of three fresh threads, without the feature `zeroize`). A larger wipe would only cost
-/// stack: a thread that runs these needs about this much more.
+/// build, which was at most 2,928 bytes on AArch64 macOS (signing uov-Is from the seed) and 3,176
+/// on x86-64 Linux with AVX2 (key generation of uov-Ip with the feature `constant-time`), as the
+/// test `stack_wipe_covers_the_operations` measures them (rustc 1.100, 2026-12-12,
+/// side-channel-toolkit's `stack_depth` over the four operations of the four sets, with and
+/// without the feature `constant-time`, the most of three new threads, without the feature
+/// `zeroize`). A larger wipe would only cost stack: a thread that runs these needs about this much
+/// more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -704,8 +706,8 @@ fn sign_core<F: Field>(
     h.finalize_xof().read(&mut t);
     h_vinegar.update(seed);
     // the vinegar as its encoding, and over GF(16) also one element a byte for the tables
-    let mut encoded = wipe::Secret::new(vec![0u8; F::bytes(v)]);
-    let mut vinegar = wipe::Secret::new(vec![0u8; if F::PACKED { v } else { 0 }]);
+    let mut encoded = wipe::SecretVec::from_vec(vec![0u8; F::bytes(v)]);
+    let mut vinegar = wipe::SecretVec::from_vec(vec![0u8; if F::PACKED { v } else { 0 }]);
     for attempt in 0..MAX_ATTEMPTS {
         let mut hv = h_vinegar.clone();
         // MAX_ATTEMPTS = 256: the counter is one byte
@@ -717,6 +719,8 @@ fn sign_core<F: Field>(
         } else {
             &encoded
         };
+        // the tables in `wipe::Secret`, which wipes each by its two halves of 16 bytes (as `xt`
+        // of `Evaluation`)
         let vt = wipe::Secret::new(b.tables::<F>(values));
         let l = wipe::Scratch::from_vec(linear(b, &vt));
         let mut rhs = wipe::Scratch::from_vec(matrix::vinegar_part::<F>(b, p, p1, &vt));
@@ -724,7 +728,7 @@ fn sign_core<F: Field>(
         let Some(x) = matrix::solve::<F>(b, m, &l, &rhs) else {
             continue;
         };
-        let x = wipe::Secret::new(x);
+        let x = wipe::SecretVec::from_vec(x);
         // s = vinegar + O x, column j of O being the vector o[j·v..(j + 1)·v] of the layout, the
         // encoding of the first v elements of the signature
         let mut sv = encoded.to_vec();
@@ -878,6 +882,15 @@ impl CompressedSecretKey {
     }
 }
 
+/// The bytes of the encodings of the rows of `P1 ‖ P2` that the expansion of a uov-Is public key
+/// takes from the stream before it unpacks them ([`CompressedPublicKey::expand`]). 0.2.3 stored
+/// the whole key as its encoding first and unpacked it into a second buffer, which took 1.04 to
+/// 1.05 times the time of 0.2.2 on the Apple M4. A row at a time took 1.03 to 1.07 times the
+/// time of 0.2.3 on an AMD EPYC (Zen 3). With chunks of 16 KiB the expansion takes 0.90 to 0.91
+/// times the time of 0.2.3 on the M4 and 0.97 to 0.98 on the EPYC (both versions in one process,
+/// alternated call by call, 2026-12-12).
+const EXPAND_CHUNK: usize = 16 * 1024;
+
 /// A compressed public key `pk_seed ‖ P3` (`cpk_t`), the public key of the pkc and pkc-skc
 /// formats, kept as its encoding (two elements a byte over GF(16)).
 #[derive(Clone, PartialEq, Eq)]
@@ -930,12 +943,32 @@ impl CompressedPublicKey {
     }
 
     /// The expanded public key (`expand_pk`): `P1 ‖ P2` from the seed, then `P3`. The stream
-    /// goes straight into the rows of the key, as their encodings.
+    /// goes straight into the rows of the key, as their encodings. Over GF(16), where the key
+    /// keeps one element a byte, the rows of `P1 ‖ P2` go through a buffer of 16 KiB and are
+    /// unpacked from there, and `P3` from this key.
     pub fn expand(&self) -> PublicKey {
         let p = &self.params;
         let (n, v, mb) = (p.n(), p.v(), p.bytes_of(p.m()));
         let mut p1 = prng::Ctr::new(&self.pk_seed);
         let mut p2 = prng::Ctr::at(&self.pk_seed, p.p1_bytes());
+        if p.gf16() {
+            let mut upper = Aligned::with_capacity(2 * p.expanded_pk_bytes());
+            let mut chunk = Aligned::with_capacity(EXPAND_CHUNK.max(n * mb));
+            for j in 0..v {
+                let len = (v - j + p.m()) * mb;
+                if chunk.len() + len > EXPAND_CHUNK {
+                    gf16::unpack_append(upper.vec(), &chunk);
+                    chunk.clear();
+                }
+                p1.append(chunk.vec(), (v - j) * mb);
+                p2.append(chunk.vec(), p.m() * mb);
+            }
+            gf16::unpack_append(upper.vec(), &chunk);
+            // the rows of `P3` one after another: its whole upper triangle
+            debug_assert_eq!(self.p3.len(), matrix::tri_offset(p.m(), p.m(), p.m(), mb));
+            gf16::unpack_append(upper.vec(), &self.p3);
+            return PublicKey { params: *p, upper };
+        }
         let mut rows = Aligned::with_capacity(p.expanded_pk_bytes());
         for j in 0..v {
             p1.append(rows.vec(), (v - j) * mb);
@@ -996,6 +1029,10 @@ impl CompressedPublicKey {
 /// may be secret (crate docs, "Side channels"): the point's tables and the partial sums are wiped.
 struct Evaluation<F: Field> {
     b: gf256::Backend,
+    /// The tables of the point. `wipe::Secret` wipes each table by its two halves of 16 bytes,
+    /// half the writes of `wipe::SecretVec`'s eight bytes a write, and the vector never grows:
+    /// 0.02 to 0.09 % fewer instructions a verification, and 0.1 % a key generation and an
+    /// expansion of the seed of uov-Is for the tables of `O` (Cachegrind on x86-64, 2026-12-12).
     xt: wipe::Secret<Vec<gf256::MulTable>>,
     y: Vec<u8>,
     tmp: wipe::Scratch,
@@ -1589,4 +1626,95 @@ mod tests {
         let other = Signature::new(&Params::IP, vec![0; Params::IP.n()], salt).expect("ip");
         assert!(!expanded.verify(b"m", &other) && !pair.public.verify(b"m", &other));
     }
+
+    /// [`STACK_WIPE`] covers the stack that key generation, the expansion of a seed and both
+    /// signers use, with [`STACK_MARGIN`] to spare: the deepest byte that each writes below its
+    /// caller, measured by side-channel-toolkit's paint ([`wipe::stack_depth`]), the most of three
+    /// new threads (a first call in a thread can go deeper), for every parameter set. Only in an
+    /// optimized build, and without the feature `zeroize`, whose own overwriting of `STACK_WIPE`
+    /// bytes the paint would count:
+    /// `cargo test --release -p quadric-uov --no-default-features --features std,constant-time
+    /// --lib stack_wipe_covers_the_operations -- --nocapture`, which keeps the run-time detection
+    /// of the vector backends (`std`), takes the paths of `constant-time` and prints the depths.
+    #[test]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))]
+    #[cfg_attr(
+        any(debug_assertions, feature = "zeroize"),
+        ignore = "a release build without the feature zeroize only: a build with debug assertions \
+                  uses more stack, and the stack wipe of zeroize writes STACK_WIPE bytes itself"
+    )]
+    fn stack_wipe_covers_the_operations() {
+        use core::hint::black_box;
+        let most_of_three = |f: &(dyn Fn() + Sync)| {
+            (0..3)
+                .map(|_| {
+                    std::thread::scope(|s| s.spawn(|| wipe::stack_depth::<65536>(f)).join())
+                        .expect("thread")
+                })
+                .max()
+                .expect("three")
+        };
+        let seed = [7u8; SK_SEED_BYTES];
+        let salt = [1u8; SALT_BYTES];
+        let msg = [0x42u8; 32];
+        let mut deepest = 0;
+        for &p in Params::ALL {
+            let key = SecretKey::from_seed(&p, &seed);
+            let compressed = CompressedSecretKey::new(&p, &seed);
+            let depths = [
+                (
+                    "key generation",
+                    most_of_three(&|| {
+                        drop(black_box(keygen_from_seed(black_box(&p), black_box(&seed))))
+                    }),
+                ),
+                (
+                    "the expansion of the seed",
+                    most_of_three(&|| {
+                        drop(black_box(SecretKey::from_seed(
+                            black_box(&p),
+                            black_box(&seed),
+                        )))
+                    }),
+                ),
+                (
+                    "signing with the expanded key",
+                    most_of_three(&|| drop(black_box(key.sign_with_salt(black_box(&msg), &salt)))),
+                ),
+                (
+                    "signing from the seed",
+                    most_of_three(&|| {
+                        drop(black_box(compressed.sign_with_salt(black_box(&msg), &salt)))
+                    }),
+                ),
+            ];
+            for (name, depth) in depths {
+                println!("{} {name}: {depth} bytes", p.name());
+                assert!(
+                    depth + STACK_MARGIN <= STACK_WIPE,
+                    "{} {name}: {depth} bytes of stack, more than {} − {STACK_MARGIN}",
+                    p.name(),
+                    STACK_WIPE
+                );
+                deepest = deepest.max(depth);
+            }
+        }
+        println!("deepest: {deepest} bytes, of {STACK_WIPE} wiped");
+    }
+
+    /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`], as
+    /// quadric-mayo's: more than the 520 bytes by which the depth on AArch64 macOS changed from run
+    /// to run there. The deepest operation measured 3,176 bytes on x86-64 with AVX2 (key generation
+    /// of uov-Ip with `constant-time`) and 2,928 on AArch64 macOS (signing uov-Is from the seed,
+    /// 2026-12-12), so a change that deepens it by about 3,480 bytes fails the test while the wipe
+    /// still covers the stack.
+    const STACK_MARGIN: usize = 1536;
 }

@@ -3,6 +3,41 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- A test that holds `STACK_WIPE` to the stack that key generation, the expansion of a seed and
+  both signers use, measured for each parameter set with side-channel-toolkit's
+  `wipe::stack_depth` in a release build without the feature `zeroize`, the most of three new
+  threads (`stack_wipe_covers_the_operations`, ignored in other builds): it fails when an
+  operation comes within 1,536 bytes of the 8 KiB that the wipe covers.
+
+### Changed
+
+- The expansion of a uov-Is public key takes the rows of `P1 ‖ P2` from the stream into a buffer
+  of 16 KiB at a time and unpacks them from there, and unpacks `P3` from the compressed key in one
+  pass. 0.2.3 wrote the whole key as its encoding first and then unpacked it into a second buffer,
+  which made the expansion take 1.04 to 1.05 times the time of 0.2.2 on the Apple M4. It now takes
+  0.90 to 0.91 times the time of 0.2.3 there (0.95 to 0.96 of 0.2.2), and 0.97 to 0.98 on an AMD
+  EPYC (Zen 3), where unpacking a row at a time took 1.03 to 1.07 times as long as 0.2.3 (each
+  pair of versions in one process, alternated call by call). The expanded key is the same, byte
+  for byte.
+- The vectors of secret bytes (the elements of `O` from its encoding, the vinegar vector as its
+  encoding and one element a byte, the solution of each linear system) are side-channel-toolkit's
+  `wipe::SecretVec` instead of `wipe::Secret<Vec<u8>>`: wiped eight bytes per volatile write rather
+  than one, the allocation a vector moves out of when it grows wiped too. Signing from the seed
+  takes 0.3 to 0.6 % fewer instructions on x86-64 (Cachegrind) and 1 to 3 % less time on the M4, key
+  generation, the expansion of a seed and signing with the expanded key up to 0.1 % fewer
+  instructions, and verification as many as before (within 24 a call). The vectors of multiplication
+  tables stay in `wipe::Secret`, which wipes each table by its two halves of 16 bytes, half the
+  writes of `SecretVec`.
+- The stack figures of the documentation are the new test's: at most 3,176 bytes on x86-64 with AVX2
+  (key generation of uov-Ip with `constant-time`) and 2,928 on AArch64 macOS (signing uov-Is from
+  the seed). One probe of the same operations, run on 0.2.3 and on this version in one session,
+  measures the same depths for both on x86-64, and on AArch64 too but for signing uov-V with the
+  expanded key, 48 bytes deeper.
+
 ## [0.2.3] - 2026-12-11
 
 ### Changed

@@ -186,8 +186,9 @@ compressed secret key and the `O` it expands to sign, the vinegar vector and its
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
 and signing then overwrite 8 KiB of stack below their frames, two and a half to three times what
-they use (at most 3,064 bytes, signing uov-Is from the seed on x86-64 with AVX2, and 2,896 on
-AArch64), which held copies of secrets that no type owns.
+they use (at most 3,176 bytes on x86-64 with AVX2, for key generation of uov-Ip with
+`constant-time`, and 2,928 on AArch64 macOS, for signing uov-Is from the seed, as the test
+`stack_wipe_covers_the_operations` measures them), which held copies of secrets that no type owns.
 Wiping is best effort: the compiler may copy a secret where no wiped object reaches.
 
 ## Features
@@ -280,8 +281,10 @@ the seed) and verification 1.18 (expanded key) and 1.19 (compressed key) times l
 which kept the elements of GF(16) one a byte inside, measured again after the alignment of the key
 buffers (two runs of each alternated), signing takes 1.36 times less time (1.37 from the seed),
 verification with the compressed key 1.24 times less and key generation 1.14 times less, and the
-expansion of the public key 1.10 times as long. The feature `constant-time` costs signing 12 % here
-(4 % from the seed), and the other operations differ by up to 3.1 % either way.
+expansion of the public key 1.10 times as long. Since 0.2.4 the expansion takes 0.90 to 0.91 times
+the time of 0.2.3 (the two versions in one process, alternated call by call), so the table's 27.4 µs
+is 0.2.3's. The feature `constant-time` costs signing 12 % here (4 % from the seed), and the other
+operations differ by up to 3.1 % either way.
 
 On x86-64 the crate was measured on an AMD EPYC Milan (Zen 3) virtual machine shared with other
 users, under a load average of 99 to 115, so the times are slower than on an idle machine and only

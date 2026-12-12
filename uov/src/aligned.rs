@@ -45,6 +45,12 @@ impl Aligned {
         a
     }
 
+    /// Empties the buffer and keeps its allocation, so that the next bytes start at the same
+    /// aligned place.
+    pub(crate) fn clear(&mut self) {
+        self.buf.truncate(self.start);
+    }
+
     /// The vector, to append the bytes to within the capacity given at creation. Past it the
     /// vector would move and its bytes lose their alignment, which costs only speed (debug builds
     /// check it).
