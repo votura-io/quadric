@@ -340,6 +340,8 @@ pub(crate) struct SignBuffers {
     pub(crate) pv: wipe::Secret<Vec<u64>>,
     /// `P1ᵀ Vᵀ`, without `L` only, and not in the vector backends, which add it to `pv`.
     pub(crate) pt: wipe::Secret<Vec<u64>>,
+    /// Whether no attempt has used the buffers since their allocation, which zeroed them.
+    fresh: bool,
 }
 
 impl SignBuffers {
@@ -352,7 +354,20 @@ impl SignBuffers {
             vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
             pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
             pt: wipe::Secret::new(vec![0u64; if use_l || !portable { 0 } else { v * k * mvl }]),
+            fresh: true,
         }
+    }
+
+    /// Zero buffers for an attempt, which accumulates into them: zeroed again only after an
+    /// attempt that failed, the allocation having zeroed them for the first.
+    pub(crate) fn start_attempt(&mut self) {
+        if !self.fresh {
+            self.m.fill(0);
+            self.vpv.fill(0);
+            self.pv.fill(0);
+            self.pt.fill(0);
+        }
+        self.fresh = false;
     }
 }
 
@@ -375,11 +390,8 @@ pub(crate) fn m_and_vpv<const L: usize, const K: usize, const O: usize>(
 ) {
     let v = p.v();
     debug_assert!(p.k() == K && p.o() == O);
-    let SignBuffers { m, vpv, pv, pt } = buf;
-    m.fill(0);
-    vpv.fill(0);
-    pv.fill(0);
-    pt.fill(0);
+    buf.start_attempt();
+    let SignBuffers { m, vpv, pv, pt, .. } = buf;
     let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
     if use_l {
         v_times_l::<L, K, O>(p, p2_or_l, vt, m);
@@ -428,9 +440,30 @@ pub(crate) fn clear_tails<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
 
 /// `y = t − Σ_l z^l (VPV[r][c] + VPV[c][r])` over the whipping schedule, `z^l = Z[r][c]`, a single
 /// term on the diagonal, the sum taken in $`\mathbb{F}_{16}[z]/(f(z))`$ by Horner's rule from the
-/// highest power down (`compute_rhs`). Signing passes `t`, verification zero, which gives the
-/// image of the signature.
+/// highest power down (`compute_rhs`). Signing passes `t`, of secret products.
 pub(crate) fn compute_rhs<const L: usize>(
+    p: &Params,
+    vpv: &mut [[u64; L]],
+    t: &[u8],
+    y: &mut [u8],
+) {
+    compute_rhs_with::<L, true>(p, vpv, t, y);
+}
+
+/// [`compute_rhs`] of public products: verification passes zero for `t`, which gives the image of
+/// the signature. Its masks need no `black_box`, which costs each power of `z` a store and a load.
+pub(crate) fn compute_rhs_public<const L: usize>(
+    p: &Params,
+    vpv: &mut [[u64; L]],
+    t: &[u8],
+    y: &mut [u8],
+) {
+    compute_rhs_with::<L, false>(p, vpv, t, y);
+}
+
+/// [`compute_rhs`], the masks behind `black_box` where `SECRET`.
+#[inline]
+fn compute_rhs_with<const L: usize, const SECRET: bool>(
     p: &Params,
     vpv: &mut [[u64; L]],
     t: &[u8],
@@ -457,14 +490,15 @@ pub(crate) fn compute_rhs<const L: usize>(
             temp[j + 1] ^= temp[j] >> 60;
             temp[j] <<= 4;
         }
-        // z^m = f(z) − z^m, as −1 = 1. The masks go through `black_box`, as in `gf16::mul`, so
-        // that no select on the secret `top` becomes a branch.
-        let masks = black_box([
+        // z^m = f(z) − z^m, as −1 = 1. Where `top` is secret the masks go through `black_box`, as
+        // in `gf16::mul`, so that no select on it becomes a branch.
+        let masks = [
             0u64.wrapping_sub(top & 1),
             0u64.wrapping_sub((top >> 1) & 1),
             0u64.wrapping_sub((top >> 2) & 1),
             0u64.wrapping_sub((top >> 3) & 1),
-        ]);
+        ];
+        let masks = if SECRET { black_box(masks) } else { masks };
         temp[0] ^= (masks[0] & tails[0])
             ^ (masks[1] & tails[1])
             ^ (masks[2] & tails[2])

@@ -62,12 +62,15 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   specification, and the sizes against `mayo_constants.h` and Table 2.1.
 * **Arithmetic**: every product and inverse of GF(16) against schoolbook multiplication, the
   products of m-vectors by a scalar (masked, and in the reference's multiplying form), by $`x`$ and
-  by $`x^{-1}`$, the weighted sums of bins, the transposition of 16 × 16 nibbles, the encodings,
-  and AES-128-CTR, read whole and in pieces, with an IV whose last word would carry under addition,
-  and on AArch64 and on x86-64 (AES-NI) the stream of the AES instructions against the `aes`
-  crate's, for lengths around the groups of eight blocks and streams read in pieces. The limbs that
-  MAYO_1 and MAYO_2 take from the stream in place against its bytes, and `P1` and `P2` written in
-  place against the unpacked ones.
+  by $`x^{-1}`$, the weighted sums of bins, the transposition of 16 × 16 nibbles, the encodings, and
+  AES-128-CTR, read whole and in pieces, with an IV whose last word would carry under addition, and
+  on AArch64 and on x86-64 (AES-NI, and VAES where the processor has it) the stream of the AES
+  instructions against the `aes` crate's, for lengths around the groups of eight blocks (fourteen
+  with VAES) and streams read in pieces. The limbs that MAYO_1 and MAYO_2 take from the stream in
+  place against its bytes, and `P1` and `P2` written in place against the unpacked ones. On x86-64,
+  SHAKE256 of the crate's own sponge against the `shake` crate's, for inputs and outputs around one
+  and two blocks of its rate, absorbed and read in pieces of every alignment, and its two copies of
+  Keccak-f\[1600\] (with and without BMI1 and BMI2) against each other.
 * **Products**: each product of signing, key generation and verification (`P1 O`, `Oᵀ (P1 O + P2)`,
   `(P1 + P1ᵀ) O`, `P1 Vᵀ`, `P1ᵀ Vᵀ`, `V W`, `Wᵀ O`, `Λ O`, `O x` and `S P Sᵀ`) against the matrices
   written out, for the four parameter sets. On AArch64, each NEON kernel against the portable one
@@ -79,12 +82,14 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   every table of two scalars against the scalar products, and the NEON echelon form against the
   portable one on random matrices, also of rank below `m`, with a zero column and sparse. On x86-64
   with AVX2 the same for each AVX2 kernel, each table and the AVX2 echelon form (skipped, with a
-  note, where the processor lacks AVX2, as under Rosetta), the kernels that read `P1` or `P1 ‖ P2`
-  also in their packed layout with bytes other than zero after the last m-vector, their results then
-  agreeing but for their padding. On both, the back substitution against the portable one on the
-  echelon forms of random systems of full rank, and the 16 × 16 byte transposes that it takes. With
-  AVX2 also the sums of shifted m-vectors of the linear system against the portable ones, for every
-  number of columns up to 17 and every shift.
+  note, where the processor lacks AVX2, as under Rosetta), the tables of the rows of `O` and of the
+  columns of `V` built sixteen scalars at a time against those built a scalar at a time, for the
+  four parameter sets, the kernels that read `P1` or `P1 ‖ P2` also in their packed layout with
+  bytes other than zero after the last m-vector, their results then agreeing but for their padding.
+  On both, the back substitution against the portable one on the echelon forms of random systems of
+  full rank, and the 16 × 16 byte transposes that it takes. With AVX2 also the sums of shifted
+  m-vectors of the linear system against the portable ones, for every number of columns up to 17 and
+  every shift.
 * **Linear systems**: the constant-time solver against a plain Gaussian elimination with row
   swaps, on random systems of the shapes of the four sets, of full rank and below it.
 * **Refusals** (`tests/negative.rs`): every byte of a signature flipped, another message, salt or
@@ -95,6 +100,11 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   expanded key, the expansion of the secret key and the comparison of secret keys, for the four
   parameter sets, under Valgrind's Memcheck with every secret marked undefined. CI runs it with the
   feature `constant-time` on x86-64, arm64 and 32-bit x86 Linux, and Memcheck must report nothing.
+* **Stack**: a unit test measures the stack that key generation, the expansion of a secret key
+  and signing with each form of the key use, for each parameter set, with side-channel-toolkit's
+  `wipe::stack_depth` in a release build without the feature `zeroize`, and fails when one comes
+  within 1,536 bytes of the 8 KiB that the wipe covers (`cargo test --release -p quadric-mayo
+  --no-default-features --features std --lib stack_wipe_covers_the_operations`).
 * **Backends**: `Backend::selected` against the dispatch of the products. CI runs the tests, the
   known answers and the constant-time check also with the portable products forced
   (`--cfg quadric_mayo_backend="portable"`) on x86-64 and arm64 Linux, and builds the crate without
@@ -152,23 +162,33 @@ a secret, as `PSHUFB` in quadric-uov: no feature of this crate asks x86-64 proce
 data-independent timing, so whether it takes the same time for all data is up to the processor. With
 AVX2 the sums of shifted m-vectors that make the linear system of signing (MAYO-C's
 `m_compute_A_acc`) also move four words at a time, with shifts by public amounts, unpacks and XORs,
-as the portable code does on single words. Elsewhere (other targets, and x86-64 without AVX2), and
-for the products that the vector backends do not take, the product of a vector (an m-vector, a row
-of the linear system of signing, a column of $`O`$) by a scalar $`c`$ adds the vector's multiples by
-$`x`$, $`x^2`$ and $`x^3`$, computed once per vector by shifts and XORs, selected by masks of the
-four bits of $`c`$. Scalar products select with masks, and the echelon form and the back
-substitution of signing select their rows and columns with masks. The masks pass through an
-optimization barrier (`core::hint::black_box`), so that the compiler, knowing a mask to be 0 or all
-ones, cannot turn a select into a branch. The masks of the echelon form need it twice: with the
-barrier only before the shift that spreads the sign bit, LLVM still made conditional selects on the
-pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the portable echelon form). With
-both, the release builds for AArch64 and x86-64 have no conditional select or move on a secret in
-key generation, expansion and signing, but for the result of the comparison of secret keys (checked
-on 2026-12-01, again after the change to the masked products and after the NEON backend: the
-conditional selects left on AArch64 test lengths, indices and the overlap of buffers in vectorized
-loops, none a value from a vector register). The source multiplies no secret as an integer. The
-reference's products multiply the bit planes of each limb by the integers $`c`$, $`cx`$, $`cx^2`$
-and $`cx^3`$ and rely on multiplication taking a time independent of its operands.
+as the portable code does on single words. The AVX2 echelon form takes its masks as MAYO-C's does:
+whether each row of a column's window is the current row or below it from compares of the public row
+numbers with the secret count of pivots in vector registers, the rows to sum into the pivot row from
+words of bits (the candidates, and those whose element is not zero) and the lowest set bit of their
+intersection, the pivot from the summed row in a register, and its inverse from `PSHUFB` on a table
+of the inverses. The AVX2 back substitution tests each element with side-channel-toolkit's
+`ct::Mask`, whose comparison is inline assembly. So neither needs the barriers below. Elsewhere
+(other targets, and x86-64 without AVX2), and for the products that the vector backends do not take,
+the product of a vector (an m-vector, a row of the linear system of signing, a column of $`O`$) by a
+scalar $`c`$ adds the vector's multiples by $`x`$, $`x^2`$ and $`x^3`$, computed once per vector by
+shifts and XORs, selected by masks of the four bits of $`c`$. Scalar products select with masks, and
+the echelon form and the back substitution of signing select their rows and columns with masks. The
+masks pass through an optimization barrier (`core::hint::black_box`), so that the compiler, knowing
+a mask to be 0 or all ones, cannot turn a select into a branch. The masks of the echelon form need
+it twice: with the barrier only before the shift that spreads the sign bit, LLVM still made
+conditional selects on the pivot count for AArch64 (rustc 1.100.1, seen in the assembly of the
+portable echelon form). With both, the release builds for AArch64 and x86-64 have no conditional
+select or move on a secret in key generation, expansion and signing, but for the result of the
+comparison of secret keys (checked on 2026-12-01, again after the change to the masked products and
+after the NEON backend: the conditional selects left on AArch64 test lengths, indices and the
+overlap of buffers in vectorized loops, none a value from a vector register). The source multiplies
+no secret as an integer. The reference's products multiply the bit planes of each limb by the
+integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on multiplication taking a time independent
+of its operands. SHAKE256, which takes the secret seed, runs on the `shake` crate (with the SHA-3
+instructions of AArch64 where the processor has them), and on x86-64 on a Keccak-f\[1600\] of this
+crate (`src/keccak.rs`), its rounds on lanes in registers, with `ANDN` and `RORX` where the
+processor has BMI1 and BMI2: no table and no branch on the data in either.
 
 The pivot of a column is sought in the 32 rows past the highest row that a full-rank matrix allows
 for it, and the leading one of row `r` in the columns $`r, \dots, r + \lfloor 32/(m - r) \rfloor`$.
@@ -192,7 +212,7 @@ among them `P1 O + P2`, the vinegar vectors and their factors, the matrices `M_i
 systems and their solutions, and the sponges that hold the secret seed. `P1` and `P2` are not
 wiped: the public key determines them. Key generation, the expansion of a secret key and signing
 then overwrite 8 KiB of stack below their frames, which held copies of secrets that no type owns.
-They used at most 4,336 bytes of it on AArch64 macOS and 5,240 bytes on x86-64 Linux with AVX2
+They used at most 4,368 bytes of it on AArch64 macOS and 5,368 bytes on x86-64 Linux with AVX2
 (signing with a compact key, rustc 1.100, measured in a new thread by filling the stack below the
 caller with a pattern, the most of eight runs: on macOS the depth changes from run to run by up to
 520 bytes, less after a first call in the same thread). Wiping is best effort: the compiler may copy
@@ -203,8 +223,8 @@ a secret where no wiped object reaches.
 `std` and `zeroize` are on by default, `constant-time` is off since it costs time, and `signature`
 is off since it adds a dependency:
 
-* `std`: the standard library, which detects at run time AVX2 and AES-NI on x86-64, the AES
-  instructions on AArch64, and DIT (side-channel-toolkit's `std`). Without it the crate is
+* `std`: the standard library, which detects at run time AVX2, AES-NI, BMI1 and BMI2 on x86-64,
+  the AES instructions on AArch64, and DIT (side-channel-toolkit's `std`). Without it the crate is
   `no_std` and needs only `alloc`, and it uses what the target enables at compile time, for
   example with `-C target-feature=+avx2,+aes`. CI builds it for `aarch64-unknown-none` (NEON),
   `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
@@ -215,8 +235,9 @@ is off since it adds a dependency:
   the signer.
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret keys and of the
   temporaries, the overwriting of the stack after key generation, expansion and signing, and the
-  sponges (`shake/zeroize`). Explicit calls (`Zeroize::zeroize`) and the `Zeroizing` encodings that
-  the API returns wipe either way, so that no type depends on the feature.
+  sponges (`shake/zeroize`, and on x86-64 the crate's own). Explicit calls (`Zeroize::zeroize`)
+  and the `Zeroizing` encodings that the API returns wipe either way, so that no type depends on
+  the feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
 * `signature`: the traits of the `signature` crate 3.0, re-exported as `quadric_mayo::signature`.
@@ -296,8 +317,8 @@ this target had `EOR3` too, the operations take 0.97 to 1.02 times the time (two
 version, alternated, in the same two passes).
 
 On x86-64 the crate was measured on an AMD EPYC (Zen 3, with VAES, without AVX-512) virtual machine
-shared with other users, under a load average of 122 to 137, so the times are slower than on an idle
-machine and only their ratios carry over (2026-12-10, quadric-mayo 0.2.3, rustc 1.100.0, gcc 13.3,
+shared with other users, under a load average of 142 to 149, so the times are slower than on an idle
+machine and only their ratios carry over (2026-12-11, quadric-mayo 0.2.4, rustc 1.100.0, gcc 13.3,
 the mean of criterion's point estimates of two alternated runs, the second in the reverse order, of
 the crate's own benchmark, `--warm-up-time 2 --measurement-time 4`). glibc's thresholds for `mmap`
 and for trimming the heap were raised (`MALLOC_MMAP_THRESHOLD_=16777216`,
@@ -311,32 +332,50 @@ operation, and of a service's round (a key pair, a signature with the compact ke
 verification with the compact key), took the same time under both settings. The columns: this crate
 with AVX2 and VAES, the same with the detection of AVX2 switched off (the portable products, with
 AES-NI), which processors without AVX2 run, the `oqs` crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2
-with AVX2 and AES through OpenSSL, measured on 2026-12-09 with the same method), and the round-3
-package's `avx2` build with its CMake defaults (`-march=native`, so VAES there too), the medians of
-200 calls of each function (`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has
-other parameters for MAYO_1 and MAYO_2.
+with AVX2 and AES through OpenSSL, measured on 2026-12-09 with the same method but under another
+load, so that the ratios to it are rougher than those within one run), and the round-3 package's
+`avx2` build with its CMake defaults (`-march=native`, so VAES there too), the medians of 200 calls
+of each function (`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has other
+parameters for MAYO_1 and MAYO_2.
 
 | x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) | MAYO-C AVX2 (round 3) |
 |---|---|---|---|---|
-| MAYO_1 key generation | 30.6 µs | 137.4 µs | 74.1 µs | 33.6 µs |
-| MAYO_1 signing | 111.6 µs | 461.2 µs | 218.8 µs | 99.2 µs |
-| MAYO_1 verification | 41.3 µs | 150.2 µs | 82.3 µs | 43.6 µs |
-| MAYO_2 key generation | 28.9 µs | 131.0 µs | 39.0 µs | 26.2 µs |
-| MAYO_2 signing | 56.0 µs | 188.3 µs | 106.9 µs | 52.2 µs |
-| MAYO_2 verification | 19.4 µs | 77.9 µs | 21.9 µs | 16.5 µs |
-| MAYO_3 key generation | 71.3 µs | 411.0 µs | 164.3 µs | 83.8 µs |
-| MAYO_3 signing | 214.3 µs | 1,005.5 µs | 409.5 µs | 226.8 µs |
-| MAYO_3 verification | 87.9 µs | 356.2 µs | 178.2 µs | 96.5 µs |
-| MAYO_5 key generation | 175.8 µs | 907.4 µs | 367.0 µs | 218.5 µs |
-| MAYO_5 signing | 509.8 µs | 2,197.3 µs | 1,013.0 µs | 534.1 µs |
-| MAYO_5 verification | 196.7 µs | 743.8 µs | 397.9 µs | 223.3 µs |
+| MAYO_1 key generation | 32.9 µs | 155.1 µs | 74.1 µs | 36.9 µs |
+| MAYO_1 signing | 109.0 µs | 514.0 µs | 218.8 µs | 109.2 µs |
+| MAYO_1 verification | 42.3 µs | 173.7 µs | 82.3 µs | 47.6 µs |
+| MAYO_2 key generation | 28.3 µs | 152.4 µs | 39.0 µs | 28.6 µs |
+| MAYO_2 signing | 52.1 µs | 210.8 µs | 106.9 µs | 56.5 µs |
+| MAYO_2 verification | 17.4 µs | 73.7 µs | 21.9 µs | 18.1 µs |
+| MAYO_3 key generation | 76.0 µs | 445.5 µs | 164.3 µs | 92.1 µs |
+| MAYO_3 signing | 208.8 µs | 1,140.0 µs | 409.5 µs | 242.8 µs |
+| MAYO_3 verification | 90.8 µs | 400.4 µs | 178.2 µs | 104.3 µs |
+| MAYO_5 key generation | 194.6 µs | 1,040.3 µs | 367.0 µs | 242.6 µs |
+| MAYO_5 signing | 478.3 µs | 2,442.6 µs | 1,013.0 µs | 577.7 µs |
+| MAYO_5 verification | 211.8 µs | 804.7 µs | 397.9 µs | 244.2 µs |
 
-With AVX2 these operations take 3.36 to 5.76 times less time than with AVX2 off. Against oqs, key
-generation takes 1.35 to 2.42 times less time, signing 1.91 to 1.99 times less and verification 1.13
-to 2.03 times less. Against the package's AVX2 build of round 3 this crate takes 0.80 to 1.10 times
-its time for key generation, 0.95 to 1.12 for signing and 0.88 to 1.18 for verification, 0.87 to
-1.21 for the expansion of a secret key, 1.00 to 1.09 for that of a public key, and with expanded
-keys 0.93 to 1.23 to sign and 0.81 to 1.08 to verify.
+With AVX2 these operations take 3.80 to 5.86 times less time than with AVX2 off. Against oqs, key
+generation takes 1.38 to 2.25 times less time, signing 1.96 to 2.12 times less and verification 1.26
+to 1.96 times less. Against the package's AVX2 build of round 3 this crate takes 0.80 to 0.99 times
+its time for key generation, 0.83 to 1.00 for signing and 0.87 to 0.96 for verification, 0.86 to
+1.02 for the expansion of a secret key, 0.96 to 1.00 for that of a public key, and with expanded
+keys 0.89 to 1.04 to sign and 0.84 to 0.95 to verify. Against 0.2.3, measured in the same runs,
+signing takes 0.83 to 0.92 times the time with a compact key and 0.79 to 0.90 with an expanded one,
+key generation 0.89 to 0.97, verification 0.82 to 1.00 and the expansions 0.89 to 0.98.
+
+The package's bench reports the median of single calls, criterion an estimate of the mean. The two
+differ most for the signing of MAYO_1, whose linear systems are square (`k·o = m = 80`): about 6.6 %
+of its attempts fail and start again (for uniformly random matrices over GF(16)), and the median
+leaves those calls out while the mean counts them. Timed call by call as `bench_ref.c` times them,
+the median of 200 calls after 200 ms of warm-up, in two rounds alternated with the package's bench
+(2026-12-11, load average 143), this crate's MAYO_1 signing took 0.91 times the package's time with
+a compact key and 0.96 with an expanded one, and it was ahead in all 28 cells.
+
+MAYO_2's verification was also timed in one process that links the package's AVX2 library, on the
+same key, message and signature, the two implementations alternated call by call (3,000 calls of
+each after 200 ms of warm-up, three rounds, load average 143). The placement of the code and the
+state of the heap are then the same for both, while across separate processes the package's median
+for this cell moved between 8.4 and 12.0 µs on that day. This crate took 0.94 to 0.95 times the
+package's median time with an expanded key and 0.95 to 0.96 with a compact one.
 
 ## License
 

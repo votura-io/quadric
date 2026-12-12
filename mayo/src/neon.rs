@@ -49,7 +49,7 @@ use zeroize::Zeroize;
 use crate::gf16;
 use crate::params::{Params, triangle};
 use crate::solve::{eq_mask, gt_mask};
-use crate::wiped::Wiped;
+use side_channel_toolkit::wipe::SecretVec;
 
 /// `x^k` in GF(16) for `k = 0, …, 31` (`x` generates the multiplicative group, of order 15).
 const EXP: [u8; 32] = {
@@ -143,11 +143,10 @@ fn multabs<const NP: usize>(
     rows: usize,
     count: usize,
     scalar: impl Fn(usize, usize) -> u8,
-    out: &mut Vec<[[u8; 16]; NP]>,
+    mut out: impl FnMut([[u8; 16]; NP]),
 ) {
     debug_assert_eq!(count.div_ceil(2), NP);
     let t = Tables::load();
-    out.clear();
     for r in 0..rows {
         let mut tables = [[0u8; 16]; NP];
         for (pair, table) in tables.iter_mut().enumerate() {
@@ -160,7 +159,7 @@ fn multabs<const NP: usize>(
             // SAFETY: the store writes the sixteen bytes of `table`.
             unsafe { vst1q_u8(table.as_mut_ptr(), multab2(&t, a, b)) };
         }
-        out.push(tables);
+        out(tables);
     }
 }
 
@@ -170,10 +169,10 @@ fn multabs<const NP: usize>(
 // apart measured neutral.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
+fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> SecretVec<[[u8; 16]; OP]> {
     let od = p.o();
-    let mut out = Wiped::with_capacity(p.v());
-    multabs::<OP>(p.v(), od, |r, j| o[r * od + j], &mut out);
+    let mut out = SecretVec::with_capacity(p.v());
+    multabs::<OP>(p.v(), od, |r, j| o[r * od + j], |tables| out.push(tables));
     out
 }
 
@@ -181,9 +180,11 @@ fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> 
 /// column `c`, of the scalars `V[2p][c]` and `V[2p + 1][c]`.
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
+fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut SecretVec<[[u8; 16]; KP]>) {
     let vd = p.v();
-    multabs::<KP>(vd, p.k(), |c, j| v[j * vd + c], out);
+    // the tables of an attempt before, if any, wiped
+    out.clear();
+    multabs::<KP>(vd, p.k(), |c, j| v[j * vd + c], |tables| out.push(tables));
 }
 
 /// The accumulators of one row: for each table, the products with the low and with the high
@@ -685,7 +686,7 @@ fn p3_upper_body<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     let od = p.o();
     let ot = o_multabs_in::<OP>(p, o);
     p1_times_o::<X, L, R, OP>(p, p1, &ot, p2);
-    let mut full = Wiped(vec![[0u64; L]; od * od]);
+    let mut full = SecretVec::from_vec(vec![[0u64; L]; od * od]);
     ot_times_w::<X, L, R, OP>(p, p2, &ot, &mut full);
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
@@ -826,10 +827,8 @@ fn m_and_vpv_body<X: Xor3, const L: usize, const R: usize, const KP: usize, cons
 ) {
     use crate::matrix::mvecs_mut;
     let (v, o, k) = (p.v(), p.o(), p.k());
+    buf.start_attempt();
     let crate::matrix::SignBuffers { m, vpv, pv, .. } = buf;
-    m.fill(0);
-    vpv.fill(0);
-    pv.fill(0);
     let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
     p1_times_vt::<X, L, R, KP>(p, p1, vt, pv);
     for r in 0..v {
@@ -866,7 +865,7 @@ fn sps_body<X: Xor3, const L: usize, const R: usize, const KP: usize>(
 ) -> Vec<[u64; L]> {
     let (n, v, o, k) = (p.n(), p.v(), p.o(), p.k());
     let mut st = Vec::with_capacity(n);
-    multabs::<KP>(n, k, |c, j| s[j * n + c] & 0xf, &mut st);
+    multabs::<KP>(n, k, |c, j| s[j * n + c] & 0xf, |tables| st.push(tables));
     let t = Tables::load();
     let tails = shared_tails::<L, R, KP>();
     // PS = P Sᵀ, n × k, row by row
@@ -1010,7 +1009,7 @@ fn echelon_form_in<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert_eq!(ncols.div_ceil(16), W);
     debug_assert!(ncols - nrows + 33 <= WINDOW_MAX);
     let t = Tables::load();
-    let mut rows = Wiped(vec![[[0u8; 16]; W]; nrows]);
+    let mut rows = SecretVec::from_vec(vec![[[0u8; 16]; W]; nrows]);
     for (row, src) in rows.iter_mut().zip(a.chunks_exact(ncols)) {
         row.as_flattened_mut()[..ncols].copy_from_slice(src);
     }
@@ -1187,7 +1186,7 @@ fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
     let stride = m.div_ceil(16) * 16;
     // column c of the coefficients in tt[c·stride..][..m], zero past m; the last block of each
     // axis anchored at its end, overlapping the one before with the same values
-    let mut tt = Wiped(vec![0u8; ko * stride]);
+    let mut tt = SecretVec::from_vec(vec![0u8; ko * stride]);
     for bc in 0..ko.div_ceil(16) {
         let col = (16 * bc).min(ko - 16);
         for br in 0..m.div_ceil(16) {
@@ -1204,7 +1203,7 @@ fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
             }
         }
     }
-    let mut y = Wiped(vec![0u8; stride]);
+    let mut y = SecretVec::from_vec(vec![0u8; stride]);
     for (yi, row) in y.iter_mut().zip(a.chunks_exact(cols)) {
         *yi = row[ko];
     }
@@ -1396,13 +1395,17 @@ fn sps_in_sha3<const L: usize, const R: usize, const KP: usize>(
 // feature in the caller's context too: each wrapper below vouches for it.
 
 /// The tables of the rows of `O` ([`o_multabs_in`]).
-pub(crate) fn o_multabs<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
+pub(crate) fn o_multabs<const OP: usize>(p: &Params, o: &[u8]) -> SecretVec<[[u8; 16]; OP]> {
     // SAFETY: this module is compiled only where NEON is part of the target.
     unsafe { o_multabs_in::<OP>(p, o) }
 }
 
 /// The tables of the columns of `V` ([`v_multabs_in`]).
-pub(crate) fn v_multabs<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
+pub(crate) fn v_multabs<const KP: usize>(
+    p: &Params,
+    v: &[u8],
+    out: &mut SecretVec<[[u8; 16]; KP]>,
+) {
     // SAFETY: as for `o_multabs`.
     unsafe { v_multabs_in::<KP>(p, v, out) }
 }
@@ -1499,7 +1502,6 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
 #[cfg(test)]
 mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use side_channel_toolkit::wipe;
 
     use super::*;
     use crate::matrix::{self, SignBuffers};
@@ -1523,13 +1525,8 @@ mod tests {
 
     /// Buffers for both backends: the portable one needs `P1ᵀ Vᵀ` apart.
     fn buffers(p: &Params) -> SignBuffers {
-        let (v, o, k, mvl) = (p.v(), p.o(), p.k(), p.m_vec_limbs());
-        SignBuffers {
-            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
-            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
-            pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
-            pt: wipe::Secret::new(vec![0u64; v * k * mvl]),
-        }
+        // `P1ᵀ Vᵀ` apart, as the portable products of a key without `L` keep it
+        SignBuffers::new(p, false, true)
     }
 
     fn kernels_match<
@@ -1567,7 +1564,7 @@ mod tests {
             let v_el = random_elements(&mut rng, k * v);
             let mut vm = vec![gf16::Masks::default(); k * v];
             matrix::masks_transposed(&v_el, k, &mut vm);
-            let mut vt = Vec::new();
+            let mut vt = SecretVec::new();
             v_multabs::<KP>(p, &v_el, &mut vt);
             let ot = o_multabs::<OP>(p, &o_el);
             for (use_l, w) in [(false, &p2), (true, &la)] {
@@ -1650,7 +1647,7 @@ mod tests {
         let v_el = random_elements(&mut rng, k * v);
         let mut vm = vec![gf16::Masks::default(); k * v];
         matrix::masks_transposed(&v_el, k, &mut vm);
-        let mut vt = Vec::new();
+        let mut vt = SecretVec::new();
         v_multabs::<KP>(p, &v_el, &mut vt);
         let ot = o_multabs::<OP>(p, &o_el);
         let s = random_elements(&mut rng, k * n);

@@ -68,20 +68,24 @@
 //! The arithmetic on secrets is branch-free in every build, and no memory address depends on a
 //! secret. On AArch64 the products of m-vectors by scalars, `y − A r`, the echelon form and the
 //! back substitution use NEON: table lookups in registers (`TBL`), the tables of a scalar built by
-//! `TBL` on constant tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction
-//! whose time could depend on a secret, as in quadric-uov's NEON path. The Arm Architecture
-//! Reference Manual (DDI 0487 M.d, section B1.5.6) lists `TBL`, and every vector instruction that
-//! the NEON code applies to secrets, among the data-independent-time instructions that DIT covers.
-//! On x86-64 processors with AVX2, detected at run time, the same operations use `VPSHUFB` on the
-//! same tables (built with `PSHUFB`), as quadric-uov uses `PSHUFB`: no feature of this crate asks
-//! x86-64 processors for data-independent timing. Elsewhere (other targets, and x86-64 without
-//! AVX2), and for the products that the vector backends do not take, the product of a vector (an
-//! m-vector, a row of the linear system, a column of `O`) by a scalar adds the vector's multiples
-//! by `x`, `x²` and `x³` selected by masks of the scalar's bits. The scalar products select with
-//! masks, and the echelon form and the back substitution select their rows and columns with masks.
-//! The masks pass through optimization barriers, so that the compiler cannot turn a select into a
-//! branch. The source multiplies no secret as an integer, where the reference's products multiply
-//! bit planes by integers and rely on multiplication taking a time independent of its operands.
+//! `TBL` on constant tables (`a·i = x^(log a + log i)`), so that `TBL` is the one instruction whose
+//! time could depend on a secret, as in quadric-uov's NEON path. The Arm Architecture Reference
+//! Manual (DDI 0487 M.d, section B1.5.6) lists `TBL`, and every vector instruction that the NEON
+//! code applies to secrets, among the data-independent-time instructions that DIT covers. On x86-64
+//! processors with AVX2, detected at run time, the same operations use `VPSHUFB` on the same tables
+//! (built with `PSHUFB`), as quadric-uov uses `PSHUFB`: no feature of this crate asks x86-64
+//! processors for data-independent timing. The AVX2 echelon form takes its masks from compares in
+//! vector registers and from words of bits, as MAYO-C's, and the inverse of the pivot from `PSHUFB`
+//! on a table. Elsewhere (other targets, and x86-64 without AVX2), and for the products that the
+//! vector backends do not take, the product of a vector (an m-vector, a row of the linear system, a
+//! column of `O`) by a scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks
+//! of the scalar's bits. The scalar products select with masks, and the echelon form and the back
+//! substitution select their rows and columns with masks. The masks pass through optimization
+//! barriers, so that the compiler cannot turn a select into a branch. The source multiplies no
+//! secret as an integer, where the reference's products multiply bit planes by integers and rely on
+//! multiplication taking a time independent of its operands. SHAKE256 runs on a Keccak-f\[1600\] of
+//! this crate on x86-64 and on the `shake` crate on other targets, with no table and no branch on
+//! the data in either.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
@@ -130,10 +134,10 @@
 //!
 //! # `no_std`
 //!
-//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
-//! which detects AVX2, AES-NI, the AES instructions of AArch64 and DIT at run time. Without `std`
-//! the crate is `no_std` and uses only what the target enables at compile time, for example with
-//! `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
+//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library, which
+//! detects AVX2, AES-NI, BMI1 and BMI2, the AES instructions of AArch64 and DIT at run time.
+//! Without `std` the crate is `no_std` and uses only what the target enables at compile time, for
+//! example with `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -144,6 +148,7 @@ extern crate std;
 use alloc::{vec, vec::Vec};
 
 mod gf16;
+mod keccak;
 // the NIST DRBG of the integration tests, for the unit test of the known answers' retries
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -172,26 +177,14 @@ mod prng;
 mod solve;
 #[cfg(feature = "signature")]
 mod traits;
-#[cfg(any(
-    all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        not(quadric_mayo_backend = "portable")
-    ),
-    all(target_arch = "x86_64", target_feature = "sse2")
-))]
-mod wiped;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
 use matrix::{mvecs, mvecs_mut};
 use params::with_shape;
 
+use keccak::Shake256;
 use rand_core::CryptoRng;
-use shake::{
-    Shake256,
-    digest::{ExtendableOutput, Update, XofReader},
-};
 use subtle::ConstantTimeEq;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
@@ -320,12 +313,12 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 
 /// The bytes of stack that key generation, the expansion of a secret key and signing overwrite
 /// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
-/// AArch64 and 1.6 times on x86-64, which was at most 4,336 bytes on AArch64 macOS and 5,240 bytes
-/// on x86-64 Linux with AVX2 (2026-12-10, built without the feature `zeroize`, whose wipe a probe
-/// would see, 4,776 in 0.2.2) and 5,192 without AVX2 (2026-12-03), each for signing with a compact
-/// key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had filled
-/// with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by up to
-/// 520 bytes, and less after a first call in the same thread.
+/// AArch64 and 1.5 times on x86-64, which was at most 4,368 bytes on AArch64 macOS and 5,368 bytes
+/// on x86-64 Linux with AVX2 (2026-12-12, built without the feature `zeroize`, whose wipe a probe
+/// would see, 0.2.3: 4,352 and 5,240) and 5,192 without AVX2 (2026-12-03), each for signing with a
+/// compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
+/// filled with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by
+/// up to 520 bytes, and less after a first call in the same thread.
 /// quadric-uov wipes about twice its use as well.
 /// A thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
@@ -406,29 +399,91 @@ fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
     (p1.into_flattened(), p2.into_flattened())
 }
 
-/// `t` and the m-vectors $`\lambda_i`$, the columns of Λ, from `SHAKE256(digest ‖ salt)`: `m/2`
-/// bytes of `t`, then the key and the IV of `AES-128-CTR` for the `n·m/2` bytes of Λ (`Decode_Λ`
-/// reads them column by column).
+/// The most elements of a target (`m`, MAYO_5's), for the buffers of verification on the stack.
+const M_MAX: usize = Params::MAYO_5.m();
+
+/// The most elements of the vector `s` of a signature (`k·n`, MAYO_5's).
+const S_MAX: usize = Params::MAYO_5.k() * Params::MAYO_5.n();
+
+/// `t` and the m-vectors $`\lambda_i`$, the columns of Λ, `n` of `L` limbs one after the other,
+/// from `SHAKE256(digest ‖ salt)`: `m/2` bytes of `t`, then the key and the IV of `AES-128-CTR` for
+/// the `n·m/2` bytes of Λ (`Decode_Λ` reads them column by column). Where an m-vector is its limbs
+/// without padding (`MB = 8 L`) the stream goes into the limbs in place, elsewhere into memory that
+/// need not be initialized, then unpacked: no zeroed buffer of the whole stream, and no buffer of
+/// it on the stack (sixteen m-vectors of MAYO_5, 1,136 bytes, deepened signing by as much). `t`
+/// stays on the heap, as signing wipes the stack below its frame.
 fn target_and_lambda<const L: usize, const MB: usize>(
     p: &Params,
     digest: &[u8],
     salt: &[u8],
-) -> (Vec<u8>, Vec<[u64; L]>) {
+) -> (Vec<u8>, Vec<u64>) {
     let mut hash = [0u8; 71 + LAMBDA_SEED_BYTES];
     let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
     shake256(&[digest, salt], hash);
     let mut t = vec![0u8; p.m()];
     gf16::decode(hash, &mut t);
     let (key, iv) = hash[p.m_bytes()..].split_at(16);
-    let mut bytes = vec![0u8; p.n() * p.m_bytes()];
-    prng::aes128_ctr(
+    let mut ctr = prng::Ctr::new(
         key.try_into().expect("16 bytes"),
         iv.try_into().expect("16 bytes"),
-        &mut bytes,
     );
-    let mut lambda = Vec::with_capacity(p.n());
+    let n = p.n();
+    if MB == 8 * L {
+        let mut lambda = Vec::with_capacity(n * L);
+        ctr.fill_limbs(&mut lambda, n * L);
+        return (t, lambda);
+    }
+    let mut bytes = Vec::with_capacity(n * MB);
+    ctr.fill_uninit(&mut bytes.spare_capacity_mut()[..n * MB]);
+    // SAFETY: `fill_uninit` initialized the first `n·MB` bytes.
+    unsafe { bytes.set_len(n * MB) };
+    let mut lambda = Vec::with_capacity(n);
     gf16::unpack_m_vecs_into::<L, MB>(&bytes, &mut lambda);
-    (t, lambda)
+    (t, lambda.into_flattened())
+}
+
+/// [`target_and_lambda`] into buffers of the caller, `t` of `m` elements and the `n` m-vectors of
+/// Λ, for m-vectors without padding, the stream going into the limbs of Λ in place, in memory
+/// that need not be initialized: verification with fixed dimensions keeps both on the stack, the
+/// products of a public signature. Returns Λ, initialized.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn target_and_lambda_into<'a, const L: usize>(
+    p: &Params,
+    digest: &[u8],
+    salt: &[u8],
+    t: &mut [u8],
+    lambda: &'a mut [core::mem::MaybeUninit<[u64; L]>],
+) -> &'a [[u64; L]] {
+    assert!(
+        p.m_bytes() == 8 * L && t.len() == p.m() && lambda.len() == p.n(),
+        "m-vectors without padding, and buffers of t and Λ"
+    );
+    let mut hash = [0u8; 71 + LAMBDA_SEED_BYTES];
+    let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
+    shake256(&[digest, salt], hash);
+    gf16::decode(hash, t);
+    let (key, iv) = hash[p.m_bytes()..].split_at(16);
+    let mut ctr = prng::Ctr::new(
+        key.try_into().expect("16 bytes"),
+        iv.try_into().expect("16 bytes"),
+    );
+    // SAFETY: Λ's memory is `8·L·n` bytes, and `MaybeUninit<u8>` has alignment 1 and no invalid
+    // values.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            lambda.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+            8 * L * lambda.len(),
+        )
+    };
+    ctr.fill_uninit(bytes);
+    // SAFETY: `fill_uninit` initialized every byte of the m-vectors.
+    let lambda = unsafe { &mut *(core::ptr::from_mut(lambda) as *mut [[u64; L]]) };
+    if cfg!(target_endian = "big") {
+        for limb in lambda.as_flattened_mut() {
+            *limb = u64::from_le(*limb);
+        }
+    }
+    lambda
 }
 
 /// A key pair: the compact secret key and the compact public key.
@@ -995,14 +1050,14 @@ enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usi
         not(quadric_mayo_backend = "portable")
     ))]
     Neon {
-        ot: wiped::Wiped<[[u8; 16]; OP]>,
-        vt: wiped::Wiped<[[u8; 16]; KP]>,
+        ot: wipe::SecretVec<[[u8; 16]; OP]>,
+        vt: wipe::SecretVec<[[u8; 16]; KP]>,
     },
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2 {
         simd: avx2::Avx2,
-        ot: wiped::Wiped<[[u8; 16]; OP]>,
-        vt: wiped::Wiped<[[u8; 16]; KP]>,
+        ot: wipe::SecretVec<[[u8; 16]; OP]>,
+        vt: wipe::SecretVec<[[u8; 16]; KP]>,
     },
     #[cfg_attr(
         all(
@@ -1030,14 +1085,14 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         ))]
         return Self::Neon {
             ot: neon::o_multabs::<OP>(p, o),
-            vt: wiped::Wiped::with_capacity(p.v()),
+            vt: wipe::SecretVec::with_capacity(p.v()),
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(simd) = avx2::detect() {
             return Self::Avx2 {
                 simd,
                 ot: avx2::o_multabs::<OP>(simd, p, o),
-                vt: wiped::Wiped::with_capacity(p.v()),
+                vt: wipe::SecretVec::with_capacity(p.v()),
             };
         }
         Self::Portable {
@@ -1172,14 +1227,17 @@ fn sign_core<
     // the tables of O and of V (vector backends), or their masks (portable)
     let mut products = SignProducts::<K, O, KP, OP>::new(p, o);
     let ocols = matrix::o_columns::<VL>(p, o);
-    let mut vbytes = wipe::Secret::new(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
-    let mut vdec = wipe::Secret::new(vec![0u8; k * v]);
+    // allocated here and not in side-channel-toolkit's `Scratch::zeroed`, which is not inlined:
+    // with its frame between this one and the allocator's, signing reached 128 to 176 bytes deeper
+    // into the stack on AArch64 macOS (2026-12-11)
+    let mut vbytes = wipe::Scratch::from_vec(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
+    let mut vdec = wipe::Scratch::from_vec(vec![0u8; k * v]);
     let mut buf = matrix::SignBuffers::new(p, use_l, products.is_portable());
     let cols = k * od + 1;
-    let mut a = wipe::Secret::new(vec![0u8; p.m() * cols]);
-    let mut y = wipe::Secret::new(vec![0u8; p.m()]);
-    let mut rand = wipe::Secret::new(vec![0u8; k * od]);
-    let mut x = wipe::Secret::new(vec![0u8; k * od + 1]);
+    let mut a = wipe::Scratch::from_vec(vec![0u8; p.m() * cols]);
+    let mut y = wipe::Scratch::from_vec(vec![0u8; p.m()]);
+    let mut rand = wipe::Scratch::from_vec(vec![0u8; k * od]);
+    let mut x = wipe::Scratch::from_vec(vec![0u8; k * od + 1]);
     for ctr in 0..MAX_ATTEMPTS {
         let mut hv = h.clone();
         // MAX_ATTEMPTS = 256: the counter is one byte
@@ -1191,7 +1249,8 @@ fn sign_core<
             gf16::decode(&vbytes[i * p.v_bytes()..], vi);
         }
         let p2_or_l = mvecs::<L>(p2_or_l);
-        products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, &vdec, &lambda, &mut buf);
+        let lambda = mvecs::<L>(&lambda);
+        products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, &vdec, lambda, &mut buf);
         matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
         matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), &mut a);
         gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
@@ -1199,7 +1258,7 @@ fn sign_core<
             continue;
         }
         // s_i = (v_i + O x_i) ‖ x_i
-        let mut s = wipe::Secret::new(vec![0u8; k * n]);
+        let mut s = wipe::Scratch::from_vec(vec![0u8; k * n]);
         for i in 0..k {
             let xi = &x[i * od..(i + 1) * od];
             let ox = wipe::Secret::new(matrix::o_times_x(&ocols, xi));
@@ -1472,9 +1531,10 @@ impl ExpandedPublicKey {
         if sig.s.len() != (p.k() * p.n()).div_ceil(2) || sig.salt.len() != p.salt_bytes() {
             return false;
         }
-        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, K = k, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs] => {
-            self.verify_core::<L, MB, K, R, R4, KP>(msg, sig)
-        })
+        with_shape!(p, [L = m_vec_limbs, MB = m_bytes, K = k, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs, N = n, V = v, O = o] => {{
+            const KK: usize = K * K;
+            self.verify_core::<L, MB, K, R, R4, KP, N, V, O, KK>(msg, sig)
+        }})
     }
 
     fn verify_core<
@@ -1484,6 +1544,10 @@ impl ExpandedPublicKey {
         const R: usize,
         const R4: usize,
         const KP: usize,
+        const N: usize,
+        const V: usize,
+        const O: usize,
+        const KK: usize,
     >(
         &self,
         msg: &[u8],
@@ -1493,10 +1557,31 @@ impl ExpandedPublicKey {
         let mut digest_buf = [0u8; 64];
         let digest = &mut digest_buf[..p.digest_bytes()];
         shake256(&[msg], digest);
-        let (t, lambda) = target_and_lambda::<L, MB>(p, digest, &sig.salt);
-        let mut s = vec![0u8; p.k() * p.n()];
-        gf16::decode(&sig.s, &mut s);
+        let m = p.m();
+        let mut s_buf = [0u8; S_MAX];
+        let s = &mut s_buf[..p.k() * p.n()];
+        gf16::decode(&sig.s, s);
         let p3 = mvecs::<L>(&self.p3);
+        // MAYO_2 on AVX2: the products with the dimensions fixed at compile time, and `t`, Λ and
+        // `S P Sᵀ` on the stack
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if avx2::fixed_shape::<L, KP>()
+            && MB == 8 * L
+            && let (P12::Limbs { p1, p2 }, Some(simd)) = (&self.p12, avx2::detect())
+        {
+            let mut t = [0u8; M_MAX];
+            let mut lambda = [const { core::mem::MaybeUninit::<[u64; L]>::uninit() }; N];
+            let lambda =
+                target_and_lambda_into::<L>(p, digest, &sig.salt, &mut t[..m], &mut lambda);
+            let mut sps = [[0u64; L]; KK];
+            let (p1, p2) = (mvecs::<L>(p1), mvecs::<L>(p2));
+            avx2::sps_fixed::<L, KP, N, V, O, K, KK>(simd, p1, p2, p3, s, lambda, &mut sps);
+            let mut y = [0u8; M_MAX];
+            matrix::compute_rhs_public(p, &mut sps, &[0u8; M_MAX][..m], &mut y[..m]);
+            return bool::from(y[..m].ct_eq(&t[..m]));
+        }
+        let (t, lambda) = target_and_lambda::<L, MB>(p, digest, &sig.salt);
+        let lambda = mvecs::<L>(&lambda);
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -1504,19 +1589,19 @@ impl ExpandedPublicKey {
         ))]
         let mut sps = {
             let P12::Limbs { p1, p2 } = &self.p12;
-            neon::sps::<L, R, KP>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+            neon::sps::<L, R, KP>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let mut sps = match (&self.p12, avx2::detect()) {
             (P12::Limbs { p1, p2 }, Some(simd)) => {
                 let p12 = avx2::P12::Limbs(mvecs::<L>(p1), mvecs::<L>(p2));
-                avx2::sps::<L, R4, KP>(simd, p, p12, p3, &s, &lambda)
+                avx2::sps::<L, R4, KP>(simd, p, p12, p3, s, lambda)
             }
             (P12::Packed(packed), Some(simd)) => {
-                avx2::sps::<L, R4, KP>(simd, p, avx2::P12::Packed(packed), p3, &s, &lambda)
+                avx2::sps::<L, R4, KP>(simd, p, avx2::P12::Packed(packed), p3, s, lambda)
             }
             (P12::Limbs { p1, p2 }, None) => {
-                matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+                matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
             }
             // not reached: a key is packed only where AVX2 was detected, as it is here
             (P12::Packed(packed), None) => {
@@ -1524,7 +1609,7 @@ impl ExpandedPublicKey {
                 let (mut v1, mut v2) = (Vec::new(), Vec::new());
                 gf16::unpack_m_vecs_into::<L, MB>(p1, &mut v1);
                 gf16::unpack_m_vecs_into::<L, MB>(p2, &mut v2);
-                matrix::sps::<L, K>(p, &v1, &v2, p3, &s, &lambda)
+                matrix::sps::<L, K>(p, &v1, &v2, p3, s, lambda)
             }
         };
         #[cfg(not(any(
@@ -1537,11 +1622,11 @@ impl ExpandedPublicKey {
         )))]
         let mut sps = {
             let P12::Limbs { p1, p2 } = &self.p12;
-            matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, &s, &lambda)
+            matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
-        let mut y = vec![0u8; p.m()];
-        matrix::compute_rhs(p, &mut sps, &vec![0u8; p.m()], &mut y);
-        bool::from(y.ct_eq(&t))
+        let mut y = [0u8; M_MAX];
+        matrix::compute_rhs_public(p, &mut sps, &[0u8; M_MAX][..m], &mut y[..m]);
+        bool::from(y[..m].ct_eq(&t))
     }
 }
 
@@ -1699,4 +1784,85 @@ mod tests {
             }
         }
     }
+
+    /// [`STACK_WIPE`] covers the stack that key generation, the expansion of a secret key and both
+    /// signers use, with [`STACK_MARGIN`] to spare: the deepest byte that each writes below its
+    /// caller, measured by side-channel-toolkit's paint ([`wipe::stack_depth`]), each in a new
+    /// thread (a first call in a thread can go deeper), for every parameter set. Only in an
+    /// optimized build, and without the feature `zeroize`, whose own overwriting of `STACK_WIPE`
+    /// bytes the paint would count:
+    /// `cargo test --release -p quadric-mayo --no-default-features --features std --lib
+    /// stack_wipe_covers_the_operations -- --nocapture`, which keeps the run-time detection of the
+    /// vector backends (`std`) and prints the depths.
+    #[test]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))]
+    #[cfg_attr(
+        any(debug_assertions, feature = "zeroize"),
+        ignore = "a release build without the feature zeroize only: a build with debug assertions \
+                  uses more stack, and the stack wipe of zeroize writes STACK_WIPE bytes itself"
+    )]
+    fn stack_wipe_covers_the_operations() {
+        use core::hint::black_box;
+        let depth_of = |f: &(dyn Fn() + Sync)| {
+            std::thread::scope(|s| s.spawn(|| wipe::stack_depth::<65536>(f)).join().unwrap())
+        };
+        let mut deepest = 0;
+        for &p in Params::ALL {
+            let seed = vec![7u8; p.sk_seed_bytes()];
+            let pair = keygen_from_seed(&p, &seed).expect("seed");
+            let esk = pair.secret.expand();
+            let msg = [0x42u8; 32];
+            let r = vec![5u8; p.salt_bytes()];
+            let depths = [
+                (
+                    "key generation",
+                    depth_of(&|| {
+                        drop(black_box(keygen_from_seed(black_box(&p), black_box(&seed))))
+                    }),
+                ),
+                (
+                    "the expansion of the secret key",
+                    depth_of(&|| drop(black_box(black_box(&pair.secret).expand()))),
+                ),
+                (
+                    "signing with the compact key",
+                    depth_of(&|| {
+                        drop(black_box(
+                            pair.secret.sign_with_randomness(black_box(&msg), &r),
+                        ))
+                    }),
+                ),
+                (
+                    "signing with the expanded key",
+                    depth_of(&|| drop(black_box(esk.sign_with_randomness(black_box(&msg), &r)))),
+                ),
+            ];
+            for (name, depth) in depths {
+                std::println!("{} {name}: {depth} bytes", p.name());
+                assert!(
+                    depth + STACK_MARGIN <= STACK_WIPE,
+                    "{} {name}: {depth} bytes of stack, more than {} − {STACK_MARGIN}",
+                    p.name(),
+                    STACK_WIPE
+                );
+                deepest = deepest.max(depth);
+            }
+        }
+        std::println!("deepest: {deepest} bytes, of {STACK_WIPE} wiped");
+    }
+
+    /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`]: about a
+    /// fifth of it, more than the 520 bytes by which the depth on AArch64 macOS changes from run to
+    /// run. The deepest operation measured 5,368 bytes on x86-64 with AVX2 and 4,400 on AArch64
+    /// macOS (2026-12-11, compact signing), so a change that deepens it by about
+    /// 1,288 bytes fails the test while the wipe still covers the stack.
+    const STACK_MARGIN: usize = 1536;
 }

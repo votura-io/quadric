@@ -3,6 +3,99 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- A test that holds `STACK_WIPE` to the stack that key generation, the expansion of a secret key
+  and signing with each form of the key use, measured for each parameter set with
+  side-channel-toolkit's `wipe::stack_depth` in a release build without the feature `zeroize`
+  (`stack_wipe_covers_the_operations`, ignored in other builds): it fails when an operation comes
+  within 1,536 bytes of the 8 KiB that the wipe covers.
+
+### Changed
+
+- side-channel-toolkit 0.1.10 at least (was 0.1.8), for `wipe::SecretVec::spare_capacity_mut` and
+  `wipe::SecretVec::set_len`.
+- On x86-64, SHAKE256 runs on a Keccak-f\[1600\] of the crate (`src/keccak.rs`): each round written
+  out lane by lane on a copy of the state that LLVM keeps in registers, two rounds a turn, compiled
+  a second time for BMI1 and BMI2 (`ANDN`, `RORX`), which the feature `std` detects. 4,527
+  instructions a permutation, against 6,364 for the software rounds of the `keccak` crate that
+  `shake` uses and 4,691 for MAYO-C's `fips202.c` built with gcc 13.3 `-O3 -march=native`.
+  Elsewhere the `shake` crate stays, with the SHA-3 instructions of AArch64 where the processor has
+  them, and it is now a dependency only off x86-64.
+- On x86-64 with AVX2, the echelon form of signing takes its masks as MAYO-C's does: whether each
+  row of a column's window is the current row or below it from compares of the row numbers with the
+  count of pivots in vector registers, the rows to sum into the pivot row from the lowest set bit of
+  a word of the candidates whose element is not zero, the pivot from the summed row in a register,
+  and its inverse from `PSHUFB` on a table of inverses. Its loops no longer pass masks through
+  `core::hint::black_box`, whose memory clobber made each a store and a load, and it takes a third
+  fewer instructions (MAYO_2: 199 K to 131 K, MAYO-C's 138 K). The rows past the window, all below
+  the current one, take no mask. The back substitution moves 32 bytes at a time, reads a row's own
+  value once, and tests each element with side-channel-toolkit's `ct::Mask`.
+- On AVX2 the tables of `O` and `V` are built sixteen scalars at a time, both scalars of a table in
+  the lanes of one register, and stored straight into place, with the rows of `O` loaded straight
+  from it: half the instructions of a scalar at a time (MAYO_2's `O`: 20.6 K to 9.4 K). A first
+  version that copied each row into a buffer and the tables through one made key generation of
+  MAYO_1 and MAYO_3 2 to 3 % slower: a load of bytes just stored by narrower stores waits for them.
+- On AVX2 the products with seven tables (MAYO_2's `O`), whose fourteen accumulators spilled two
+  or three to the stack and moved others between registers at each entry, take them in two
+  groups, four then three: in `P1 O` and `Oᵀ (P1 O + P2)` of key generation, `Wᵀ O` and `Λ O` of
+  signing, and `(P1 + P1ᵀ) O` of the expansion of the secret key. There the groups take 2.6 % more
+  instructions but 4.8 % less time on an AMD EPYC (Zen 3): the spilled accumulators made each entry
+  wait for a store and a load. The runs along columns and strides go two entries a turn where at
+  most ten accumulators allow it, in the passes of 32 bytes and now in the single pass too, whose
+  flushes also check the outputs of a row once instead of one by one: 1 to 3 % fewer
+  instructions in signing and verification.
+- On AVX2 the verification of MAYO_2, whose m-vectors fill one register and whose rows keep the
+  accumulators of all the tables of `k` in registers, takes its products with the dimensions fixed
+  at compile time, as MAYO-C's loops come out of the compiler: no descriptions of runs to walk and
+  no bounds to check, the tables of the signature built column by column on the stack, each row of
+  `P S` written once by stores with `Λ s` added to its first product, so that `P S` needs no
+  zeroing, and `S P Sᵀ`, `t` and Λ on the stack. A verification takes 115.2 K instructions instead
+  of 137.8 K, against 129.3 K for MAYO-C's `mayo_verify_epk` (Callgrind on an AMD EPYC). The
+  reduction modulo `f` of verification no longer passes its masks through `core::hint::black_box`,
+  which signing keeps for its secret products.
+- With VAES, AES-128-CTR encrypts seven registers of two blocks a turn and reads each round's key
+  from memory where the round needs it. Before, eight registers and the eleven round keys did not
+  fit in the sixteen vector registers, and LLVM ran the rounds of one register after the other:
+  the stream of MAYO_2's `P1 ‖ P2` took 2.4 % more time than MAYO-C's loop on an AMD EPYC (Zen 3),
+  and takes 5.3 % less now. The expansion of a public key takes 3 to 8 % less time, key generation
+  about 3 % less.
+- The buffers of secrets of the vector backends (the rows of the echelon forms, the buffers of the
+  back substitutions, the full `Oᵀ (P1 O + P2)` of key generation before its upper part, and the
+  tables of `O` and `V`) are side-channel-toolkit's `wipe::SecretVec` instead of a buffer of the
+  crate's own, which is gone. The AVX2 builders write the tables into its spare capacity
+  (`spare_capacity_mut`, `set_len`), and a second attempt of signing wipes the tables of `V` of
+  the first before it builds its own. On x86-64 the instruction counts of key generation, the
+  expansions and verification stayed the same within three a call, and signing takes 26 to 40 more
+  a call, 308 to 314 more for MAYO_1, whose signing retries about 6.6 % of its attempts: at most
+  0.03 % (Cachegrind, 21 signatures).
+- Signing wipes its byte buffers eight bytes a write (`wipe::Scratch`) instead of one, and zeroes
+  the buffers of its products again only before a second attempt, the allocation having zeroed
+  them for the first. Λ comes from AES-128-CTR straight into its limbs (MAYO_1, MAYO_2) or through
+  memory that is not zeroed (MAYO_3, MAYO_5). Verification keeps the signature's elements, `y` and
+  its zero target on the stack, and builds the tables of the signature straight into place.
+- The deepest stack use is 5,368 bytes on x86-64 with AVX2 (5,240 for 0.2.3: the counter mode with
+  VAES now keeps its round keys in its frame, above) and 4,368 on AArch64 (4,352 for 0.2.3 in the
+  same session), for signing with a compact key. Signing allocates its byte buffers itself: in
+  side-channel-toolkit's `Scratch::zeroed`, not inlined before 0.1.10, the allocator ran 128 to 176
+  bytes deeper on AArch64.
+- Timings on an AMD EPYC (Zen 3, VAES) virtual machine shared with other users (load average 142 to
+  149, 2026-12-11, the means of criterion's estimates of two alternated runs): against 0.2.3,
+  signing takes 0.79 to 0.92 times the time, verification 0.82 to 1.00, key generation 0.89 to 0.97
+  and the expansions 0.89 to 0.98. Against the medians of MAYO-C's AVX2 build of round 3, this crate
+  is ahead in 25 of the 28 cells of its benchmark (15 for 0.2.3 in the same runs), the others at
+  1.00 to 1.04 times the package's time (MAYO_1's signing with an expanded key and MAYO_2's
+  expansions), and in all 28 timed call by call as the package's bench times them (MAYO_1's signing
+  retries about 6.6 % of its attempts, which a median leaves out and a mean counts). MAYO_2's
+  verification, timed in one process that links the package's library, the two alternated call by
+  call, takes 0.94 to 0.95 times the package's time with an expanded key and 0.95 to 0.96 with a
+  compact one. On the Apple M4 against 0.2.3, signing takes 0.95 to 0.99 times the time and
+  verification 0.99 to 1.02, key generation and the expansions 1.01 to 1.06 from code placement
+  alone: built with every function aligned to 64 bytes, both versions take the same time within
+  0.4 % in those cells.
+
 ## [0.2.3] - 2026-12-11
 
 ### Added

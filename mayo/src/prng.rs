@@ -11,8 +11,8 @@
 //! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`): the counter blocks
 //! are formed in registers and eight blocks are in flight, which the `aes` crate's batches of
 //! blocks prepared in memory do not reach. On x86-64 processors with VAES and AVX2 two blocks
-//! share a 256-bit register (`vaes`), which halves the instructions. Elsewhere the `aes` crate
-//! serves, and so it does with `--cfg quadric_mayo_backend="portable"`
+//! share a 256-bit register and fourteen are in flight (`vaes`), which halves the instructions.
+//! Elsewhere the `aes` crate serves, and so it does with `--cfg quadric_mayo_backend="portable"`
 //! (`--cfg quadric_mayo_backend="aesni"` stops at AES-NI). Without the feature `std` the
 //! instructions are used only where the target enables them at compile time ([`has_aes`],
 //! `has_vaes`).
@@ -25,7 +25,9 @@ use aes::{
     cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16},
 };
 
-/// Writes the first `out.len()` bytes of `AES-128-CTR(key, iv, ·)` into `out`.
+/// Writes the first `out.len()` bytes of `AES-128-CTR(key, iv, ·)` into `out`, for the tests:
+/// the crate reads its streams through [`Ctr`].
+#[cfg(test)]
 pub(crate) fn aes128_ctr(key: &[u8; 16], iv: &[u8; 16], out: &mut [u8]) {
     Ctr::new(key, iv).fill(out);
 }
@@ -553,8 +555,13 @@ mod vaes {
     use super::aesni::RoundKeys;
 
     /// Registers of two blocks encrypted together, so that the AES units need not wait for one
-    /// register's rounds.
-    const REGS: usize = 8;
+    /// register's rounds. With the eleven round keys in registers too, LLVM ran the rounds of each
+    /// register one after the other, and eight registers took 2 to 3 % more time than MAYO-C's
+    /// loop of four on an AMD EPYC (Zen 3), for 86 and 117 kilobytes. With each round's key read
+    /// from memory where the round needs it (`fill`), the rounds of all registers stay
+    /// interleaved, and seven registers took 5 % less time than MAYO-C's loop, while five and six
+    /// came within 1 % of it and eight, which spilled, stayed 3 % slower (2026-12-11).
+    const REGS: usize = 7;
 
     /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
     /// `aesni::fill`.
@@ -578,7 +585,9 @@ mod vaes {
         let mut i = next as u32;
         let mut at = 0;
         while at + 32 * REGS <= len {
-            let blocks = group(&k, iv_k0, i);
+            // the keys behind a barrier, so that LLVM reads each round's key where the round
+            // needs it rather than keeping all eleven in registers (`REGS`)
+            let blocks = group(core::hint::black_box(&k), iv_k0, i);
             for (j, b) in blocks.into_iter().enumerate() {
                 // SAFETY: `at + 32 j + 32 ≤ len`, inside the caller's buffer.
                 unsafe { _mm256_storeu_si256(out.add(at + 32 * j).cast(), b) };
@@ -683,8 +692,10 @@ mod tests {
             if round % 4 == 1 {
                 iv = [0; 16];
             }
+            // around the groups of eight blocks of AES-NI and of fourteen of VAES
             for len in [
-                0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 640, 864, 1000,
+                0, 1, 15, 16, 17, 127, 128, 129, 223, 224, 225, 255, 256, 257, 447, 448, 449, 640,
+                864, 1000,
             ] {
                 let mut expected = vec![0u8; len];
                 Ctr::with_crate(&key, &iv).fill(&mut expected);

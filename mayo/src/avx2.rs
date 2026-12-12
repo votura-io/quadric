@@ -23,21 +23,22 @@ use core::arch::x86_64::{
     _mm_srl_epi64, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
     _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
     _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi8,
-    _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpgt_epi8, _mm256_extracti128_si256,
-    _mm256_loadu_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sll_epi64, _mm256_slli_epi16,
-    _mm256_srl_epi64, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi64, _mm256_xor_si256,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpeq_epi32,
+    _mm256_cmpgt_epi8, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
+    _mm256_movemask_epi8, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
+    _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setr_m128i, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_sll_epi64, _mm256_slli_epi16, _mm256_srl_epi64, _mm256_srli_epi16,
+    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
+    _mm256_xor_si256,
 };
 
 use alloc::{vec, vec::Vec};
+use side_channel_toolkit::{ct, wipe::SecretVec};
 use zeroize::Zeroize;
 
 use crate::gf16;
 use crate::params::{Params, triangle};
-use crate::solve::{eq_mask, gt_mask};
-use crate::wiped::Wiped;
 
 /// Proof that the processor has AVX2, made only by [`detect`].
 #[derive(Clone, Copy, Debug)]
@@ -139,7 +140,13 @@ impl Tables {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn multab1(t: &Tables, b: u8) -> __m128i {
-    let bv = _mm_set1_epi8(b as i8);
+    multab1_v(t, _mm_set1_epi8(b as i8))
+}
+
+/// [`multab1`] of `b` in every byte of `bv`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn multab1_v(t: &Tables, bv: __m128i) -> __m128i {
     let sum = _mm_add_epi8(_mm_shuffle_epi8(t.log, bv), t.log);
     let wraps = _mm_cmpgt_epi8(sum, t.fourteen);
     let exponent = _mm_sub_epi8(sum, _mm_and_si128(wraps, t.fifteen));
@@ -149,7 +156,9 @@ fn multab1(t: &Tables, b: u8) -> __m128i {
 }
 
 /// The table of two scalars: `a·i | (b·i) << 4` in byte `i`. The shift of 16-bit lanes moves no
-/// bit across a byte, every byte of the second table being below 16.
+/// bit across a byte, every byte of the second table being below 16. The reference of the tests
+/// of [`pair_table`], which computes both halves at once.
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx2")]
 fn multab2(t: &Tables, a: u8, b: u8) -> __m128i {
@@ -181,42 +190,46 @@ static PRODUCTS: [[u8; 16]; 16] = {
     table
 };
 
-/// [`multabs`] for public scalars, the signature in verification: each table from two rows of
-/// [`PRODUCTS`] that the scalars index, as MAYO-C's `mayo_S1_multabs`, where `multabs` computes
-/// every table without a load at an index that could be secret.
+/// The tables of public scalars, the signature in verification: for each column `c < n` of the
+/// `k` rows of `n` elements of `s`, the tables of `s[2p][c]` and `s[2p + 1][c]`, each from two rows
+/// of [`PRODUCTS`] that the scalars index, as MAYO-C's `mayo_S1_multabs`, where the tables of
+/// secret scalars ([`pair_table`]) take no load at an index that could be secret. The tables go
+/// straight into the spare capacity of `out`.
 #[target_feature(enable = "avx2")]
-fn multabs_public<const NP: usize>(
-    rows: usize,
-    count: usize,
-    scalar: impl Fn(usize, usize) -> u8,
-    out: &mut Vec<[[u8; 16]; NP]>,
-) {
-    debug_assert_eq!(count.div_ceil(2), NP);
+fn multabs_public<const NP: usize>(s: &[u8], n: usize, k: usize, out: &mut Vec<[[u8; 16]; NP]>) {
+    debug_assert_eq!(k.div_ceil(2), NP);
+    // the rows of `s`, a row of zeros past the last for an odd `k`
+    const ZEROS: [u8; 160] = [0; 160];
+    let row = |j: usize| -> &[u8] { if j < k { &s[j * n..][..n] } else { &ZEROS[..n] } };
     out.clear();
-    for r in 0..rows {
-        let mut tables = [[0u8; 16]; NP];
-        for (pair, table) in tables.iter_mut().enumerate() {
-            let a = &PRODUCTS[usize::from(scalar(r, 2 * pair) & 0xf)];
-            let b = if 2 * pair + 1 < count {
-                &PRODUCTS[usize::from(scalar(r, 2 * pair + 1) & 0xf)]
-            } else {
-                &PRODUCTS[0]
-            };
-            // SAFETY: the loads read the sixteen bytes of a row and the store writes those of
-            // `table`. The shift of 16-bit lanes moves no bit across a byte, every product being
-            // below 16.
+    out.reserve(n);
+    let spare = &mut out.spare_capacity_mut()[..n];
+    for pair in 0..NP {
+        let (ra, rb) = (row(2 * pair), row(2 * pair + 1));
+        for ((tables, &a), &b) in spare.iter_mut().zip(ra).zip(rb) {
+            let (a, b) = (
+                &PRODUCTS[usize::from(a & 0xf)],
+                &PRODUCTS[usize::from(b & 0xf)],
+            );
+            // SAFETY: the loads read the sixteen bytes of a row of the table, the store writes the
+            // sixteen bytes of table `pair` of a column. The shift of 16-bit lanes moves no bit
+            // across a byte, every product being below 16.
             unsafe {
                 let a = _mm_loadu_si128(a.as_ptr().cast());
                 let b = _mm_slli_epi16::<4>(_mm_loadu_si128(b.as_ptr().cast()));
-                _mm_storeu_si128(table.as_mut_ptr().cast(), _mm_or_si128(a, b));
+                let dst = tables.as_mut_ptr().cast::<[u8; 16]>().add(pair);
+                _mm_storeu_si128(dst.cast(), _mm_or_si128(a, b));
             }
         }
-        out.push(tables);
     }
+    // SAFETY: the loop over the pairs wrote every table of the first `n` columns.
+    unsafe { out.set_len(n) };
 }
 
 /// The tables of `rows` rows of scalars, `NP` tables of two scalars each, as the NEON backend's:
 /// table `p` of row `r` holds `scalar(r, 2p)` and `scalar(r, 2p + 1)`, the latter zero past `count`.
+/// A scalar at a time, the reference of the tests of [`o_multabs_in`] and [`v_multabs_in`].
+#[cfg(test)]
 #[target_feature(enable = "avx2")]
 fn multabs<const NP: usize>(
     rows: usize,
@@ -245,23 +258,149 @@ fn multabs<const NP: usize>(
 
 // The kernels below that end in `_in` stay functions of their own, as on NEON.
 
-/// The tables of the rows of `O` (`v × o`, one element a byte): `⌈o/2⌉` per row.
+/// The constants of [`pair_table`], each table of sixteen bytes in both lanes of a register.
+struct PairTables {
+    log: __m256i,
+    exp: __m256i,
+    nonzero: __m256i,
+    fourteen: __m256i,
+    fifteen: __m256i,
+}
+
+impl PairTables {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn load() -> Self {
+        let t = Tables::load();
+        Self {
+            log: _mm256_broadcastsi128_si256(t.log),
+            exp: _mm256_broadcastsi128_si256(t.exp),
+            nonzero: _mm256_broadcastsi128_si256(t.nonzero),
+            fourteen: _mm256_set1_epi8(14),
+            fifteen: _mm256_set1_epi8(15),
+        }
+    }
+}
+
+/// The logarithms and the masks of zero of the 32 scalars of `src`, for [`pair_table`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pair_sources(pt: &PairTables, src: __m256i) -> (__m256i, __m256i) {
+    (
+        _mm256_shuffle_epi8(pt.log, src),
+        _mm256_cmpeq_epi8(src, _mm256_setzero_si256()),
+    )
+}
+
+/// The table of two scalars, `a·i | (b·i) << 4` in byte `i`, of the scalar that `idx` selects in
+/// lane 0 of the sources (`a`) and of the one it selects in lane 1 (`b`): both [`multab1`] at
+/// once, one a lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pair_table(pt: &PairTables, logs: __m256i, zeros: __m256i, idx: __m256i) -> __m128i {
+    let sum = _mm256_add_epi8(_mm256_shuffle_epi8(logs, idx), pt.log);
+    let wraps = _mm256_cmpgt_epi8(sum, pt.fourteen);
+    let exponent = _mm256_sub_epi8(sum, _mm256_and_si256(wraps, pt.fifteen));
+    let product = _mm256_shuffle_epi8(pt.exp, exponent);
+    let zero = _mm256_shuffle_epi8(zeros, idx);
+    let both = _mm256_and_si256(_mm256_andnot_si256(zero, product), pt.nonzero);
+    _mm_or_si128(
+        _mm256_castsi256_si128(both),
+        _mm_slli_epi16::<4>(_mm256_extracti128_si256::<1>(both)),
+    )
+}
+
+/// The tables of the rows of `O` (`v × o`, one element a byte): `⌈o/2⌉` per row, of `O[r][2p]`
+/// and `O[r][2p + 1]`. Each row sits in both lanes of a register (`o < 16`), and the tables of its
+/// pairs come from it by [`pair_table`], without a scalar on its own.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
-    let od = p.o();
-    let mut out = Wiped::with_capacity(p.v());
-    multabs::<OP>(p.v(), od, |r, j| o[r * od + j], &mut out);
+fn o_multabs_in<const OP: usize>(p: &Params, o: &[u8]) -> SecretVec<[[u8; 16]; OP]> {
+    let (vd, od) = (p.v(), p.o());
+    debug_assert!(od < 16 && od.div_ceil(2) == OP);
+    let pt = PairTables::load();
+    // element 2p in lane 0 and 2p + 1 in lane 1, the latter a zero of the padding for an odd `o`
+    let idx: [__m256i; OP] = core::array::from_fn(|q| {
+        _mm256_setr_m128i(
+            _mm_set1_epi8((2 * q) as i8),
+            _mm_set1_epi8((2 * q + 1) as i8),
+        )
+    });
+    // the first `o` bytes of a load of sixteen, the bytes past them zero
+    // SAFETY: the sixteen bytes at 32 − o are inside the 64 of the table.
+    let keep = unsafe { _mm_loadu_si128(FIRST_LANES.as_ptr().add(32 - od).cast()) };
+    let mut out: SecretVec<[[u8; 16]; OP]> = SecretVec::with_capacity(vd);
+    let spare = &mut out.spare_capacity_mut()[..vd];
+    let mut tail = [0u8; 16];
+    for (r, dst) in spare.iter_mut().enumerate() {
+        // the row straight from `O` where sixteen bytes from it are inside, the bytes past it
+        // masked, and the last rows through a copy: a load of bytes just stored by narrower
+        // stores waits for them (2 to 3 % of key generation of MAYO_1 and MAYO_3 on the EPYC
+        // with a copy of every row, 2026-12-11)
+        let row = if r * od + 16 <= o.len() {
+            // SAFETY: the sixteen bytes from element `r·o` are inside `o`.
+            unsafe { _mm_and_si128(_mm_loadu_si128(o.as_ptr().add(r * od).cast()), keep) }
+        } else {
+            tail[..od].copy_from_slice(&o[r * od..][..od]);
+            // SAFETY: the sixteen bytes of `tail`.
+            unsafe { _mm_loadu_si128(tail.as_ptr().cast()) }
+        };
+        let (logs, zeros) = pair_sources(&pt, _mm256_broadcastsi128_si256(row));
+        let tables = dst.as_mut_ptr().cast::<[u8; 16]>();
+        for (q, &i) in idx.iter().enumerate() {
+            // SAFETY: table `q < OP` of the row's `OP` tables.
+            unsafe { _mm_storeu_si128(tables.add(q).cast(), pair_table(&pt, logs, zeros, i)) };
+        }
+    }
+    tail.zeroize();
+    // SAFETY: the loop wrote the tables of the first `v` rows.
+    unsafe { out.set_len(vd) };
     out
 }
 
 /// The tables of the columns of `V` (`k × v`): `⌈k/2⌉` per column `c`, of `V[2p][c]` and
-/// `V[2p + 1][c]`.
+/// `V[2p + 1][c]`. Sixteen columns at a time (the last block ending at column `v`, overlapping the
+/// one before): rows `2p` and `2p + 1` of the block in the lanes of a register, and the tables of
+/// each column from it by [`pair_table`].
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut Vec<[[u8; 16]; KP]>) {
-    let vd = p.v();
-    multabs::<KP>(vd, p.k(), |c, j| v[j * vd + c], out);
+fn v_multabs_in<const KP: usize>(p: &Params, v: &[u8], out: &mut SecretVec<[[u8; 16]; KP]>) {
+    let (vd, k) = (p.v(), p.k());
+    debug_assert!(vd >= 16 && k.div_ceil(2) == KP && v.len() >= k * vd);
+    let pt = PairTables::load();
+    let lane: [__m256i; 16] = core::array::from_fn(|q| _mm256_set1_epi8(q as i8));
+    // the tables of an attempt before, if any, wiped
+    out.clear();
+    out.reserve(vd);
+    let spare = &mut out.spare_capacity_mut()[..vd];
+    for b in 0..vd.div_ceil(16) {
+        let c0 = (16 * b).min(vd - 16);
+        for pair in 0..KP {
+            let (ja, jb) = (2 * pair, 2 * pair + 1);
+            // SAFETY: the sixteen bytes from column c0 ≤ v − 16 of a row of `v`.
+            let src = unsafe {
+                let a = _mm_loadu_si128(v.as_ptr().add(ja * vd + c0).cast());
+                let b = if jb < k {
+                    _mm_loadu_si128(v.as_ptr().add(jb * vd + c0).cast())
+                } else {
+                    _mm_setzero_si128()
+                };
+                _mm256_setr_m128i(a, b)
+            };
+            let (logs, zeros) = pair_sources(&pt, src);
+            // straight into the output: a copy of tables just stored waited for the stores
+            for (dst, &i) in spare[c0..c0 + 16].iter_mut().zip(&lane) {
+                let table = pair_table(&pt, logs, zeros, i);
+                // SAFETY: table `pair < KP` of a column's `KP` tables.
+                unsafe {
+                    let tables = dst.as_mut_ptr().cast::<[u8; 16]>();
+                    _mm_storeu_si128(tables.add(pair).cast(), table);
+                }
+            }
+        }
+    }
+    // SAFETY: the blocks wrote every table of every column below `v`.
+    unsafe { out.set_len(vd) };
 }
 
 /// A table of two scalars in both lanes of a register.
@@ -341,6 +480,26 @@ fn disentangle(t: &Tables, low: __m256i, high: __m256i) -> (__m256i, __m256i) {
     )
 }
 
+/// A pointer to `out[first]`, after the one check that the `n` outputs of a row, `out[first +
+/// j·stride]` for `j < n`, are inside `out`: the flushes then reach them without a check each.
+#[inline(always)]
+fn row_outputs<const L: usize>(
+    out: &mut [[u64; L]],
+    first: usize,
+    n: usize,
+    stride: usize,
+) -> *mut [u64; L] {
+    let last = (n - 1)
+        .checked_mul(stride)
+        .and_then(|span| span.checked_add(first));
+    assert!(
+        last.is_some_and(|last| last < out.len()),
+        "the outputs of a row are inside the product"
+    );
+    // SAFETY: `first ≤ last < out.len()`.
+    unsafe { out.as_mut_ptr().add(first) }
+}
+
 /// `out[first + j·stride] += product j` for the `n ≤ 2·NP` products of a row. The last 32 bytes of
 /// each m-vector are read before the others are written, so that the limbs that two loads share
 /// are added once.
@@ -357,6 +516,7 @@ fn flush<const L: usize, const R: usize, const NP: usize, Site>(
     first: usize,
     stride: usize,
 ) {
+    let out = row_outputs(out, first, n, stride);
     for (pair_index, pair) in acc.iter().enumerate() {
         let mut products = [[_mm256_setzero_si256(); R]; 2];
         for c in 0..R {
@@ -369,7 +529,8 @@ fn flush<const L: usize, const R: usize, const NP: usize, Site>(
             if j >= n {
                 break;
             }
-            let dst = out[first + j * stride].as_mut_ptr().cast::<u8>();
+            // SAFETY: `j < n`, inside the outputs of the row (`row_outputs`).
+            let dst = unsafe { out.add(j * stride) }.cast::<u8>();
             // SAFETY: every load and store stays in the 8·L bytes of the m-vector `dst` (8·L ≥ 32).
             unsafe {
                 let last = _mm256_loadu_si256(dst.add(8 * L - 32).cast());
@@ -407,29 +568,30 @@ const UNROLL_MAX: usize = 10;
 /// [`madd_entry`] for load `c` of the m-vector only.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn madd_chunk<const L: usize, const R: usize, const NP: usize>(
+fn madd_chunk<const L: usize, const R: usize, const G: usize>(
     t: &Tables,
-    acc: &mut Chunk<NP>,
+    acc: &mut Chunk<G>,
     e: &[u64; L],
     c: usize,
-    tables: &[[u8; 16]; NP],
+    tables: &[[u8; 16]],
 ) {
     // SAFETY: an m-vector has its 8·L bytes.
-    unsafe { madd_chunk_at::<L, R, NP>(t, acc, e.as_ptr().cast(), c, tables) }
+    unsafe { madd_chunk_at::<L, R, G>(t, acc, e.as_ptr().cast(), c, tables) }
 }
 
-/// [`madd_chunk`] for the m-vector whose 8·L bytes start at `e`, as [`madd_at`].
+/// [`madd_chunk`] for the m-vector whose 8·L bytes start at `e`, as [`madd_at`]. The `G`
+/// accumulators go with the first `G` of `tables`.
 ///
 /// # Safety
 /// The 8·L bytes from `e` are readable.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn madd_chunk_at<const L: usize, const R: usize, const NP: usize>(
+unsafe fn madd_chunk_at<const L: usize, const R: usize, const G: usize>(
     t: &Tables,
-    acc: &mut Chunk<NP>,
+    acc: &mut Chunk<G>,
     e: *const u8,
     c: usize,
-    tables: &[[u8; 16]; NP],
+    tables: &[[u8; 16]],
 ) {
     // SAFETY: 8·L ≥ 32 bytes are readable from `e` and the offset leaves 32 of them.
     let x = unsafe { _mm256_loadu_si256(e.add(offset::<L, R>(c)).cast()) };
@@ -442,38 +604,42 @@ unsafe fn madd_chunk_at<const L: usize, const R: usize, const NP: usize>(
     }
 }
 
-/// [`flush`] for load `c`. The last load of an m-vector whose limbs are not a multiple of 4
-/// repeats, in its first `32·R − 8·L` bytes, limbs that the pass of the load before added already:
-/// only the bytes past them are added.
+/// [`flush`] for load `c` and the `G` tables from table `g0` on, whose products are those from
+/// `2·g0` on. The last load of an m-vector whose limbs are not a multiple of 4 repeats, in its
+/// first `32·R − 8·L` bytes, limbs that the pass of the load before added already: only the bytes
+/// past them are added.
 ///
 /// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
 /// each product, called from one place, which LLVM inlines whatever its size.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[target_feature(enable = "avx2")]
-fn flush_chunk<const L: usize, const R: usize, const NP: usize, Site>(
+fn flush_chunk<const L: usize, const R: usize, const G: usize, Site>(
     t: &Tables,
-    acc: Chunk<NP>,
+    acc: Chunk<G>,
     c: usize,
     n: usize,
     out: &mut [[u64; L]],
     first: usize,
     stride: usize,
+    g0: usize,
 ) {
     let skip = if c + 1 == R { 32 * R - 8 * L } else { 0 };
     // SAFETY: 32 − skip ≤ 32 and the 32 bytes from there are inside the 64 of the mask table.
     let keep = unsafe { _mm256_loadu_si256(KEEP_MASKS.as_ptr().add(32 - skip).cast()) };
+    let out = row_outputs(out, first, n, stride);
     for (pair_index, pair) in acc.iter().enumerate() {
         let (a, b) = disentangle(t, pair[0], pair[1]);
         for (half, r) in [a, b].into_iter().enumerate() {
-            let j = 2 * pair_index + half;
+            let j = 2 * (g0 + pair_index) + half;
             if j >= n {
                 break;
             }
-            // SAFETY: the 32 bytes at the offset are inside the m-vector (8·L ≥ offset + 32).
+            // SAFETY: `j < n`, inside the outputs of the row (`row_outputs`), and the 32 bytes at
+            // the offset are inside the m-vector (8·L ≥ offset + 32).
             unsafe {
-                let dst = out[first + j * stride]
-                    .as_mut_ptr()
+                let dst = out
+                    .add(j * stride)
                     .cast::<u8>()
                     .add(offset::<L, R>(c))
                     .cast::<__m256i>();
@@ -594,11 +760,48 @@ fn madd_run<const L: usize, const R: usize, const NP: usize, Site>(
             first,
             step,
             tables,
+        } if 2 * R * NP <= UNROLL_MAX => {
+            let mut pos = first;
+            let (t2, t1) = tables.as_chunks::<2>();
+            for table in t2 {
+                madd_entry(t, &mut acc, &entries[pos], &table[0]);
+                madd_entry(t, &mut acc, &entries[pos + step], &table[1]);
+                pos += 2 * step;
+            }
+            if let [table] = t1 {
+                madd_entry(t, &mut acc, &entries[pos], table);
+            }
+        }
+        Run::Strided {
+            entries,
+            first,
+            step,
+            tables,
         } => {
             let mut pos = first;
             for table in tables {
                 madd_entry(t, &mut acc, &entries[pos], table);
                 pos += step;
+            }
+        }
+        Run::Column {
+            entries,
+            dim,
+            r,
+            tables,
+        } if 2 * R * NP <= UNROLL_MAX => {
+            // entry c + 1 lies dim − 1 − c entries past entry c
+            let mut pos = r;
+            let (t2, t1) = tables.as_chunks::<2>();
+            for (k, table) in t2.iter().enumerate() {
+                let c = 2 * k;
+                let next = pos + dim - 1 - c;
+                madd_entry(t, &mut acc, &entries[pos], &table[0]);
+                madd_entry(t, &mut acc, &entries[next], &table[1]);
+                pos = next + dim - 2 - c;
+            }
+            if let [table] = t1 {
+                madd_entry(t, &mut acc, &entries[pos], table);
             }
         }
         Run::Column {
@@ -668,34 +871,53 @@ fn madd_run<const L: usize, const R: usize, const NP: usize, Site>(
     acc
 }
 
-/// [`madd_run`] for load `c` of the m-vectors only ([`madd_chunk`]).
+/// [`madd_run`] for load `c` of the m-vectors only ([`madd_chunk`]), and the `G` tables of each
+/// entry from table `g0` on.
 ///
 /// `Site`, the type of the closure of rows of [`products`], makes one copy of this function for
 /// each product, called from one place, which LLVM inlines whatever its size.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
+fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, const G: usize, Site>(
     t: &Tables,
-    mut acc: Chunk<NP>,
+    mut acc: Chunk<G>,
     run: Run<'_, L, NP>,
     c: usize,
-) -> Chunk<NP> {
+    g0: usize,
+) -> Chunk<G> {
     match run {
-        Run::Slice { entries, tables } if 2 * NP <= UNROLL_MAX => {
+        Run::Slice { entries, tables } if 2 * G <= UNROLL_MAX => {
             let n = entries.len().min(tables.len());
             let (e2, e1) = entries[..n].as_chunks::<2>();
             let (t2, t1) = tables[..n].as_chunks::<2>();
             for (e, table) in e2.iter().zip(t2) {
-                madd_chunk::<L, R, NP>(t, &mut acc, &e[0], c, &table[0]);
-                madd_chunk::<L, R, NP>(t, &mut acc, &e[1], c, &table[1]);
+                madd_chunk::<L, R, G>(t, &mut acc, &e[0], c, &table[0][g0..]);
+                madd_chunk::<L, R, G>(t, &mut acc, &e[1], c, &table[1][g0..]);
             }
             for (e, table) in e1.iter().zip(t1) {
-                madd_chunk::<L, R, NP>(t, &mut acc, e, c, table);
+                madd_chunk::<L, R, G>(t, &mut acc, e, c, &table[g0..]);
             }
         }
         Run::Slice { entries, tables } => {
             for (e, table) in entries.iter().zip(tables) {
-                madd_chunk::<L, R, NP>(t, &mut acc, e, c, table);
+                madd_chunk::<L, R, G>(t, &mut acc, e, c, &table[g0..]);
+            }
+        }
+        Run::Strided {
+            entries,
+            first,
+            step,
+            tables,
+        } if 2 * G <= UNROLL_MAX => {
+            let mut pos = first;
+            let (t2, t1) = tables.as_chunks::<2>();
+            for table in t2 {
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[0][g0..]);
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos + step], c, &table[1][g0..]);
+                pos += 2 * step;
+            }
+            if let [table] = t1 {
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[g0..]);
             }
         }
         Run::Strided {
@@ -706,8 +928,28 @@ fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
         } => {
             let mut pos = first;
             for table in tables {
-                madd_chunk::<L, R, NP>(t, &mut acc, &entries[pos], c, table);
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[g0..]);
                 pos += step;
+            }
+        }
+        Run::Column {
+            entries,
+            dim,
+            r,
+            tables,
+        } if 2 * G <= UNROLL_MAX => {
+            // entry i + 1 lies dim − 1 − i entries past entry i
+            let mut pos = r;
+            let (t2, t1) = tables.as_chunks::<2>();
+            for (k, table) in t2.iter().enumerate() {
+                let i = 2 * k;
+                let next = pos + dim - 1 - i;
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[0][g0..]);
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[next], c, &table[1][g0..]);
+                pos = next + dim - 2 - i;
+            }
+            if let [table] = t1 {
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[g0..]);
             }
         }
         Run::Column {
@@ -718,7 +960,7 @@ fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
         } => {
             let mut pos = r;
             for (i, table) in tables.iter().enumerate() {
-                madd_chunk::<L, R, NP>(t, &mut acc, &entries[pos], c, table);
+                madd_chunk::<L, R, G>(t, &mut acc, &entries[pos], c, &table[g0..]);
                 pos += dim - 1 - i;
             }
         }
@@ -726,22 +968,22 @@ fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
             bytes,
             stride,
             tables,
-        } if 2 * NP <= UNROLL_MAX => {
+        } if 2 * G <= UNROLL_MAX => {
             let mut e = packed_start::<L, _>(bytes, stride, tables);
             let (t2, t1) = tables.as_chunks::<2>();
             for table in t2 {
                 // SAFETY: entries i and i + 1 start `i·stride` and `(i + 1)·stride` bytes into
                 // `bytes`, which holds the 8·L bytes of each (`packed_start`).
                 unsafe {
-                    madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, &table[0]);
+                    madd_chunk_at::<L, R, G>(t, &mut acc, e, c, &table[0][g0..]);
                     let next = e.wrapping_add(stride);
-                    madd_chunk_at::<L, R, NP>(t, &mut acc, next, c, &table[1]);
+                    madd_chunk_at::<L, R, G>(t, &mut acc, next, c, &table[1][g0..]);
                 }
                 e = e.wrapping_add(2 * stride);
             }
             if let [table] = t1 {
                 // SAFETY: as above, for the last entry.
-                unsafe { madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, table) };
+                unsafe { madd_chunk_at::<L, R, G>(t, &mut acc, e, c, &table[g0..]) };
             }
         }
         Run::Packed {
@@ -754,7 +996,7 @@ fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
                 // SAFETY: entry i starts `i·stride` bytes into `bytes`, which holds its 8·L bytes
                 // (`packed_start`).
                 unsafe {
-                    madd_chunk_at::<L, R, NP>(t, &mut acc, e, c, table);
+                    madd_chunk_at::<L, R, G>(t, &mut acc, e, c, &table[g0..]);
                 };
                 e = e.wrapping_add(stride);
             }
@@ -770,7 +1012,7 @@ fn madd_chunk_run<const L: usize, const R: usize, const NP: usize, Site>(
             for (i, table) in tables.iter().enumerate() {
                 let e = &bytes[pos..][..8 * L];
                 // SAFETY: `e` holds the 8·L bytes of the entry.
-                unsafe { madd_chunk_at::<L, R, NP>(t, &mut acc, e.as_ptr(), c, table) };
+                unsafe { madd_chunk_at::<L, R, G>(t, &mut acc, e.as_ptr(), c, &table[g0..]) };
                 pos += (dim - 1 - i) * stride;
             }
         }
@@ -784,10 +1026,19 @@ enum FirstRun {}
 /// The second of the two runs of a row, for the copies of [`madd_run`] (`Site`).
 enum SecondRun {}
 
+/// The second group of tables of a chunk, for the copies of [`madd_chunk_run`] (`Site`).
+enum Group {}
+
+/// The most tables of a pass of [`products`] where the accumulators of all of them would not fit
+/// in the registers: seven tables (MAYO_2's `O`, fourteen accumulators) spilled two of them to the
+/// stack at each entry and moved others between registers, 60 instructions an entry, against 51
+/// with fewer accumulators.
+const GROUP: usize = 4;
+
 /// The rows `0..rows` of a product: with `(runs, first) = row(i)`, row `i` adds `Σ s_j · e` to
 /// `out[first + j·stride]` over the entries `e` of the runs and the scalars `s_j` of their tables,
 /// for the `n ≤ 2·NP` scalars, in one pass if the accumulators fit ([`SINGLE_PASS_MAX`]), else one
-/// load of 32 bytes at a time.
+/// load of 32 bytes at a time ([`products_split`] then also the tables in groups where needed).
 ///
 /// Each product calls this from one place with a closure of its own type, so that this function,
 /// [`madd_run`], [`flush`] and the like have one copy for each product (and for each of the two
@@ -807,6 +1058,52 @@ fn products<'a, const L: usize, const R: usize, const NP: usize, F>(
 ) where
     F: Fn(usize) -> ([Run<'a, L, NP>; 2], usize),
 {
+    products_with::<L, R, NP, false, F>(t, rows, row, n, out, stride);
+}
+
+/// [`products`] with the tables of a chunk in groups of [`GROUP`] where all of them would not keep
+/// their accumulators in registers (seven tables, MAYO_2's `O`): each entry is then loaded and split
+/// once a group. In the runs along slices it takes fewer instructions (`P1 O` and `Oᵀ (P1 O + P2)`
+/// of key generation, 382,710 instructions a MAYO_2 key generation against 413,584 unsplit). Where
+/// half the entries come from a column of `P1` (`(P1 + P1ᵀ) O`) it takes more (471,617
+/// instructions an expansion of a MAYO_2 secret key against 459,781) but 4.8 % less time on an AMD
+/// EPYC (Zen 3): unsplit, two or three accumulators went to the stack and back at each entry, and
+/// each entry waited for them (2026-12-11).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn products_split<'a, const L: usize, const R: usize, const NP: usize, F>(
+    t: &Tables,
+    rows: usize,
+    row: F,
+    n: usize,
+    out: &mut [[u64; L]],
+    stride: usize,
+) where
+    F: Fn(usize) -> ([Run<'a, L, NP>; 2], usize),
+{
+    products_with::<L, R, NP, true, F>(t, rows, row, n, out, stride);
+}
+
+/// [`products`], the tables of a chunk in groups where `SPLIT` and the accumulators of all of them
+/// would not fit ([`products_split`]).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn products_with<'a, const L: usize, const R: usize, const NP: usize, const SPLIT: bool, F>(
+    t: &Tables,
+    rows: usize,
+    row: F,
+    n: usize,
+    out: &mut [[u64; L]],
+    stride: usize,
+) where
+    F: Fn(usize) -> ([Run<'a, L, NP>; 2], usize),
+{
+    // every product has 2·NP − 1 or 2·NP scalars a row (`o` or `k`), so that only the last of
+    // the pairs can have one product
+    assert!(
+        n + 1 >= 2 * NP && n <= 2 * NP,
+        "a row has 2·NP − 1 or 2·NP products"
+    );
     for i in 0..rows {
         let (runs, first) = row(i);
         let [run_a, run_b] = runs;
@@ -815,12 +1112,30 @@ fn products<'a, const L: usize, const R: usize, const NP: usize, F>(
             sum = madd_run::<L, R, NP, (F, FirstRun)>(t, sum, run_a);
             sum = madd_run::<L, R, NP, (F, SecondRun)>(t, sum, run_b);
             flush::<L, R, NP, F>(t, sum, n, out, first, stride);
-        } else {
+        } else if 2 * NP <= SINGLE_PASS_MAX || !SPLIT {
             for c in 0..R {
                 let mut sum: Chunk<NP> = [[_mm256_setzero_si256(); 2]; NP];
-                sum = madd_chunk_run::<L, R, NP, (F, FirstRun)>(t, sum, run_a, c);
-                sum = madd_chunk_run::<L, R, NP, (F, SecondRun)>(t, sum, run_b, c);
-                flush_chunk::<L, R, NP, F>(t, sum, c, n, out, first, stride);
+                sum = madd_chunk_run::<L, R, NP, NP, (F, FirstRun)>(t, sum, run_a, c, 0);
+                sum = madd_chunk_run::<L, R, NP, NP, (F, SecondRun)>(t, sum, run_b, c, 0);
+                flush_chunk::<L, R, NP, F>(t, sum, c, n, out, first, stride, 0);
+            }
+        } else {
+            // seven tables (MAYO_2's O): four, then the other three, a pass each, so that each
+            // pass keeps its accumulators in registers
+            debug_assert!(NP <= 2 * GROUP);
+            for c in 0..R {
+                let mut sum: Chunk<GROUP> = [[_mm256_setzero_si256(); 2]; GROUP];
+                sum = madd_chunk_run::<L, R, NP, GROUP, (F, FirstRun)>(t, sum, run_a, c, 0);
+                sum = madd_chunk_run::<L, R, NP, GROUP, (F, SecondRun)>(t, sum, run_b, c, 0);
+                flush_chunk::<L, R, GROUP, F>(t, sum, c, n, out, first, stride, 0);
+                let mut sum: Chunk<GROUP> = [[_mm256_setzero_si256(); 2]; GROUP];
+                sum = madd_chunk_run::<L, R, NP, GROUP, (F, FirstRun, Group)>(
+                    t, sum, run_a, c, GROUP,
+                );
+                sum = madd_chunk_run::<L, R, NP, GROUP, (F, SecondRun, Group)>(
+                    t, sum, run_b, c, GROUP,
+                );
+                flush_chunk::<L, R, GROUP, (F, Group)>(t, sum, c, n, out, first, stride, GROUP);
             }
         }
     }
@@ -867,7 +1182,7 @@ fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
         };
         ([run, Run::NONE], r * o)
     };
-    products::<L, R, OP, _>(&t, v, row, o, acc, 1);
+    products_split::<L, R, OP, _>(&t, v, row, o, acc, 1);
 }
 
 /// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
@@ -889,7 +1204,7 @@ fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
         };
         ([run, Run::NONE], c)
     };
-    products::<L, R, OP, _>(&t, o, column, o, acc, o);
+    products_split::<L, R, OP, _>(&t, o, column, o, acc, o);
 }
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::matrix::p3_upper`]. `p2` becomes `P1 O + P2`.
@@ -904,7 +1219,7 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
     let od = p.o();
     let ot = o_multabs_in::<OP>(p, o);
     p1_times_o::<L, R, OP>(p, p1, &ot, p2);
-    let mut full = Wiped(vec![[0u64; L]; od * od]);
+    let mut full = SecretVec::from_vec(vec![[0u64; L]; od * od]);
     ot_times_w::<L, R, OP>(p, p2, &ot, &mut full);
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
@@ -962,7 +1277,7 @@ fn p1p1t_times_o_in<const L: usize, const R: usize, const OP: usize>(
         };
         (runs, r * od)
     };
-    products::<L, R, OP, _>(&t, v, row, od, l, 1);
+    products_split::<L, R, OP, _>(&t, v, row, od, l, 1);
 }
 
 /// `acc += P1 Vᵀ` (`P1_times_Vt`), `v × k`.
@@ -1065,7 +1380,7 @@ fn wt_times_o<const L: usize, const R: usize, const OP: usize>(
         };
         ([run, Run::NONE], c * o)
     };
-    products::<L, R, OP, _>(&t, k, column, o, acc, 1);
+    products_split::<L, R, OP, _>(&t, k, column, o, acc, 1);
 }
 
 /// `acc[c] += Σ_r O[r][c] λ_r` over the vinegar columns of Λ (`m_lambda_times_O`).
@@ -1085,7 +1400,7 @@ fn lambda_times_o<const L: usize, const R: usize, const OP: usize>(
         };
         ([run, Run::NONE], 0)
     };
-    products::<L, R, OP, _>(&t, 1, row, p.o(), acc, 1);
+    products_split::<L, R, OP, _>(&t, 1, row, p.o(), acc, 1);
 }
 
 /// One attempt of signing, as the NEON backend's `m_and_vpv_in` and
@@ -1105,10 +1420,8 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
 ) {
     use crate::matrix::mvecs_mut;
     let (v, o, k) = (p.v(), p.o(), p.k());
+    buf.start_attempt();
     let crate::matrix::SignBuffers { m, vpv, pv, .. } = buf;
-    m.fill(0);
-    vpv.fill(0);
-    pv.fill(0);
     let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
     p1_times_vt::<L, R, KP>(p, p1, vt, pv);
     for r in 0..v {
@@ -1152,7 +1465,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
 ) -> Vec<[u64; L]> {
     let (n, v, o, k) = (p.n(), p.v(), p.o(), p.k());
     let mut st = Vec::with_capacity(n);
-    multabs_public::<KP>(n, k, |c, j| s[j * n + c], &mut st);
+    multabs_public::<KP>(s, n, k, &mut st);
     let t = Tables::load();
     let st: &[[[u8; 16]; KP]] = &st;
     let mut ps = vec![[0u64; L]; n * k];
@@ -1193,8 +1506,8 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
         ([run, Run::NONE], (v + r) * k)
     };
     products::<L, R, KP, _>(&t, o, p3_row, k, &mut ps, 1);
-    for (r, lam) in lambda.iter().enumerate().take(n) {
-        gf16::add(&mut ps[r * k], lam);
+    for (row, lam) in ps.chunks_exact_mut(k).zip(lambda) {
+        gf16::add(&mut row[0], lam);
     }
     let mut sps = vec![[0u64; L]; k * k];
     let ps: &[[u64; L]] = &ps;
@@ -1211,6 +1524,205 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     sps
 }
 
+/// Whether [`sps_fixed`] serves a set: an m-vector in one register of 32 bytes (`L = 4`, MAYO_2),
+/// and two entries a turn with the accumulators of all the tables of `k` in registers
+/// ([`UNROLL_MAX`]).
+pub(crate) const fn fixed_shape<const L: usize, const KP: usize>() -> bool {
+    L == 4 && 2 * KP <= UNROLL_MAX
+}
+
+/// `acc + Σ_i e_i · tab_i` over the `count` m-vectors from `e` and as many tables from `tab`, two a
+/// turn of the loop: [`madd_run`] without the descriptions of runs, for [`sps_fixed_in`].
+///
+/// # Safety
+/// `count` m-vectors are readable from `e` and `count` tables from `tab`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_count<const L: usize, const KP: usize>(
+    t: &Tables,
+    mut acc: Acc<1, KP>,
+    e: *const [u64; L],
+    tab: *const [[u8; 16]; KP],
+    count: usize,
+) -> Acc<1, KP> {
+    let mut i = 0;
+    while i + 2 <= count {
+        // SAFETY: entries and tables `i` and `i + 1` are inside the `count` of each.
+        unsafe {
+            madd_entry::<L, 1, KP>(t, &mut acc, &*e.add(i), &*tab.add(i));
+            madd_entry::<L, 1, KP>(t, &mut acc, &*e.add(i + 1), &*tab.add(i + 1));
+        }
+        i += 2;
+    }
+    if i < count {
+        // SAFETY: as above, for the last entry.
+        unsafe { madd_entry::<L, 1, KP>(t, &mut acc, &*e.add(i), &*tab.add(i)) };
+    }
+    acc
+}
+
+/// [`madd_count`] down a column of a matrix of `K` columns: entry `i` at `e + i·K`.
+///
+/// # Safety
+/// The m-vectors at `e + i·K` for `i < count` are readable, and `count` tables from `tab`.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn madd_column<const L: usize, const KP: usize, const K: usize>(
+    t: &Tables,
+    mut acc: Acc<1, KP>,
+    e: *const [u64; L],
+    tab: *const [[u8; 16]; KP],
+    count: usize,
+) -> Acc<1, KP> {
+    let mut i = 0;
+    while i + 2 <= count {
+        // SAFETY: entries and tables `i` and `i + 1` are inside the column and the tables.
+        unsafe {
+            madd_entry::<L, 1, KP>(t, &mut acc, &*e.add(i * K), &*tab.add(i));
+            madd_entry::<L, 1, KP>(t, &mut acc, &*e.add((i + 1) * K), &*tab.add(i + 1));
+        }
+        i += 2;
+    }
+    if i < count {
+        // SAFETY: as above, for the last entry.
+        unsafe { madd_entry::<L, 1, KP>(t, &mut acc, &*e.add(i * K), &*tab.add(i)) };
+    }
+    acc
+}
+
+/// The `K` products of a row ([`disentangle`]), product `j` stored at `out + j·stride`, with
+/// `lam` added to product 0 where given. Each output is written once, so the outputs need neither
+/// zeroing nor a load.
+///
+/// # Safety
+/// `L = 4`, and the m-vectors at `out + j·stride` for `j < K` are writable.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn store_products<const L: usize, const KP: usize, const K: usize>(
+    t: &Tables,
+    acc: Acc<1, KP>,
+    out: *mut [u64; L],
+    stride: usize,
+    lam: Option<&[u64; L]>,
+) {
+    for (pair, sums) in acc.iter().enumerate() {
+        let (mut first, second) = disentangle(t, sums[0][0], sums[1][0]);
+        if pair == 0
+            && let Some(lam) = lam
+        {
+            // SAFETY: an m-vector of four limbs is the 32 bytes of one load.
+            first = _mm256_xor_si256(first, unsafe { _mm256_loadu_si256(lam.as_ptr().cast()) });
+        }
+        // SAFETY: products `2·pair` and `2·pair + 1 < K` are outputs, 32 bytes each (`L = 4`).
+        unsafe {
+            _mm256_storeu_si256(out.add(2 * pair * stride).cast(), first);
+            if 2 * pair + 1 < K {
+                _mm256_storeu_si256(out.add((2 * pair + 1) * stride).cast(), second);
+            }
+        }
+    }
+}
+
+/// [`sps_in`] for the sets of [`fixed_shape`] with `P1` and `P2` in whole limbs (MAYO_2), the
+/// dimensions known at compile time as in MAYO-C's `m_calculate_PS_SPS`, whose loops come out of
+/// the compiler with no bounds to check and no descriptions of runs to walk: the tables of `s`
+/// column by column on the stack (`mayo_S1_multabs`), each row of `P S` written once by stores
+/// with `Λ s` added to its first product as it is written, so that `P S` needs no zeroing, then
+/// `S (P S)` down the columns of `P S` into `sps`. The signature is public: nothing here needs to
+/// be constant time.
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn sps_fixed_in<
+    const L: usize,
+    const KP: usize,
+    const N: usize,
+    const V: usize,
+    const O: usize,
+    const K: usize,
+    const KK: usize,
+>(
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+    sps: &mut [[u64; L]; KK],
+) {
+    assert!(
+        fixed_shape::<L, KP>() && N == V + O && KK == K * K && K.div_ceil(2) == KP,
+        "the shape of the fixed products"
+    );
+    assert!(
+        p1.len() == triangle(V)
+            && p2.len() == V * O
+            && p3.len() == triangle(O)
+            && s.len() == K * N
+            && lambda.len() == N,
+        "the lengths of the fixed products"
+    );
+    let t = Tables::load();
+    // table `pair` of column `c` holds `s[2·pair][c]` and `s[2·pair + 1][c]`, the latter only
+    // below `k`, from two rows of [`PRODUCTS`] that the public scalars index
+    let mut st = [const { core::mem::MaybeUninit::<[[u8; 16]; KP]>::uninit() }; N];
+    for (c, column) in st.iter_mut().enumerate() {
+        let tables = column.as_mut_ptr().cast::<[u8; 16]>();
+        for pair in 0..KP {
+            let a = &PRODUCTS[usize::from(s[2 * pair * N + c] & 0xf)];
+            // SAFETY: each load reads the sixteen bytes of a row of the table, the store writes
+            // table `pair` of the column. The shift of 16-bit lanes moves no bit across a byte,
+            // every product being below 16.
+            unsafe {
+                let mut tab = _mm_loadu_si128(a.as_ptr().cast());
+                if 2 * pair + 1 < K {
+                    let b = &PRODUCTS[usize::from(s[(2 * pair + 1) * N + c] & 0xf)];
+                    tab =
+                        _mm_or_si128(tab, _mm_slli_epi16::<4>(_mm_loadu_si128(b.as_ptr().cast())));
+                }
+                _mm_storeu_si128(tables.add(pair).cast(), tab);
+            }
+        }
+    }
+    let st = st.as_ptr().cast::<[[u8; 16]; KP]>();
+    let zero = [[[_mm256_setzero_si256(); 1]; 2]; KP];
+    let mut ps: Vec<[u64; L]> = Vec::with_capacity(N * K);
+    let out = ps.as_mut_ptr();
+    let mut e1 = p1.as_ptr();
+    for (r, lam) in lambda[..V].iter().enumerate() {
+        // SAFETY: the tables of every column are written above. Row r of P1 is the `V − r`
+        // entries from `e1` (the rows of the triangle follow one another), with the tables of
+        // columns `r..V`, row r of P2 the `O` entries from `r·O` with those of columns `V..N`,
+        // and the row of `P S` the `K` m-vectors from `r·K` of the capacity of `ps`.
+        unsafe {
+            let mut acc = madd_count::<L, KP>(&t, zero, e1, st.add(r), V - r);
+            e1 = e1.add(V - r);
+            acc = madd_count::<L, KP>(&t, acc, p2.as_ptr().add(r * O), st.add(V), O);
+            store_products::<L, KP, K>(&t, acc, out.add(r * K), 1, Some(lam));
+        }
+    }
+    let mut e3 = p3.as_ptr();
+    for (r, lam) in lambda[V..].iter().enumerate() {
+        // SAFETY: row r of P3 is the `O − r` entries from `e3`, with the tables of columns
+        // `V + r..N`, and the row of `P S` the `K` m-vectors from `(V + r)·K`.
+        unsafe {
+            let acc = madd_count::<L, KP>(&t, zero, e3, st.add(V + r), O - r);
+            e3 = e3.add(O - r);
+            store_products::<L, KP, K>(&t, acc, out.add((V + r) * K), 1, Some(lam));
+        }
+    }
+    // SAFETY: the rows above wrote the `K` m-vectors of each of the `N` rows of `P S`.
+    unsafe { ps.set_len(N * K) };
+    let ps = ps.as_ptr();
+    for c in 0..K {
+        // SAFETY: column c of `P S` is the m-vectors at `c + i·K` for `i < N`, with the tables of
+        // the `N` columns of `s`, and its products go to `sps[c + j·K]` for `j < K`.
+        unsafe {
+            let acc = madd_column::<L, KP, K>(&t, zero, ps.add(c), st, N);
+            store_products::<L, KP, K>(&t, acc, sps.as_mut_ptr().add(c), K, None);
+        }
+    }
+}
+
 /// The most registers of 32 bytes that a row of the linear system of signing takes: `k·o + 1 ≤ 145`
 /// elements (MAYO_5), one a byte.
 const ROW_REGS_MAX: usize = 5;
@@ -1218,11 +1730,83 @@ const ROW_REGS_MAX: usize = 5;
 /// The most rows that the search for a pivot visits, as on NEON.
 const WINDOW_MAX: usize = 40;
 
+/// The rows of the search window of the echelon form ([`WINDOW_MAX`]) rounded up to whole
+/// registers of eight 32-bit masks.
+const WINDOW_ROWS: usize = WINDOW_MAX.next_multiple_of(8);
+
+/// `a⁻¹` in byte `a` (`a^14`, and 0 for 0), as MAYO-C's `inverse_f_ct`: the inverse of a secret
+/// pivot is a `PSHUFB` on this table.
+const INV: [u8; 16] = [0, 1, 9, 14, 13, 11, 7, 6, 15, 2, 12, 5, 10, 4, 3, 8];
+
 /// A table of [`multab1`] in both lanes of a register.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn multab1_256(t: &Tables, b: u8) -> __m256i {
     _mm256_broadcastsi128_si256(multab1(t, b))
+}
+
+/// For each row `lower + i` of the search window of a column of the echelon form, all ones where it
+/// is the current row (`eq[i]`) or a row below it (`gt[i]`), else zero, as MAYO-C's
+/// `ef_row_masks`: compares of the public row numbers with the secret current row, eight a
+/// register. The rows past the window, all below the current one, need none.
+struct RowMasks {
+    eq: [u32; WINDOW_ROWS],
+    gt: [u32; WINDOW_ROWS],
+}
+
+impl RowMasks {
+    /// The masks of the rows `lower..lower + WINDOW_ROWS` for the current row `current`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn set(&mut self, current: usize, lower: usize) {
+        let cur = _mm256_set1_epi32(current as i32);
+        let eight = _mm256_set1_epi32(8);
+        let first = lower as i32;
+        let mut rows = _mm256_setr_epi32(
+            first,
+            first + 1,
+            first + 2,
+            first + 3,
+            first + 4,
+            first + 5,
+            first + 6,
+            first + 7,
+        );
+        for (eq, gt) in self
+            .eq
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(self.gt.as_chunks_mut::<8>().0)
+        {
+            // SAFETY: each store writes the eight masks of one chunk.
+            unsafe {
+                _mm256_storeu_si256(eq.as_mut_ptr().cast(), _mm256_cmpeq_epi32(rows, cur));
+                _mm256_storeu_si256(gt.as_mut_ptr().cast(), _mm256_cmpgt_epi32(rows, cur));
+            }
+            rows = _mm256_add_epi32(rows, eight);
+        }
+    }
+}
+
+impl Drop for RowMasks {
+    fn drop(&mut self) {
+        // they tell the rank of the matrix column by column
+        self.eq.zeroize();
+        self.gt.zeroize();
+    }
+}
+
+/// Byte `i` of `v` in every byte, for a public `i < 32`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn broadcast_byte(v: __m256i, i: usize) -> __m256i {
+    let half = if i < 16 {
+        _mm256_permute2x128_si256::<0x00>(v, v)
+    } else {
+        _mm256_permute2x128_si256::<0x11>(v, v)
+    };
+    _mm256_shuffle_epi8(half, _mm256_set1_epi8((i % 16) as i8))
 }
 
 /// The echelon form of [`crate::solve::echelon_form`] on rows of bytes, 32 elements a register, as
@@ -1256,43 +1840,53 @@ fn echelon_form_regs<const REGS: usize>(a: &mut [u8], nrows: usize, ncols: usize
     let stride = 32 * REGS;
     let pad = stride - ncols;
     let t = Tables::load();
-    let mut rows = Wiped(vec![0u8; nrows * stride]);
+    let mut rows = SecretVec::from_vec(vec![0u8; nrows * stride]);
     for (row, src) in rows.chunks_exact_mut(stride).zip(a.chunks_exact(ncols)) {
         row[pad..].copy_from_slice(src);
     }
-    let mut selected = [0u64; WINDOW_MAX];
+    let mut masks = RowMasks {
+        eq: [0; WINDOW_ROWS],
+        gt: [0; WINDOW_ROWS],
+    };
     let mut current = 0usize;
     for pivot_col in 0..ncols {
-        let (rows, s) = (&mut rows[..], &mut selected);
-        let pivot_is_zero = match (pad + pivot_col) / 32 {
-            0 => pivot_column::<REGS, 0>(&t, rows, s, current, nrows, ncols, pivot_col),
-            1 => pivot_column::<REGS, 1>(&t, rows, s, current, nrows, ncols, pivot_col),
-            2 => pivot_column::<REGS, 2>(&t, rows, s, current, nrows, ncols, pivot_col),
-            3 => pivot_column::<REGS, 3>(&t, rows, s, current, nrows, ncols, pivot_col),
-            _ => pivot_column::<REGS, 4>(&t, rows, s, current, nrows, ncols, pivot_col),
+        masks.set(current, (pivot_col + nrows).saturating_sub(ncols));
+        let (rows, m) = (&mut rows[..], &masks);
+        let found = match (pad + pivot_col) / 32 {
+            0 => pivot_column::<REGS, 0>(&t, rows, m, nrows, ncols, pivot_col),
+            1 => pivot_column::<REGS, 1>(&t, rows, m, nrows, ncols, pivot_col),
+            2 => pivot_column::<REGS, 2>(&t, rows, m, nrows, ncols, pivot_col),
+            3 => pivot_column::<REGS, 3>(&t, rows, m, nrows, ncols, pivot_col),
+            _ => pivot_column::<REGS, 4>(&t, rows, m, nrows, ncols, pivot_col),
         };
-        current += (!pivot_is_zero & 1) as usize;
+        current += found;
     }
     for (row, dst) in rows.chunks_exact(stride).zip(a.chunks_exact_mut(ncols)) {
         dst.copy_from_slice(&row[pad..]);
     }
-    selected.zeroize();
 }
 
 /// One pivot column of [`echelon_form_regs`] on the registers from `FIRST` on, the first that
-/// holds the pivot column: the search for the pivot, its row scaled, the elimination. Returns the
-/// mask of a zero pivot.
+/// holds the pivot column: the search for the pivot, its row scaled, the elimination. Returns 1
+/// where the pivot is not zero, else 0.
+///
+/// The search is MAYO-C's: the candidates are the current row and the rows below it in the window,
+/// the pivot row sums the candidates up to the first whose element is not zero, and all of them
+/// where none is (then it is zero), by the lowest set bit of a word of the candidates whose element
+/// is not zero (`ef_first`) and the bits up to it (`ef_pfx`). Every row of the window takes part.
+/// Each mask comes from compares or from shifts of those words, and the pivot from the pivot row
+/// in a register, so that no scalar mask on a secret meets a select that the compiler could turn
+/// into a branch.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn pivot_column<const REGS: usize, const FIRST: usize>(
     t: &Tables,
     rows: &mut [u8],
-    selected: &mut [u64; WINDOW_MAX],
-    current: usize,
+    masks: &RowMasks,
     nrows: usize,
     ncols: usize,
     pivot_col: usize,
-) -> u64 {
+) -> usize {
     let stride = 32 * REGS;
     let col = stride - ncols + pivot_col;
     debug_assert_eq!(col / 32, FIRST);
@@ -1300,60 +1894,67 @@ fn pivot_column<const REGS: usize, const FIRST: usize>(
     let lower = (pivot_col + nrows).saturating_sub(ncols);
     let upper = (nrows - 1).min(pivot_col);
     let last = (nrows - 1).min(upper + 32);
-    // the current row, and the rows below it while the pivot so far is zero
-    let mut pivot = 0u8;
-    let mut still_zero = u64::MAX;
-    for row in lower..=last {
-        let value = rows[row * stride + col];
-        let (eq, gt) = (eq_mask(row, current), gt_mask(row, current));
-        let take = eq | (gt & still_zero);
-        selected[row - lower] = take;
-        pivot ^= take as u8 & value;
-        still_zero &= eq_mask(usize::from(value), 0) | !(eq | gt);
+    let mut nonzero = 0u64;
+    let mut candidate = 0u64;
+    for (i, row) in (lower..=last).enumerate() {
+        let value = u32::from(rows[row * stride + col]);
+        nonzero |= u64::from((value + 0xff) >> 8) << i;
+        candidate |= u64::from((masks.eq[i] | masks.gt[i]) >> 31) << i;
     }
-    let pivot_is_zero = eq_mask(usize::from(pivot), 0);
+    let both = nonzero & candidate;
+    let first = both & both.wrapping_neg();
+    let take = candidate & (first | first.wrapping_sub(1));
     let mut pivot_row = [_mm256_setzero_si256(); REGS];
-    for row in lower..=last {
-        let mask = _mm256_set1_epi8(selected[row - lower] as u8 as i8);
-        for (i, pr) in pivot_row[FIRST..].iter_mut().enumerate() {
-            // SAFETY: register `FIRST + i` of a row is inside the buffer.
-            let x = unsafe { _mm256_loadu_si256(rows.as_ptr().add(reg(row, FIRST + i)).cast()) };
+    for (i, row) in (lower..=last).enumerate() {
+        let mask = _mm256_set1_epi8(0u8.wrapping_sub(((take >> i) & 1) as u8) as i8);
+        for (j, pr) in pivot_row[FIRST..].iter_mut().enumerate() {
+            // SAFETY: register `FIRST + j` of a row is inside the buffer.
+            let x = unsafe { _mm256_loadu_si256(rows.as_ptr().add(reg(row, FIRST + j)).cast()) };
             *pr = _mm256_xor_si256(*pr, _mm256_and_si256(mask, x));
         }
     }
-    let inverse = multab1_256(t, gf16::inv(pivot));
+    // the pivot in every byte, all ones where it is zero, and its inverse's table
+    let pivot = broadcast_byte(pivot_row[FIRST], col % 32);
+    let zero_pivot = _mm256_cmpeq_epi8(pivot, _mm256_setzero_si256());
+    // SAFETY: the sixteen bytes of the table.
+    let inv = unsafe { _mm_loadu_si128(INV.as_ptr().cast()) };
+    let inverse = _mm256_broadcastsi128_si256(multab1_v(
+        t,
+        _mm_shuffle_epi8(inv, _mm256_castsi256_si128(pivot)),
+    ));
     for pr in &mut pivot_row[FIRST..] {
         *pr = _mm256_shuffle_epi8(inverse, *pr);
     }
     // the rows that may be the current one: it becomes the scaled pivot row if the pivot is not
     // zero, and the rows below it lose their element in the pivot column
     for row in lower..=upper {
-        let below = gt_mask(row, current) as u8;
+        let below = masks.gt[row - lower] as u8;
         let tab = multab1_256(t, below & rows[row * stride + col]);
-        let copy = _mm256_set1_epi8((eq_mask(row, current) & !pivot_is_zero) as u8 as i8);
-        for (i, &pr) in pivot_row[FIRST..].iter().enumerate() {
-            // SAFETY: register `FIRST + i` of a row is inside the buffer.
+        let eq = masks.eq[row - lower] as u8 as i8;
+        let copy = _mm256_andnot_si256(zero_pivot, _mm256_set1_epi8(eq));
+        for (j, &pr) in pivot_row[FIRST..].iter().enumerate() {
+            // SAFETY: register `FIRST + j` of a row is inside the buffer.
             unsafe {
-                let dst = rows.as_mut_ptr().add(reg(row, FIRST + i)).cast::<__m256i>();
+                let dst = rows.as_mut_ptr().add(reg(row, FIRST + j)).cast::<__m256i>();
                 let x = _mm256_blendv_epi8(_mm256_loadu_si256(dst), pr, copy);
                 _mm256_storeu_si256(dst, _mm256_xor_si256(x, _mm256_shuffle_epi8(tab, pr)));
             }
         }
     }
-    // the rows past `upper`, all below the current one but in the elimination's arithmetic
+    // the rows past `upper`, all below the current one (which is at most the pivot column, a row
+    // more at most for each column before it): each loses its whole element
     for row in upper + 1..nrows {
-        let below = gt_mask(row, current) as u8;
-        let tab = multab1_256(t, below & rows[row * stride + col]);
-        for (i, &pr) in pivot_row[FIRST..].iter().enumerate() {
-            // SAFETY: register `FIRST + i` of a row is inside the buffer.
+        let tab = multab1_256(t, rows[row * stride + col]);
+        for (j, &pr) in pivot_row[FIRST..].iter().enumerate() {
+            // SAFETY: register `FIRST + j` of a row is inside the buffer.
             unsafe {
-                let dst = rows.as_mut_ptr().add(reg(row, FIRST + i)).cast::<__m256i>();
+                let dst = rows.as_mut_ptr().add(reg(row, FIRST + j)).cast::<__m256i>();
                 let x = _mm256_xor_si256(_mm256_loadu_si256(dst), _mm256_shuffle_epi8(tab, pr));
                 _mm256_storeu_si256(dst, x);
             }
         }
     }
-    pivot_is_zero
+    1 - (_mm256_movemask_epi8(zero_pivot) & 1) as usize
 }
 
 /// `y − A r` into the last column of the `m` rows of `a` (`k·o + 1` elements one a byte), as
@@ -1416,11 +2017,12 @@ fn subtract_a_times_r_in(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     row_copy.zeroize();
 }
 
-/// Sixteen bytes of ones, then sixteen of zeros: the sixteen bytes at `16 − n` keep the first `n`.
-const FIRST_LANES: [u8; 32] = {
-    let mut t = [0u8; 32];
+/// Thirty-two bytes of ones, then thirty-two of zeros: the thirty-two bytes at `32 − n` keep the
+/// first `n`.
+const FIRST_LANES: [u8; 64] = {
+    let mut t = [0u8; 64];
     let mut i = 0;
-    while i < 16 {
+    while i < 32 {
         t[i] = 0xff;
         i += 1;
     }
@@ -1470,17 +2072,18 @@ unsafe fn transpose_16x16(src: *const u8, ss: usize, dst: *mut u8, ds: usize) {
     }
 }
 
-/// The back substitution of [`crate::solve::back_substitution`], as the NEON backend's: the
+/// The back substitution of [`crate::solve::back_substitution`], as MAYO-C's `EF_backsub`: the
 /// coefficient columns transposed once, the rows above losing `u` times their element in a column
-/// sixteen at a time with `PSHUFB` and the table of `u`.
+/// 32 at a time with `VPSHUFB` and the table of `u`. A row's own value is read once: its column's
+/// products change only the rows above it.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
     let cols = ko + 1;
     assert!(m >= 16 && ko >= 16 && a.len() == m * cols && x.len() > ko);
     let t = Tables::load();
-    let stride = m.div_ceil(16) * 16;
-    let mut tt = Wiped(vec![0u8; ko * stride]);
+    let stride = m.div_ceil(32) * 32;
+    let mut tt = SecretVec::from_vec(vec![0u8; ko * stride]);
     for bc in 0..ko.div_ceil(16) {
         let col = (16 * bc).min(ko - 16);
         for br in 0..m.div_ceil(16) {
@@ -1497,43 +2100,42 @@ fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
             }
         }
     }
-    let mut y = Wiped(vec![0u8; stride]);
+    let mut y = SecretVec::from_vec(vec![0u8; stride]);
     for (yi, row) in y.iter_mut().zip(a.chunks_exact(cols)) {
         *yi = row[ko];
     }
     for row in (0..m).rev() {
+        let y_row = y[row];
         let mut finished = 0u8;
         let col_upper_bound = (row + 32 / (m - row)).min(ko);
-        let (full, rem) = (row / 16, row % 16);
-        // SAFETY: the sixteen bytes at 16 − rem are inside the 32 of the table.
-        let above = unsafe { _mm_loadu_si128(FIRST_LANES.as_ptr().add(16 - rem).cast()) };
+        let (full, rem) = (row / 32, row % 32);
+        // SAFETY: the 32 bytes at 32 − rem are inside the 64 of the table.
+        let above = unsafe { _mm256_loadu_si256(FIRST_LANES.as_ptr().add(32 - rem).cast()) };
         for col in row..=col_upper_bound {
-            let elt = if col < ko {
-                a[row * cols + col]
-            } else {
-                y[row]
-            };
-            let correct = (!eq_mask(usize::from(elt), 0) as u8) & !finished;
-            let u = correct & y[row];
+            let elt = if col < ko { a[row * cols + col] } else { y_row };
+            let correct = ct::Mask::nonzero(elt).select(u8::MAX, 0) & !finished;
+            let u = correct & y_row;
             x[col] ^= u;
-            let tab = multab1(&t, u);
-            for c in 0..=full {
-                // SAFETY: the sixteen bytes at 16c ≤ 16·full < stride are inside `y`, and inside
-                // column `col` of `tt` when col < ko.
-                unsafe {
-                    let yp = y.as_mut_ptr().add(16 * c).cast::<__m128i>();
-                    let yv = _mm_loadu_si128(yp);
-                    let cv = if col < ko {
-                        _mm_loadu_si128(tt.as_ptr().add(col * stride + 16 * c).cast())
-                    } else {
-                        yv
-                    };
-                    let mut product = _mm_shuffle_epi8(tab, cv);
-                    if c == full {
-                        product = _mm_and_si128(product, above);
-                    }
-                    _mm_storeu_si128(yp, _mm_xor_si128(yv, product));
-                }
+            let tab = multab1_256(&t, u);
+            // SAFETY: the 32 bytes at 32c ≤ 32·full < stride are inside `y`, and inside column
+            // `col` of `tt` when col < ko.
+            let update = |y: &mut [u8], c: usize, keep: __m256i| unsafe {
+                let yp = y.as_mut_ptr().add(32 * c).cast::<__m256i>();
+                let yv = _mm256_loadu_si256(yp);
+                let cv = if col < ko {
+                    _mm256_loadu_si256(tt.as_ptr().add(col * stride + 32 * c).cast())
+                } else {
+                    yv
+                };
+                let product = _mm256_and_si256(_mm256_shuffle_epi8(tab, cv), keep);
+                _mm256_storeu_si256(yp, _mm256_xor_si256(yv, product));
+            };
+            let all = _mm256_set1_epi8(-1);
+            for c in 0..full {
+                update(&mut y, c, all);
+            }
+            if rem != 0 {
+                update(&mut y, full, above);
             }
             finished |= correct;
         }
@@ -1693,7 +2295,11 @@ pub(crate) fn subtract_a_times_r(_: Avx2, a: &mut [u8], y: &[u8], r: &[u8], ko: 
 }
 
 /// The tables of the rows of `O`.
-pub(crate) fn o_multabs<const OP: usize>(_: Avx2, p: &Params, o: &[u8]) -> Wiped<[[u8; 16]; OP]> {
+pub(crate) fn o_multabs<const OP: usize>(
+    _: Avx2,
+    p: &Params,
+    o: &[u8],
+) -> SecretVec<[[u8; 16]; OP]> {
     // SAFETY: an `Avx2` token exists only where the processor has AVX2.
     unsafe { o_multabs_in::<OP>(p, o) }
 }
@@ -1703,7 +2309,7 @@ pub(crate) fn v_multabs<const KP: usize>(
     _: Avx2,
     p: &Params,
     v: &[u8],
-    out: &mut Vec<[[u8; 16]; KP]>,
+    out: &mut SecretVec<[[u8; 16]; KP]>,
 ) {
     // SAFETY: an `Avx2` token exists only where the processor has AVX2.
     unsafe { v_multabs_in::<KP>(p, v, out) }
@@ -1763,10 +2369,32 @@ pub(crate) fn sps<const L: usize, const R: usize, const KP: usize>(
     unsafe { sps_in::<L, R, KP>(p, p12, p3, s, lambda) }
 }
 
+/// [`sps`] for the sets of [`fixed_shape`] (MAYO_2), from `P1` and `P2` in whole limbs, into `sps`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sps_fixed<
+    const L: usize,
+    const KP: usize,
+    const N: usize,
+    const V: usize,
+    const O: usize,
+    const K: usize,
+    const KK: usize,
+>(
+    _: Avx2,
+    p1: &[[u64; L]],
+    p2: &[[u64; L]],
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+    sps: &mut [[u64; L]; KK],
+) {
+    // SAFETY: an `Avx2` token exists only where the processor has AVX2.
+    unsafe { sps_fixed_in::<L, KP, N, V, O, K, KK>(p1, p2, p3, s, lambda, sps) }
+}
+
 #[cfg(test)]
 mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use side_channel_toolkit::wipe;
 
     use super::*;
     use crate::matrix::{self, SignBuffers};
@@ -1789,13 +2417,8 @@ mod tests {
     }
 
     fn buffers(p: &Params) -> SignBuffers {
-        let (v, o, k, mvl) = (p.v(), p.o(), p.k(), p.m_vec_limbs());
-        SignBuffers {
-            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
-            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
-            pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
-            pt: wipe::Secret::new(vec![0u64; v * k * mvl]),
-        }
+        // `P1ᵀ Vᵀ` apart, as the portable products of a key without `L` keep it
+        SignBuffers::new(p, false, true)
     }
 
     fn kernels_match<
@@ -1806,6 +2429,9 @@ mod tests {
         const KP: usize,
         const O: usize,
         const OP: usize,
+        const N: usize,
+        const V: usize,
+        const KK: usize,
     >(
         simd: Avx2,
         p: &Params,
@@ -1861,7 +2487,7 @@ mod tests {
             let v_el = random_elements(&mut rng, k * v);
             let mut vm = vec![gf16::Masks::default(); k * v];
             matrix::masks_transposed(&v_el, k, &mut vm);
-            let mut vt = Vec::new();
+            let mut vt = SecretVec::new();
             v_multabs::<KP>(simd, p, &v_el, &mut vt);
             let ot = o_multabs::<OP>(simd, p, &o_el);
             for (use_l, w) in [(false, &p2), (true, &la)] {
@@ -1894,6 +2520,12 @@ mod tests {
                 sps::<L, R, KP>(simd, p, P12::Limbs(&p1, &p2), &p3, &s, &lambda),
                 "S P Sᵀ, {name}"
             );
+            if fixed_shape::<L, KP>() {
+                // filled with a pattern first: every output must be written
+                let mut fixed = [[0xa5a5_a5a5_a5a5_a5a5u64; L]; KK];
+                sps_fixed::<L, KP, N, V, O, K, KK>(simd, &p1, &p2, &p3, &s, &lambda, &mut fixed);
+                assert_eq!(portable, fixed.to_vec(), "S P Sᵀ, fixed shape, {name}");
+            }
             // P1 ‖ P2 packed, the slack past them not zero: the results differ at most in their
             // padding
             let mb = p.m_bytes();
@@ -1927,9 +2559,10 @@ mod tests {
             return;
         };
         for &p in Params::ALL {
-            with_shape!(p, [L = m_vec_limbs, MB = m_bytes, R = m_vec_regs32, K = k, KP = k_pairs, O = o, OP = o_pairs] => {
-                kernels_match::<L, MB, R, K, KP, O, OP>(simd, &p)
-            });
+            with_shape!(p, [L = m_vec_limbs, MB = m_bytes, R = m_vec_regs32, K = k, KP = k_pairs, O = o, OP = o_pairs, N = n, V = v] => {{
+                const KK: usize = K * K;
+                kernels_match::<L, MB, R, K, KP, O, OP, N, V, KK>(simd, &p)
+            }});
         }
     }
 
@@ -2105,6 +2738,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The tables of the rows of `O` and of the columns of `V`, built sixteen scalars at a time,
+    /// are those of [`multabs`], a scalar at a time, for every parameter set.
+    #[test]
+    fn tables_of_o_and_v_agree_with_the_scalar_ones() {
+        let Some(_) = detect() else {
+            return;
+        };
+        let mut rng = StdRng::seed_from_u64(24);
+        for p in Params::ALL {
+            let (v, o, k) = (p.v(), p.o(), p.k());
+            let o_el = random_elements(&mut rng, v * o);
+            let v_el = random_elements(&mut rng, k * v);
+            // SAFETY: AVX2 was detected.
+            unsafe {
+                with_pairs(p, &o_el, &v_el);
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn with_pairs(p: &Params, o_el: &[u8], v_el: &[u8]) {
+        match (p.o().div_ceil(2), p.k().div_ceil(2)) {
+            (4, 5) => compare::<4, 5>(p, o_el, v_el),
+            (7, 3) => compare::<7, 3>(p, o_el, v_el),
+            (5, 6) => compare::<5, 6>(p, o_el, v_el),
+            (6, 6) => compare::<6, 6>(p, o_el, v_el),
+            _ => panic!("a new parameter set"),
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn compare<const OP: usize, const KP: usize>(p: &Params, o_el: &[u8], v_el: &[u8]) {
+        let (v, o, k) = (p.v(), p.o(), p.k());
+        let mut want_o = Vec::new();
+        multabs::<OP>(v, o, |r, j| o_el[r * o + j], &mut want_o);
+        assert_eq!(*o_multabs_in::<OP>(p, o_el), want_o, "O, {}", p.name());
+        let (mut got_v, mut want_v) = (SecretVec::new(), Vec::new());
+        multabs::<KP>(v, k, |c, j| v_el[j * v + c], &mut want_v);
+        v_multabs_in::<KP>(p, v_el, &mut got_v);
+        assert_eq!(*got_v, want_v, "V, {}", p.name());
     }
 
     /// The tables of all pairs `(a, b)`, row `16 a + b`.
