@@ -137,6 +137,37 @@ jobs:
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
+  # The stack that key generation and signing write, held below the area that each crate's stack
+  # wipe overwrites, by a margin: side-channel-toolkit's `stack_depth` in a release build without
+  # the feature `zeroize`, whose wipe the measurement would count, with `std` for the run-time
+  # detection of the vector backends, quadric-uov with `constant-time` (its deeper build on x86-64)
+  # and quadric-mqom in both memory modes. The log shows the depths, and the step fails if the test
+  # did not run.
+  stack:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        target:
+          - { crate: quadric-mayo, test: stack_wipe_covers_the_operations, features: std, rustflags: "" }
+          - { crate: quadric-mqom, test: stack_wipe_covers_the_operations, features: std, rustflags: "" }
+          - { crate: quadric-mqom, test: stack_wipe_covers_the_operations, features: std, rustflags: '--cfg quadric_mqom_memory="low"' }
+          - { crate: quadric-qruov, test: stack_wipe_covers_the_frames, features: std, rustflags: "" }
+          - { crate: quadric-uov, test: stack_wipe_covers_the_operations, features: "std,constant-time", rustflags: "" }
+    env:
+      RUSTFLAGS: ${{ matrix.target.rustflags }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: cargo test --release --lib ${{ matrix.target.test }} (${{ matrix.target.crate }} ${{ matrix.target.rustflags }})
+        shell: bash
+        run: |
+          cargo test --locked --release -p ${{ matrix.target.crate }} --no-default-features --features ${{ matrix.target.features }} --lib ${{ matrix.target.test }} -- --nocapture | tee stack.log
+          grep -q '^test result: ok\. 1 passed' stack.log
+
   # quadric-mayo with the portable products forced (`--cfg quadric_mayo_backend="portable"`) on
   # processors that have a vector backend: the tests and known answers, and the constant-time check.
   mayo-portable:
