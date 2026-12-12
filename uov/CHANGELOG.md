@@ -16,13 +16,15 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 ### Changed
 
 - The expansion of a uov-Is public key takes the rows of `P1 ‖ P2` from the stream into a buffer
-  of 16 KiB at a time and unpacks them from there, and unpacks `P3` from the compressed key in one
+  of 64 KiB at a time and unpacks them from there, and unpacks `P3` from the compressed key in one
   pass. 0.2.3 wrote the whole key as its encoding first and then unpacked it into a second buffer,
   which made the expansion take 1.04 to 1.05 times the time of 0.2.2 on the Apple M4. It now takes
-  0.90 to 0.91 times the time of 0.2.3 there (0.95 to 0.96 of 0.2.2), and 0.97 to 0.98 on an AMD
-  EPYC (Zen 3), where unpacking a row at a time took 1.03 to 1.07 times as long as 0.2.3 (each
-  pair of versions in one process, alternated call by call). The expanded key is the same, byte
-  for byte.
+  0.89 to 0.90 times the time of 0.2.3 there (0.94 of 0.2.2), and 0.97 to 0.98 on an AMD EPYC
+  (Zen 3), where unpacking a row at a time took 1.03 to 1.07 times as long as 0.2.3 (each pair of
+  versions in one process, alternated call by call). Of the buffers from 4 to 384 KiB, timed in one
+  build and one process, 64 KiB came within 0.2 % of the fastest on the M4 and 0.7 % on the EPYC,
+  where 16 KiB took 1.01 to 1.02 times as long, and on the M4 every size from 192 KiB on 1.06 to
+  1.08 times. The expanded key is the same, byte for byte.
 - The vectors of secret bytes (the elements of `O` from its encoding, the vinegar vector as its
   encoding and one element a byte, the solution of each linear system) are side-channel-toolkit's
   `wipe::SecretVec` instead of `wipe::Secret<Vec<u8>>`: wiped eight bytes per volatile write rather

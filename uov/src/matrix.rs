@@ -404,7 +404,7 @@ unsafe fn solve_packed_avx2(token: gf256::Avx2, m: usize, l: &[u8], rhs: &[u8]) 
 ///
 /// - The columns of `l` are transposed into the rows of `A`, zero beyond `m`.
 /// - Step `i` adds to row `i` the rows below it while its pivot is zero, under masks computed at
-///   once from the elements of column `i` ([`Packed16::search_masks`]): the rows up to the first
+///   once from the elements of column `i` ([`Packed16::search`]): the rows up to the first
 ///   whose element is not zero (every row if all are, as the reference's search). Then row `i` is
 ///   scaled by the inverse of its pivot, and each row below gains the product of row `i` by its
 ///   own element in column `i`, the table of that element built in registers from a copy of it in

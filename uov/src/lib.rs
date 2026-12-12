@@ -886,10 +886,13 @@ impl CompressedSecretKey {
 /// takes from the stream before it unpacks them ([`CompressedPublicKey::expand`]). 0.2.3 stored
 /// the whole key as its encoding first and unpacked it into a second buffer, which took 1.04 to
 /// 1.05 times the time of 0.2.2 on the Apple M4. A row at a time took 1.03 to 1.07 times the
-/// time of 0.2.3 on an AMD EPYC (Zen 3). With chunks of 16 KiB the expansion takes 0.90 to 0.91
+/// time of 0.2.3 on an AMD EPYC (Zen 3). With chunks of 64 KiB the expansion takes 0.89 to 0.90
 /// times the time of 0.2.3 on the M4 and 0.97 to 0.98 on the EPYC (both versions in one process,
-/// alternated call by call, 2026-12-12).
-const EXPAND_CHUNK: usize = 16 * 1024;
+/// alternated call by call, 2026-12-12). Of the sizes from 4 to 384 KiB, timed in one build and
+/// one process with the size read from a variable, 64 KiB came within 0.2 % of the fastest on the
+/// M4 (96 KiB) and 0.7 % on the EPYC (128 KiB). 16 KiB took 1.01 to 1.02 times its time on both,
+/// and every size from 192 KiB on 1.06 to 1.08 times its time on the M4.
+const EXPAND_CHUNK: usize = 64 * 1024;
 
 /// A compressed public key `pk_seed ‖ P3` (`cpk_t`), the public key of the pkc and pkc-skc
 /// formats, kept as its encoding (two elements a byte over GF(16)).
@@ -944,7 +947,7 @@ impl CompressedPublicKey {
 
     /// The expanded public key (`expand_pk`): `P1 ‖ P2` from the seed, then `P3`. The stream
     /// goes straight into the rows of the key, as their encodings. Over GF(16), where the key
-    /// keeps one element a byte, the rows of `P1 ‖ P2` go through a buffer of 16 KiB and are
+    /// keeps one element a byte, the rows of `P1 ‖ P2` go through a buffer of 64 KiB and are
     /// unpacked from there, and `P3` from this key.
     pub fn expand(&self) -> PublicKey {
         let p = &self.params;

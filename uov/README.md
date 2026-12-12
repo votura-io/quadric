@@ -281,7 +281,7 @@ the seed) and verification 1.18 (expanded key) and 1.19 (compressed key) times l
 which kept the elements of GF(16) one a byte inside, measured again after the alignment of the key
 buffers (two runs of each alternated), signing takes 1.36 times less time (1.37 from the seed),
 verification with the compressed key 1.24 times less and key generation 1.14 times less, and the
-expansion of the public key 1.10 times as long. Since 0.2.4 the expansion takes 0.90 to 0.91 times
+expansion of the public key 1.10 times as long. Since 0.2.4 the expansion takes 0.89 to 0.90 times
 the time of 0.2.3 (the two versions in one process, alternated call by call), so the table's 27.4 µs
 is 0.2.3's. The feature `constant-time` costs signing 12 % here (4 % from the seed), and the other
 operations differ by up to 3.1 % either way.
