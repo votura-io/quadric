@@ -14,7 +14,10 @@
 #
 # CI runs on the last commit of a push only, so the tag of a release goes on the commit that CI
 # passed on. If CI has not finished on the commit when the tag arrives, the check fails: re-run
-# this workflow once CI has passed. Several tags pushed together publish one after the other.
+# this workflow once CI has passed. Push at most two release tags at a time, and the next ones
+# only after both runs have finished. The concurrency group below runs one release and keeps one
+# waiting, and a newer run cancels the waiting one. GitHub also starts no run for a push of more
+# than three tags.
 name: Release
 
 on:
