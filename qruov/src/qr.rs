@@ -70,18 +70,41 @@ impl Expander {
     /// The n1 coefficients of the upper triangle of P1 of equation `eq` (from 0), row by row.
     pub(crate) fn p1_coeffs(&mut self, eq: usize) -> &[u8] {
         let (tau, n1) = (self.params.tau_n1(), self.params.n1());
-        self.coeffs(0, eq, tau, n1)
+        &self.coeffs(0, eq, tau, n1)[..n1]
     }
 
     /// The n2 coefficients of P2 of equation `eq`, V rows of M elements.
     pub(crate) fn p2_coeffs(&mut self, eq: usize) -> &[u8] {
         let (tau, n2) = (self.params.tau_n2(), self.params.n2());
+        &self.coeffs(1, eq, tau, n2)[..n2]
+    }
+
+    /// [`Expander::p1_coeffs`] followed by the rest of the buffer they were sampled in (bytes of no
+    /// meaning, at least the tail of the stream), for a layout that reads past the last
+    /// coefficient.
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    pub(crate) fn p1_buffer(&mut self, eq: usize) -> &[u8] {
+        let (tau, n1) = (self.params.tau_n1(), self.params.n1());
+        self.coeffs(0, eq, tau, n1)
+    }
+
+    /// [`Expander::p2_coeffs`] followed by the rest of their buffer ([`Expander::p1_buffer`]).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    pub(crate) fn p2_buffer(&mut self, eq: usize) -> &[u8] {
+        let (tau, n2) = (self.params.tau_n2(), self.params.n2());
         self.coeffs(1, eq, tau, n2)
     }
 
     /// The `n` coefficients of stream `2·eq + kind` (P1 for `kind` 0, P2 for 1), sampled from its
-    /// first `tau` bytes. With a width above 1 the streams of the equations of a group of `width`
-    /// are computed together on the first request, and each is sampled when requested.
+    /// first `tau` bytes, and after them the rest of the buffer they are in. With a width above 1
+    /// the streams of the equations of a group of `width` are computed together on the first
+    /// request, and each is sampled when requested.
     fn coeffs(&mut self, kind: usize, eq: usize, tau: usize, n: usize) -> &[u8] {
         let q = self.params.q() as u8;
         let w = self.width;
@@ -89,7 +112,7 @@ impl Expander {
             let buf = &mut self.buf[..tau];
             self.prg.fill((2 * eq + kind) as u16, buf);
             sample::public(buf, n, q);
-            return &self.buf[..n];
+            return &self.buf;
         }
         let seed = *self.prg.shake_seed().expect("the SHAKE option");
         let m = self.params.m();
@@ -112,7 +135,7 @@ impl Expander {
             sample::public(stream, n, q);
             g.sampled |= 1 << k;
         }
-        &g.raw[k * tau..k * tau + n]
+        &g.raw[k * tau..]
     }
 
     /// P1 of equation `eq` as the whole symmetric V × V matrix, into `out` (V·V·ℓ bytes).
@@ -171,11 +194,11 @@ fn transpose<const L: usize>(a: &[u8], rows: usize, cols: usize, out: &mut [u8])
 }
 
 /// The Z matrices ([`Field::phi_rows`]) of the M columns of S' (V × M), one after the other.
-pub(crate) fn column_phis(field: &Field, params: &Params, s: &[u8]) -> wipe::Secret<Vec<u8>> {
+pub(crate) fn column_phis(field: &Field, params: &Params, s: &[u8]) -> wipe::SecretVec<u8> {
     let (ell, v, m) = (params.ell(), params.big_v(), params.big_m());
     let z_len = ell * v * ell;
-    let mut zs = wipe::Secret::new(vec![0u8; m * z_len]);
-    let mut col = wipe::Secret::new(vec![0u8; v * ell]);
+    let mut zs = wipe::SecretVec::from_vec(vec![0u8; m * z_len]);
+    let mut col = wipe::SecretVec::from_vec(vec![0u8; v * ell]);
     for k in 0..m {
         for i in 0..v {
             col[i * ell..][..ell].copy_from_slice(&s[(i * m + k) * ell..][..ell]);
@@ -200,9 +223,9 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
     let mut p1 = vec![0u8; v * row_v];
     let mut p2t = vec![0u8; m * row_v];
     // A = S'ᵀ·P1 (M rows of V elements), X = S'ᵀ·P2 (M rows of M elements), A·S' column by column
-    let mut a = wipe::Secret::new(vec![0u8; m * row_v]);
-    let mut x = wipe::Secret::new(vec![0u8; m * row_m]);
-    let mut col = wipe::Secret::new(vec![0u8; row_m]);
+    let mut a = wipe::SecretVec::from_vec(vec![0u8; m * row_v]);
+    let mut x = wipe::SecretVec::from_vec(vec![0u8; m * row_m]);
+    let mut col = wipe::SecretVec::from_vec(vec![0u8; row_m]);
     let mut out = Vec::with_capacity(params.m() * params.p3_eq_coeffs());
     for eq in 0..params.m() {
         expander.p1_full(eq, &mut p1);
@@ -218,7 +241,7 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
         out.resize(start + params.p3_eq_coeffs(), 0);
         let mut at = start;
         // the upper triangle row by row: column j of A·S' is needed for the rows i ≤ j
-        let mut upper = wipe::Secret::new(vec![0u8; m * row_m]);
+        let mut upper = wipe::SecretVec::from_vec(vec![0u8; m * row_m]);
         for j in 0..m {
             let z = &zs[j * z_len..][..z_len];
             field.mul_rows(&a[..(j + 1) * row_v], z, &mut col[..(j + 1) * ell]);
@@ -257,9 +280,9 @@ pub(crate) fn sign_system(
     let (ell, v, m) = (params.ell(), params.big_v(), params.big_m());
     let row_v = v * ell;
     let z_len = ell * row_v;
-    let mut zy = wipe::Secret::new(vec![0u8; z_len]);
+    let mut zy = wipe::SecretVec::from_vec(vec![0u8; z_len]);
     field.phi_rows(y, &mut zy);
-    let mut yp = wipe::Secret::new(vec![0u8; row_v]);
+    let mut yp = wipe::SecretVec::from_vec(vec![0u8; row_v]);
     field.permute(y, &mut yp);
     // ℓ = 3: the rows of P1 and of P2ᵀ with their ℓ coefficient planes side by side (`vp` bytes
     // each, zero past V), laid out by transposes of bytes, and the Z matrix of y in the same
@@ -269,7 +292,7 @@ pub(crate) fn sign_system(
     let vp = padded(v);
     let row = if planes { ell * vp } else { row_v };
     let zt = if planes {
-        let mut zt = wipe::Secret::new(vec![0u8; ell * row]);
+        let mut zt = wipe::SecretVec::from_vec(vec![0u8; ell * row]);
         for c in 0..ell {
             for j in 0..v {
                 for t in 0..ell {
@@ -279,7 +302,7 @@ pub(crate) fn sign_system(
         }
         zt
     } else {
-        wipe::Secret::new(zy.to_vec())
+        wipe::SecretVec::from_vec(zy.to_vec())
     };
     let tri = v * (v + 1) / 2;
     let tp = padded(tri);
@@ -287,10 +310,10 @@ pub(crate) fn sign_system(
     let mut p1 = vec![0u8; v * row];
     let mut p2t = vec![0u8; m * row];
     let mut expander = Expander::new(params, seed_pk);
-    let mut w = wipe::Secret::new(vec![0u8; row_v]);
-    let mut t1 = wipe::Secret::new(vec![0u8; m * ell]);
-    let mut t2 = wipe::Secret::new(vec![0u8; m * ell]);
-    let mut f2 = wipe::Secret::new(vec![0u8; m * ell]);
+    let mut w = wipe::SecretVec::from_vec(vec![0u8; row_v]);
+    let mut t1 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
+    let mut t2 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
+    let mut f2 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
     for eq in 0..params.m() {
         if planes {
             layout::deinterleave(ell, expander.p1_coeffs(eq), tri, &mut p1c, tp);
@@ -324,7 +347,7 @@ pub(crate) fn sign_system(
 pub(crate) fn vinegar_part(params: &Params, s: &[u8], y: &[u8], o: &[u8], out: &mut [u8]) {
     let field = Field::new(params);
     let (ell, m) = (params.ell(), params.big_m());
-    let mut zo = wipe::Secret::new(vec![0u8; ell * m * ell]);
+    let mut zo = wipe::SecretVec::from_vec(vec![0u8; ell * m * ell]);
     field.phi_rows(o, &mut zo);
     field.mul_rows(s, &zo, out);
     for (x, &a) in out.iter_mut().zip(y) {
@@ -337,38 +360,74 @@ pub(crate) fn vinegar_part(params: &Params, s: &[u8], y: &[u8], o: &[u8], out: &
 /// `upper`, else for every i, j (c = 1). The order is that of the coefficients of P1, P3
 /// (upper) and P2 (all).
 fn features(field: &Field, z: &[u8], z2: &[u8], upper: bool, out: &mut Vec<u8>) {
-    features_of::<false>(field, z, z2, upper, out);
+    features_of::<false, _>(field, z, z2, upper, out);
 }
 
 /// [`features`] of secret vectors: the reductions of side-channel-toolkit's selections
-/// ([`Field::reduce16_opaque`], [`Field::mul_ring_opaque`]) in the scalar code.
-fn features_secret(field: &Field, z: &[u8], z2: &[u8], upper: bool, out: &mut Vec<u8>) {
-    features_of::<true>(field, z, z2, upper, out);
+/// ([`Field::reduce16_opaque`], [`Field::mul_ring_opaque`]) in the scalar code, into a
+/// [`wipe::SecretVec`].
+fn features_secret(field: &Field, z: &[u8], z2: &[u8], upper: bool, out: &mut wipe::SecretVec<u8>) {
+    features_of::<true, _>(field, z, z2, upper, out);
+}
+
+/// The output of [`features`]: a `Vec` for public vectors, a [`wipe::SecretVec`] for secret ones,
+/// which wipes what it leaves behind when it grows or shrinks.
+trait FeatureBuf {
+    /// The bytes held.
+    fn filled(&self) -> usize;
+    /// Grows or shrinks to `len` bytes, with zeros.
+    fn set_filled(&mut self, len: usize);
+    /// The bytes, to write.
+    fn bytes_mut(&mut self) -> &mut [u8];
+}
+
+impl FeatureBuf for Vec<u8> {
+    fn filled(&self) -> usize {
+        self.len()
+    }
+    fn set_filled(&mut self, len: usize) {
+        self.resize(len, 0);
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self
+    }
+}
+
+impl FeatureBuf for wipe::SecretVec<u8> {
+    fn filled(&self) -> usize {
+        self.len()
+    }
+    fn set_filled(&mut self, len: usize) {
+        self.resize(len, 0);
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self
+    }
 }
 
 /// [`features`] on AVX2 ([`features_x86`]), elsewhere by [`features_by`].
-fn features_of<const OPAQUE: bool>(
+fn features_of<const OPAQUE: bool, B: FeatureBuf>(
     field: &Field,
     z: &[u8],
     z2: &[u8],
     upper: bool,
-    out: &mut Vec<u8>,
+    out: &mut B,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let crate::simd::Simd::Avx2(token) = field.simd() {
         // SAFETY: the token proves AVX2
         unsafe {
             match field.ell() {
-                3 => features_x86::features::<3, OPAQUE>(token, field, z, z2, upper, out),
-                10 => features_x86::features::<10, OPAQUE>(token, field, z, z2, upper, out),
+                3 => features_x86::features::<3, OPAQUE, B>(token, field, z, z2, upper, out),
+                10 => features_x86::features::<10, OPAQUE, B>(token, field, z, z2, upper, out),
                 _ => unreachable!("ℓ is 3 or 10"),
             }
         }
         return;
     }
     match field.ell() {
-        3 => features_by::<3, OPAQUE>(field, z, z2, upper, out),
-        10 => features_by::<10, OPAQUE>(field, z, z2, upper, out),
+        3 => features_by::<3, OPAQUE, B>(field, z, z2, upper, out),
+        10 => features_by::<10, OPAQUE, B>(field, z, z2, upper, out),
         _ => unreachable!("ℓ is 3 or 10"),
     }
 }
@@ -385,7 +444,6 @@ fn features_of<const OPAQUE: bool>(
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod features_x86 {
     use alloc::vec;
-    use alloc::vec::Vec;
     use core::arch::x86_64::{
         __m128i, __m256i, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_packus_epi16, _mm_storeu_si128,
         _mm256_add_epi16, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
@@ -393,6 +451,9 @@ mod features_x86 {
         _mm256_setzero_si256, _mm256_srl_epi16, _mm256_sub_epi16,
     };
 
+    use side_channel_toolkit::wipe;
+
+    use super::FeatureBuf;
     use crate::field::{Field, MAX_ELL};
     use crate::layout::transpose_block;
     use crate::simd::Avx2Token;
@@ -405,24 +466,25 @@ mod features_x86 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) fn features<const L: usize, const OPAQUE: bool>(
+    pub(super) fn features<const L: usize, const OPAQUE: bool, B: FeatureBuf>(
         _token: Avx2Token,
         field: &Field,
         z: &[u8],
         z2: &[u8],
         upper: bool,
-        out: &mut Vec<u8>,
+        out: &mut B,
     ) {
         let (za, _) = z.as_chunks::<L>();
         let (zb, _) = z2.as_chunks::<L>();
         let (n, n2) = (za.len(), zb.len());
         let count = if upper { n * (n + 1) / 2 } else { n * n2 };
-        let start = out.len();
+        let start = out.filled();
         // the stores go by whole blocks of 16 elements, 16 bytes each: room for the last block
-        out.resize(start + (count + 16) * L + 16, 0);
-        // the coefficient planes of z2, zeros past n2 up to a whole block
+        out.set_filled(start + (count + 16) * L + 16);
+        // the coefficient planes of z2 (secret in signing with an expanded key), zeros past n2 up
+        // to a whole block
         let np = n2.div_ceil(16) * 16 + 16;
-        let mut planes = vec![0u8; L * np];
+        let mut planes = wipe::SecretVec::from_vec(vec![0u8; L * np]);
         for (j, e) in zb.iter().enumerate() {
             for (b, &c) in e.iter().enumerate() {
                 planes[b * np + j] = c;
@@ -435,7 +497,7 @@ mod features_x86 {
             source_of[p] = t;
         }
         let (fe, fc) = (field.fe(), field.fc());
-        let o = out.as_mut_ptr();
+        let o = out.bytes_mut().as_mut_ptr();
         // SAFETY: AVX2 (this function's feature). Every load of 16 bytes of a plane is below
         // `np`, every store of 16 bytes of an element at k·ℓ for k below count + 15 is within
         // `out` (sized above), and `out` is written through `o` only until the end.
@@ -526,18 +588,18 @@ mod features_x86 {
                 k += n2 - j_start;
             }
         }
-        out.truncate(start + count * L);
+        out.set_filled(start + count * L);
     }
 }
 
 /// [`features`] for ℓ = L: the products in the ring by [`Field::mul_ring`] (or its opaque form
 /// with `OPAQUE`), written in place.
-fn features_by<const L: usize, const OPAQUE: bool>(
+fn features_by<const L: usize, const OPAQUE: bool, B: FeatureBuf>(
     field: &Field,
     z: &[u8],
     z2: &[u8],
     upper: bool,
-    out: &mut Vec<u8>,
+    out: &mut B,
 ) {
     let (za, _) = z.as_chunks::<L>();
     let (zb, _) = z2.as_chunks::<L>();
@@ -546,9 +608,9 @@ fn features_by<const L: usize, const OPAQUE: bool>(
     } else {
         za.len() * zb.len()
     };
-    let start = out.len();
-    out.resize(start + count * L, 0);
-    let (dst, _) = out[start..].as_chunks_mut::<L>();
+    let start = out.filled();
+    out.set_filled(start + count * L);
+    let (dst, _) = out.bytes_mut()[start..].as_chunks_mut::<L>();
     let perm: [usize; L] = core::array::from_fn(|t| field.perm(t));
     let mut k = 0;
     for (i, a) in za.iter().enumerate() {
@@ -666,12 +728,12 @@ pub(crate) fn sign_system_expanded(
     let field = Field::new(params);
     let (ell, v, m) = (params.ell(), params.big_v(), params.big_m());
     let (n1, n2) = (params.n1(), params.n2());
-    let mut s11 = wipe::Secret::new(Vec::with_capacity(n1));
+    let mut s11 = wipe::SecretVec::with_capacity(n1);
     features_secret(&field, y, y, true, &mut s11);
-    let mut zy = wipe::Secret::new(vec![0u8; ell * v * ell]);
+    let mut zy = wipe::SecretVec::from_vec(vec![0u8; ell * v * ell]);
     field.phi_rows(y, &mut zy);
-    let mut t2 = wipe::Secret::new(vec![0u8; m * ell]);
-    let mut f2 = wipe::Secret::new(vec![0u8; m * ell]);
+    let mut t2 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
+    let mut f2 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
     for eq in 0..params.m() {
         u_out[eq] = field.reduce(field.dot(&p1[eq * n1..][..n1], &s11));
         field.mul_rows(&f2t[eq * n2..][..n2], &zy, &mut t2);
@@ -714,15 +776,15 @@ mod tests {
                 for (a, b, upper) in [(&z, &z, true), (&z, &z2, false), (&z2, &z2, true)] {
                     let mut want = vec![0xaa];
                     match ell {
-                        3 => features_by::<3, false>(&field, a, b, upper, &mut want),
-                        _ => features_by::<10, false>(&field, a, b, upper, &mut want),
+                        3 => features_by::<3, false, _>(&field, a, b, upper, &mut want),
+                        _ => features_by::<10, false, _>(&field, a, b, upper, &mut want),
                     }
                     let mut got = vec![0xaa];
                     features(&field, a, b, upper, &mut got);
                     assert_eq!(got, want, "{} n {n} n2 {n2} upper {upper}", params.name());
-                    let mut got = vec![0xaa];
+                    let mut got = wipe::SecretVec::from_vec(vec![0xaa]);
                     features_secret(&field, a, b, upper, &mut got);
-                    assert_eq!(got, want, "secret, {}", params.name());
+                    assert_eq!(*got, want[..], "secret, {}", params.name());
                 }
             }
         }

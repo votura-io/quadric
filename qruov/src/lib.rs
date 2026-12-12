@@ -201,6 +201,8 @@ mod simd;
 mod solve;
 #[cfg(feature = "signature")]
 mod traits;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod vnni;
 
 pub use crate::params::{Params, Prg};
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
@@ -539,8 +541,8 @@ fn salted_hash(
     mu: &[u8; 64],
     salt: &[u8],
     sampler: fn(&mut [u8], usize, u8),
-) -> wipe::Secret<Vec<u8>> {
-    let mut t = wipe::Secret::new(vec![0u8; params.tau_m()]);
+) -> wipe::SecretVec<u8> {
+    let mut t = wipe::SecretVec::from_vec(vec![0u8; params.tau_m()]);
     prg::shake256(&[&mu[..], salt], &mut t);
     sampler(&mut t, params.m(), params.q() as u8);
     t.truncate(params.m());
@@ -549,13 +551,8 @@ fn salted_hash(
 
 /// `m` elements from τ bytes of `SHAKE256(seed)` (the package's expansion of a random seed of
 /// signing), sampled in constant time.
-fn secret_elements(
-    params: &Params,
-    seed: &[u8],
-    tau: usize,
-    count: usize,
-) -> wipe::Secret<Vec<u8>> {
-    let mut out = wipe::Secret::new(vec![0u8; tau]);
+fn secret_elements(params: &Params, seed: &[u8], tau: usize, count: usize) -> wipe::SecretVec<u8> {
+    let mut out = wipe::SecretVec::from_vec(vec![0u8; tau]);
     prg::shake256(&[seed], &mut out);
     sample::secret(&mut out, count, params.q() as u8);
     out.truncate(count);
@@ -564,12 +561,12 @@ fn secret_elements(
 
 /// `Expand_sk` (Algorithm 4): the public seed `PRG_sk(seed_sk, 2)`, declassified, and S' (V × M,
 /// n2 coefficients) from `PRG_sk(seed_sk, 1)`.
-fn expand_sk(params: &Params, seed_sk: &[u8]) -> ([u8; SEED_PK_BYTES], wipe::Secret<Vec<u8>>) {
+fn expand_sk(params: &Params, seed_sk: &[u8]) -> ([u8; SEED_PK_BYTES], wipe::SecretVec<u8>) {
     let mut seed_pk = [0u8; SEED_PK_BYTES];
     prg::shake256(&[seed_sk, &[0u8, 1][..]], &mut seed_pk);
     // the public seed goes into the public key (`ctgrind`)
     ctgrind::public(&mut seed_pk[..]);
-    let mut s = wipe::Secret::new(vec![0u8; params.tau_n2()]);
+    let mut s = wipe::SecretVec::from_vec(vec![0u8; params.tau_n2()]);
     prg::shake256(&[seed_sk, &[0u8, 0][..]], &mut s);
     sample::secret(&mut s, params.n2(), params.q() as u8);
     s.truncate(params.n2());
@@ -658,7 +655,7 @@ impl SecretKey {
     /// # Errors
     /// [`Error::SigningFailed`] if the rank of the system is below m − ∆ (see the crate docs).
     pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
-        let mut seeds = wipe::Secret::new(vec![0u8; 3 * SEED_SK_BYTES]);
+        let mut seeds = wipe::SecretVec::from_vec(vec![0u8; 3 * SEED_SK_BYTES]);
         for seed in seeds.as_chunks_mut::<SEED_SK_BYTES>().0 {
             rng.fill_bytes(seed);
         }
@@ -700,8 +697,16 @@ impl SecretKey {
         let params = &self.params;
         let field = Field::new(params);
         let (seed_pk, s) = expand_sk(params, &self.seed);
-        let zs = qr::column_phis(&field, params, &s);
         let seeds = [seed_y, seed_r, seed_sol];
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let simd::Simd::Avx2(token) = field.simd()
+            && params.ell() == 3
+        {
+            return sign_with(params, &seed_pk, &s, msg, seeds, |y, l, u| {
+                vnni::sign_system(token, params, &seed_pk, &s, y, l, u);
+            });
+        }
+        let zs = qr::column_phis(&field, params, &s);
         sign_with(params, &seed_pk, &s, msg, seeds, |y, l, u| {
             qr::sign_system(params, &seed_pk, &zs, y, l, u);
         })
@@ -752,8 +757,8 @@ fn sign_with(
     let field = Field::new(params);
     let m = params.m();
     let y = secret_elements(params, seed_y, params.tau_v(), params.v());
-    let mut l = wipe::Secret::new(vec![0u8; m * m]);
-    let mut u = wipe::Secret::new(vec![0u8; m]);
+    let mut l = wipe::SecretVec::from_vec(vec![0u8; m * m]);
+    let mut u = wipe::SecretVec::from_vec(vec![0u8; m]);
     system(&y, &mut l, &mut u);
     let mu = message_representative(seed_pk, msg);
     // the salts, consecutive pieces of SHAKE256(seed_r): when L has full rank (the rank is
@@ -762,15 +767,15 @@ fn sign_with(
     let mut salt = vec![0u8; params.salt_bytes()];
     salts.read(&mut salt);
     let t = salted_hash(params, &mu, &salt, sample::secret);
-    let difference = |t: &[u8]| -> wipe::Secret<Vec<u8>> {
-        wipe::Secret::new(
+    let difference = |t: &[u8]| -> wipe::SecretVec<u8> {
+        wipe::SecretVec::from_vec(
             t.iter()
                 .zip(u.iter())
                 .map(|(&a, &c)| field.sub(a, c))
                 .collect(),
         )
     };
-    let mut sig_s = wipe::Secret::new(vec![0u8; params.v() + m]);
+    let mut sig_s = wipe::SecretVec::from_vec(vec![0u8; params.v() + m]);
     let (vinegar, oil) = sig_s.split_at_mut(params.v());
     match solve::solve_full_rank(field, &l, &difference(&t), m, params.delta()) {
         Some(x) => oil.copy_from_slice(&x),
@@ -917,7 +922,7 @@ impl ExpandedSecretKey {
     /// # Errors
     /// [`Error::SigningFailed`] if the rank of the system is below m − ∆ (see the crate docs).
     pub fn sign<R: CryptoRng + ?Sized>(&self, msg: &[u8], rng: &mut R) -> Result<Signature, Error> {
-        let mut seeds = wipe::Secret::new(vec![0u8; 3 * SEED_SK_BYTES]);
+        let mut seeds = wipe::SecretVec::from_vec(vec![0u8; 3 * SEED_SK_BYTES]);
         for seed in seeds.as_chunks_mut::<SEED_SK_BYTES>().0 {
             rng.fill_bytes(seed);
         }
@@ -977,7 +982,7 @@ pub struct KeyPair {
 
 /// Generates a key pair (`KeyGen`, Algorithm 1): one request to `rng`, the 32-byte `seed_sk`.
 pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
-    let mut seed = wipe::Secret::new(vec![0u8; SEED_SK_BYTES]);
+    let mut seed = wipe::SecretVec::from_vec(vec![0u8; SEED_SK_BYTES]);
     rng.fill_bytes(&mut seed);
     keygen_from_randomness(params, &seed).expect("the length of the seed")
 }
@@ -994,8 +999,10 @@ pub fn keygen_from_randomness(params: &Params, seed_sk: &[u8]) -> Result<KeyPair
 }
 
 /// The bytes of stack that key generation and signing overwrite below their frames once they
-/// return, with the feature `zeroize` ([`wipe::wipe_stack`]): about twice the deepest, 14,351 bytes
-/// for key generation on x86-64 with AVX2 (whose transform holds a table of 8.8 KB).
+/// return, with the feature `zeroize` ([`wipe::wipe_stack`]): 2.4 times the deepest that
+/// side-channel-toolkit's `stack_depth` measures (the test `stack_wipe_covers_the_frames`, which
+/// fails within 8 KiB of it), 13,672 bytes for key generation of qruov1q127l10v540m60aes on x86-64
+/// with AVX2 (whose transform holds a table of 8.8 KB) and 5,056 on AArch64.
 const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]
@@ -1018,5 +1025,100 @@ fn keygen_inner(params: &Params, seed_sk: &[u8]) -> KeyPair {
             params: *params,
             bytes,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How deep key generation, signing, the expansion of a secret key and signing with it write
+    /// the stack, for every instance, measured by side-channel-toolkit's `stack_depth`, against
+    /// [`STACK_WIPE`]: below it by a margin, so that the wipe after them covers their frames and a
+    /// change that deepens them fails here. A measurement (the paint is read by inline assembly,
+    /// which nothing in Rust's semantics covers), so in a release build only, and without the
+    /// feature `zeroize`, whose wipe would write [`STACK_WIPE`] bytes itself:
+    /// `cargo test --release --no-default-features --features std -p quadric-qruov --lib stack`
+    /// (`std` for the detection of AVX2 and the AES instructions).
+    #[test]
+    #[cfg_attr(
+        any(debug_assertions, feature = "zeroize"),
+        ignore = "a release build without the feature zeroize measures the stack"
+    )]
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x"
+    ))]
+    fn stack_wipe_covers_the_frames() {
+        use core::hint::black_box;
+        // the frames above the wipe's caller, which the measurement counts as well, and room for
+        // a change to grow before this fails
+        const MARGIN: usize = 8 * 1024;
+        let msg = [0x42u8; 32];
+        let (sy, sr, ss) = ([1u8; 32], [2u8; 32], [3u8; 32]);
+        let seed = [7u8; SEED_SK_BYTES];
+        // the deepest of each operation over the instances, and which instance
+        let mut deepest = [(0, ""); 4];
+        let mut names = [""; 4];
+        for params in Params::ALL {
+            let pair = keygen_from_randomness(params, &seed).expect("a seed of the right length");
+            let expanded = pair.secret.expand();
+            let depths = [
+                (
+                    "key generation",
+                    wipe::stack_depth::<65536>(|| {
+                        let _ = black_box(keygen_from_randomness(black_box(params), &seed));
+                    }),
+                ),
+                (
+                    "signing",
+                    wipe::stack_depth::<65536>(|| {
+                        let _ = black_box(pair.secret.sign_with_randomness(
+                            black_box(&msg),
+                            &sy,
+                            &sr,
+                            &ss,
+                        ));
+                    }),
+                ),
+                (
+                    "expansion",
+                    wipe::stack_depth::<65536>(|| {
+                        black_box(pair.secret.expand());
+                    }),
+                ),
+                (
+                    "signing with the expanded key",
+                    wipe::stack_depth::<65536>(|| {
+                        let _ = black_box(expanded.sign_with_randomness(
+                            black_box(&msg),
+                            &sy,
+                            &sr,
+                            &ss,
+                        ));
+                    }),
+                ),
+            ];
+            for (k, (op, depth)) in depths.into_iter().enumerate() {
+                assert!(
+                    depth + MARGIN < STACK_WIPE,
+                    "{} {op}: {depth} bytes of stack, the wipe {STACK_WIPE}",
+                    params.name()
+                );
+                names[k] = op;
+                if depth > deepest[k].0 {
+                    deepest[k] = (depth, params.name());
+                }
+            }
+        }
+        for (op, (depth, name)) in names.iter().zip(deepest) {
+            std::eprintln!("deepest stack of {op}: {depth} bytes ({name})");
+        }
+        std::eprintln!("(wipe {STACK_WIPE}, margin {MARGIN})");
     }
 }

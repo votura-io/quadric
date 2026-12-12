@@ -10,10 +10,10 @@
 //! logarithmic number of data-parallel rounds.
 
 use alloc::vec;
-use alloc::vec::Vec;
 
 use side_channel_toolkit::wipe;
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::simd::Simd;
 
 /// Rejection sampling on public bytes: the first `n` bytes of `buf` become the elements, and the
@@ -23,17 +23,19 @@ use crate::simd::Simd;
 /// the masks, so a block costs about one mispredicted branch whatever the q, and the tail is read
 /// only as far as the replacements need.
 ///
-/// For q = 7 on AVX2, which rejects one byte in eight, the tail is packed first ([`packed`]) and
-/// each block of the head with values to reject takes the next ones by shuffles, without a loop
-/// per rejected byte: about 10 % faster there (one stream of P1 of qruov1q7l10, EPYC Milan),
-/// and 1.7 times slower for q = 127, which keeps the scan.
+/// On AVX2 (with `POPCNT`) the tail is packed first and each block of 32 bytes of the head takes
+/// its replacements by one shuffle, without a loop or a branch per rejected byte ([`packed`]):
+/// verification, mostly this and AES, takes 1.32 times less time than with the scan of 0.1.3 for
+/// qruov1q31l3v165m60aes, 1.64 times less for qruov1q7l10v740m100aes, 1.19 times less for
+/// qruov3q127l3v228m78aes, and 0.94 times for qruov1q127l3v156m54aes, whose short streams of
+/// q = 127, mostly without a byte to reject, the scan's branches serve well (EPYC Milan).
 pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
     debug_assert!(q < 128, "the word test of `mask_word` needs q below 128");
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if let Simd::Avx2(token) = Simd::detect()
-        && q == 7
+        && has_x86_feature!("popcnt")
     {
-        // SAFETY: the token proves AVX2
+        // SAFETY: the token proves AVX2, and POPCNT was just detected
         unsafe { packed::avx2(token, buf, n, q) };
         return;
     }
@@ -46,26 +48,12 @@ pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
         mask: 0,
     };
     let (blocks, rest) = head.as_chunks_mut::<64>();
-    match Simd::detect() {
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        Simd::Avx2(token) => {
-            // SAFETY: the token proves AVX2
-            unsafe { blocks_avx2(token, blocks, q, &mut tail) }
-        }
+    for block in blocks {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        _ => {
-            for block in blocks {
-                let rejected = mask_block_neon(block, q);
-                replace(block, rejected, &mut tail);
-            }
-        }
+        let rejected = mask_block_neon(block, q);
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        _ => {
-            for block in blocks {
-                let rejected = mask_block(block, q);
-                replace(block, rejected, &mut tail);
-            }
-        }
+        let rejected = mask_block(block, q);
+        replace(block, rejected, &mut tail);
     }
     for x in rest {
         let v = *x & q;
@@ -74,17 +62,13 @@ pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
 }
 
 /// The shuffles of eight bytes of [`packed`], by the bits of a byte m: `LEFT[m]` the places of the
-/// set bits in order, then `0x80` (a zero byte, for `PSHUFB` and `TBL` alike). `SPREAD[m]` at the
-/// place of each set bit its rank among them, and `0x80` at the clear ones.
+/// set bits in order, then `0x80` (a zero byte, for `PSHUFB` and `TBL` alike).
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-static LEFT: [[u8; 8]; 256] = shuffles().0;
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-static SPREAD: [[u8; 8]; 256] = shuffles().1;
+static LEFT: [[u8; 8]; 256] = left();
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-const fn shuffles() -> ([[u8; 8]; 256], [[u8; 8]; 256]) {
+const fn left() -> [[u8; 8]; 256] {
     let mut left = [[0x80u8; 8]; 256];
-    let mut spread = [[0x80u8; 8]; 256];
     let mut m = 0;
     while m < 256 {
         let mut rank = 0;
@@ -92,21 +76,20 @@ const fn shuffles() -> ([[u8; 8]; 256], [[u8; 8]; 256]) {
         while i < 8 {
             if m >> i & 1 == 1 {
                 left[m][rank] = i as u8;
-                spread[m][i] = rank as u8;
                 rank += 1;
             }
             i += 1;
         }
         m += 1;
     }
-    (left, spread)
+    left
 }
 
-/// [`public`] for q = 7 on AVX2, by the packed tail: the accepted bytes of the tail packed in
-/// place, to its own front (a block is read before the packed bytes are written over it, and the
-/// writing place never passes the reading one), then the head. A block of the head whose
-/// replacements would read past the packed bytes or past the tail takes them one by one, zeros
-/// once the tail runs out.
+/// [`public`] on AVX2, by the packed tail: the accepted bytes of the tail packed in place, to its
+/// own front (a block is read before the packed bytes are written over it, and the writing place
+/// never passes the reading one), then the head. A block of the head whose replacements would
+/// pass the packed bytes, or whose reads would pass the tail, takes them one by one, zeros once
+/// the tail runs out.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod packed {
     /// The packing state of the tail: the bytes read, and the accepted ones packed to the front.
@@ -126,7 +109,7 @@ mod packed {
     /// `PSHUFB` by [`super::LEFT`] eight bytes at a time), the last ones one by one.
     ///
     /// # Safety
-    /// AVX2.
+    /// AVX2 and POPCNT.
     #[inline(always)]
     unsafe fn pack_avx2(aux: &mut [u8], tail: &mut Tail, need: usize, q: u8) {
         use core::arch::x86_64::{
@@ -172,60 +155,209 @@ mod packed {
         }
     }
 
+    /// The block `b` (its bytes masked in `v`, those equal to q in `reject` and as the bits of
+    /// `m`) with its rejected bytes replaced by the next replacements, from the k-th: by one
+    /// shuffle of the packed tail when they are all packed and the reads stay within the tail,
+    /// one by one otherwise.
+    ///
+    /// # Safety
+    /// AVX2 and POPCNT.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fill_block(
+        b: &mut [u8; 32],
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        m: u32,
+        k: &mut usize,
+        aux: &[u8],
+        tail: &Tail,
+        q: u8,
+        one: core::arch::x86_64::__m256i,
+    ) {
+        use core::arch::x86_64::{
+            _mm256_add_epi8, _mm256_blendv_epi8, _mm256_loadu2_m128i, _mm256_setzero_si256,
+            _mm256_shuffle_epi8, _mm256_slli_si256, _mm256_storeu_si256, _mm256_sub_epi8,
+        };
+        let count = m.count_ones() as usize;
+        // SAFETY: AVX2, the caller's. The store is of the 32 bytes of `b`, and the replacements
+        // are read from k and from k + c0 (c0 ≤ 16), 16 bytes each, below k + 32 ≤ the length of
+        // the tail.
+        unsafe {
+            // the replacements used all packed, the bytes read past them within the tail
+            if *k + count <= tail.filled && *k + 32 <= aux.len() {
+                // 1 at the rejected bytes, then the sums of the flags up to each byte
+                let s = _mm256_sub_epi8(_mm256_setzero_si256(), reject);
+                let s = _mm256_add_epi8(s, _mm256_slli_si256::<1>(s));
+                let s = _mm256_add_epi8(s, _mm256_slli_si256::<2>(s));
+                let s = _mm256_add_epi8(s, _mm256_slli_si256::<4>(s));
+                let s = _mm256_add_epi8(s, _mm256_slli_si256::<8>(s));
+                let rank = _mm256_sub_epi8(s, one);
+                let c0 = (m & 0xffff).count_ones() as usize;
+                let next = _mm256_loadu2_m128i(
+                    aux.as_ptr().add(*k + c0).cast(),
+                    aux.as_ptr().add(*k).cast(),
+                );
+                let spread = _mm256_shuffle_epi8(next, rank);
+                _mm256_storeu_si256(b.as_mut_ptr().cast(), _mm256_blendv_epi8(v, spread, reject));
+                *k += count;
+            } else {
+                _mm256_storeu_si256(b.as_mut_ptr().cast(), v);
+                for x in b.iter_mut() {
+                    if *x == q {
+                        *x = replacement(aux, tail, *k);
+                        *k += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One block of [`avx2`] for q = 127: where each 128-bit lane holds at most one byte to reject
+    /// and k is below `bound`, the next replacement broadcast into each lane (`PSHUFB` by zeros)
+    /// and blended in over the rejected byte, else [`fill_block`].
+    ///
+    /// # Safety
+    /// AVX2 and POPCNT, and `bound` as [`avx2`] computes it (the reads of the replacements within
+    /// the tail and packed).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn block127(
+        b: &mut [u8; 32],
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        m: u32,
+        k: &mut usize,
+        bound: usize,
+        aux: &[u8],
+        tail: &Tail,
+        one: core::arch::x86_64::__m256i,
+        zero: core::arch::x86_64::__m256i,
+    ) {
+        use core::arch::x86_64::{
+            _mm256_blendv_epi8, _mm256_loadu2_m128i, _mm256_shuffle_epi8, _mm256_storeu_si256,
+        };
+        let c0 = (m & 0xffff).count_ones() as usize;
+        let c1 = (m >> 16).count_ones() as usize;
+        // SAFETY: AVX2 and POPCNT, the caller's. Below `bound` the reads are of 16 bytes from k and
+        // from k + c0 (c0 ≤ 1), below k + 32 ≤ the length of the tail, and the store is of `b`.
+        unsafe {
+            if ((c0 | c1) < 2) & (*k < bound) {
+                let next = _mm256_loadu2_m128i(
+                    aux.as_ptr().add(*k + c0).cast(),
+                    aux.as_ptr().add(*k).cast(),
+                );
+                _mm256_storeu_si256(
+                    b.as_mut_ptr().cast(),
+                    _mm256_blendv_epi8(v, _mm256_shuffle_epi8(next, zero), reject),
+                );
+                *k += c0 + c1;
+            } else {
+                fill_block(b, v, reject, m, k, aux, tail, 127, one);
+            }
+        }
+    }
+
     /// The whole tail packed, then the head by blocks of 32 bytes (`VPAND`, `VPCMPEQB`,
-    /// `VPMOVMSKB`), a block with values to reject filled from the packed tail by `PSHUFB` of
-    /// [`super::SPREAD`] eight bytes at a time and `VPBLENDVB`.
-    #[target_feature(enable = "avx2")]
+    /// `VPMOVMSKB`): in each 128-bit lane the rank of every rejected byte among those of the lane,
+    /// by a prefix sum of the flags in four shifts (`VPSLLDQ`, `VPADDB`), indexes the next packed
+    /// bytes of the tail (`PSHUFB`, the second lane's from past the first's), and `VPBLENDVB`
+    /// writes them over the rejected bytes, with no branch on the bytes but where the tail runs
+    /// out. Even for q = 127, whose blocks hold no byte to reject 78 % of the time, a branch that
+    /// stores those at once cost more in mispredictions than it saved, but where the same streams
+    /// came again and again (AES expansion and sampling of P1 and P2, min of 21 alternated rounds,
+    /// EPYC Milan: qruov3q127l3v228m78aes 164 µs without the branch, 225 with it), and so did a
+    /// second pass over a list of the blocks to fill (178). For q = 127 a lane with at most one
+    /// byte to reject (99.35 % of them) needs no rank: its byte takes the next replacement
+    /// broadcast, and only a block with a lane of two or more takes the prefix sums, a branch
+    /// that goes the same way for some 99 % of the blocks. `POPCNT` counts the rejected bytes
+    /// (without it the counts of the masks take a dozen instructions each).
+    #[target_feature(enable = "avx2,popcnt")]
     pub(super) fn avx2(_token: crate::simd::Avx2Token, buf: &mut [u8], n: usize, q: u8) {
         use core::arch::x86_64::{
-            _mm_loadl_epi64, _mm_setzero_si128, _mm_shuffle_epi8, _mm_unpacklo_epi64,
             _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8, _mm256_loadu_si256,
-            _mm256_movemask_epi8, _mm256_set_m128i, _mm256_set1_epi8, _mm256_storeu_si256,
+            _mm256_loadu2_m128i, _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_setzero_si256,
+            _mm256_shuffle_epi8, _mm256_storeu_si256,
         };
         let (head, aux) = buf.split_at_mut(n);
         let mut tail = Tail { read: 0, filled: 0 };
         let mut k = 0;
-        // SAFETY: AVX2 (this function's feature). The loads and stores of 32 bytes are those of a
-        // block of the head, and a replacement word is read at k + 8 ≤ the length of the tail, the
-        // tables are indexed by a byte.
+        // SAFETY: AVX2 and POPCNT (this function's features), and the loads and stores of 32
+        // bytes are those of a block of the head. The replacements of q = 127 are read from k
+        // and from k + c0 (c0 ≤ 1), 16 bytes each, below k + 32 ≤ the length of the tail.
         unsafe {
             pack_avx2(aux, &mut tail, usize::MAX, q);
             let qv = _mm256_set1_epi8(q as i8);
+            let one = _mm256_set1_epi8(1);
             let (blocks, rest) = head.as_chunks_mut::<32>();
-            for b in blocks {
-                let v = _mm256_and_si256(_mm256_loadu_si256(b.as_ptr().cast()), qv);
-                let reject = _mm256_cmpeq_epi8(v, qv);
-                let m = _mm256_movemask_epi8(reject) as u32;
-                if m == 0 {
-                    _mm256_storeu_si256(b.as_mut_ptr().cast(), v);
-                    continue;
+            if q == 127 {
+                // A byte is rejected with probability 1/128, and a 128-bit lane holds two or more
+                // in 0.65 % of the lanes: a lane with one takes the next packed byte of the tail
+                // there, broadcast (`PSHUFB` by zeros) and blended in, with no rank to compute,
+                // and the blocks with a lane of two or more take [`fill_block`]. A branch on
+                // public bytes that goes the same way for some 99 % of the blocks.
+                let zero = _mm256_setzero_si256();
+                // k below `bound`: the two replacements at most of such a block are packed
+                // (k + 2 ≤ filled) and its reads stay within the tail (k + 32 ≤ its length), and
+                // below `bound2` the four at most of two such blocks
+                let bound_for = |most: usize| {
+                    if aux.len() >= 32 && tail.filled >= most {
+                        (aux.len() - 32).min(tail.filled - most) + 1
+                    } else {
+                        0
+                    }
+                };
+                let (bound, bound2) = (bound_for(2), bound_for(4));
+                // two blocks a step, one test of their four lanes, so that the test and the loop
+                // cost half as much a block
+                let (pairs, last) = blocks.as_chunks_mut::<2>();
+                for [b0, b1] in pairs {
+                    let v0 = _mm256_and_si256(_mm256_loadu_si256(b0.as_ptr().cast()), qv);
+                    let r0 = _mm256_cmpeq_epi8(v0, qv);
+                    let m0 = _mm256_movemask_epi8(r0) as u32;
+                    let v1 = _mm256_and_si256(_mm256_loadu_si256(b1.as_ptr().cast()), qv);
+                    let r1 = _mm256_cmpeq_epi8(v1, qv);
+                    let m1 = _mm256_movemask_epi8(r1) as u32;
+                    let c00 = (m0 & 0xffff).count_ones() as usize;
+                    let c01 = (m0 >> 16).count_ones() as usize;
+                    let c10 = (m1 & 0xffff).count_ones() as usize;
+                    let c11 = (m1 >> 16).count_ones() as usize;
+                    if ((c00 | c01 | c10 | c11) < 2) & (k < bound2) {
+                        let k1 = k + c00 + c01;
+                        let next0 = _mm256_loadu2_m128i(
+                            aux.as_ptr().add(k + c00).cast(),
+                            aux.as_ptr().add(k).cast(),
+                        );
+                        _mm256_storeu_si256(
+                            b0.as_mut_ptr().cast(),
+                            _mm256_blendv_epi8(v0, _mm256_shuffle_epi8(next0, zero), r0),
+                        );
+                        let next1 = _mm256_loadu2_m128i(
+                            aux.as_ptr().add(k1 + c10).cast(),
+                            aux.as_ptr().add(k1).cast(),
+                        );
+                        _mm256_storeu_si256(
+                            b1.as_mut_ptr().cast(),
+                            _mm256_blendv_epi8(v1, _mm256_shuffle_epi8(next1, zero), r1),
+                        );
+                        k = k1 + c10 + c11;
+                    } else {
+                        block127(b0, v0, r0, m0, &mut k, bound, aux, &tail, one, zero);
+                        block127(b1, v1, r1, m1, &mut k, bound, aux, &tail, one, zero);
+                    }
                 }
-                let count = m.count_ones() as usize;
-                if k + count <= tail.filled && k + count + 8 <= aux.len() {
-                    let mut r = [_mm_setzero_si128(); 4];
-                    for (j, rj) in r.iter_mut().enumerate() {
-                        let mj = (m >> (8 * j)) as u8;
-                        let order = _mm_loadl_epi64(super::SPREAD[usize::from(mj)].as_ptr().cast());
-                        let next = _mm_loadl_epi64(aux.as_ptr().add(k).cast());
-                        *rj = _mm_shuffle_epi8(next, order);
-                        k += mj.count_ones() as usize;
-                    }
-                    let spread = _mm256_set_m128i(
-                        _mm_unpacklo_epi64(r[2], r[3]),
-                        _mm_unpacklo_epi64(r[0], r[1]),
-                    );
-                    _mm256_storeu_si256(
-                        b.as_mut_ptr().cast(),
-                        _mm256_blendv_epi8(v, spread, reject),
-                    );
-                } else {
-                    _mm256_storeu_si256(b.as_mut_ptr().cast(), v);
-                    for x in b.iter_mut() {
-                        if *x == q {
-                            *x = replacement(aux, &tail, k);
-                            k += 1;
-                        }
-                    }
+                for b in last {
+                    let v = _mm256_and_si256(_mm256_loadu_si256(b.as_ptr().cast()), qv);
+                    let reject = _mm256_cmpeq_epi8(v, qv);
+                    let m = _mm256_movemask_epi8(reject) as u32;
+                    block127(b, v, reject, m, &mut k, bound, aux, &tail, one, zero);
+                }
+            } else {
+                for b in blocks {
+                    let v = _mm256_and_si256(_mm256_loadu_si256(b.as_ptr().cast()), qv);
+                    let reject = _mm256_cmpeq_epi8(v, qv);
+                    let m = _mm256_movemask_epi8(reject) as u32;
+                    fill_block(b, v, reject, m, &mut k, aux, &tail, q, one);
                 }
             }
             for x in rest {
@@ -239,37 +371,6 @@ mod packed {
                 };
             }
         }
-    }
-}
-
-/// The blocks of [`public`] on AVX2: `VPAND`, `VPCMPEQB` and `VPMOVMSKB` 32 bytes at a time.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx2")]
-fn blocks_avx2(
-    _token: crate::simd::Avx2Token,
-    blocks: &mut [[u8; 64]],
-    q: u8,
-    tail: &mut Accepted<'_>,
-) {
-    use core::arch::x86_64::{
-        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_set1_epi8, _mm256_storeu_si256,
-    };
-    for block in blocks {
-        // SAFETY: AVX2 (this function's feature), and every load and store is of 32 bytes within
-        // the 64 of `block`.
-        let rejected = unsafe {
-            let qv = _mm256_set1_epi8(q as i8);
-            let mut halves = [0u64; 2];
-            for (k, h) in halves.iter_mut().enumerate() {
-                let at = block.as_mut_ptr().add(32 * k);
-                let v = _mm256_and_si256(_mm256_loadu_si256(at.cast()), qv);
-                _mm256_storeu_si256(at.cast(), v);
-                *h = u64::from(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, qv)) as u32);
-            }
-            halves[0] | halves[1] << 32
-        };
-        replace(block, rejected, tail);
     }
 }
 
@@ -438,6 +539,21 @@ fn compact_round(src: &[u32], dst: &mut [u32], bit: u32) {
     let d = 1usize << bit;
     let len = src.len();
     let split = len.saturating_sub(d);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Simd::Avx2(token) = Simd::detect() {
+        // SAFETY: the token proves AVX2
+        unsafe {
+            avx2::round(
+                token,
+                &src[d.min(len)..],
+                &src[..split],
+                &mut dst[..split],
+                bit,
+            );
+            avx2::stay(token, &src[split..], &mut dst[split..], bit);
+        }
+        return;
+    }
     for ((t, &here), &up) in dst.iter_mut().zip(&src[..split]).zip(&src[d.min(len)..]) {
         let mu = moves(up, bit);
         *t = (up & mu) | (here & !moves(here, bit) & !mu);
@@ -467,6 +583,21 @@ fn expand_round(src: &[u32], dst: &mut [u32], bit: u32) {
     let d = 1usize << bit;
     let len = src.len();
     let split = d.min(len);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Simd::Avx2(token) = Simd::detect() {
+        // SAFETY: the token proves AVX2
+        unsafe {
+            avx2::stay(token, &src[..split], &mut dst[..split], bit);
+            avx2::round(
+                token,
+                &src[..len - split],
+                &src[split..],
+                &mut dst[split..],
+                bit,
+            );
+        }
+        return;
+    }
     for (t, &here) in dst[..split].iter_mut().zip(&src[..split]) {
         *t = here & !moves(here, bit);
     }
@@ -477,6 +608,83 @@ fn expand_round(src: &[u32], dst: &mut [u32], bit: u32) {
     {
         let md = moves(down, bit);
         *t = (down & md) | (here & !moves(here, bit) & !md);
+    }
+}
+
+/// The rounds of [`compact`] and [`expand`] on AVX2, eight elements at a time: an element moves in
+/// the round of a bit when its flag and that bit of its shift are both set (`VPAND`, `VPCMPEQD`
+/// against both bits), and the masks select (`VPAND`, `VPANDN`, `VPOR`). No branch and no address
+/// depends on the elements.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_cmpeq_epi32, _mm256_loadu_si256,
+        _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
+    };
+
+    use super::{SHIFT, VALID, moves};
+    use crate::simd::Avx2Token;
+
+    /// All ones in the lanes of `x` where both bits of `m` are set.
+    ///
+    /// # Safety
+    /// AVX2.
+    #[inline(always)]
+    unsafe fn both(x: __m256i, m: __m256i) -> __m256i {
+        // SAFETY: the caller's.
+        unsafe { _mm256_cmpeq_epi32(_mm256_and_si256(x, m), m) }
+    }
+
+    /// The places of a round that may receive an element: `dst[i]` becomes `from[i]` if that one
+    /// moves in the round of `bit`, otherwise `here[i]`, or empty if that one moves itself.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn round(_token: Avx2Token, from: &[u32], here: &[u32], dst: &mut [u32], bit: u32) {
+        let len = here.len();
+        assert!(from.len() == len && dst.len() == len);
+        let mut i = 0;
+        // SAFETY: AVX2 (this function's feature), and every load and store of eight lanes below
+        // `len`, the length of the three slices.
+        unsafe {
+            let m = _mm256_set1_epi32((VALID | 1 << (SHIFT + bit)) as i32);
+            while i + 8 <= len {
+                let f = _mm256_loadu_si256(from.as_ptr().add(i).cast());
+                let h = _mm256_loadu_si256(here.as_ptr().add(i).cast());
+                let mf = both(f, m);
+                let r = _mm256_or_si256(
+                    _mm256_and_si256(f, mf),
+                    _mm256_andnot_si256(_mm256_or_si256(both(h, m), mf), h),
+                );
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), r);
+                i += 8;
+            }
+        }
+        for ((t, &h), &f) in dst[i..].iter_mut().zip(&here[i..]).zip(&from[i..]) {
+            let mf = moves(f, bit);
+            *t = (f & mf) | (h & !moves(h, bit) & !mf);
+        }
+    }
+
+    /// The places of a round that receive nothing: `dst[i]` becomes `here[i]`, or empty if that
+    /// one moves in the round of `bit`.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn stay(_token: Avx2Token, here: &[u32], dst: &mut [u32], bit: u32) {
+        let len = here.len();
+        assert!(dst.len() == len);
+        let mut i = 0;
+        // SAFETY: AVX2 (this function's feature), and every load and store of eight lanes below
+        // `len`.
+        unsafe {
+            let m = _mm256_set1_epi32((VALID | 1 << (SHIFT + bit)) as i32);
+            while i + 8 <= len {
+                let h = _mm256_loadu_si256(here.as_ptr().add(i).cast());
+                let r = _mm256_andnot_si256(both(h, m), h);
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), r);
+                i += 8;
+            }
+        }
+        for (t, &h) in dst[i..].iter_mut().zip(&here[i..]) {
+            *t = h & !moves(h, bit);
+        }
     }
 }
 
@@ -499,8 +707,8 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
     }
     let (head, aux) = buf.split_at_mut(n);
     let len = n.max(aux.len());
-    let mut a = wipe::Secret::new(vec![0u32; len]);
-    let mut tmp = wipe::Secret::new(vec![0u32; len]);
+    let mut a = wipe::SecretVec::from_vec(vec![0u32; len]);
+    let mut tmp = wipe::SecretVec::from_vec(vec![0u32; len]);
 
     // the accepted bytes of the tail, each to move down by the number of rejected ones before it
     let mut rejected = 0u32;
@@ -511,11 +719,13 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
     }
     let tail = aux.len();
     compact(&mut a[..tail], &mut tmp[..tail], rounds_for(tail));
-    let mut replacements: Vec<u32> = a[..tail.min(n)]
-        .iter()
-        .map(|&e| e & VALUE & 0u32.wrapping_sub(e >> 31))
-        .collect();
-    replacements.resize(n, 0);
+    // the replacements, zero past the accepted bytes of the tail, in a buffer of its final size:
+    // a vector collected short and then grown would leave its first allocation, replacements
+    // included, unwiped to the allocator
+    let mut replacements = wipe::SecretVec::from_vec(vec![0u32; n]);
+    for (r, &e) in replacements.iter_mut().zip(&a[..tail.min(n)]) {
+        *r = e & VALUE & 0u32.wrapping_sub(e >> 31);
+    }
 
     // the rejected places of the head, each carrying the number of accepted places before it
     let mut accepted = 0u32;
@@ -534,7 +744,6 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
         let r = 0u8.wrapping_sub(is_q(*x, q) as u8);
         *x = (*x & !r) | ((e & VALUE) as u8 & r);
     }
-    wipe::wipe_vec(&mut replacements);
 }
 
 #[cfg(test)]

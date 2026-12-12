@@ -5,21 +5,46 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// `values`, each below 2^bits, packed.
+/// `values`, each below 2^bits, packed (appended to `out`). On public values only (the public key
+/// and the signature).
 pub(crate) fn pack(values: &[u8], bits: u32, out: &mut Vec<u8>) {
+    match bits {
+        3 => pack_by::<3>(values, out),
+        5 => pack_by::<5>(values, out),
+        7 => pack_by::<7>(values, out),
+        _ => unreachable!("q is 7, 31 or 127"),
+    }
+}
+
+/// [`pack`] for B bits: eight elements at a time into the B bytes that hold them, as a
+/// little-endian word, then the rest one by one.
+fn pack_by<const B: usize>(values: &[u8], out: &mut Vec<u8>) {
+    let start = out.len();
+    out.resize(start + (values.len() * B).div_ceil(8), 0);
+    let dst = &mut out[start..];
+    let (groups, rest) = values.as_chunks::<8>();
+    for (e, d) in groups.iter().zip(dst.as_chunks_mut::<B>().0) {
+        let mut x = 0u64;
+        for (k, &v) in e.iter().enumerate() {
+            x |= u64::from(v) << (k * B);
+        }
+        d.copy_from_slice(&x.to_le_bytes()[..B]);
+    }
+    let mut at = groups.len() * B;
     let mut acc = 0u32;
-    let mut have = 0u32;
-    for &x in values {
+    let mut have = 0;
+    for &x in rest {
         acc |= u32::from(x) << have;
-        have += bits;
+        have += B;
         while have >= 8 {
-            out.push(acc as u8);
+            dst[at] = acc as u8;
+            at += 1;
             acc >>= 8;
             have -= 8;
         }
     }
     if have > 0 {
-        out.push(acc as u8);
+        dst[at] = acc as u8;
     }
 }
 
@@ -42,7 +67,9 @@ pub(crate) fn unpack_checked(bytes: &[u8], count: usize, bits: u32, q: u8) -> Op
         7 => unpack_by::<7>(bytes, &mut out),
         _ => unreachable!("q is 7, 31 or 127"),
     }
-    if out.contains(&q) {
+    // the value q anywhere, by one pass over every byte that the compiler vectorizes, the bytes
+    // being public (`contains` goes through `memchr`, a word at a time)
+    if out.iter().fold(false, |found, &x| found | (x == q)) {
         return None;
     }
     Some(out)

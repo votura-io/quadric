@@ -502,26 +502,37 @@ pub(crate) fn transposed_planes_at(
             j += 1;
         }
     }
-    for i0 in (0..rows).step_by(16) {
-        for c0 in (0..row_bytes).step_by(16) {
-            let take = (row_bytes - c0).min(16);
-            let source = |r: usize| {
-                let i = i0 + r;
-                if i + 1 < rows {
-                    Some(a[i * row_bytes + c0..].as_ptr())
-                } else if i + 1 == rows {
-                    Some(last[c0..].as_ptr())
-                } else {
-                    None
-                }
-            };
-            // SAFETY: a row before the last reads 16 bytes from column c0, which the next row
-            // follows, and the last row reads its padded copy. Column c0 + k < cols·ℓ is stored in
-            // plane (c0 + k) mod ℓ, row (c0 + k)/ℓ < cols, from i0, 16 bytes within the width.
-            unsafe {
-                transpose_block(source, take, |k| o.add(places[c0 + k] + i0));
+    let mut i0 = 0;
+    while i0 < rows {
+        // the 16 rows of the band from i0: their starts (the last row's padded copy), none past
+        // the matrix
+        let starts: [Option<*const u8>; 16] = core::array::from_fn(|r| {
+            let i = i0 + r;
+            if i + 1 < rows {
+                Some(a[i * row_bytes..].as_ptr())
+            } else if i + 1 == rows {
+                Some(last.as_ptr())
+            } else {
+                None
             }
+        });
+        let mut c0 = 0;
+        while c0 < row_bytes {
+            let take = (row_bytes - c0).min(16);
+            // SAFETY: a row before the last reads 16 bytes from column c0 < cols·ℓ, which the next
+            // row follows, and the last row reads its copy, padded by 16 bytes. Column c0 + k
+            // (k < take, so below cols·ℓ, an index of `places`) is stored in plane (c0 + k) mod ℓ,
+            // row (c0 + k)/ℓ < cols, from i0, 16 bytes within the width (asserted).
+            unsafe {
+                transpose_block(
+                    |r| starts[r].map(|p| p.add(c0)),
+                    take,
+                    |k| o.add(*places.get_unchecked(c0 + k) + i0),
+                );
+            }
+            c0 += 16;
         }
+        i0 += 16;
     }
 }
 

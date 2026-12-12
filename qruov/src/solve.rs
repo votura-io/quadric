@@ -16,7 +16,6 @@
 //! the count of free columns, which decides the failure, is exact up to that point.
 
 use alloc::vec;
-use alloc::vec::Vec;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
@@ -321,16 +320,16 @@ pub(crate) fn solve_full_rank(
     b: &[u8],
     m: usize,
     delta: usize,
-) -> Option<wipe::Secret<Vec<u8>>> {
+) -> Option<wipe::SecretVec<u8>> {
     let stride = row_stride(m + 1);
-    let mut rows = wipe::Secret::new(vec![0u8; m * stride]);
+    let mut rows = wipe::SecretVec::from_vec(vec![0u8; m * stride]);
     for (r, row) in rows.chunks_exact_mut(stride).enumerate() {
         row[..m].copy_from_slice(&l[r * m..(r + 1) * m]);
         row[m] = b[r];
     }
-    let mut pivot = wipe::Secret::new(vec![0u32; m]);
-    let mut pivot_row = wipe::Secret::new(vec![0u32; m]);
-    let mut piv = wipe::Secret::new(vec![0u8; stride]);
+    let mut pivot = wipe::SecretVec::from_vec(vec![0u32; m]);
+    let mut pivot_row = wipe::SecretVec::from_vec(vec![0u32; m]);
+    let mut piv = wipe::SecretVec::from_vec(vec![0u8; stride]);
     let free = echelon_of(
         field.simd(),
         &field,
@@ -349,7 +348,7 @@ pub(crate) fn solve_full_rank(
     // x is still 0 from i down. Scalar code on secrets, so the reductions end in
     // side-channel-toolkit's masks ([`Field::reduce16_opaque`]): with `Field::sub` LLVM branched
     // on the sign bit here (`TBNZ` for aarch64-unknown-linux-gnu, rustc 1.100, CI's Memcheck).
-    let mut x = wipe::Secret::new(vec![0u8; m]);
+    let mut x = wipe::SecretVec::from_vec(vec![0u8; m]);
     for i in (0..m).rev() {
         let row = &rows[i * stride..][..m + 1];
         let s = field.reduce_opaque(field.dot(&row[..m], &x));
@@ -365,11 +364,11 @@ pub(crate) struct Echelon {
     /// The length of a row of `rows`.
     stride: usize,
     /// `[U | T]`, m rows of 2m elements (and zeros up to the stride).
-    rows: wipe::Secret<Vec<u8>>,
+    rows: wipe::SecretVec<u8>,
     /// For each column of L, all ones if it has a pivot.
-    pivot: wipe::Secret<Vec<u32>>,
+    pivot: wipe::SecretVec<u32>,
     /// For each column with a pivot, the row of that pivot.
-    pivot_row: wipe::Secret<Vec<u32>>,
+    pivot_row: wipe::SecretVec<u32>,
     /// The rank of L, public.
     rank: usize,
 }
@@ -379,14 +378,14 @@ impl Echelon {
     /// is declassified (`ctgrind`).
     pub(crate) fn new(field: Field, l: &[u8], m: usize, delta: usize) -> Option<Self> {
         let stride = row_stride(2 * m);
-        let mut rows = wipe::Secret::new(vec![0u8; m * stride]);
+        let mut rows = wipe::SecretVec::from_vec(vec![0u8; m * stride]);
         for (r, row) in rows.chunks_exact_mut(stride).enumerate() {
             row[..m].copy_from_slice(&l[r * m..(r + 1) * m]);
             row[m + r] = 1;
         }
-        let mut pivot = wipe::Secret::new(vec![0u32; m]);
-        let mut pivot_row = wipe::Secret::new(vec![0u32; m]);
-        let mut piv = wipe::Secret::new(vec![0u8; stride]);
+        let mut pivot = wipe::SecretVec::from_vec(vec![0u32; m]);
+        let mut pivot_row = wipe::SecretVec::from_vec(vec![0u32; m]);
+        let mut piv = wipe::SecretVec::from_vec(vec![0u8; stride]);
         let free = echelon_of(
             field.simd(),
             &field,
@@ -426,8 +425,8 @@ impl Echelon {
     }
 
     /// The products of the rows of T that span the left kernel of L with `v`.
-    pub(crate) fn kernel_products(&self, v: &[u8]) -> wipe::Secret<Vec<u8>> {
-        wipe::Secret::new(
+    pub(crate) fn kernel_products(&self, v: &[u8]) -> wipe::SecretVec<u8> {
+        wipe::SecretVec::from_vec(
             (self.rank..self.m)
                 .map(|r| self.field.reduce(self.field.dot(self.t_row(r), v)))
                 .collect(),

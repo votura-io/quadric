@@ -3,6 +3,84 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- Signing with ℓ = 3 on x86-64 with AVX2 forms its linear system as the package's AVX2 code does:
+  the products `yᵀ·P1`, `(yᵀ·P1)·S'` and `yᵀ·P2` as products of a row of ring elements, held as its
+  coefficient planes, by matrices laid out four rows at a time (the layout of `VPDPBUSD`, each
+  column's four bytes together), eight columns a register and the nine products of the schoolbook by
+  `VPMADDUBSW` and `VPMADDWD` with no horizontal sum. The three coefficient planes of P1 are laid
+  out at once from its upper triangle as the expansion gives it, read in place, by blocks of 4 × 4
+  ring elements (each row of a block regrouped by coefficient, then a transpose of 4 × 4 words, as
+  the package's `deint3_transpose`), each block written to its own place and to its mirror's, and P2
+  and S' the same way. The entries of L come from the products by byte operations on each plane. The
+  vinegar variables and S' are secret, P1 and P2 public: addresses and branches depend on the
+  dimensions only.
+- Key generation with ℓ = 3 on AVX2 lays P1 out first, its three coefficient planes as above, and
+  evaluates the layout, where it evaluated the triangle and laid out each of the five evaluations,
+  then multiplies S'ᵀ by each evaluated plane by tiles of four rows and 16 columns (eight
+  accumulators). With ℓ = 10 it lays out each plane's evaluated triangle as before.
+- The transform of ℓ = 3 on AVX2 (q = 31 and 127, the points 0, ±1, 2 and ∞): the evaluation by byte
+  additions, each sum reduced by `VPMINUB`, as the package's `evaluate_specialized_L3`, the two rows
+  of the interpolation that are halves of sums ((y1 − y2)/2 + y4 and (y1 + y2)/2 − y0, the halving
+  by `VPAVGB`) by byte operations and its first row in 16-bit lanes, and the reevaluation as the
+  interpolation followed by that evaluation, the values held in registers. The tests check the rows
+  of the tables this relies on.
+- The last product of key generation, in each plane the upper triangle of
+  `[S'ᵀ | P2ᵀ − A]·[P2ᵀ | S'ᵀ]ᵀ`, takes rows of 2V elements padded once to a multiple of 16 rather
+  than each half padded, assembled 32 bytes at a time on AVX2, and the transposes of P2 into planes
+  find their rows once a band of 16.
+- The rejection sampling of P1 and P2 on AVX2 packs the accepted bytes of the tail first, then gives
+  each block of 32 bytes of the head its replacements by one shuffle: the rank of each rejected byte
+  by a prefix sum of the flags in its 128-bit lane, `PSHUFB` of the next packed bytes, `VPBLENDVB`,
+  with no branch on the bytes but where the tail runs out. For q = 127, where a 128-bit lane holds
+  two bytes to reject or more in 0.65 % of the lanes, a lane with one takes the next replacement
+  broadcast, with no rank to compute, two blocks a step, and only a block with a lane of two or more
+  takes the prefix sums: a branch on public bytes that goes the same way for some 99 % of the
+  blocks. A branch on the blocks with no byte to reject, 78 % of them, cost more in mispredictions
+  than it saved. It uses `POPCNT` (detected with AVX2), whose absence had made the counts of the
+  masks a dozen instructions each in 0.1.3's sampler for q = 7.
+- The constant-time rejection sampling (S', the vinegar and free variables, the hashes of the
+  salts) takes the rounds of its compactions and its expansion eight elements at a time on AVX2.
+- The buffers of secret values are side-channel-toolkit's `wipe::SecretVec` in place of
+  `wipe::Secret<Vec<_>>`: wiped eight bytes per volatile write rather than one, the allocation a
+  vector moves out of when it grows wiped too.
+- A test holds the 32 KiB of stack that key generation and signing overwrite to a measured depth
+  (side-channel-toolkit's `stack_depth` over key generation, signing, the expansion of the secret
+  key and signing with it, for every instance, in a release build without `zeroize`): at most 13,672
+  bytes on x86-64 with AVX2 (key generation of qruov1q127l10v540m60aes, whose transform holds a
+  table of 8.8 KB) and 5,056 on AArch64.
+- The public key and the signature are packed eight elements at a time into a word, on every
+  target, and key generation copies the halves of S'ᵀ of its products once rather than for every
+  equation.
+- On AArch64 the transform of key generation takes 32 elements a pass with four accumulators, where
+  it took 16 with two: the multiply-adds into one accumulator (`UMLAL`) wait on each other, so that
+  with two the loop ran at their latency, and its speed depended on where the linker placed it
+  (key generation with ℓ = 10 on the Apple M4 by some 4 %).
+- Verification looks for the value q in the unpacked P3 and s by one pass that the compiler
+  vectorizes (`PCMPEQB` and `POR` on x86-64, `CMEQ` and `ORR` on AArch64), where `contains` went
+  through `memchr`, a word at a time.
+- On an AMD EPYC Milan (shared, load average 145 to 147), against 0.1.3 interleaved in one
+  program, for the ten instances of category 1 and 3q127L3 and 5q127L3 with AES: key generation
+  takes 1.24 to 1.71 times less time, signing with AES 1.09 to 2.29 times less, verification with
+  AES 1.15 to 1.75 times less but 1.03 times as long for 1q127L3, and the SHAKE instances, whose
+  times move by up to 30 % with the placement of the code, sign 1.22 to 1.46 times faster but in
+  1.08 times the time for 1q31L10, and verify in 0.89 to 1.01 times the time. Against the
+  package's AVX2 build the SHAKE instances take 0.40 to 0.91 times its time, and with AES this
+  crate takes 0.71 to 0.99 times its time but for key generation of 1q127L3 (0.96 to 1.02, within
+  the spread of the package's two runs) and its verification (1.04 to 1.14). On the Apple M4 key
+  generation takes 0.87 to 0.94 times the time of 0.1.3, signing and verification 0.95 to 1.01
+  (signing of 1q31L3 with AES 1.08 by the median of a disturbed run, 0.95 in two runs again).
+
+### Fixed
+
+- Two buffers of secret bytes were not wiped. The constant-time sampler collected its replacements
+  short and then grew the vector, which gave its first allocation back to the allocator as it was,
+  replacements included (only the last was wiped). And on AVX2 the coefficient planes of the vinegar
+  variables in signing with an expanded key were a plain vector. Both are `SecretVec`s now.
+
 ## [0.1.3] - 2026-12-11
 
 ### Added

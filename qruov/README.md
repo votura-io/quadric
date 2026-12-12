@@ -110,12 +110,20 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   after `interp`. Its sums against the direct ones at the largest inputs, reduced below q or only
   below 256. The pairs of points ±x evaluated at once against their two rows, and the grouping of
   the rows (eight pairs for ℓ = 10 and one for ℓ = 3 when q is 31 or 127, none for q = 7). The
-  products of planes by tiles against the sums, and on processors with AVX2 the products by rows.
-  P3 against that of the dot products of the coefficients (0.1.0) for random secret matrices of one
-  instance of each q and ℓ.
+  products of planes by tiles against the sums, and on processors with AVX2 the products by the
+  layout of four rows taken from a symmetric matrix's triangle, for the three q and widths that
+  are and are not multiples of 4 and 16. The evaluation, the interpolation and the reevaluation of
+  every q and ℓ (on AVX2 those of ℓ = 3 by byte operations) against their matrices applied
+  directly, for the lengths of key generation and around a step of 32, with random and extreme
+  values, and the rows of the tables of ℓ = 3 that the byte operations rely on. P3 against that of
+  the dot products of the coefficients (0.1.0) for random secret matrices of one instance of each q
+  and ℓ.
+* **Signing's linear system on AVX2** (unit test): L and u of every instance with ℓ = 3 against
+  those of the dot products, for random S' and vinegar variables.
 * **Rejection sampling of public bytes** (unit test): against the rule of the specification, byte by
-  byte, for the three q, on streams with few and with many values to reject, tails that run out, and
-  heads and tails around the words of eight bytes and the blocks of 32 and 64.
+  byte, for the three q, on streams with few and with many values to reject (a quarter of the
+  bytes), tails that run out, and heads and tails around the words of eight bytes and the blocks of
+  32 and 64, on the AVX2 code where the processor has it.
 * **AES-128 in counter mode** (unit tests): every backend of the processor against the `aes`
   crate for streams of 0 to 1,000 bytes and several stream numbers, and the FIPS 197 block. CI runs
   the tests, the known answers and the constant-time check also with
@@ -132,7 +140,14 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   the rate of 168 bytes and those of the instances.
 * **The layouts of the public matrices** (unit tests): the 16 × 16 transposes of bytes, the
   deinterleaving of ring elements into their coefficient planes, the symmetric matrix from its
-  packed upper triangle, and the planes of a transpose, against their definitions.
+  packed upper triangle, and the planes of a transpose, against their definitions, and on AVX2 the
+  layout of the three coefficient planes of a triangle at once against that of each plane, for the
+  V of the instances and V not a multiple of 4.
+* **The stack** (unit test, in a release build without `zeroize`: `cargo test --release
+  --no-default-features --features std -p quadric-qruov --lib stack`): the depth that key
+  generation, signing, the expansion of the secret key and signing with it write, for every
+  instance, measured by side-channel-toolkit's `stack_depth`, stays 8 KiB or more below the 32 KiB
+  that the wipe overwrites.
 * **The `signature` traits** (`tests/signature.rs`, the feature `signature`): randomized signing
   through the trait gives the inherent `sign`'s signature for the same generator, with the secret
   key and with the key pair. Verification through the trait accepts the signatures of the key and
@@ -182,28 +197,39 @@ feature `constant-time`, nothing else that is secret decides a branch or a memor
   elimination on `[L | t − u]`, then back substitution with the pivots on the diagonal.
 * **Rejection sampling** of secret bytes (S', the vinegar variables, the free variables, and the
   hashes of the salts tried, which stay secret until one is chosen) runs as two order-preserving
-  compactions and an expansion, each a logarithmic number of data-parallel rounds, with the output
-  of the sampler of the specification (checked against it).
-* **The arithmetic** reduces modulo q by multiplication (Barrett) or by folding the high bits
-  (q = 2^k − 1), never by division. Products of the public matrices by secret vectors are F_q dot
+  compactions and an expansion, each a logarithmic number of data-parallel rounds (eight elements
+  at a time on AVX2: `VPAND`, `VPCMPEQD` and masked selections), with the output of the sampler of
+  the specification (checked against it).
+* **The arithmetic** reduces modulo q by multiplication (Barrett) or by folding the high bits (q =
+  2^k − 1), never by division. Products of the public matrices by secret vectors are F_q dot
   products of the public rows with matrices formed from the secrets: `UDOT` on AArch64 processors
   with the dot-product instructions and `UMULL` with `UADALP` on the others, `VPMADDUBSW` with
   `VPMADDWD` on x86-64 processors with AVX2, and portable code, which the compiler vectorizes,
-  elsewhere.
+  elsewhere. Signing with ℓ = 3 on AVX2 takes the products of the vinegar variables by P1 and P2,
+  and of `yᵀ·P1` by S', as the package's AVX2 code does: the secret row's coefficient planes
+  broadcast four bytes at a time against the matrix laid out four rows at a time (public for P1 and
+  P2, secret for S', laid out by fixed shuffles), the nine products of the schoolbook in 32-bit
+  lanes, folded and reduced modulo q in the vector registers. The entries of L come from those
+  products by byte additions and subtractions, each sum followed by the subtraction of q where it
+  does not wrap (`PMINUB`).
 * **Key generation** computes P3 by the evaluation and interpolation transform of the package's
   optimized code (EMI): each ring element becomes LL values in F_q (5 for ℓ = 3, 19 or 23 for
   ℓ = 10), a product of matrices over the ring becomes LL products of matrices over F_q, and the
   interpolation folds the reduction modulo f in. The matrices of the transform are public, the
   values of S' and of the products secret: the transform is sums of products and masked folds in
   16-bit lanes (`UMLAL`, `USHL`, `UMIN`, `UZP1` on NEON, `VPMADDUBSW` on pairs of planes interleaved
-  byte by byte on AVX2), and the products of the planes go by tiles of four rows by four, whose sums
+  byte by byte on AVX2), for ℓ = 3 on AVX2 byte additions, halvings by `VPAVGB` and the subtraction
+  of q where it does not wrap (`VPMINUB`), with the first row of the interpolation in 16-bit lanes,
+  and the products of the planes go by tiles of four rows by four, whose sums
   are reduced modulo q by folds in the vector registers (`UDOT`, `ADDP`, `AND`, `USHL`, `UMIN`,
   `UZP1` on AArch64) or end with side-channel-toolkit's constant-time selection. On AVX2 the
-  products of the symmetric P1 go by rows: its plane, public, is laid out once by groups of four
-  rows, and the secret rows are broadcast four bytes at a time against it. The planes of P1 and P2
+  products of the symmetric P1 take each plane, public, laid out by groups of four rows (with ℓ = 3
+  the three coefficient planes at once from the expanded triangle, the layout then evaluated, with
+  ℓ = 10 each evaluated plane from its triangle), and the secret rows of S'ᵀ broadcast four bytes at
+  a time against it, by tiles of four rows and 16 columns. The planes of P1 and P2
   are laid out by transposes of bytes, on public values only, and each plane of P3 is one product on
   its upper triangle, of rows that join S'ᵀ with `P2ᵀ − A` (a subtraction modulo q by `ADD`, `SUB`
-  and `UMIN` on NEON).
+  and `UMIN` on NEON, `PADDB`, `PSUBB` and `PMINUB` on x86-64).
 * **The signature** s is brought to its canonical sign (the smaller of s and −s) without a branch,
   then published.
 * **The public matrices** P1 and P2 are public, and so are their streams, so the AES instances
@@ -211,10 +237,12 @@ feature `constant-time`, nothing else that is secret decides a branch or a memor
   AES-NI and VAES on x86-64, detected at run time with the feature `std`) and with the `aes` crate
   elsewhere, the SHAKE instances several streams at a time on vector registers (four on AVX2, two
   with the SHA-3 instructions of AArch64), and their rejection sampling branches: it finds the
-  rejected bytes of each block of 64 as the bits of a mask, by vector compares (`CMEQ` on NEON,
-  `VPCMPEQB` on AVX2) or eight bytes at a time in a word, and replaces each by the next accepted
-  byte of the tail, which it reads only as far as needed (for q = 7 on AVX2, by shuffles from the
-  tail packed first).
+  rejected bytes of each block of 64 as the bits of a mask, by vector compares (`CMEQ` on NEON) or
+  eight bytes at a time in a word, and replaces each by the next accepted byte of the tail, which it
+  reads only as far as needed. On AVX2 it packs the accepted bytes of the tail first, then gives
+  each block of 32 bytes its replacements by one shuffle, the ranks of the rejected bytes from a
+  prefix sum of their flags, and for q = 127 a 128-bit lane with at most one rejected byte takes the
+  next replacement broadcast, without the prefix sums.
 * **Expanded keys** hold S' and F2, secret, and P1, public: signing with them takes the products of
   F2 by the secret vinegar variables as the other products, and the products of pairs of vinegar
   variables in the ring (for u) with the constant-time selection of side-channel-toolkit in their
@@ -228,11 +256,13 @@ is constant time in every build.
 
 Every instruction that the AArch64 release builds for macOS and Linux apply to secrets is a
 data-independent-time instruction of the Arm Architecture Reference Manual (DDI 0487 M.d, section
-B1.5.6 and the operational information of each instruction), the SHA-3 instructions of the
-`keccak` crate's SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included, and `UDOT` (C7.2.415 and
-C7.2.416), written as assembly since its intrinsics are not stable in Rust 1.95. That took these
-changes, seen in the assembly (rustc 1.100.1, checked on 2026-12-08, and again on 2026-12-09 for
-the vector code of 0.1.2):
+B1.5.6 and the operational information of each instruction), the SHA-3 instructions of the `keccak`
+crate's SHAKE (`EOR3`, `RAX1`, `XAR`, `BCAX`) included, and `UDOT` (C7.2.415 and C7.2.416), written
+as assembly since its intrinsics are not stable in Rust 1.95. That took these changes, seen in the
+assembly (rustc 1.100.1, checked on 2026-12-08, again on 2026-12-09 for the vector code of 0.1.2,
+and on 2026-12-11 for that of 0.1.4: the subtraction modulo q of key generation's last product,
+`SUB`, `ADD` and `UMIN`, the masks of the sampler of secret bytes, `SMIN` (C7.2.315) and `AND`, and
+the transform's passes of 32 elements, `UMLAL`):
 
 * The dot products over F_q are NEON code on AArch64 (`UDOT`, or `UMULL` and `UADALP`), whose sums
   leave
@@ -263,9 +293,12 @@ transform's tables), and the branches left in the code on secrets test public le
 the declassified rank and consistency. A new compiler can change this, so CI runs the check under
 Valgrind every week.
 
-The secrets are wiped on drop, and key generation and signing overwrite 32 KiB of the stack below
-their frames, with the feature `zeroize`, on by default. Wiping is best effort: the compiler may
-copy a secret where no wiped object reaches.
+The secrets are wiped on drop, the buffers of secret values being side-channel-toolkit's
+`SecretVec`, which also wipes the allocation a vector moves out of when it grows, and key generation
+and signing overwrite 32 KiB of the stack below their frames, with the feature `zeroize`, on by
+default: 8 KiB or more beyond the deepest that a test measures (side-channel-toolkit's
+`stack_depth`, 13,672 bytes on x86-64 with AVX2 and 5,056 on AArch64). Wiping is best effort: the
+compiler may copy a secret where no wiped object reaches.
 
 Signing fails with `Error::SigningFailed` when the rank of L is below m − ∆, as the package's
 `crypto_sign` does. For q = 127 the specification puts this at about 1.2·10⁻¹⁹ per signature, under
@@ -364,29 +397,42 @@ elements in scalar loops over their coefficients (`fql_dot`), where this crate f
 vectorized F_q dot products, which is probably the difference. With ℓ = 3 signing is 1.74 to 2.73
 times faster. Key generation is 2.39 to 7.55 times faster, both sides multiplying in the evaluation
 domain. Verification is 2.33 to 4.03 times faster, 2.68 to 4.03 with AES, the package computing
-SHAKE128 one state at a time.
+SHAKE128 one state at a time. These are 0.1.3's measurements. Against 0.1.3, this version takes 0.87
+to 0.94 times the time for key generation, its transform taking 32 elements a pass, and 0.95 to 1.01
+times for signing and verification (the ten instances of category 1, alternated in one program, the
+medians, a load average of 3.2 to 3.9, 2026-12-11: signing of `qruov1q31l3v165m60aes` came out at
+1.08 times the time by the median in that run, disturbed, and at 0.95 in two runs again), and 0.05
+to 0.55 times the time of the package's build in every operation.
 
-On x86-64 (AMD EPYC Milan, a shared machine at a load average of 120 to 122, gcc 13.3, measured on
-2026-12-10), for all 30 instances, this version and 0.1.2 interleaved in one program and the medians
-of their alternated runs, glibc's thresholds for `mmap` and for trimming the heap raised as in
-quadric-mayo's measurements: key generation takes 1.49 to 2.87 times less time than in 0.1.2,
-signing 1.18 to 2.66 times less and verification 1.10 to 2.99 times less. Against the package's AVX2
-build (`Optimized_Implementation/avx2`, the median of 11 runs of each operation, before and after
-those of the crate, the two within 5.5 %), the SHAKE instances, whose streams this crate expands
-four at a time with AVX2, take 0.43 to 0.89 times its time for verification, 0.54 to 0.76 for
-signing and 0.71 to 0.99 for key generation, but 1.06 and 1.19 for key generation of 5q127L3 and
-1q31L3. With AES the package's build is still faster for key generation, where this crate takes 1.06
-to 1.69 times its time, for signing with ℓ = 3 (1.74 to 2.02 times) and for verification with q = 31
-and 7 (1.44 to 1.66 times). Signing with ℓ = 10 takes 1.02 to 1.22 times its time, and verification
-with q = 127 0.90 to 1.08.
+On x86-64 (AMD EPYC Milan, a shared machine at a load average of 145 to 147 from other users, rustc
+1.100.0, gcc 13.3 for the package, measured on 2026-12-11), for the ten instances of category 1,
+`qruov3q127l3v228m78aes` and `qruov5q127l3v306m105aes`, this version and 0.1.3 interleaved in one
+program and the medians of their alternated runs, glibc's thresholds for `mmap` and for trimming the
+heap raised as in quadric-mayo's measurements: key generation takes 1.24 to 1.71 times less time
+than in 0.1.3, signing with AES 1.09 to 2.29 times less, and verification with AES 1.15 to 1.75
+times less, but 1.03 times as long for `qruov1q127l3v156m54aes`. The SHAKE instances sign with ℓ = 3
+in 1.23 to 1.46 times less time, with ℓ = 10 in 1.22 and 1.28 times less but in 1.08 times the time
+for `qruov1q31l10v600m70shake`, and verify in 0.89 to 1.01 times the time of 0.1.3. Their times
+depend on the placement of the code, by up to 30 % between builds of the same sources (0.1.3's own
+times in the same program moving alike): built with every function and loop aligned to 64 bytes,
+`qruov1q7l10v740m100shake` signed in 0.79 times the time of 0.1.3 instead of 1.10 times (an earlier
+build of 0.1.4). Against the package's AVX2 build (`Optimized_Implementation/avx2`, the median of 11
+runs of each operation, before and after those of the crate, the two within 5.5 % but for
+`qruov1q127l3v156m54aes`, 6.4 % for key generation and 10 % for verification), the SHAKE instances
+take 0.40 to 0.54 times its time for verification, 0.44 to 0.83 for signing and 0.60 to 0.91 for key
+generation. With AES this crate takes 0.71 to 0.99 times its time for verification but 1.04 to 1.14
+for `qruov1q127l3v156m54aes`, 0.79 to 0.98 for signing, and 0.89 to 0.95 for key generation but 0.96
+to 1.02 for `qruov1q127l3v156m54aes`, within the spread of the package's two runs. (The package
+samples the public matrices with shuffle masks looked up in tables of 2 MB, where this crate
+computes its shuffles.)
 
-Key generation uses at most 4,551 bytes of stack on AArch64, signing 5,335, the expansion of the
-secret key 3,671 and signing with it 3,959. On x86-64 with AVX2 key generation reaches 14,351 bytes,
-of which the weights of the transform take 8,832, the expansion, which shares its products, 13,343,
-signing 5,583 and signing with an expanded key 5,679. These are the most over all instances, the
-matrices being on the heap: a separate harness paints 256 KiB of a fresh thread's stack below its
-frame, runs the operation and finds the deepest byte changed, the most of eight threads, without
-`zeroize`. The 32 KiB wipe is about 2.3 times the largest.
+Key generation writes at most 4,352 bytes of stack on AArch64, signing 5,056, the expansion of the
+secret key 4,160 and signing with it 3,168. On x86-64 with AVX2 key generation reaches 13,672 bytes,
+of which the weights of the transform of ℓ = 10 take up to 8,832, the expansion, which shares its
+products, 13,480, signing 4,984 and signing with an expanded key 4,488. These are the most over all
+instances, the matrices being on the heap, as the unit test `stack_wipe_covers_the_frames` measures
+them (side-channel-toolkit's `stack_depth`, in a release build without `zeroize`, on 2026-12-11),
+which fails if one comes within 8 KiB of the 32 KiB wipe. The wipe is 2.4 times the largest.
 
 ## License
 
