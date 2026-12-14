@@ -4,7 +4,7 @@
 //! `P_z,i = P_xᵀ Â_i P_x + b̂_iᵀ P_x·X − ŷ_i·X²` but its degree-2 term:
 //! `z0 = t0ᵀ x0` and `z1 = t0ᵀ x + t1ᵀ x0` with `t0 = Â_i x0` and `t1 = Â_i x + b̂_i`
 //! (`ComputePz`, Algorithm 6). Verification evaluates the same at `r`. The τ products `Â_i x0[e]`
-//! come from one pass of [`Equations::rows`] over τ lanes.
+//! come from one pass of `Equations::rows` over τ lanes.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -40,7 +40,7 @@ macro_rules! with_words {
 
 /// The kernels of the lane products, over the accumulator `$dot`: [`LaneDot`] (NEON or portable),
 /// or `field::avx2::Dot` in the copy compiled for AVX2 (x86-64), whose functions then run only
-/// after the detection ([`lane_z`], [`lane_vz`]).
+/// after the detection (`lane_z`, `lane_vz`).
 macro_rules! lane_kernels {
     ($dot:ident $(, #[$attr:meta])*) => {
         /// `Σ_k a_k ⊙ b_k` over K into vector `v` of `out`, for the pairs of vectors that `pairs`
@@ -177,7 +177,7 @@ macro_rules! lane_kernels {
             out
         }
 
-        /// The low-memory mode's [`lane_z`] for one equation, from its column sums
+        /// The low-memory mode's `lane_z` for one equation, from its column sums
         /// `acc_k = Σ_{j ≥ k} Â[j][k]·xl_j` (`mq::transposed_products`): `z0 = Σ_k x0_k ⊙ acc_k`
         /// and `z1 = Σ_k acc_k ⊙ lift(x_k) + t1_k ⊙ x0_k`, with `t1_k = acc_k(lane τ) + b̂_k`, into
         /// vector `v` of `z0` and `z1`, lane by lane. The scalars `lift(x_k)` and `t1_k` are the
@@ -222,7 +222,7 @@ macro_rules! lane_kernels {
             }
         }
 
-        /// The low-memory mode's [`lane_vz`] for one equation, from its column sums
+        /// The low-memory mode's `lane_vz` for one equation, from its column sums
         /// `acc_k = Σ_{j ≥ k} Â[j][k]·v_x,j`: `Σ_k acc_k ⊙ v_x,k + r·Σ_j b̂_j·v_x,j + ŷ·r²` into
         /// vector `v` of `out`, lane by lane, `b̂` and `ŷ` broadcast here (as [`lane_z_row`]'s).
         $(#[$attr])*
@@ -285,8 +285,8 @@ macro_rules! lane_kernels {
             }
         }
 
-        /// `Σ_i g_i ⊙ z_i` over the m̂ vectors of `g` (one row of every Γ[e]) into vector `v` of
-        /// `out`, lane by lane: the low-memory mode's [`lane_batch`], a row at a time.
+        /// `Σ_i g_i ⊙ z_i` over the m̂ vectors of `g` (one row of every Γ\[e\]) into vector `v` of
+        /// `out`, lane by lane: the low-memory mode's `lane_batch`, a row at a time.
         $(#[$attr])*
         #[cfg(quadric_mqom_memory = "low")]
         pub(super) fn lane_row<const W: usize>(
@@ -394,7 +394,7 @@ fn gammas(params: &Params, com1: impl Iterator<Item = impl AsRef<[u8]>>) -> Lane
     g
 }
 
-/// The serialized `u[e] + Γ[e]·z[e]` of every repetition, from the lane sums of [`lane_batch`].
+/// The serialized `u[e] + Γ[e]·z[e]` of every repetition, from the lane sums of `lane_batch`.
 fn batched<'a>(params: &Params, sums: &Lanes, u: impl Iterator<Item = &'a [u16]>) -> Vec<Vec<u8>> {
     let ext = params.ext();
     u.enumerate()

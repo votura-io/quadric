@@ -3,13 +3,13 @@
 //!
 //! Each `Â_i` is lower triangular: the PRG of `seed_eq[i]` gives row `j` with its `j + 1` first
 //! entries, then `b̂_i`. The matrices are public. The vectors they multiply are secret in key
-//! generation and signing (x, and the coefficients `x0[e]` of the lines). [`Equations::rows`]
+//! generation and signing (x, and the coefficients `x0[e]` of the lines). `Equations::rows`
 //! computes `Σ_{k ≤ j} Â_i[j][k]·X_k` for every equation and row, with `X_k` a batch of lanes
 //! (the τ repetitions, or one), as follows: for each `k` it forms the 256 multiples `v·X_k` of
 //! the lanes, and each public entry of column k selects one of them. No branch and no address
 //! depends on the vectors, only on the public matrices. The triangles are stored column by
 //! column, so that each column reads in one stream. Where the processor has GFNI
-//! ([`crate::x86::gfni`]) the triangles stay row by row as the PRG gives them, and each row's sum
+//! (`crate::x86::gfni`) the triangles stay row by row as the PRG gives them, and each row's sum
 //! stays in registers: each public entry, broadcast to every lane, multiplies `X_k` by
 //! `VGF2P8MULB` (the module `gfni`). Key generation streams the equations instead
 //! ([`public_values`]).
@@ -21,15 +21,6 @@ use side_channel_toolkit::wipe;
 
 #[cfg(not(quadric_mqom_memory = "low"))]
 use crate::field::XI5;
-#[cfg(any(
-    not(quadric_mqom_memory = "low"),
-    not(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        target_endian = "little"
-    ))
-))]
-use crate::field::mul8_rt;
 use crate::field::{lift16, times_xi5_word, xtime_word};
 use crate::params::{Base, Ext, Params};
 use crate::rijndael::Cipher;
@@ -204,7 +195,7 @@ impl Equations {
                 *d = times_xi5_word(u64::from_le_bytes(*s)).to_le_bytes();
             }
             for (d, &s) in tail5.iter_mut().zip(tail) {
-                *d = mul8_rt(XI5, s);
+                *d = crate::field::mul8_rt(XI5, s);
             }
         }
         Self {
@@ -1041,23 +1032,50 @@ fn fold_masked<const P: usize>(stream: &[u8], planes: &[u8], kb: usize) -> u16 {
             }
             acc
         };
-        let mut out = 0u16;
-        for (a, &l) in acc.iter().zip(&LIFT_BASIS) {
+        // the element of each sum, its 16 bits (one byte over GF(256)) at bits 16p of a word, times
+        // `lift(ρᵖ)` in both bytes of the same place: the eight products of GF(256) of one word
+        // ([`mul_word_rt`], under the masks of the bits of the elements, in general registers on
+        // x86), then the four places folded. One product of a word replaces the eight of
+        // `mul8_rt`, each of eight steps in general registers, that a pass had taken for its four
+        // sums (1.4 to 3.2 % of the instructions of the low-memory mode's key generation at level
+        // 1 against 0.1.5, whose product LLVM had vectorized with instructions outside Intel's
+        // list).
+        let mut es = 0u64;
+        for (p, a) in acc.iter().enumerate() {
             // the XOR of the 2-byte (or 1-byte) elements of the sixteen bytes, in a general
             // register on x86-64 (LLVM took `UNPCKHPD` and `SHUFPS` there, not on Intel's list)
             let w = crate::xor::xor_u64(a[0], a[1]);
             let w = w ^ (w >> 32);
             let w = w ^ (w >> 16);
-            let (e0, e1) = if kb == 1 {
-                ((w ^ (w >> 8)) as u8, 0)
+            let e = if kb == 1 {
+                u64::from((w ^ (w >> 8)) as u8)
             } else {
-                (w as u8, (w >> 8) as u8)
+                u64::from(w as u16)
             };
-            out ^= u16::from(mul8_rt(l, e0)) | (u16::from(mul8_rt(l, e1)) << 8);
+            es |= e << (16 * p);
         }
-        out
+        let prod = crate::field::mul_word_rt(LIFT_WORD, es);
+        let prod = prod ^ (prod >> 32);
+        (prod ^ (prod >> 16)) as u16
     }
 }
+
+/// [`LIFT_BASIS`] for [`fold_masked`]: `lift(ρᵖ)` in both bytes of bits 16p to 16p + 15 (not on
+/// little-endian AArch64 with NEON, whose fold multiplies on NEON).
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+)))]
+const LIFT_WORD: u64 = {
+    let mut w = 0u64;
+    let mut p = 0;
+    while p < 4 {
+        w |= (LIFT_BASIS[p] as u64 * 0x0101) << (16 * p);
+        p += 1;
+    }
+    w
+};
 
 /// The sums of [`fold_masked`] on AVX2, `Σ_c (plane_p[c] & stream[c])` for each plane `p` as two
 /// words: thirty-two bytes a step by `VPAND` and `VPXOR` in assembly (`crate::x86::v256`, which the
@@ -1179,7 +1197,7 @@ unsafe fn fold_masked_neon<const P: usize>(stream: &[u8], planes: &[u8], kb: usi
 
 /// `t ⊕= a` for W words of a running sum of multiples (products of secrets), a chain of loads, XORs
 /// and stores, which the compiler may give the floating-point `XORPS`, outside Intel's list: on
-/// x86-64 two words a step by `PXOR` in assembly ([`crate::x86::v128`]), an odd last word in a
+/// x86-64 two words a step by `PXOR` in assembly (`crate::x86::v128`), an odd last word in a
 /// general register ([`crate::barrier::opaque`]), on x86 every word in general registers, and
 /// elsewhere the plain loop.
 #[inline(always)]
@@ -1744,7 +1762,7 @@ fn transposed_of<const W: usize>(
 /// plane serves, `lift(x_k) = x_k`. The rows come a group of up to [`ROW_GROUP`] bytes at a time,
 /// encrypted in place ([`Prg`]) and each read where it lies, and the seeds of the equations four at
 /// a time. The masks, their planes and the group take under 3 KiB. On x86-64 with AVX2 the sums
-/// take 32 bytes a register ([`Rows::sums_avx2_gf2`], [`Rows::sums_avx2_gf16`]). No branch and no
+/// take 32 bytes a register (`Rows::sums_avx2_gf2`, `Rows::sums_avx2_gf16`). No branch and no
 /// address depends on x.
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) fn public_values(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
@@ -2129,7 +2147,7 @@ impl Rows<'_> {
         }
     }
 
-    /// [`Rows::sums`] on NEON: `LD1` of the rows, of the tail masks and of the planes, `AND` and
+    /// `Rows::sums` on NEON: `LD1` of the rows, of the tail masks and of the planes, `AND` and
     /// `EOR`, the masks of the bits of `x_j` broadcast from memory by `LD1R`, and the sums stored
     /// by `ST1`, data-independent-time instructions (DDI 0487 M.d, C7.2.204, C7.2.11, C7.2.43,
     /// C7.2.206, C7.2.365): no bit of x passes through a general register.

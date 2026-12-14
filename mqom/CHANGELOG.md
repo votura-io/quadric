@@ -3,6 +3,71 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- `Backend` and `Backend::selected`, which tell which code multiplies on the running processor
+  (`Neon`, `Avx2`, `Gfni`, `Portable`), and `CipherBackend` and `CipherBackend::selected`, which
+  tell which code runs the block cipher on the secret seeds (`Armv8`, `AesNi`, `Vaes`, `Vaes512`,
+  `Bitsliced`), each with `name` and `Display`, as quadric-uov's and quadric-mayo's `Backend`. A
+  unit test holds both to the dispatch with each `--cfg quadric_mqom_backend`, and the
+  constant-time test prints them.
+
+### Changed
+
+- Signing, pre-signatures and verification schedule the keys of the levels of a correlated tree
+  four at a time and the five ciphers of a repetition's leaves together, on the AES instructions
+  their rounds interleaved, where each key had waited for one chain of dependent instructions (the
+  schedules one after the other took 3.8 % of the signing of L1-gf16-fast-ct on an AMD EPYC 9B14,
+  Zen 4).
+- The end of the folding of a repetition over GF(16) takes the two nibbles of a byte at once and
+  then one pass over the coordinates a bit, loops that the compiler vectorizes, where a nibble a
+  step had stayed scalar (about 5 % of the same signing).
+- Key generation multiplies the four sums of an equation by `lift(ρᵇ)` as one product of eight
+  elements of GF(256) in a word, where it took eight products of one element in general registers
+  (1.4 to 3.2 % of the instructions of the low-memory mode's key generation at level 1 against
+  0.1.5, and of the default mode's without GFNI).
+- With the bitsliced block cipher (no AES instructions, or `--cfg quadric_mqom_backend="portable"`)
+  the grinding expands its two keys once and takes one state under each key a batch, one call of
+  the two-state rounds, where each batch had expanded both keys again and encrypted two states of
+  one key, up to four nonces past the one it found. The completion of a pre-signature then counts
+  0.90 to 1.00 times the instructions of 0.1.6, and 0.47 to 0.96 times those of 0.1.4 in 17 of
+  the 18 instances (L5-gf16-short-ct 1.08, 1.21 in 0.1.5).
+- The grinding's test of each batch of nonces stops at the last nonce, `u32::MAX`, and ends with
+  the error once a batch holds it, where each nonce was compared with it: one instruction a nonce
+  fewer, the same nonces tested in the same order.
+- The documentation of the private items builds without warnings on x86-64, i686 and AArch64 in
+  the default configuration and with each `--cfg` value: the links to items that a configuration
+  leaves out are code spans.
+- Against 0.1.6 from crates.io, in one program, calls alternated, both given the same randomness,
+  the medians (the README gives the method and the tables, 2026-12-14): on an AMD EPYC 9B14 (Zen 4,
+  AVX-512, GFNI and VAES) key generation takes 0.99 to 1.01 times the time, signing 0.93 to 1.01 and
+  verification 0.96 to 1.01, with `constant-time` 0.99 to 1.01, 0.94 to 1.01 and 0.95 to 1.01, in
+  the low-memory mode 0.94 to 1.00, 0.89 to 1.01 and 0.88 to 1.01, and against the package's build
+  (`-O3 -march=native -mtune=native`, its Table 12) this crate takes 0.47 to 0.91 times its time for
+  key generation, 0.71 to 0.95 for signing and 0.64 to 0.92 for verification, less in every cell
+  (L1-gf16-fast-ct signing 0.95, where 0.1.6's table had one run at 1.06). On an AMD EPYC of the
+  Milan generation (Zen 3, AVX2 and 256-bit VAES) 0.95 to 1.04, 0.97 to 1.01 and 0.97 to 1.02 (the
+  1.04 code placement: 1.00 with every function aligned to 64 bytes), with `constant-time` 0.95 to
+  1.03, 0.96 to 1.00 and 0.97 to 1.00, in the low-memory mode 0.95 to 1.00, 0.95 to 1.00 and 0.94 to
+  1.00, with both 0.97 to 1.00, 0.93 to 1.02 and 0.93 to 1.02, and on the Apple M4 0.99 to 1.02,
+  0.97 to 1.01 and 0.98 to 1.01. With the bitsliced cipher signing takes 0.87 to 0.94 times the time
+  on the EPYC of the Milan generation and 0.98 to 1.01 on the M4, the completion of a pre-signature
+  0.77 to 0.93 and 0.88 to 1.01. No call takes more heap than with 0.1.6, in either mode, and
+  signing, pre-signatures and verification take 1.6 to 3.8 KiB more stack. `AESKEYGENASSIST` in the
+  AES-NI key schedules (1.56 to 5.3 times their time on Intel's Ice Lake and Sapphire Rapids) and
+  two levels of a tree at a time instead of four (completing a pre-signature up to 9 % slower, the
+  deepest stack the same) were measured and not taken.
+
+### Fixed
+
+- The opening of a correlated tree when signing (`ct_open`) replaced its buffer of the hidden node
+  by a new one at every level whose hidden child is the right one, and freed the old buffer
+  without wiping it: δ (the first λ bytes of x) at the root, a hidden seed below. The children and
+  the hidden node are now written in place in buffers wiped at the end, the outputs unchanged.
+  Since 0.1.0.
+
 ## [0.1.6] - 2026-12-14
 
 ### Added

@@ -133,7 +133,7 @@ pub(crate) fn lift16_rt(v: u8) -> u8 {
 }
 
 impl Ext {
-    /// `a·b` in K. On AArch64 by [`clmul_bytes`]: LLVM vectorizes the masks of [`mul8`] and
+    /// `a·b` in K. On AArch64 by `clmul_bytes`: LLVM vectorizes the masks of [`mul8`] and
     /// moves the operands into vector registers by `FMOV` (general), which Arm's DIT does not
     /// cover, and the products of signing and of the folding take secrets.
     #[inline]
@@ -415,7 +415,7 @@ impl<const W: usize> LaneDot<W> {
 
     /// Adds the products of GF(256) of the low words of `a` (W words) and the element `s` in every
     /// lane. On NEON its byte is broadcast from memory (`LD1R`), never moved from a general
-    /// register, and the words of `a` are loaded and multiplied in assembly ([`neon::mul_add_by`]):
+    /// register, and the words of `a` are loaded and multiplied in assembly (`neon::mul_add_by`):
     /// the low-memory mode's products by scalars, whose two factors are secret in signing.
     #[cfg(quadric_mqom_memory = "low")]
     #[inline(always)]

@@ -61,6 +61,61 @@ pub(crate) fn tweaked_cipher(params: &Params, salt: &[u8], sel: usize, v: usize)
     Cipher::new(tweak_salt(params, salt, sel, v, &mut key))
 }
 
+/// Levels whose ciphers [`for_level_ciphers`] schedules together.
+const LEVEL_BATCH: usize = 4;
+
+/// The ciphers of the levels `levels` of the correlated tree of repetition `e`
+/// (`TweakSalt(salt, DERIVE, IndexIdentifier(e, j))` for level `j`), scheduled [`LEVEL_BATCH`] at a
+/// time ([`Cipher::schedule_many`], the last batch as many as are left) and passed to `f` with
+/// their levels, in order. Public keys.
+pub(crate) fn for_level_ciphers(
+    params: &Params,
+    salt: &[u8],
+    e: usize,
+    levels: core::ops::Range<usize>,
+    mut f: impl FnMut(usize, &Cipher),
+) {
+    let mut j = levels.start;
+    while j < levels.end {
+        let count = (levels.end - j).min(LEVEL_BATCH);
+        match count {
+            4 => level_batch::<4>(params, salt, e, j, &mut f),
+            3 => level_batch::<3>(params, salt, e, j, &mut f),
+            2 => level_batch::<2>(params, salt, e, j, &mut f),
+            _ => level_batch::<1>(params, salt, e, j, &mut f),
+        }
+        j += count;
+    }
+}
+
+/// The `N` ciphers of the levels `first..first + N` of [`for_level_ciphers`], scheduled together.
+fn level_batch<const N: usize>(
+    params: &Params,
+    salt: &[u8],
+    e: usize,
+    first: usize,
+    f: &mut impl FnMut(usize, &Cipher),
+) {
+    let lambda = params.lambda();
+    let mut keys = [0u8; LEVEL_BATCH * 32];
+    for t in 0..N {
+        let mut key = [0u8; 32];
+        let v = index_identifier(e, first + t);
+        keys[t * lambda..(t + 1) * lambda].copy_from_slice(tweak_salt(
+            params,
+            salt,
+            sel::DERIVE,
+            v,
+            &mut key,
+        ));
+    }
+    let mut ciphers: [Cipher; N] = core::array::from_fn(|_| Cipher::unscheduled(lambda));
+    Cipher::schedule_many(ciphers.each_mut(), lambda, &keys[..N * lambda]);
+    for (t, cipher) in ciphers.iter().enumerate() {
+        f(first + t, cipher);
+    }
+}
+
 /// XORs `ψ(seed)` into `out` for the orthomorphism `ψ(l ‖ r) = (l ⊕ r) ‖ l` (Equation 9), seed
 /// by seed of λ bytes.
 fn xor_psi(out: &mut [u8], seeds: &[u8], lambda: usize) {
@@ -73,7 +128,7 @@ fn xor_psi(out: &mut [u8], seeds: &[u8], lambda: usize) {
 }
 
 /// [`xor_psi`] with halves of `H` bytes, unrolled. On x86-64 a register a half of 16 bytes
-/// (`PXOR` in assembly), other halves by words in general registers ([`word`]).
+/// (`PXOR` in assembly), other halves by words in general registers (`word`).
 fn xor_psi_halves<const H: usize>(out: &mut [u8], seeds: &[u8]) {
     let out = out.as_chunks_mut::<H>().0.as_chunks_mut::<2>().0;
     let seeds = seeds.as_chunks::<H>().0.as_chunks::<2>().0;
@@ -176,14 +231,15 @@ pub(crate) fn ct_expand(
     scratch: &mut [u8],
 ) {
     let lambda = params.lambda();
-    let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, 0));
-    encrypt_ff(&cipher, mseed, &mut tree[2 * lambda..3 * lambda]);
-    let (left, right) = tree.split_at_mut(3 * lambda);
-    crate::xor::xor_to(&mut right[..lambda], &left[2 * lambda..], &delta[..lambda]);
-    for j in 1..params.log2_n() as usize {
-        let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
-        derive_level(&cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
-    }
+    for_level_ciphers(params, salt, e, 0..params.log2_n() as usize, |j, cipher| {
+        if j == 0 {
+            encrypt_ff(cipher, mseed, &mut tree[2 * lambda..3 * lambda]);
+            let (left, right) = tree.split_at_mut(3 * lambda);
+            crate::xor::xor_to(&mut right[..lambda], &left[2 * lambda..], &delta[..lambda]);
+        } else {
+            derive_level(cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
+        }
+    });
 }
 
 /// Parents derived per pass of [`derive_level`]: their seeds, encryptions and children stay in
@@ -231,7 +287,7 @@ fn derive_level(
 /// [`xor_psi_halves`], which LLVM vectorizes for halves of 8 and 12 bytes. Halves of 16 bytes
 /// (λ = 32) it kept byte by byte, so those go a 64-bit word at a time. On x86-64 halves of 16
 /// bytes go a register each (`PXOR` in assembly), the others by words in general registers
-/// ([`word`]).
+/// (`word`).
 fn spread<const H: usize>(children: &mut [u8], enc: &[u8], parents: &[u8]) {
     let es = enc.as_chunks::<H>().0.as_chunks::<2>().0;
     let ps = parents.as_chunks::<H>().0.as_chunks::<2>().0;
@@ -310,27 +366,30 @@ pub(crate) fn ct_open(
     let log2_n = params.log2_n() as usize;
     let lidx = params.n_evals() + i_star;
     let mut path = vec![0u8; log2_n * lambda];
+    // the secrets (the parent, both children, the hidden ancestor) stay in these four buffers,
+    // written in place and wiped here or by the caller (the hidden leaf): a `Vec` that replaced
+    // another would free the old one unwiped
     let mut parent = mseed.to_vec();
     let mut hidden = delta.to_vec();
     let mut left = vec![0u8; lambda];
-    for j in 0..log2_n {
-        let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
-        encrypt_ff(&cipher, &parent, &mut left);
+    let mut right = vec![0u8; lambda];
+    for_level_ciphers(params, salt, e, 0..log2_n, |j, cipher| {
+        encrypt_ff(cipher, &parent, &mut left);
         // right = left ⊕ hidden, where hidden is δ at the root and the parent below it
-        let mut right = left.clone();
-        crate::xor::xor_in(&mut right, &hidden);
+        crate::xor::xor_to(&mut right, &left, &hidden);
         let slot = &mut path[(log2_n - 1 - j) * lambda..(log2_n - j) * lambda];
         if (lidx >> (log2_n - 1 - j)) & 1 == 1 {
             slot.copy_from_slice(&left);
-            hidden = right;
+            hidden.copy_from_slice(&right);
         } else {
             slot.copy_from_slice(&right);
             hidden.copy_from_slice(&left);
         }
         parent.copy_from_slice(&hidden);
-    }
+    });
     side_channel_toolkit::wipe::wipe(&mut parent);
     side_channel_toolkit::wipe::wipe(&mut left);
+    side_channel_toolkit::wipe::wipe(&mut right);
     (path, hidden)
 }
 
@@ -362,11 +421,10 @@ pub(crate) fn ct_partially_expand(
         tree[k * lambda..(k + 1) * lambda].copy_from_slice(&path[j * lambda..(j + 1) * lambda]);
     };
     put_back(tree, 1);
-    for j in 1..log2_n {
-        let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
-        derive_level(&cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
+    for_level_ciphers(params, salt, e, 1..log2_n, |j, cipher| {
+        derive_level(cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
         put_back(tree, j + 1);
-    }
+    });
 }
 
 /// Nodes of the big tree derived per batch: their keys and seeds stay in the caches.
@@ -800,7 +858,7 @@ fn changed_bit(r: usize) -> usize {
 
 /// The walk of the correlated tree of repetition `e`: its leaves in their order,
 /// `2^CT_PIECE_LOG2` at a time ([`CtWalk::next_piece`], λ bytes a leaf), with the nodes of
-/// [`ct_expand`] for the signer and of [`ct_partially_expand`] for the verifier, but a piece at a
+/// `ct_expand` for the signer and of `ct_partially_expand` for the verifier, but a piece at a
 /// time, so that the trees of several repetitions can walk in lockstep. It keeps the ciphers of the
 /// pieces' levels, and those of its path's levels only while it derives a node there (about one
 /// node a piece, the shallower levels ever more rarely), for the memory of the walks in lockstep.
@@ -844,9 +902,8 @@ impl<'a> CtWalk<'a> {
         let log2_n = params.log2_n() as usize;
         let s = CT_PIECE_LOG2.min(log2_n);
         let d = log2_n - s;
-        let ciphers: Vec<Cipher> = (d..log2_n)
-            .map(|j| tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j)))
-            .collect();
+        let mut ciphers: Vec<Cipher> = Vec::with_capacity(log2_n - d);
+        for_level_ciphers(params, salt, e, d..log2_n, |_, c| ciphers.push(c.clone()));
         let (hidden, opened, delta): (Option<usize>, &'a [u8], Option<&'a [u8]>) = match known {
             CtKnown::Signer { delta, .. } => (None, &[], Some(delta)),
             CtKnown::Verifier { path, i_star } => (Some(params.n_evals() + i_star), path, None),
@@ -1105,7 +1162,7 @@ impl BigTree {
 
     /// The leaves below node `k` (λ bytes `value`), at most `2^OT_PIECE_LOG2`, in their order: the
     /// piece derived level by level (the inner nodes of a level are its first ones, as in
-    /// [`BigTree::expand`]), then the leaves of its deepest level (children of the inner nodes of
+    /// `BigTree::expand`), then the leaves of its deepest level (children of the inner nodes of
     /// depth `h_B − 1`) and those of depth `h_B − 1`, consecutive leaves in this order.
     fn derive_piece(
         &self,

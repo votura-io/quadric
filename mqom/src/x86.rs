@@ -9,7 +9,7 @@
 //! hides them from the processor it reports, so that under Valgrind the crate runs its AVX2 paths.
 //!
 //! The module also holds single instructions of Intel's list of data-operand-independent-timing
-//! instructions in `asm!` ([`v128`], [`v256`]), where the compiler would otherwise take their
+//! instructions in `asm!` ([`v128`], `v256`), where the compiler would otherwise take their
 //! floating-point twins or merge shuffles into instructions outside the list (the README's side
 //! channels). Those on 128-bit registers ([`v128`]) serve x86 (32-bit) with SSE2 too, the rest
 //! x86-64 only.

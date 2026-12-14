@@ -12,8 +12,9 @@
 //! ```
 //!
 //! For each instance it runs key generation, signing, a pre-signature and the signature from it,
-//! and the comparison of two secret keys, on the block cipher of the processor (the AES
-//! instructions, or the bitsliced code, which `--cfg quadric_mqom_backend="portable"` forces).
+//! and the comparison of two secret keys, on the backends of the processor, which it prints
+//! (`Backend::selected`, `CipherBackend::selected`: the AES instructions, or the bitsliced code,
+//! which `--cfg quadric_mqom_backend="portable"` forces).
 //! `CTGRIND_PARAMS` names the instances (comma-separated labels, all 18 by default). Without the
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
@@ -24,7 +25,7 @@
 //! Memcheck must report nothing. Elsewhere that comparison is `==` without the feature, with an
 //! early exit.
 
-use quadric_mqom::{Params, SecretKey};
+use quadric_mqom::{Backend, CipherBackend, Params, SecretKey};
 use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};
 use rand_core::Infallible;
 use side_channel_toolkit::ctgrind::{declassify, public, running_on_valgrind, secret};
@@ -76,40 +77,13 @@ fn main() {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);
     }
-    // the block cipher that the crate picks (`rijndael::Backend::detect`), so that the log names
-    // the path that was checked
-    let hardware = if cfg!(quadric_mqom_backend = "portable") {
-        false
-    } else {
-        #[cfg(target_arch = "aarch64")]
-        let aes = std::arch::is_aarch64_feature_detected!("aes");
-        #[cfg(target_arch = "x86_64")]
-        let aes = std::arch::is_x86_feature_detected!("aes")
-            && std::arch::is_x86_feature_detected!("ssse3");
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let aes = false;
-        aes && cfg!(feature = "std")
-    };
+    // the code that the crate picks, so that the log names the paths that were checked (the
+    // processor as Valgrind shows it, without AVX-512, GFNI and VAES)
     eprintln!(
-        "ctgrind: block cipher: {}",
-        if hardware {
-            "the AES instructions"
-        } else {
-            "bitsliced"
-        }
+        "ctgrind: backend {}, block cipher {}",
+        Backend::selected(),
+        CipherBackend::selected()
     );
-    // on x86-64, the vector paths that the crate picks as well (the processor as Valgrind shows it)
-    #[cfg(target_arch = "x86_64")]
-    {
-        let vector = !cfg!(quadric_mqom_backend = "portable") && cfg!(feature = "std");
-        let avx2 = vector && std::arch::is_x86_feature_detected!("avx2");
-        let vaes = hardware && avx2 && std::arch::is_x86_feature_detected!("vaes");
-        eprintln!(
-            "ctgrind: AVX2 products and four-way Keccak: {}, VAES: {}",
-            if avx2 { "yes" } else { "no" },
-            if vaes { "yes" } else { "no" }
-        );
-    }
     let mut rng = SecretRng(StdRng::seed_from_u64(0x6d71_6f6d));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_default();
     let selected: Vec<Params> = if names.trim().is_empty() {

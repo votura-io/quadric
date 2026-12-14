@@ -340,7 +340,7 @@ impl Params {
         self.eta() * self.ext_bytes()
     }
 
-    /// Bytes of one auxiliary value ∆x[e] as an opening carries it: all of x's for the one-tree
+    /// Bytes of one auxiliary value ∆x\[e\] as an opening carries it: all of x's for the one-tree
     /// variant, all but the first λ, which correlated trees make zero (`∆x⁽¹⁾`).
     pub(crate) const fn delta_x_bytes(&self) -> usize {
         match self.variant {

@@ -25,7 +25,7 @@ use crate::xof::xof_of_input;
 /// Memcheck flags in the branch-free comparison that LLVM emits for AArch64).
 const NO_LEAF: usize = usize::MAX;
 
-/// The leaves committed, expanded and folded together ([`process_leaves`]): their blocks under one
+/// The leaves committed, expanded and folded together (`process_leaves`): their blocks under one
 /// key are in flight together on the AES instructions, and their tape blocks are folded while
 /// they are in the first-level cache, so that no tape is ever stored whole.
 const GROUP: usize = 32;
@@ -472,7 +472,7 @@ impl Fold {
 
     /// The last block of the tapes, of `acc.len()` bytes, shorter than λ. On x86-64 and x86 with
     /// SSE2 the running sum is a local, as in [`Fold::full`] (on the buffer, each leaf stored it
-    /// and loaded it back), copied in and out by words in general registers ([`copy_words`]): the
+    /// and loaded it back), copied in and out by words in general registers (`copy_words`): the
     /// compiler's copies of it took `MOVLPS`, outside Intel's list.
     fn partial(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8], lambda: usize) {
         let len = acc.len();
@@ -692,24 +692,58 @@ fn pxor(mut a: arch::__m128i, b: arch::__m128i) -> arch::__m128i {
     a
 }
 
+/// The blocks of λ bytes of a leaf's tape, `|x| + |u|` bytes rounded up: three in every instance
+/// (|u| is λ, and |x| is above λ and at most 2λ).
+const EXPAND_BLOCKS: usize = 3;
+
 /// The block ciphers of repetition `e`'s leaves: the two halves of `SeedCommit` and the blocks of
 /// `SeedExpand`, under the keys of `IndexIdentifier(e, b)`.
 pub(crate) struct LeafCiphers {
     left: Cipher,
     right: Cipher,
-    expand: Vec<Cipher>,
+    expand: [Cipher; EXPAND_BLOCKS],
 }
 
 impl LeafCiphers {
+    /// The five ciphers, scheduled together into their places ([`Cipher::schedule_many`]). Not
+    /// inlined: its 2.5 KiB of round keys built inside `process_leaves` changed that function's
+    /// registers (with fat LTO a spill by `MOVLPS`, which the instruction audit reports).
+    #[inline(never)]
     pub(crate) fn new(params: &Params, salt: &[u8], e: usize) -> Self {
-        let blocks = (params.x_bytes() + params.u_bytes()).div_ceil(params.lambda());
-        Self {
-            left: tweaked_cipher(params, salt, sel::COMMIT_LEFT, e),
-            right: tweaked_cipher(params, salt, sel::COMMIT_RIGHT, e),
-            expand: (0..blocks)
-                .map(|b| tweaked_cipher(params, salt, sel::EXPAND, index_identifier(e, b)))
-                .collect(),
+        let lambda = params.lambda();
+        // the tape's blocks, |x| + |u| bytes rounded up to λ (checked against the constant)
+        assert!(params.x_bytes() + params.u_bytes() <= EXPAND_BLOCKS * lambda);
+        assert!(params.x_bytes() + params.u_bytes() > (EXPAND_BLOCKS - 1) * lambda);
+        let mut keys = [0u8; (2 + EXPAND_BLOCKS) * 32];
+        let tweaks = [
+            (sel::COMMIT_LEFT, e),
+            (sel::COMMIT_RIGHT, e),
+            (sel::EXPAND, index_identifier(e, 0)),
+            (sel::EXPAND, index_identifier(e, 1)),
+            (sel::EXPAND, index_identifier(e, 2)),
+        ];
+        for (t, (s, v)) in tweaks.into_iter().enumerate() {
+            let mut key = [0u8; 32];
+            keys[t * lambda..(t + 1) * lambda]
+                .copy_from_slice(ggm::tweak_salt(params, salt, s, v, &mut key));
         }
+        let mut ciphers = Self {
+            left: Cipher::unscheduled(lambda),
+            right: Cipher::unscheduled(lambda),
+            expand: core::array::from_fn(|_| Cipher::unscheduled(lambda)),
+        };
+        let Self {
+            left,
+            right,
+            expand,
+        } = &mut ciphers;
+        let [e0, e1, e2] = expand.each_mut();
+        Cipher::schedule_many(
+            [left, right, e0, e1, e2],
+            lambda,
+            &keys[..(2 + EXPAND_BLOCKS) * lambda],
+        );
+        ciphers
     }
 }
 
@@ -830,6 +864,16 @@ fn process_leaves(
     finish_fold(params, &bufs.fold, hidden)
 }
 
+/// `x[k] ^= cb` where bit `B` of the nibble `v[k]` is set, under the mask of that bit (`one`, the
+/// mask 1 that the optimizer cannot see on x86): the terms of one bit of one bucket in
+/// [`finish_fold`].
+#[inline(always)]
+fn fold_bit<const B: u32>(x: &mut [u16], v: &[u8], cb: u16, one: u8) {
+    for (xf, &v) in x.iter_mut().zip(v) {
+        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> B) & one));
+    }
+}
+
 /// The folded shares of a repetition from its folding buffer (`Σ raw_i` and the Gray-code
 /// buckets), once every leaf is in.
 pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded {
@@ -861,18 +905,23 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
                     Ext::Gf256 => FOLD_GF256[j],
                     Ext::Gf65536 => FOLD_GF65536[j],
                 };
-                // the nibbles of bucket j, then a pass over the coordinates per bit: the
-                // vectorizer then works across coordinates from memory, where over the four bits
-                // of one coordinate it took the sum back from a vector register by FMOV (general),
-                // which DIT does not cover
-                for (k, v) in nibbles.iter_mut().enumerate() {
-                    *v = (fdj[k / 2] >> (4 * (k % 2))) & nibble;
+                // the nibbles of bucket j, both of a byte at once, then a pass over the
+                // coordinates per bit, each shift a constant: the vectorizer then works across
+                // coordinates from memory, where over the four bits of one coordinate it took
+                // the sum back from a vector register by FMOV (general), which DIT does not cover.
+                // A nibble a step, its byte at k/2 and its shift by k, had stayed scalar (5 % of
+                // the signing of L1-gf16-fast-ct on an AMD EPYC 9B14). On x86 each byte in a
+                // general register ([`crate::barrier::opaque`]): vectorized, the pairs of nibbles
+                // took AVX-512 VBMI's `VPERMB` and `VPERMT2B`, which Intel's list does not name.
+                for (pair, &v) in nibbles.as_chunks_mut::<2>().0.iter_mut().zip(fdj) {
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                    let v = crate::barrier::opaque(u64::from(v)) as u8;
+                    *pair = [v & nibble, (v >> 4) & nibble];
                 }
-                for (bit, &cb) in c.iter().enumerate() {
-                    for (xf, &v) in x_fold.iter_mut().zip(nibbles.iter()) {
-                        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> bit) & one));
-                    }
-                }
+                fold_bit::<0>(&mut x_fold, &nibbles, c[0], one);
+                fold_bit::<1>(&mut x_fold, &nibbles, c[1], one);
+                fold_bit::<2>(&mut x_fold, &nibbles, c[2], one);
+                fold_bit::<3>(&mut x_fold, &nibbles, c[3], one);
             }
         }
     }

@@ -104,7 +104,10 @@ pub(crate) mod sponge {
             keccak_f1600(&mut self.state);
         }
 
-        /// Absorbs `data`.
+        /// Absorbs `data`. Not inlined, as the padding and the output below: functions of their
+        /// own in every build, as the AArch64 audit requires of them (`tools/doit`), which the
+        /// compiler had inlined in the macOS build after other changes of version 0.1.7.
+        #[inline(never)]
         pub(crate) fn update(&mut self, mut data: &[u8]) {
             while !data.is_empty() {
                 if self.pos == RATE {
@@ -135,6 +138,7 @@ pub(crate) mod sponge {
         }
 
         /// The padding of SHAKE (`1111` then `10*1`) and the first permutation of the output.
+        #[inline(never)]
         pub(crate) fn finalize_xof(mut self) -> Self {
             if self.pos == RATE {
                 self.permute();
@@ -148,6 +152,7 @@ pub(crate) mod sponge {
         }
 
         /// The next `out.len()` bytes of the output.
+        #[inline(never)]
         pub(crate) fn read(&mut self, mut out: &mut [u8]) {
             while !out.is_empty() {
                 if self.pos == RATE {
@@ -296,6 +301,10 @@ impl Xof {
         }
     }
 
+    /// Absorbs `data`. Not inlined, a function of its own in every build as the AArch64 audit
+    /// requires of it (`tools/doit`), which the compiler had inlined in the build for Linux after
+    /// other changes of version 0.1.7.
+    #[inline(never)]
     pub(crate) fn update(&mut self, data: &[u8]) {
         match self {
             Xof::Shake128(h) => h.update(data),
@@ -669,7 +678,7 @@ pub(crate) fn xof_of_input(lambda: usize, input: &[u8], len: usize) -> Vec<u8> {
     h.finalize(len)
 }
 
-/// [`xof_of_input`] of every input (whole inputs, the domain byte first, all of one length) into
+/// `xof_of_input` of every input (whole inputs, the domain byte first, all of one length) into
 /// the outputs of `outs` (all of one length): four at a time on AVX2 (x86-64), two at a time with
 /// the SHA-3 instructions of AArch64, one at a time elsewhere and for the rest.
 pub(crate) fn xof_of_inputs(lambda: usize, inputs: &[&[u8]], outs: &mut [Vec<u8>]) {

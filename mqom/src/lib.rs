@@ -158,6 +158,20 @@
 //! `to_bytes` keep their names, so the trait methods of those names are called through the trait,
 //! as `Verifier::verify(&public, msg, &sig)`.
 //!
+//! # Backends
+//!
+//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, on x86-64
+//! GFNI with AVX2, or else AVX2, on processors that have them, and the portable products
+//! elsewhere. [`CipherBackend::selected`] tells which code runs the block cipher on the secret
+//! seeds: the AES instructions of AArch64, on x86-64 AES-NI, with VAES for runs of blocks (on
+//! 512-bit registers with AVX-512 F for those of AES-128 under one key), and the bitsliced code
+//! elsewhere. All give the same outputs. `--cfg quadric_mqom_backend="portable"` forces the
+//! bitsliced cipher, SHAKE one input at a time (without the SHA-3 instructions of AArch64 and
+//! without AVX2) and on x86-64 the portable products, and `"avx2"` keeps the AVX2 paths (VAES on
+//! 256-bit registers) on x86-64 processors that have AVX-512 or GFNI. Valgrind hides AVX-512, GFNI
+//! and VAES from the program, so under it the crate runs, and reports, its AVX2 products and
+//! AES-NI.
+//!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
@@ -309,6 +323,158 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// The code that multiplies on this processor ([`Backend::selected`]): the products of the fields
+/// in key generation (the rows of the equations against the masks of x), in signing and
+/// pre-signatures (the public matrices by the secret lanes of the τ repetitions, and the products
+/// of the lanes of the PIOP) and in verification. Every backend gives the same outputs and runs
+/// on secrets without a branch or a memory address that depends on them (see the side channels
+/// above). The block cipher, which encrypts the secret seeds, has its own ([`CipherBackend`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Backend {
+    /// NEON on AArch64, in every build: the products of the lanes by `PMULL`, eight lanes a
+    /// register, the sums reduced once, and key generation's sums of masked rows on 128-bit
+    /// registers (on big-endian targets the products of the lanes only). SHAKE hashes the
+    /// commitments of two repetitions at once by the SHA-3 instructions where the processor has
+    /// them (enabled by the target, or detected at run time with the feature `std`), unless built
+    /// with `--cfg quadric_mqom_backend="portable"`, and one input at a time otherwise.
+    Neon,
+    /// AVX2 on x86-64 processors that have it: the products of the lanes by shift and add, 32
+    /// lanes a register, and key generation's masked sums 32 bytes a register. SHAKE hashes four
+    /// inputs at once on AVX2 registers, by `VPTERNLOGQ` and `VPROLQ` where the processor has
+    /// AVX-512 F and VL too, unless built with `--cfg quadric_mqom_backend="avx2"`.
+    Avx2,
+    /// GFNI with AVX2 on x86-64 processors that have both, unless built with
+    /// `--cfg quadric_mqom_backend="avx2"`: the products of the lanes and of the public matrices
+    /// by the secret lanes by `VGF2P8MULB` on 256-bit registers, each public entry broadcast to
+    /// the lanes (the equations kept row by row, without the tables of multiples), and in the
+    /// default memory mode key generation's products over GF(16) of the lifted elements of x, the
+    /// rest of the vector code on AVX2. SHAKE as with [`Backend::Avx2`].
+    Gfni,
+    /// The portable products, eight lanes in a 64-bit word by shift and add: x86-64 without AVX2,
+    /// 32-bit x86, the targets without a backend of their own, and x86-64 built with
+    /// `--cfg quadric_mqom_backend="portable"`. SHAKE one input at a time.
+    Portable,
+}
+
+impl Backend {
+    /// The backend of this build on this processor: NEON on AArch64 targets with NEON, on x86-64
+    /// GFNI with AVX2 where the processor has both, unless built with
+    /// `--cfg quadric_mqom_backend="avx2"`, or else AVX2 where it has it (each detected at run
+    /// time with the feature `std`, otherwise only if the target enables it), and the portable
+    /// products elsewhere and on x86-64 with `--cfg quadric_mqom_backend="portable"`.
+    #[must_use]
+    pub fn selected() -> Self {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return Self::Neon;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            if crate::x86::gfni() {
+                return Self::Gfni;
+            }
+            if crate::field::avx2::available() {
+                return Self::Avx2;
+            }
+        }
+        #[allow(unreachable_code)]
+        Self::Portable
+    }
+
+    /// The name of the backend: `"neon"`, `"avx2"`, `"gfni"` or `"portable"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Neon => "neon",
+            Self::Avx2 => "avx2",
+            Self::Gfni => "gfni",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+impl core::fmt::Display for Backend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The code of the block cipher on this processor ([`CipherBackend::selected`]), which encrypts
+/// the secret seeds of the trees under public keys (AES-128 at level 1, Rijndael-256 at levels 3
+/// and 5). Every backend gives the same outputs, and none reads a table at an address that
+/// depends on the data or branches on it (see the side channels above).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CipherBackend {
+    /// The AES instructions of AArch64 (`AESE` and `AESMC`) on little-endian targets where the
+    /// processor has them: Rijndael-256 as two halves of a block with a fixed byte permutation
+    /// before each round.
+    Armv8,
+    /// AES-NI (with SSSE3) on x86-64 processors without VAES: Rijndael-256 as two halves, as on
+    /// AArch64.
+    AesNi,
+    /// AES-NI, and VAES with AVX2 for runs of blocks, on x86-64 processors that have them: two
+    /// AES blocks or one Rijndael-256 block a 256-bit register, and two keys and two blocks a
+    /// register where each block has a key of its own.
+    Vaes,
+    /// [`CipherBackend::Vaes`], with the runs of AES-128 blocks under one key four a 512-bit
+    /// register (AVX-512 F), unless built with `--cfg quadric_mqom_backend="avx2"`. Rijndael-256
+    /// and the blocks with keys of their own stay on 256-bit registers.
+    Vaes512,
+    /// Bitsliced (the "ct64" representation of BearSSL) where the processor has no AES
+    /// instructions or the target neither of those sets, and everywhere with
+    /// `--cfg quadric_mqom_backend="portable"`: two states at once on NEON and on SSE2 (x86-64 and
+    /// 32-bit x86), one in 64-bit words elsewhere.
+    Bitsliced,
+}
+
+impl CipherBackend {
+    /// The backend of this build on this processor: the AES instructions of AArch64, or AES-NI
+    /// with SSSE3 on x86-64, refined by VAES with AVX2 and by AVX-512 F, where the processor has
+    /// them (each detected at run time with the feature `std`, otherwise only if the target
+    /// enables it), and the bitsliced code elsewhere and with
+    /// `--cfg quadric_mqom_backend="portable"`.
+    #[must_use]
+    pub fn selected() -> Self {
+        match rijndael::Backend::detect() {
+            rijndael::Backend::Bitsliced => Self::Bitsliced,
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            rijndael::Backend::Armv8 => Self::Armv8,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            rijndael::Backend::AesNi => {
+                if crate::x86::vaes512() {
+                    Self::Vaes512
+                } else if rijndael::vaes() {
+                    Self::Vaes
+                } else {
+                    Self::AesNi
+                }
+            }
+        }
+    }
+
+    /// The name of the backend: `"armv8"`, `"aesni"`, `"vaes"`, `"vaes512"` or `"bitsliced"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Armv8 => "armv8",
+            Self::AesNi => "aesni",
+            Self::Vaes => "vaes",
+            Self::Vaes512 => "vaes512",
+            Self::Bitsliced => "bitsliced",
+        }
+    }
+}
+
+impl core::fmt::Display for CipherBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
     if bytes.len() == expected {
@@ -528,16 +694,22 @@ impl Grinding {
         }
     }
 
-    /// `c0` and `c1` for the nonces `first, first + 1, …`, as many as `blocks` holds.
+    /// `c0` and `c1` for the nonces `first, first + 1, …`, as many as `out0` and `out1` hold.
     fn encrypt(&self, first: u32, out0: &mut [u8], out1: &mut [u8]) {
+        self.plaintexts(first, out0, out1);
+        self.c0.encrypt_blocks(out0);
+        self.c1.encrypt_blocks(out1);
+    }
+
+    /// The plaintexts `g0 ‖ nonce` and `g1 ‖ nonce` of the nonces `first, first + 1, …` into
+    /// `out0` and `out1` ([`Grinding::fill`]).
+    fn plaintexts(&self, first: u32, out0: &mut [u8], out1: &mut [u8]) {
         match self.c0.lambda() {
             16 => self.fill::<16>(first, out0, out1),
             24 => self.fill::<24>(first, out0, out1),
             32 => self.fill::<32>(first, out0, out1),
             _ => unreachable!("λ is 16, 24 or 32 bytes"),
         }
-        self.c0.encrypt_blocks(out0);
-        self.c1.encrypt_blocks(out1);
     }
 
     /// The blocks `g ‖ nonce` of [`Grinding::encrypt`], of a size known at compile time, so that
@@ -599,46 +771,102 @@ fn derive_challenge(
 
 /// `SampleChallenge(sig_id)` (Algorithm 10): the first nonce, from 0, with a valid challenge.
 /// The nonces are tried as many at a time as the block cipher encrypts together
-/// ([`Cipher::batch`]): one bitsliced state (two on NEON), or several groups on the AES
-/// instructions.
+/// ([`Cipher::batch`]): several groups on the AES instructions, and with the bitsliced cipher one
+/// state under each key ([`sample_challenge_bitsliced`]).
 fn sample_challenge(params: &Params, sig_id: &[u8]) -> Result<(Vec<usize>, u32), Error> {
     let lambda = params.lambda();
     let grinding = Grinding::new(params, sig_id);
+    if grinding.c0.is_bitsliced() {
+        return sample_challenge_bitsliced(params, sig_id, &grinding);
+    }
     let per = grinding.c0.batch();
     let (mut c0, mut c1) = (vec![0u8; per * lambda], vec![0u8; per * lambda]);
     let mut first = 0u32;
-    // On x86-64 the grinding value of each nonce is tested here, and `challenge_of` called only
-    // for those that pass (one in 2^(w − 1)): the call for every nonce took a tenth of signing
-    // where w is 18, on an AMD EPYC 9B14. The values are public.
-    #[cfg(target_arch = "x86_64")]
-    let zero_bits = (1u32 << (params.grinding_bits() - 1)) - 1;
     loop {
         grinding.encrypt(first, &mut c0, &mut c1);
-        for t in 0..per {
-            let nonce = first.wrapping_add(t as u32);
-            let block = t * lambda..(t + 1) * lambda;
-            #[cfg(target_arch = "x86_64")]
-            let candidate = {
-                let (a, b) = (&c0[block.start..], &c1[block.start..]);
-                let val = u32::from(a[0] ^ b[0])
-                    | (u32::from(a[1] ^ b[1]) << 8)
-                    | (u32::from(a[2] ^ b[2]) << 16);
-                val & zero_bits == 0
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let candidate = true;
-            if candidate
-                && let Some(i_star) =
-                    challenge_of(params, sig_id, nonce, &c0[block.clone()], &c1[block])
-            {
-                return Ok((i_star, nonce));
-            }
-            if nonce == u32::MAX {
-                return Err(Error::SigningFailed);
-            }
+        if let Some(found) = first_valid(params, sig_id, first, per, &c0, &c1) {
+            return found;
         }
         first = first.wrapping_add(per as u32);
     }
+}
+
+/// [`sample_challenge`] with the bitsliced cipher: the two keys expanded once
+/// ([`rijndael::BitslicedPair`], on this function's frame, about 2 KiB that the frames of the AES
+/// instructions' paths do not take), each batch of nonces one state under each key in one call.
+#[inline(never)]
+fn sample_challenge_bitsliced(
+    params: &Params,
+    sig_id: &[u8],
+    grinding: &Grinding,
+) -> Result<(Vec<usize>, u32), Error> {
+    let lambda = params.lambda();
+    let pair = rijndael::BitslicedPair::of(&grinding.c0, &grinding.c1).expect("bitsliced keys");
+    let per = pair.batch();
+    // a state holds 64 bytes of blocks at most (four of 16 or two of 32)
+    let (mut c0, mut c1) = ([0u8; 64], [0u8; 64]);
+    let (c0, c1) = (&mut c0[..per * lambda], &mut c1[..per * lambda]);
+    let mut first = 0u32;
+    loop {
+        grinding.plaintexts(first, c0, c1);
+        pair.encrypt(lambda, c0, c1);
+        if let Some(found) = first_valid(params, sig_id, first, per, c0, c1) {
+            return found;
+        }
+        first = first.wrapping_add(per as u32);
+    }
+}
+
+/// The first of the nonces `first, …, first + per − 1`, whose ciphertexts `c0` and `c1` hold
+/// (λ bytes a nonce), with a valid challenge, `Err` past the last nonce, `None` to go on. On
+/// x86-64 the grinding value of each nonce is tested here, and `challenge_of` called only for
+/// those that pass (one in 2^(w − 1)): the call for every nonce took a tenth of signing where w
+/// is 18, on an AMD EPYC 9B14. Inlined into both loops of the grinding, as the test was before it
+/// moved here (out of line it took 58 % more instructions a nonce). The loop stops at the last
+/// nonce, `u32::MAX`, and the batch that holds it ends with `Err` once its nonces are tested:
+/// the test of every nonce against it took one instruction a nonce more than in 0.1.6, 0.14 % of
+/// the instructions of completing a pre-signature of L1-gf16-fast-ot. The values are public.
+#[inline(always)]
+fn first_valid(
+    params: &Params,
+    sig_id: &[u8],
+    first: u32,
+    per: usize,
+    c0: &[u8],
+    c1: &[u8],
+) -> Option<Result<(Vec<usize>, u32), Error>> {
+    let lambda = params.lambda();
+    #[cfg(target_arch = "x86_64")]
+    let zero_bits = (1u32 << (params.grinding_bits() - 1)) - 1;
+    // the nonces up to u32::MAX: all of the batch, or those up to the last
+    let room = u32::MAX - first;
+    let count = if (room as usize) < per {
+        room as usize + 1
+    } else {
+        per
+    };
+    for t in 0..count {
+        let nonce = first + t as u32;
+        let block = t * lambda..(t + 1) * lambda;
+        #[cfg(target_arch = "x86_64")]
+        let candidate = {
+            let (a, b) = (&c0[block.start..], &c1[block.start..]);
+            let val = u32::from(a[0] ^ b[0])
+                | (u32::from(a[1] ^ b[1]) << 8)
+                | (u32::from(a[2] ^ b[2]) << 16);
+            val & zero_bits == 0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let candidate = true;
+        if candidate
+            && let Some(i_star) =
+                challenge_of(params, sig_id, nonce, &c0[block.clone()], &c1[block])
+        {
+            return Some(Ok((i_star, nonce)));
+        }
+    }
+    // the batch holds u32::MAX (room < per): no nonce is left
+    ((room as usize) < per).then_some(Err(Error::SigningFailed))
 }
 
 /// A secret key `pk ‖ x`, whose `x` is wiped on drop ([`wipe`]).
@@ -1196,4 +1424,167 @@ mod tests {
     /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`]: a quarter
     /// of it.
     const STACK_MARGIN: usize = 8 * 1024;
+
+    /// The reports name the code that the dispatch takes, recomputed here from the processor's
+    /// features (detected with `std`, otherwise those of the target) and the build's
+    /// configuration: NEON on AArch64 in every build, on x86-64 GFNI with AVX2, or else AVX2,
+    /// the portable products otherwise and always on x86-64 with
+    /// `--cfg quadric_mqom_backend="portable"`, which `"avx2"` keeps from GFNI. The block cipher
+    /// on the AES instructions of AArch64 or on AES-NI with SSSE3, refined by VAES with AVX2 and
+    /// by AVX-512 F (not with `"avx2"`), bitsliced otherwise and always with `"portable"`. In both
+    /// memory modes.
+    #[test]
+    fn backend_report_follows_the_dispatch() {
+        let portable = cfg!(quadric_mqom_backend = "portable");
+        let avx2_only = cfg!(quadric_mqom_backend = "avx2");
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let (avx2, gfni, aes, vaes, avx512) = (
+            has_x86_feature!("avx2"),
+            has_x86_feature!("gfni"),
+            has_x86_feature!("aes") && has_x86_feature!("ssse3"),
+            has_x86_feature!("vaes"),
+            has_x86_feature!("avx512f"),
+        );
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let (avx2, gfni, aes, vaes, avx512) =
+            (false, false, has_aarch64_feature!("aes"), false, false);
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )
+        )))]
+        let (avx2, gfni, aes, vaes, avx512) = (false, false, false, false, false);
+        let expected = if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+            Backend::Neon
+        } else if !portable && !avx2_only && avx2 && gfni {
+            Backend::Gfni
+        } else if !portable && avx2 {
+            Backend::Avx2
+        } else {
+            Backend::Portable
+        };
+        assert_eq!(Backend::selected(), expected);
+        let expected_cipher = if portable || !aes {
+            CipherBackend::Bitsliced
+        } else if cfg!(target_arch = "aarch64") {
+            CipherBackend::Armv8
+        } else if !avx2_only && avx2 && vaes && avx512 {
+            CipherBackend::Vaes512
+        } else if avx2 && vaes {
+            CipherBackend::Vaes
+        } else {
+            CipherBackend::AesNi
+        };
+        assert_eq!(CipherBackend::selected(), expected_cipher);
+        // with `std` and no configuration on x86-64, against the standard library's detection
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if !portable && !avx2_only {
+            let has = |f: &str| match f {
+                "avx2" => std::arch::is_x86_feature_detected!("avx2"),
+                "gfni" => std::arch::is_x86_feature_detected!("gfni"),
+                "vaes" => std::arch::is_x86_feature_detected!("vaes"),
+                "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                Backend::selected() == Backend::Gfni,
+                has("avx2") && has("gfni")
+            );
+            assert_eq!(
+                CipherBackend::selected() == CipherBackend::Vaes512,
+                std::arch::is_x86_feature_detected!("aes")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                    && has("avx2")
+                    && has("vaes")
+                    && has("avx512f")
+            );
+        }
+        // the names, as `Display` writes them, are distinct
+        let names = [
+            Backend::Neon,
+            Backend::Avx2,
+            Backend::Gfni,
+            Backend::Portable,
+        ]
+        .map(|b| {
+            assert_eq!(b.to_string(), b.name());
+            b.name()
+        });
+        let cipher_names = [
+            CipherBackend::Armv8,
+            CipherBackend::AesNi,
+            CipherBackend::Vaes,
+            CipherBackend::Vaes512,
+            CipherBackend::Bitsliced,
+        ]
+        .map(|b| {
+            assert_eq!(b.to_string(), b.name());
+            b.name()
+        });
+        for (i, a) in names.iter().enumerate() {
+            assert!(!names[i + 1..].contains(a));
+        }
+        for (i, a) in cipher_names.iter().enumerate() {
+            assert!(!cipher_names[i + 1..].contains(a));
+        }
+        std::println!(
+            "backend {}, block cipher {}",
+            Backend::selected(),
+            CipherBackend::selected()
+        );
+    }
+
+    /// The grinding's last nonce ([`first_valid`]): a batch that holds `u32::MAX` tests its
+    /// nonces up to it and then ends in `Err`, without the nonces past it, and a batch short of it
+    /// goes on, for every batch of the ciphers. A block whose first byte differs in `c0` and `c1`
+    /// has a nonzero grinding value: no nonce passes but the blocks made equal.
+    #[test]
+    fn grinding_ends_at_the_last_nonce() {
+        let params = *Params::ALL
+            .iter()
+            .find(|p| p.variant() == params::Variant::Ct)
+            .expect("a correlated-tree instance");
+        let lambda = params.lambda();
+        let sig_id = vec![0u8; 2 * lambda];
+        for per in [1usize, 2, 4, 8, 16] {
+            let blocks = |valid: &[usize]| {
+                let c0 = vec![0u8; per * lambda];
+                let mut c1 = vec![0u8; per * lambda];
+                for t in (0..per).filter(|t| !valid.contains(t)) {
+                    c1[t * lambda] = 1;
+                }
+                (c0, c1)
+            };
+            let (c0, c1) = blocks(&[]);
+            let at = |first: u32| first_valid(&params, &sig_id, first, per, &c0, &c1);
+            let last = u32::MAX - (per as u32 - 1);
+            for first in [last, u32::MAX] {
+                assert!(
+                    matches!(at(first), Some(Err(Error::SigningFailed))),
+                    "{per} {first}"
+                );
+            }
+            assert!(at(last.wrapping_sub(1)).is_none(), "{per}");
+            assert!(at(0).is_none(), "{per}");
+            if per > 1 {
+                // the last nonce tested and passing, the nonces past it never tested
+                let first = u32::MAX - 1;
+                let (c0, c1) = blocks(&[1]);
+                let found = first_valid(&params, &sig_id, first, per, &c0, &c1);
+                assert!(matches!(found, Some(Ok((_, u32::MAX)))), "{per}");
+                if per > 2 {
+                    let (c0, c1) = blocks(&[2]);
+                    let found = first_valid(&params, &sig_id, first, per, &c0, &c1);
+                    assert!(matches!(found, Some(Err(Error::SigningFailed))), "{per}");
+                }
+            }
+        }
+    }
 }

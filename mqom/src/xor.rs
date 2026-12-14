@@ -1,6 +1,6 @@
 //! XORs of byte strings. On x86-64 and x86 (32-bit) with SSE2 (every x86-64 target but those
 //! without SSE, such as `x86_64-unknown-none`), sixteen bytes a step by `PXOR` (`VPXOR` with AVX)
-//! in assembly ([`crate::x86::v128`]), and on x86-64 and x86 the rest, or all without SSE2, by
+//! in assembly (`crate::x86::v128`), and on x86-64 and x86 the rest, or all without SSE2, by
 //! 64-bit words in general-purpose registers (`XOR`, behind [`crate::barrier::opaque`]), a last
 //! part word by the word that ends the string, under a mask: left to it, LLVM turns these loops
 //! into vector code, and where the target has AVX it may take `VXORPS` for them (on x86, SSE2's

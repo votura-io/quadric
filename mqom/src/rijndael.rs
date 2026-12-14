@@ -168,7 +168,8 @@ fn key_words(key: &[u8]) -> ([u32; MAX_SKEY], usize, usize) {
     (w, nb, rounds)
 }
 
-/// [`key_words`] into `w`, without a copy of the array: the words, block length and rounds.
+/// `key_words` (the tests' reference) into `w`, without a copy of the array: the words, block
+/// length and rounds.
 #[inline]
 fn key_words_into(key: &[u8], w: &mut [u32; MAX_SKEY]) -> (usize, usize) {
     match key.len() {
@@ -291,6 +292,13 @@ impl Backend {
     }
 }
 
+/// Whether [`Backend::AesNi`] encrypts runs of blocks on VAES with AVX2 (the choice of
+/// [`aesni::encrypt`] and [`aesni::encrypt_each`]), for [`crate::CipherBackend`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) fn vaes() -> bool {
+    aesni::vaes_available()
+}
+
 impl Cipher {
     /// Schedules `key`, of λ = 16, 24 or 32 bytes, for the backend of this processor.
     pub(crate) fn new(key: &[u8]) -> Self {
@@ -319,9 +327,80 @@ impl Cipher {
         }
     }
 
+    /// A cipher of λ = `lambda` bytes on the backend of this processor whose round keys are still
+    /// to come: the place that [`Cipher::schedule_many`] fills.
+    pub(crate) fn unscheduled(lambda: usize) -> Self {
+        let imp = match Backend::detect() {
+            Backend::Bitsliced => Imp::Bitsliced(CompactKey::ZERO),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            Backend::Armv8 => Imp::Armv8(armv8::Keys::ZERO),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Backend::AesNi => Imp::AesNi(aesni::Keys::ZERO),
+        };
+        Self { lambda, imp }
+    }
+
+    /// Schedules key `i` of `keys` (`N` keys of λ = `lambda` bytes) into `out[i]` for every `i`,
+    /// ciphers of this processor's backend ([`Cipher::unscheduled`]): on the AES instructions the
+    /// rounds of the `N` schedules interleaved and the round keys written into the ciphers in
+    /// place, where `N` ciphers made one after the other each wait for one chain of dependent
+    /// instructions (the schedules one after the other took 3.8 % of the signing of
+    /// L1-gf16-fast-ct on an AMD EPYC 9B14). The bitsliced keys are compressed one after the
+    /// other. Public keys.
+    pub(crate) fn schedule_many<const N: usize>(out: [&mut Self; N], lambda: usize, keys: &[u8]) {
+        assert_eq!(keys.len(), N * lambda, "N keys of λ bytes");
+        match Backend::detect() {
+            Backend::Bitsliced => {
+                for (i, c) in out.into_iter().enumerate() {
+                    c.lambda = lambda;
+                    c.imp = Imp::Bitsliced(CompactKey::new(&keys[i * lambda..(i + 1) * lambda]));
+                }
+            }
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            Backend::Armv8 => {
+                let slots = out.map(|c| {
+                    c.lambda = lambda;
+                    match &mut c.imp {
+                        Imp::Armv8(k) => k,
+                        _ => unreachable!("a cipher of this backend"),
+                    }
+                });
+                // SAFETY: `Backend::Armv8` is detected only where the processor has the AES
+                // instructions.
+                unsafe { armv8::Keys::schedule_many(slots, keys, lambda) };
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Backend::AesNi => {
+                let slots = out.map(|c| {
+                    c.lambda = lambda;
+                    match &mut c.imp {
+                        Imp::AesNi(k) => k,
+                        _ => unreachable!("a cipher of this backend"),
+                    }
+                });
+                // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI and
+                // SSSE3.
+                unsafe { aesni::Keys::schedule_many(slots, keys, lambda) };
+            }
+        }
+    }
+
     /// λ in bytes.
     pub(crate) fn lambda(&self) -> usize {
         self.lambda
+    }
+
+    /// Whether the cipher is bitsliced (no AES instructions, or the portable configuration).
+    pub(crate) fn is_bitsliced(&self) -> bool {
+        matches!(self.imp, Imp::Bitsliced(_))
     }
 
     /// How many blocks to encrypt together under this key: a bitsliced state's (four AES or two
@@ -405,6 +484,80 @@ impl Cipher {
         }
         dst.copy_from_slice(src);
         self.encrypt_blocks(dst);
+    }
+}
+
+/// Two bitsliced ciphers of one λ whose round keys are expanded once for many calls: the two keys
+/// of the grinding ([`Self::of`]), each batch of nonces one bitsliced state under each key (four
+/// AES or two Rijndael-256 blocks a key), both encrypted in one call of the two-state rounds on
+/// NEON and SSE2. [`Cipher::encrypt_blocks`] expands a compressed key on the stack at every call
+/// and fills two states of the same key, so that a grinding by batches of it expanded both keys
+/// for each batch and encrypted up to four nonces past the one it found, where the grinding is
+/// short more than the code of 0.1.4 (one state of 64-bit words a call, the keys expanded once).
+/// Public data (the keys and the nonces).
+pub(crate) struct BitslicedPair {
+    a: Bitsliced,
+    b: Bitsliced,
+}
+
+impl BitslicedPair {
+    /// The pair of `a` and `b`, of the same λ, where both are bitsliced, `None` on the AES
+    /// instructions, whose round keys are already in place.
+    pub(crate) fn of(a: &Cipher, b: &Cipher) -> Option<Self> {
+        assert_eq!(a.lambda, b.lambda);
+        match (&a.imp, &b.imp) {
+            (Imp::Bitsliced(ka), Imp::Bitsliced(kb)) => Some(Self {
+                a: ka.expand(a.lambda),
+                b: kb.expand(b.lambda),
+            }),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// How many blocks a call takes under each key: one bitsliced state's, four AES blocks or two
+    /// Rijndael-256 blocks.
+    pub(crate) fn batch(&self) -> usize {
+        if self.a.wide { 2 } else { 4 }
+    }
+
+    /// Encrypts in place the λ-byte blocks of `a` under the first key and those of `b` under the
+    /// second, at most [`Self::batch`] of each: on NEON and SSE2 in one call of the two-state
+    /// rounds, elsewhere one state after the other.
+    pub(crate) fn encrypt(&self, lambda: usize, a: &mut [u8], b: &mut [u8]) {
+        let most = self.batch() * lambda;
+        assert!(a.len() <= most && b.len() <= most);
+        debug_assert!(
+            a.len().is_multiple_of(lambda) && b.len().is_multiple_of(lambda),
+            "whole blocks"
+        );
+        #[cfg(any(
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ),
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
+        ))]
+        encrypt_states(&self.a.skey, &self.b.skey, self.a.rounds, lambda, a, b);
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ),
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
+        )))]
+        {
+            self.a.encrypt_group(lambda, a);
+            self.b.encrypt_group(lambda, b);
+        }
     }
 }
 
@@ -506,6 +659,13 @@ struct CompactKey {
     words: [u64; MAX_SKEY / 2],
 }
 
+impl CompactKey {
+    /// No round keys, the place that [`Cipher::schedule_many`] fills.
+    const ZERO: Self = Self {
+        words: [0; MAX_SKEY / 2],
+    };
+}
+
 /// The masks of the lanes of a nibble (AES) and of a pair of bits (Rijndael-256).
 const NIBBLE_LANE: u64 = 0x1111_1111_1111_1111;
 const PAIR_LANE: u64 = 0x5555_5555_5555_5555;
@@ -564,8 +724,7 @@ impl CompactKey {
         }
     }
 
-    /// The expanded round keys, a [`Bitsliced`] for λ = `lambda` bytes (for the tests).
-    #[cfg(test)]
+    /// The expanded round keys, a [`Bitsliced`] for λ = `lambda` bytes.
     fn expand(&self, lambda: usize) -> Bitsliced {
         let mut b = Bitsliced {
             skey: [0u64; MAX_SKEY],
@@ -612,7 +771,7 @@ fn round_state(rk: &[u32]) -> [u64; 8] {
 }
 
 /// The bitsliced round keys of up to four AES keys or two Rijndael-256 keys (λ bytes each), one per
-/// block lane in the order of [`Bitsliced::encrypt_group`]'s blocks, into `skey` in place, the
+/// block lane in the order of `Bitsliced::encrypt_group`'s blocks, into `skey` in place, the
 /// lanes without a key zero: the number of rounds. The words of one key at a time, written into
 /// the round keys in place: the derivations of the big tree schedule a key for every node, and
 /// copies of every key's words and of the schedule had shown in the profile of the low-memory
@@ -868,7 +1027,12 @@ impl Bitsliced {
 /// keys (round key `r` the words `8r..8r + 8`) from `key(i)`: a copy of the rounds for each width
 /// of the block, whose row shifts take their masks and their shifts as constants (with the width
 /// a value, the compiler had turned them into selected masks and shifts by a vector of counts,
-/// which SSE2 has no instruction for).
+/// which SSE2 has no instruction for). This and the steps below always inline into each backend's
+/// kernel (`neon::encrypt_states`, `sse2::encrypt_states`, the 64-bit words), as the build of
+/// 0.1.6 had them: left to the compiler, a later build kept `encrypt_rounds` and `shift_rows`
+/// functions of their own, called each round, and signed with the bitsliced cipher on the Apple M4
+/// in 1.19 times the time.
+#[inline(always)]
 fn encrypt_rounds<T: Slice>(q: &mut [T; 8], key: impl Fn(usize) -> T, rounds: usize, wide: bool) {
     if wide {
         rounds_of_width::<T, true>(q, key, rounds);
@@ -1019,6 +1183,7 @@ fn swap<T: Slice, const S: i32>(q: &mut [T; 8], i: usize, j: usize, lo: u64, hi:
 }
 
 /// The transposition into and out of the bitsliced representation (`br_aes_ct64_ortho`).
+#[inline(always)]
 fn ortho<T: Slice>(q: &mut [T; 8]) {
     for v in q.iter_mut() {
         *v = v.opaque();
@@ -1043,6 +1208,7 @@ fn ortho<T: Slice>(q: &mut [T; 8]) {
 /// The S-box on every byte of a bitsliced state: the circuit of Boyar and Peralta
 /// (`br_aes_ct64_bitslice_Sbox`, eprint 2009/191). `x0` is the high bit.
 #[allow(clippy::many_single_char_names)]
+#[inline(always)]
 fn sbox<T: Slice>(q: &mut [T; 8]) {
     let (x0, x1, x2, x3, x4, x5, x6, x7) = (q[7], q[6], q[5], q[4], q[3], q[2], q[1], q[0]);
 
@@ -1183,6 +1349,7 @@ fn add_round_key<T: Slice>(q: &mut [T; 8], key: &impl Fn(usize) -> T, round: usi
 
 /// ShiftRows: the rows rotate by 0, 1, 2, 3 columns for AES and by 0, 1, 3, 4 for Rijndael-256
 /// (`WIDE`).
+#[inline(always)]
 fn shift_rows<T: Slice, const WIDE: bool>(q: &mut [T; 8]) {
     for x in q.iter_mut() {
         *x = x.shift_rows::<WIDE>();
@@ -1190,6 +1357,7 @@ fn shift_rows<T: Slice, const WIDE: bool>(q: &mut [T; 8]) {
 }
 
 /// MixColumns on a bitsliced state.
+#[inline(always)]
 fn mix_columns<T: Slice>(q: &mut [T; 8]) {
     let r = q.map(|x| x.rotr16());
     let rot32 = |x: T| x.rotl32();
@@ -2007,6 +2175,64 @@ mod armv8 {
             }
             keys
         }
+
+        /// No round keys, the place that [`Keys::schedule_many`] fills.
+        pub(super) const ZERO: Self = Self {
+            // SAFETY: zero bits are a value of the vector type.
+            rk: [unsafe { core::mem::zeroed() }; 30],
+            wide: false,
+        };
+
+        /// The round keys of [`Keys::from_key`] for the `N` keys of λ bytes of `keys`, written
+        /// into `out` in place, the rounds of the `N` schedules interleaved, so that their chains
+        /// of dependent instructions overlap.
+        ///
+        /// # Safety
+        /// The processor has the AES instructions.
+        #[target_feature(enable = "aes")]
+        pub(super) unsafe fn schedule_many<const N: usize>(
+            out: [&mut Self; N],
+            keys: &[u8],
+            lambda: usize,
+        ) {
+            assert_eq!(keys.len(), N * lambda);
+            let wide = lambda != 16;
+            let rot = load(&ROT_WORD3);
+            let mut out = out;
+            if !wide {
+                let mut k: [uint8x16_t; N] = core::array::from_fn(|i| load(&keys[16 * i..]));
+                for (o, &ki) in out.iter_mut().zip(&k) {
+                    o.wide = false;
+                    o.rk[0] = ki;
+                }
+                for round in 1..11 {
+                    let rc = rcon(round);
+                    for (o, ki) in out.iter_mut().zip(k.iter_mut()) {
+                        *ki = next_words(*ki, rot, rc);
+                        o.rk[round] = *ki;
+                    }
+                }
+                return;
+            }
+            let word3 = load(&WORD3);
+            let mut k: [(uint8x16_t, uint8x16_t); N] =
+                core::array::from_fn(|i| load_wide(&keys[lambda * i..lambda * (i + 1)]));
+            for round in 0..15 {
+                let rc = rcon(round);
+                for (o, ki) in out.iter_mut().zip(k.iter_mut()) {
+                    if round > 0 {
+                        *ki = next_words256(*ki, rot, word3, rc);
+                    }
+                    let (mut l, mut r) = *ki;
+                    if round < 14 {
+                        (l, r) = pi(l, r);
+                    }
+                    o.wide = true;
+                    o.rk[2 * round] = l;
+                    o.rk[2 * round + 1] = r;
+                }
+            }
+        }
     }
 
     /// AES-128 of `N` blocks: `AESE` (key, `SubBytes`, `ShiftRows`) and `AESMC` per round.
@@ -2317,6 +2543,11 @@ mod aesni {
 
     const LANES: usize = 8;
 
+    /// Whether runs of blocks go to VAES with AVX2 ([`vaes::available`]).
+    pub(super) fn vaes_available() -> bool {
+        vaes::available()
+    }
+
     #[inline(always)]
     fn load(bytes: &[u8]) -> __m128i {
         assert!(bytes.len() >= 16);
@@ -2461,6 +2692,60 @@ mod aesni {
                 (keys.rk[2 * round], keys.rk[2 * round + 1]) = k;
             }
             keys
+        }
+
+        /// No round keys, the place that [`Keys::schedule_many`] fills.
+        pub(super) const ZERO: Self = Self {
+            // SAFETY: zero bits are a value of the vector type.
+            rk: [unsafe { core::mem::zeroed() }; 30],
+            wide: false,
+        };
+
+        /// The round keys of [`Keys::from_key`] for the `N` keys of λ bytes of `keys`, written
+        /// into `out` in place, the rounds of the `N` schedules interleaved, so that their chains
+        /// of dependent instructions overlap.
+        ///
+        /// # Safety
+        /// The processor has AES-NI and SSSE3.
+        #[target_feature(enable = "aes,ssse3")]
+        pub(super) unsafe fn schedule_many<const N: usize>(
+            out: [&mut Self; N],
+            keys: &[u8],
+            lambda: usize,
+        ) {
+            assert_eq!(keys.len(), N * lambda);
+            let wide = lambda != 16;
+            let rot = v128::opaque(load(&ROT_WORD3));
+            let mut out = out;
+            if !wide {
+                let mut k: [__m128i; N] = core::array::from_fn(|i| load(&keys[16 * i..]));
+                for (o, &ki) in out.iter_mut().zip(&k) {
+                    o.wide = false;
+                    o.rk[0] = ki;
+                }
+                for round in 1..11 {
+                    let rc = rcon(round);
+                    for (o, ki) in out.iter_mut().zip(k.iter_mut()) {
+                        *ki = next_words(*ki, *ki, rot, rc);
+                        o.rk[round] = *ki;
+                    }
+                }
+                return;
+            }
+            let word3 = v128::opaque(load(&WORD3));
+            let mut k: [(__m128i, __m128i); N] =
+                core::array::from_fn(|i| load_wide(&keys[lambda * i..lambda * (i + 1)]));
+            for (o, &ki) in out.iter_mut().zip(&k) {
+                o.wide = true;
+                (o.rk[0], o.rk[1]) = ki;
+            }
+            for round in 1..15 {
+                let rc = rcon(round);
+                for (o, ki) in out.iter_mut().zip(k.iter_mut()) {
+                    *ki = next_words256(*ki, rot, word3, rc);
+                    (o.rk[2 * round], o.rk[2 * round + 1]) = *ki;
+                }
+            }
         }
     }
 
@@ -3394,6 +3679,49 @@ mod tests {
                     cipher.encrypt_blocks_into(&src, &mut into);
                     assert_eq!(into, in_place, "{backend:?}, λ = {lambda}, {blocks} blocks");
                 }
+            }
+        }
+    }
+
+    /// The pair of the grinding, one state under each of two keys in one call, agrees with one
+    /// cipher a key, for every count of blocks a state holds under each key (none to four AES
+    /// blocks, none to two Rijndael-256 blocks), and is made only where both are bitsliced.
+    #[test]
+    fn bitsliced_pair_agrees_with_one_cipher_a_key() {
+        let mut rng = StdRng::seed_from_u64(11);
+        for lambda in [16usize, 24, 32] {
+            for _ in 0..20 {
+                let (mut ka, mut kb) = (vec![0u8; lambda], vec![0u8; lambda]);
+                rng.fill(&mut ka[..]);
+                rng.fill(&mut kb[..]);
+                let (ca, cb) = (
+                    Cipher::with_backend(Backend::Bitsliced, &ka),
+                    Cipher::with_backend(Backend::Bitsliced, &kb),
+                );
+                let pair = BitslicedPair::of(&ca, &cb).expect("bitsliced");
+                let per = pair.batch();
+                assert_eq!(per, if lambda == 16 { 4 } else { 2 });
+                for na in 0..=per {
+                    for nb in 0..=per {
+                        let mut a = vec![0u8; na * lambda];
+                        let mut b = vec![0u8; nb * lambda];
+                        rng.fill(&mut a[..]);
+                        rng.fill(&mut b[..]);
+                        let (mut wa, mut wb) = (a.clone(), b.clone());
+                        ca.encrypt_blocks(&mut wa);
+                        cb.encrypt_blocks(&mut wb);
+                        pair.encrypt(lambda, &mut a, &mut b);
+                        assert_eq!((a, b), (wa, wb), "λ = {lambda}, {na} and {nb} blocks");
+                    }
+                }
+            }
+            for backend in Backend::all() {
+                let key = vec![7u8; lambda];
+                let cipher = Cipher::with_backend(backend, &key);
+                assert_eq!(
+                    BitslicedPair::of(&cipher, &cipher).is_some(),
+                    backend == Backend::Bitsliced
+                );
             }
         }
     }
