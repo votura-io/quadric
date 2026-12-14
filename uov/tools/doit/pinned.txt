@@ -1,0 +1,2049 @@
+# The exceptions of allow.txt marked `pin` and the functions that the `must` patterns of
+# functions.txt match (`checked`), function by function and in number, in each build of the audit
+# of tools/doit/doit.py: <build> | <what> | <count> | <function>. The audit fails when a build has
+# one more, one less, none where some were, or the same in another function, so that a change of
+# the code or of the compiler (these are rustc 1.100.1's, 2026-12-14) is looked at before this file
+# follows it: `python3 uov/tools/doit/doit.py --pin` prints the current ones in this form.
+x86-64 default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false, quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true, quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false, quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true, quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 | quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64 default | call bcmp | 1 | quadric_uov::same_set
+x86-64 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64 default | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64 default | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64 default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64 default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64 default | checked | 1 | doit::doit_csk_clone
+x86-64 default | checked | 1 | doit::doit_csk_eq
+x86-64 default | checked | 1 | doit::doit_pair_clone
+x86-64 default | checked | 1 | doit::doit_sk_clone
+x86-64 default | checked | 1 | quadric_uov::expand_seed
+x86-64 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64 default | checked | 1 | quadric_uov::f1600::f1600_plain
+x86-64 default | checked | 1 | quadric_uov::gf16::packed_table
+x86-64 default | checked | 1 | quadric_uov::gf16::unpack
+x86-64 default | checked | 1 | quadric_uov::gf256::inv
+x86-64 default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::keygen_inner
+x86-64 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64 default | checked | 1 | quadric_uov::same_set
+x86-64 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64 default | checked | 1 | quadric_uov::target
+x86-64 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | call bcmp | 1 | quadric_uov::same_set
+x86-64 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64 constant-time | checked | 1 | doit::doit_csk_clone
+x86-64 constant-time | checked | 1 | doit::doit_csk_eq
+x86-64 constant-time | checked | 1 | doit::doit_pair_clone
+x86-64 constant-time | checked | 1 | doit::doit_sk_clone
+x86-64 constant-time | checked | 1 | quadric_uov::expand_seed
+x86-64 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64 constant-time | checked | 1 | quadric_uov::f1600::f1600_plain
+x86-64 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+x86-64 constant-time | checked | 1 | quadric_uov::gf16::unpack
+x86-64 constant-time | checked | 1 | quadric_uov::gf256::inv
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::keygen_inner
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64 constant-time | checked | 1 | quadric_uov::same_set
+x86-64 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64 constant-time | checked | 1 | quadric_uov::target
+x86-64-v3 default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true, quadric_uov::gf256::Gf16>
+x86-64-v3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 | quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | call bcmp | 1 | quadric_uov::same_set
+x86-64-v3 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64-v3 default | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64-v3 default | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64-v3 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64-v3 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64-v3 default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64-v3 default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64-v3 default | checked | 1 | doit::doit_csk_clone
+x86-64-v3 default | checked | 1 | doit::doit_csk_eq
+x86-64-v3 default | checked | 1 | doit::doit_pair_clone
+x86-64-v3 default | checked | 1 | doit::doit_sk_clone
+x86-64-v3 default | checked | 1 | quadric_uov::expand_seed
+x86-64-v3 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64-v3 default | checked | 1 | quadric_uov::gf16::packed_table
+x86-64-v3 default | checked | 1 | quadric_uov::gf16::unpack
+x86-64-v3 default | checked | 1 | quadric_uov::gf256::inv
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::keygen_inner
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v3 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v3 default | checked | 1 | quadric_uov::same_set
+x86-64-v3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-v3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-v3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-v3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64-v3 default | checked | 1 | quadric_uov::target
+x86-64-v3 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | call bcmp | 1 | quadric_uov::same_set
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64-v3 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64-v3 constant-time | checked | 1 | doit::doit_csk_clone
+x86-64-v3 constant-time | checked | 1 | doit::doit_csk_eq
+x86-64-v3 constant-time | checked | 1 | doit::doit_pair_clone
+x86-64-v3 constant-time | checked | 1 | doit::doit_sk_clone
+x86-64-v3 constant-time | checked | 1 | quadric_uov::expand_seed
+x86-64-v3 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64-v3 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+x86-64-v3 constant-time | checked | 1 | quadric_uov::gf16::unpack
+x86-64-v3 constant-time | checked | 1 | quadric_uov::gf256::inv
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::keygen_inner
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v3 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v3 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::same_set
+x86-64-v3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64-v3 constant-time | checked | 1 | quadric_uov::target
+x86-64-v4 default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true, quadric_uov::gf256::Gf16>
+x86-64-v4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 | quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | call bcmp | 1 | quadric_uov::same_set
+x86-64-v4 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64-v4 default | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64-v4 default | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64-v4 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64-v4 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64-v4 default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64-v4 default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64-v4 default | checked | 1 | doit::doit_csk_clone
+x86-64-v4 default | checked | 1 | doit::doit_csk_eq
+x86-64-v4 default | checked | 1 | doit::doit_pair_clone
+x86-64-v4 default | checked | 1 | doit::doit_sk_clone
+x86-64-v4 default | checked | 1 | quadric_uov::expand_seed
+x86-64-v4 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64-v4 default | checked | 1 | quadric_uov::gf16::packed_table
+x86-64-v4 default | checked | 1 | quadric_uov::gf16::unpack
+x86-64-v4 default | checked | 1 | quadric_uov::gf256::inv
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::keygen_inner
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v4 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v4 default | checked | 1 | quadric_uov::same_set
+x86-64-v4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-v4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-v4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-v4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64-v4 default | checked | 1 | quadric_uov::target
+x86-64-v4 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | call bcmp | 1 | quadric_uov::same_set
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+x86-64-v4 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+x86-64-v4 constant-time | checked | 1 | doit::doit_csk_clone
+x86-64-v4 constant-time | checked | 1 | doit::doit_csk_eq
+x86-64-v4 constant-time | checked | 1 | doit::doit_pair_clone
+x86-64-v4 constant-time | checked | 1 | doit::doit_sk_clone
+x86-64-v4 constant-time | checked | 1 | quadric_uov::expand_seed
+x86-64-v4 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+x86-64-v4 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+x86-64-v4 constant-time | checked | 1 | quadric_uov::gf16::unpack
+x86-64-v4 constant-time | checked | 1 | quadric_uov::gf256::inv
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::keygen_inner
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-v4 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-v4 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::same_set
+x86-64-v4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64-v4 constant-time | checked | 1 | quadric_uov::target
+znver3 default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false, quadric_uov::gf256::Gf256>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false, quadric_uov::gf256::Gf256>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true, quadric_uov::gf256::Gf16>
+znver3 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 | quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver3 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver3 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+znver3 default | call bcmp | 1 | quadric_uov::same_set
+znver3 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+znver3 default | checked | 1 | <quadric_uov::PublicKey>::eval
+znver3 default | checked | 1 | <quadric_uov::PublicKey>::verify
+znver3 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+znver3 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+znver3 default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+znver3 default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+znver3 default | checked | 1 | doit::doit_csk_clone
+znver3 default | checked | 1 | doit::doit_csk_eq
+znver3 default | checked | 1 | doit::doit_pair_clone
+znver3 default | checked | 1 | doit::doit_sk_clone
+znver3 default | checked | 1 | quadric_uov::expand_seed
+znver3 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+znver3 default | checked | 1 | quadric_uov::gf16::packed_table
+znver3 default | checked | 1 | quadric_uov::gf16::unpack
+znver3 default | checked | 1 | quadric_uov::gf256::inv
+znver3 default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::keygen_inner
+znver3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+znver3 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+znver3 default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+znver3 default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+znver3 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver3 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+znver3 default | checked | 1 | quadric_uov::same_set
+znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+znver3 default | checked | 1 | quadric_uov::target
+znver3 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16>
+znver3 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver3 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+znver3 constant-time | call bcmp | 1 | quadric_uov::same_set
+znver3 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+znver3 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+znver3 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+znver3 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+znver3 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+znver3 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+znver3 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+znver3 constant-time | checked | 1 | doit::doit_csk_clone
+znver3 constant-time | checked | 1 | doit::doit_csk_eq
+znver3 constant-time | checked | 1 | doit::doit_pair_clone
+znver3 constant-time | checked | 1 | doit::doit_sk_clone
+znver3 constant-time | checked | 1 | quadric_uov::expand_seed
+znver3 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+znver3 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+znver3 constant-time | checked | 1 | quadric_uov::gf16::unpack
+znver3 constant-time | checked | 1 | quadric_uov::gf256::inv
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::keygen_inner
+znver3 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+znver3 constant-time | checked | 1 | quadric_uov::same_set
+znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+znver3 constant-time | checked | 1 | quadric_uov::target
+znver4 default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false, quadric_uov::gf256::Gf256>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false, quadric_uov::gf256::Gf256>
+znver4 default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 | quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver4 default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+znver4 default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver4 default | call bcmp | 1 | quadric_uov::same_set
+znver4 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+znver4 default | checked | 1 | <quadric_uov::PublicKey>::eval
+znver4 default | checked | 1 | <quadric_uov::PublicKey>::verify
+znver4 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+znver4 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+znver4 default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+znver4 default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+znver4 default | checked | 1 | doit::doit_csk_clone
+znver4 default | checked | 1 | doit::doit_csk_eq
+znver4 default | checked | 1 | doit::doit_pair_clone
+znver4 default | checked | 1 | doit::doit_sk_clone
+znver4 default | checked | 1 | quadric_uov::expand_seed
+znver4 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+znver4 default | checked | 1 | quadric_uov::gf16::packed_table
+znver4 default | checked | 1 | quadric_uov::gf16::unpack
+znver4 default | checked | 1 | quadric_uov::gf256::inv
+znver4 default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 default | checked | 1 | quadric_uov::keygen_inner
+znver4 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver4 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+znver4 default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver4 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver4 default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver4 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+znver4 default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+znver4 default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+znver4 default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+znver4 default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver4 default | checked | 1 | quadric_uov::same_set
+znver4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+znver4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+znver4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+znver4 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+znver4 default | checked | 1 | quadric_uov::target
+znver4 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+znver4 constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver4 constant-time | call bcmp | 1 | quadric_uov::same_set
+znver4 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+znver4 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+znver4 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+znver4 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+znver4 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+znver4 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+znver4 constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+znver4 constant-time | checked | 1 | doit::doit_csk_clone
+znver4 constant-time | checked | 1 | doit::doit_csk_eq
+znver4 constant-time | checked | 1 | doit::doit_pair_clone
+znver4 constant-time | checked | 1 | doit::doit_sk_clone
+znver4 constant-time | checked | 1 | quadric_uov::expand_seed
+znver4 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+znver4 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+znver4 constant-time | checked | 1 | quadric_uov::gf16::unpack
+znver4 constant-time | checked | 1 | quadric_uov::gf256::inv
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+znver4 constant-time | checked | 1 | quadric_uov::keygen_inner
+znver4 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+znver4 constant-time | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+znver4 constant-time | checked | 1 | quadric_uov::same_set
+znver4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+znver4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+znver4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+znver4 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+znver4 constant-time | checked | 1 | quadric_uov::target
+sapphirerapids default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+sapphirerapids default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+sapphirerapids default | call bcmp | 1 | quadric_uov::same_set
+sapphirerapids default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+sapphirerapids default | checked | 1 | <quadric_uov::PublicKey>::eval
+sapphirerapids default | checked | 1 | <quadric_uov::PublicKey>::verify
+sapphirerapids default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+sapphirerapids default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+sapphirerapids default | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+sapphirerapids default | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+sapphirerapids default | checked | 1 | doit::doit_csk_clone
+sapphirerapids default | checked | 1 | doit::doit_csk_eq
+sapphirerapids default | checked | 1 | doit::doit_pair_clone
+sapphirerapids default | checked | 1 | doit::doit_sk_clone
+sapphirerapids default | checked | 1 | quadric_uov::expand_seed
+sapphirerapids default | checked | 1 | quadric_uov::f1600::f1600_bmi
+sapphirerapids default | checked | 1 | quadric_uov::gf16::packed_table
+sapphirerapids default | checked | 1 | quadric_uov::gf16::unpack
+sapphirerapids default | checked | 1 | quadric_uov::gf256::inv
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids default | checked | 1 | quadric_uov::keygen_inner
+sapphirerapids default | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+sapphirerapids default | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+sapphirerapids default | checked | 1 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+sapphirerapids default | checked | 1 | quadric_uov::same_set
+sapphirerapids default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+sapphirerapids default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+sapphirerapids default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+sapphirerapids default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+sapphirerapids default | checked | 1 | quadric_uov::target
+sapphirerapids constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+sapphirerapids constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | DIV | 2 |
+  quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | call bcmp | 1 | quadric_uov::same_set
+sapphirerapids constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+sapphirerapids constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+sapphirerapids constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+sapphirerapids constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+sapphirerapids constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+sapphirerapids constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256>::update
+sapphirerapids constant-time | checked | 1 | <quadric_uov::sponge::x86::Shake256Reader>::read
+sapphirerapids constant-time | checked | 1 | doit::doit_csk_clone
+sapphirerapids constant-time | checked | 1 | doit::doit_csk_eq
+sapphirerapids constant-time | checked | 1 | doit::doit_pair_clone
+sapphirerapids constant-time | checked | 1 | doit::doit_sk_clone
+sapphirerapids constant-time | checked | 1 | quadric_uov::expand_seed
+sapphirerapids constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+sapphirerapids constant-time | checked | 1 | quadric_uov::gf16::packed_table
+sapphirerapids constant-time | checked | 1 | quadric_uov::gf16::unpack
+sapphirerapids constant-time | checked | 1 | quadric_uov::gf256::inv
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | checked | 1 | quadric_uov::keygen_inner
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx2
+sapphirerapids constant-time | checked | 1 | quadric_uov::matrix::solve_packed_avx512
+sapphirerapids constant-time | checked | 1 | quadric_uov::matrix::solve_packed_ssse3
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+sapphirerapids constant-time | checked | 1 | quadric_uov::same_set
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+sapphirerapids constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+sapphirerapids constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+sapphirerapids constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+sapphirerapids constant-time | checked | 1 | quadric_uov::target
+i686 default | DIV | 1 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686 default | DIV | 1 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686 default | DIV | 1 | quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686 default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686 default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686 default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686 default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686 default | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256::MulTable> as
+  alloc::vec::spec_from_iter::SpecFromIter<quadric_uov::gf256::MulTable,
+  core::iter::adapters::map::Map<core::slice::iter::Iter<u8>,
+  <quadric_uov::gf256::Backend>::tables<quadric_uov::gf256::Gf256>::{closure#0}>>>::from_iter
+i686 default | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256::MulTable> as
+  alloc::vec::spec_from_iter::SpecFromIter<quadric_uov::gf256::MulTable,
+  core::iter::adapters::map::Map<core::slice::iter::Iter<u8>,
+  <quadric_uov::gf256::Backend>::tables<quadric_uov::gf256::Gf256>::{closure#1}>>>::from_iter
+i686 default | MOVSD_XMM memory | 22 | <quadric_uov::CompressedPublicKey>::verify
+i686 default | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::from_bytes
+i686 default | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::public_key
+i686 default | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686 default | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::sign_with_salt
+i686 default | MOVSD_XMM memory | 8 | <quadric_uov::CompressedSecretKey>::to_bytes
+i686 default | MOVSD_XMM memory | 2 | <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::finish
+i686 default | MOVSD_XMM memory | 2 | <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
+i686 default | MOVSD_XMM memory | 12 | <quadric_uov::PublicKey>::eval
+i686 default | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_bytes
+i686 default | MOVSD_XMM memory | 24 | <quadric_uov::SecretKey>::from_seed_inner
+i686 default | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::public_key
+i686 default | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::sign_with_salt
+i686 default | MOVSD_XMM memory | 10 | <quadric_uov::SecretKey>::to_bytes
+i686 default | MOVSD_XMM memory | 8 | <quadric_uov::Signature>::from_bytes
+i686 default | MOVSD_XMM memory | 19 | <quadric_uov::Signature>::new
+i686 default | MOVSD_XMM memory | 6 | <quadric_uov::Signature>::to_bytes
+i686 default | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as core::clone::Clone>::clone
+i686 default | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
+i686 default | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686 default | MOVSD_XMM memory | 12 | doit::doit_compressed
+i686 default | MOVSD_XMM memory | 12 | doit::doit_csk_clone
+i686 default | MOVSD_XMM memory | 48 | doit::doit_pair_clone
+i686 default | MOVSD_XMM memory | 24 | doit::doit_sk_clone
+i686 default | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
+i686 default | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
+i686 default | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
+i686 default | MOVSD_XMM memory | 32 | quadric_uov::keygen_inner
+i686 default | MOVSD_XMM memory | 2 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686 default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686 default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686 default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686 default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686 default | call bcmp | 1 | quadric_uov::same_set
+i686 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686 default | checked | 1 | <quadric_uov::PublicKey>::eval
+i686 default | checked | 1 | <quadric_uov::PublicKey>::verify
+i686 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686 default | checked | 1 | doit::doit_csk_clone
+i686 default | checked | 1 | doit::doit_csk_eq
+i686 default | checked | 1 | doit::doit_pair_clone
+i686 default | checked | 1 | doit::doit_sk_clone
+i686 default | checked | 1 | quadric_uov::expand_seed
+i686 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686 default | checked | 1 | quadric_uov::f1600::f1600_plain
+i686 default | checked | 1 | quadric_uov::gf16::packed_table
+i686 default | checked | 1 | quadric_uov::gf16::table
+i686 default | checked | 1 | quadric_uov::gf256::inv
+i686 default | checked | 1 | quadric_uov::keygen_inner
+i686 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686 default | checked | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686 default | checked | 1 | quadric_uov::same_set
+i686 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686 default | checked | 1 | quadric_uov::target
+i686 constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | DIV | 1 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+i686 constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686 constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686 constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686 constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686 constant-time | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256::MulTable> as
+  alloc::vec::spec_from_iter::SpecFromIter<quadric_uov::gf256::MulTable,
+  core::iter::adapters::map::Map<core::slice::iter::Iter<u8>,
+  <quadric_uov::gf256::Backend>::tables<quadric_uov::gf256::Gf256>::{closure#0}>>>::from_iter
+i686 constant-time | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256::MulTable> as
+  alloc::vec::spec_from_iter::SpecFromIter<quadric_uov::gf256::MulTable,
+  core::iter::adapters::map::Map<core::slice::iter::Iter<u8>,
+  <quadric_uov::gf256::Backend>::tables<quadric_uov::gf256::Gf256>::{closure#1}>>>::from_iter
+i686 constant-time | MOVSD_XMM memory | 22 | <quadric_uov::CompressedPublicKey>::verify
+i686 constant-time | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::from_bytes
+i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::public_key
+i686 constant-time | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::sign_with_salt
+i686 constant-time | MOVSD_XMM memory | 8 | <quadric_uov::CompressedSecretKey>::to_bytes
+i686 constant-time | MOVSD_XMM memory | 2 |
+  <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::finish
+i686 constant-time | MOVSD_XMM memory | 2 |
+  <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
+i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::PublicKey>::eval
+i686 constant-time | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_bytes
+i686 constant-time | MOVSD_XMM memory | 24 | <quadric_uov::SecretKey>::from_seed_inner
+i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::public_key
+i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::sign_with_salt
+i686 constant-time | MOVSD_XMM memory | 10 | <quadric_uov::SecretKey>::to_bytes
+i686 constant-time | MOVSD_XMM memory | 8 | <quadric_uov::Signature>::from_bytes
+i686 constant-time | MOVSD_XMM memory | 19 | <quadric_uov::Signature>::new
+i686 constant-time | MOVSD_XMM memory | 6 | <quadric_uov::Signature>::to_bytes
+i686 constant-time | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as
+  core::clone::Clone>::clone
+i686 constant-time | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
+i686 constant-time | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_compressed
+i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_csk_clone
+i686 constant-time | MOVSD_XMM memory | 48 | doit::doit_pair_clone
+i686 constant-time | MOVSD_XMM memory | 24 | doit::doit_sk_clone
+i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
+i686 constant-time | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
+i686 constant-time | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
+i686 constant-time | MOVSD_XMM memory | 32 | quadric_uov::keygen_inner
+i686 constant-time | MOVSD_XMM memory | 2 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | MOVSD_XMM memory | 15 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686 constant-time | MOVSD_XMM memory | 15 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686 constant-time | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686 constant-time | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686 constant-time | call bcmp | 1 | quadric_uov::same_set
+i686 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+i686 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+i686 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686 constant-time | checked | 1 | doit::doit_csk_clone
+i686 constant-time | checked | 1 | doit::doit_csk_eq
+i686 constant-time | checked | 1 | doit::doit_pair_clone
+i686 constant-time | checked | 1 | doit::doit_sk_clone
+i686 constant-time | checked | 1 | quadric_uov::expand_seed
+i686 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686 constant-time | checked | 1 | quadric_uov::f1600::f1600_plain
+i686 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+i686 constant-time | checked | 1 | quadric_uov::gf16::table
+i686 constant-time | checked | 1 | quadric_uov::gf256::inv
+i686 constant-time | checked | 1 | quadric_uov::keygen_inner
+i686 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686 constant-time | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686 constant-time | checked | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686 constant-time | checked | 1 | quadric_uov::same_set
+i686 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686 constant-time | checked | 1 | quadric_uov::target
+i686-znver3 default | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 default | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 default | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686-znver3 default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-znver3 default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-znver3 default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-znver3 default | call bcmp | 1 | quadric_uov::same_set
+i686-znver3 default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686-znver3 default | checked | 1 | <quadric_uov::PublicKey>::eval
+i686-znver3 default | checked | 1 | <quadric_uov::PublicKey>::verify
+i686-znver3 default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686-znver3 default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686-znver3 default | checked | 1 | doit::doit_csk_clone
+i686-znver3 default | checked | 1 | doit::doit_csk_eq
+i686-znver3 default | checked | 1 | doit::doit_pair_clone
+i686-znver3 default | checked | 1 | doit::doit_sk_clone
+i686-znver3 default | checked | 1 | quadric_uov::expand_seed
+i686-znver3 default | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686-znver3 default | checked | 1 | quadric_uov::gf16::packed_table
+i686-znver3 default | checked | 1 | quadric_uov::gf16::table
+i686-znver3 default | checked | 1 | quadric_uov::gf256::inv
+i686-znver3 default | checked | 1 | quadric_uov::keygen_inner
+i686-znver3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-znver3 default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686-znver3 default | checked | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-znver3 default | checked | 1 | quadric_uov::same_set
+i686-znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-znver3 default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-znver3 default | checked | 1 | quadric_uov::target
+i686-znver3 constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | DIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-znver3 constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | call bcmp | 1 | quadric_uov::same_set
+i686-znver3 constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686-znver3 constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+i686-znver3 constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+i686-znver3 constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686-znver3 constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686-znver3 constant-time | checked | 1 | doit::doit_csk_clone
+i686-znver3 constant-time | checked | 1 | doit::doit_csk_eq
+i686-znver3 constant-time | checked | 1 | doit::doit_pair_clone
+i686-znver3 constant-time | checked | 1 | doit::doit_sk_clone
+i686-znver3 constant-time | checked | 1 | quadric_uov::expand_seed
+i686-znver3 constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686-znver3 constant-time | checked | 1 | quadric_uov::gf16::packed_table
+i686-znver3 constant-time | checked | 1 | quadric_uov::gf16::table
+i686-znver3 constant-time | checked | 1 | quadric_uov::gf256::inv
+i686-znver3 constant-time | checked | 1 | quadric_uov::keygen_inner
+i686-znver3 constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | checked | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686-znver3 constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686-znver3 constant-time | checked | 1 |
+  quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-znver3 constant-time | checked | 1 | quadric_uov::same_set
+i686-znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-znver3 constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-znver3 constant-time | checked | 1 | quadric_uov::target
+i686-haswell default | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-haswell default | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686-haswell default | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686-haswell default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-haswell default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-haswell default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-haswell default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-haswell default | call bcmp | 1 | quadric_uov::same_set
+i686-haswell default | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686-haswell default | checked | 1 | <quadric_uov::PublicKey>::eval
+i686-haswell default | checked | 1 | <quadric_uov::PublicKey>::verify
+i686-haswell default | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686-haswell default | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686-haswell default | checked | 1 | doit::doit_csk_clone
+i686-haswell default | checked | 1 | doit::doit_csk_eq
+i686-haswell default | checked | 1 | doit::doit_pair_clone
+i686-haswell default | checked | 1 | doit::doit_sk_clone
+i686-haswell default | checked | 1 | quadric_uov::expand_seed
+i686-haswell default | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686-haswell default | checked | 1 | quadric_uov::gf16::packed_table
+i686-haswell default | checked | 1 | quadric_uov::gf16::table
+i686-haswell default | checked | 1 | quadric_uov::gf256::inv
+i686-haswell default | checked | 1 | quadric_uov::keygen_inner
+i686-haswell default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-haswell default | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-haswell default | checked | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686-haswell default | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686-haswell default | checked | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-haswell default | checked | 1 | quadric_uov::same_set
+i686-haswell default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-haswell default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-haswell default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-haswell default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-haswell default | checked | 1 | quadric_uov::target
+i686-haswell constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-haswell constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+i686-haswell constant-time | DIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | DIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-haswell constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-haswell constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | call bcmp | 1 | quadric_uov::same_set
+i686-haswell constant-time | checked | 1 | <quadric_uov::CompressedPublicKey>::verify
+i686-haswell constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+i686-haswell constant-time | checked | 1 | <quadric_uov::PublicKey>::verify
+i686-haswell constant-time | checked | 1 | <quadric_uov::SecretKey as core::cmp::PartialEq>::eq
+i686-haswell constant-time | checked | 1 | <quadric_uov::SecretKey>::from_seed_inner
+i686-haswell constant-time | checked | 1 | doit::doit_csk_clone
+i686-haswell constant-time | checked | 1 | doit::doit_csk_eq
+i686-haswell constant-time | checked | 1 | doit::doit_pair_clone
+i686-haswell constant-time | checked | 1 | doit::doit_sk_clone
+i686-haswell constant-time | checked | 1 | quadric_uov::expand_seed
+i686-haswell constant-time | checked | 1 | quadric_uov::f1600::f1600_bmi
+i686-haswell constant-time | checked | 1 | quadric_uov::gf16::packed_table
+i686-haswell constant-time | checked | 1 | quadric_uov::gf16::table
+i686-haswell constant-time | checked | 1 | quadric_uov::gf256::inv
+i686-haswell constant-time | checked | 1 | quadric_uov::keygen_inner
+i686-haswell constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-haswell constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | checked | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+i686-haswell constant-time | checked | 1 | quadric_uov::matrix::solve_in::<quadric_uov::gf256::Gf16>
+i686-haswell constant-time | checked | 1 |
+  quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-haswell constant-time | checked | 1 | quadric_uov::same_set
+i686-haswell constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-haswell constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-haswell constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-haswell constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-haswell constant-time | checked | 1 | quadric_uov::target
+x86-64-lto default | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 2 | <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true, quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true, quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 2 | quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-lto default | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-lto default | DIV | 2 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-lto default | DIV | 2 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-lto default | call bcmp | 1 | quadric_uov::same_set
+x86-64-lto default | checked | 1 | doit::doit_expand_sk
+x86-64-lto default | checked | 1 | doit::doit_keygen
+x86-64-lto default | checked | 1 | doit::doit_sign
+x86-64-lto default | checked | 1 | doit::doit_sign_seed
+x86-64-lto default | checked | 1 | doit::doit_verify
+x86-64-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+x86-64-lto constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 2 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k128::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k128::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<false,
+  quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 16 | quadric_uov::gf256::x86::k256::dot::<true,
+  quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 16 |
+  quadric_uov::gf256::x86::k256::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k256g::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 2 |
+  quadric_uov::gf256::x86::k512::dot_multi::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_avx2::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_avx512::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx2
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_avx512
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_packed_ssse3
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf16>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::matrix::solve_ssse3::<quadric_uov::gf256::Gf256>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-lto constant-time | DIV | 2 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-lto constant-time | call bcmp | 1 | quadric_uov::same_set
+x86-64-lto constant-time | checked | 1 | doit::doit_expand_sk
+x86-64-lto constant-time | checked | 1 | doit::doit_keygen
+x86-64-lto constant-time | checked | 1 | doit::doit_sign
+x86-64-lto constant-time | checked | 1 | doit::doit_sign_seed
+x86-64-lto constant-time | checked | 1 | doit::doit_verify
+x86-64-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+x86-64-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+x86-64-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+x86-64-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-lto default | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-lto default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-lto default | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-lto default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-lto default | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-lto default | DIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto default | DIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto default | MOVSD_XMM memory | 4 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686-lto default | MOVSD_XMM memory | 2 |
+  <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::finish
+i686-lto default | MOVSD_XMM memory | 2 | <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
+i686-lto default | MOVSD_XMM memory | 4 | <quadric_uov::PublicKey>::eval
+i686-lto default | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_seed_inner
+i686-lto default | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as
+  core::clone::Clone>::clone
+i686-lto default | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
+i686-lto default | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686-lto default | MOVSD_XMM memory | 12 | doit::doit_compressed
+i686-lto default | MOVSD_XMM memory | 8 | doit::doit_csk_bytes
+i686-lto default | MOVSD_XMM memory | 12 | doit::doit_csk_clone
+i686-lto default | MOVSD_XMM memory | 18 | doit::doit_csk_from_bytes
+i686-lto default | MOVSD_XMM memory | 12 | doit::doit_csk_public_key
+i686-lto default | MOVSD_XMM memory | 48 | doit::doit_pair_clone
+i686-lto default | MOVSD_XMM memory | 6 | doit::doit_signature_bytes
+i686-lto default | MOVSD_XMM memory | 8 | doit::doit_signature_from_bytes
+i686-lto default | MOVSD_XMM memory | 19 | doit::doit_signature_new
+i686-lto default | MOVSD_XMM memory | 10 | doit::doit_sk_bytes
+i686-lto default | MOVSD_XMM memory | 24 | doit::doit_sk_clone
+i686-lto default | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
+i686-lto default | MOVSD_XMM memory | 16 | doit::doit_sk_from_bytes
+i686-lto default | MOVSD_XMM memory | 12 | doit::doit_sk_public_key
+i686-lto default | MOVSD_XMM memory | 16 | doit::doit_verify_compressed
+i686-lto default | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
+i686-lto default | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
+i686-lto default | MOVSD_XMM memory | 24 | quadric_uov::keygen_inner
+i686-lto default | MOVSD_XMM memory | 13 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto default | MOVSD_XMM memory | 13 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-lto default | MOVSD_XMM memory | 13 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-lto default | call bcmp | 1 | quadric_uov::same_set
+i686-lto default | checked | 1 | doit::doit_expand_sk
+i686-lto default | checked | 1 | doit::doit_keygen
+i686-lto default | checked | 1 | doit::doit_sign
+i686-lto default | checked | 1 | doit::doit_sign_seed
+i686-lto default | checked | 1 | doit::doit_verify
+i686-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto default | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-lto constant-time | DIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+i686-lto constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+i686-lto constant-time | DIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+i686-lto constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf16>
+i686-lto constant-time | DIV | 1 | quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>
+i686-lto constant-time | DIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto constant-time | DIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto constant-time | MOVSD_XMM memory | 4 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686-lto constant-time | MOVSD_XMM memory | 2 |
+  <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::finish
+i686-lto constant-time | MOVSD_XMM memory | 2 |
+  <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
+i686-lto constant-time | MOVSD_XMM memory | 4 | <quadric_uov::PublicKey>::eval
+i686-lto constant-time | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_seed_inner
+i686-lto constant-time | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as
+  core::clone::Clone>::clone
+i686-lto constant-time | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
+i686-lto constant-time | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686-lto constant-time | MOVSD_XMM memory | 12 | doit::doit_compressed
+i686-lto constant-time | MOVSD_XMM memory | 8 | doit::doit_csk_bytes
+i686-lto constant-time | MOVSD_XMM memory | 12 | doit::doit_csk_clone
+i686-lto constant-time | MOVSD_XMM memory | 18 | doit::doit_csk_from_bytes
+i686-lto constant-time | MOVSD_XMM memory | 12 | doit::doit_csk_public_key
+i686-lto constant-time | MOVSD_XMM memory | 48 | doit::doit_pair_clone
+i686-lto constant-time | MOVSD_XMM memory | 6 | doit::doit_signature_bytes
+i686-lto constant-time | MOVSD_XMM memory | 8 | doit::doit_signature_from_bytes
+i686-lto constant-time | MOVSD_XMM memory | 19 | doit::doit_signature_new
+i686-lto constant-time | MOVSD_XMM memory | 10 | doit::doit_sk_bytes
+i686-lto constant-time | MOVSD_XMM memory | 24 | doit::doit_sk_clone
+i686-lto constant-time | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
+i686-lto constant-time | MOVSD_XMM memory | 16 | doit::doit_sk_from_bytes
+i686-lto constant-time | MOVSD_XMM memory | 12 | doit::doit_sk_public_key
+i686-lto constant-time | MOVSD_XMM memory | 16 | doit::doit_verify_compressed
+i686-lto constant-time | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
+i686-lto constant-time | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
+i686-lto constant-time | MOVSD_XMM memory | 24 | quadric_uov::keygen_inner
+i686-lto constant-time | MOVSD_XMM memory | 13 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto constant-time | MOVSD_XMM memory | 13 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-lto constant-time | MOVSD_XMM memory | 13 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto constant-time | MOVSD_XMM memory | 15 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+i686-lto constant-time | call bcmp | 1 | quadric_uov::same_set
+i686-lto constant-time | checked | 1 | doit::doit_expand_sk
+i686-lto constant-time | checked | 1 | doit::doit_keygen
+i686-lto constant-time | checked | 1 | doit::doit_sign
+i686-lto constant-time | checked | 1 | doit::doit_sign_seed
+i686-lto constant-time | checked | 1 | doit::doit_verify
+i686-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+i686-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+i686-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+i686-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-darwin constant-time | UDIV | 1 |
+  <core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>> as
+  core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>>>::new
+a64-darwin constant-time | UDIV | 1 | <core::slice::iter::ChunksExact<u8> as
+  core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+a64-darwin constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+a64-darwin constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf256>
+a64-darwin constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16>
+a64-darwin constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+a64-darwin constant-time | UDIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-darwin constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-darwin constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-darwin constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+a64-darwin constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-darwin constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-darwin constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-darwin constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-darwin constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-darwin constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-darwin-portable constant-time | UDIV | 1 |
+  <core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>> as
+  core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>>>::new
+a64-darwin-portable constant-time | UDIV | 1 | <core::slice::iter::ChunksExact<u8> as
+  core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+a64-darwin-portable constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-darwin-portable constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-darwin-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-linux constant-time | UDIV | 1 |
+  <core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>> as
+  core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>>>::new
+a64-linux constant-time | UDIV | 1 | <core::slice::iter::ChunksExact<u8> as
+  core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+a64-linux constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+a64-linux constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf256>
+a64-linux constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16>
+a64-linux constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+a64-linux constant-time | UDIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-linux constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-linux constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-linux constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+a64-linux constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-linux constant-time | checked | 1 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-linux constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-linux constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-linux constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-linux constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-linux-portable constant-time | UDIV | 1 |
+  <core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>> as
+  core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>,
+  core::slice::iter::ChunksExact<u8>>>::new
+a64-linux-portable constant-time | UDIV | 1 | <core::slice::iter::ChunksExact<u8> as
+  core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size
+a64-linux-portable constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 1 |
+  <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<false: bool,
+  quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::linear_part_implicit::<quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-linux-portable constant-time | checked | 1 | <quadric_uov::PublicKey>::eval
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-linux-portable constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-darwin-lto constant-time | FMOV (general) | 4 | doit::doit_verify_compressed
+a64-darwin-lto constant-time | FMOV (general) | 1 | quadric_uov::expand_p1_p2
+a64-darwin-lto constant-time | UDIV | 8 | <quadric_uov::PublicKey>::eval
+a64-darwin-lto constant-time | UDIV | 8 |
+  <quadric_uov::gf256::Backend>::dot_scalars::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-lto constant-time | UDIV | 8 |
+  <quadric_uov::gf256::Backend>::dot_scalars::<quadric_uov::gf256::Gf256>
+a64-darwin-lto constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-darwin-lto constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-lto constant-time | UDIV | 5 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-lto constant-time | UDIV | 5 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-darwin-lto constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-darwin-lto constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-darwin-lto constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-darwin-lto constant-time | UDIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-darwin-lto constant-time | UDIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-darwin-lto constant-time | call memcmp | 1 | quadric_uov::same_set
+a64-darwin-lto constant-time | checked | 1 | doit::doit_expand_sk
+a64-darwin-lto constant-time | checked | 1 | doit::doit_keygen
+a64-darwin-lto constant-time | checked | 1 | doit::doit_sign
+a64-darwin-lto constant-time | checked | 1 | doit::doit_sign_seed
+a64-darwin-lto constant-time | checked | 1 | doit::doit_verify
+a64-darwin-lto constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-darwin-lto constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-darwin-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-darwin-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>
+a64-linux-lto constant-time | UDIV | 8 | <quadric_uov::PublicKey>::eval
+a64-linux-lto constant-time | UDIV | 8 |
+  <quadric_uov::gf256::Backend>::dot_scalars::<quadric_uov::gf256::Gf16Packed>
+a64-linux-lto constant-time | UDIV | 8 |
+  <quadric_uov::gf256::Backend>::dot_scalars::<quadric_uov::gf256::Gf256>
+a64-linux-lto constant-time | UDIV | 8 | quadric_uov::gf256::neon::k::dot::<true: bool,
+  quadric_uov::gf256::Gf16Packed>
+a64-linux-lto constant-time | UDIV | 11 |
+  quadric_uov::gf256::neon::k::dot_multi::<quadric_uov::gf256::Gf16Packed>
+a64-linux-lto constant-time | UDIV | 5 |
+  quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf16Packed>
+a64-linux-lto constant-time | UDIV | 5 | quadric_uov::matrix::s_and_p3::<quadric_uov::gf256::Gf256>
+a64-linux-lto constant-time | UDIV | 1 |
+  quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
+a64-linux-lto constant-time | UDIV | 1 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf256>
+a64-linux-lto constant-time | UDIV | 1 | quadric_uov::matrix::solve_packed_neon
+a64-linux-lto constant-time | UDIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-linux-lto constant-time | UDIV | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-linux-lto constant-time | call bcmp | 1 | quadric_uov::same_set
+a64-linux-lto constant-time | checked | 1 | doit::doit_expand_sk
+a64-linux-lto constant-time | checked | 1 | doit::doit_keygen
+a64-linux-lto constant-time | checked | 1 | doit::doit_sign
+a64-linux-lto constant-time | checked | 1 | doit::doit_sign_seed
+a64-linux-lto constant-time | checked | 1 | doit::doit_verify
+a64-linux-lto constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
+a64-linux-lto constant-time | checked | 1 |
+  quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
+  <quadric_uov::SecretKey>::sign_inner::{closure#0}>
+a64-linux-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::CompressedSecretKey>::sign_inner::{closure#1}>
+a64-linux-lto constant-time | checked | 1 | quadric_uov::sign_core::<quadric_uov::gf256::Gf256,
+  <quadric_uov::SecretKey>::sign_inner::{closure#1}>

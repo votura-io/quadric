@@ -49,15 +49,23 @@ enum Backend {
     /// VAES of x86-64, two blocks to a 256-bit register, with the round keys.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Vaes(aesni::RoundKeys),
+    /// VAES of x86-64 on the 512-bit registers of AVX-512, four blocks to a register, with the
+    /// round keys.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Vaes512(aesni::RoundKeys),
     /// The `aes` crate.
     Crate(Aes128),
 }
 
 impl Backend {
     /// The round keys of `key` for the AES instructions where the processor has them: never with
-    /// `--cfg quadric_uov_backend="portable"`, and without VAES with `"ssse3"`.
+    /// `--cfg quadric_uov_backend="portable"` or `"sse2"` (processors without SSSE3 have no
+    /// AES-NI), without VAES with `"ssse3"`, and without the 512-bit registers with `"avx2"`.
     fn new(key: &[u8; 16]) -> Self {
-        if cfg!(quadric_uov_backend = "portable") {
+        if cfg!(any(
+            quadric_uov_backend = "portable",
+            quadric_uov_backend = "sse2"
+        )) {
             return Backend::Crate(Aes128::new(&Array::from(*key)));
         }
         #[cfg(all(
@@ -78,6 +86,12 @@ impl Backend {
                 && has_x86_feature!("vaes")
                 && has_x86_feature!("avx2")
             {
+                if !cfg!(quadric_uov_backend = "avx2")
+                    && has_x86_feature!("avx512f")
+                    && has_x86_feature!("avx512bw")
+                {
+                    return Backend::Vaes512(keys);
+                }
                 return Backend::Vaes(keys);
             }
             return Backend::AesNi(keys);
@@ -118,6 +132,12 @@ impl Backend {
             Backend::Vaes(keys) => unsafe {
                 aesni::blocks_vaes(keys, first as u32, out.as_mut_ptr().cast(), out.len() / 16);
             },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: `Backend::Vaes512` is made only where the processor has AES-NI, VAES, AVX2
+            // and AVX-512 F and BW, and `out` is valid for writes of `out.len()` bytes.
+            Backend::Vaes512(keys) => unsafe {
+                aesni::blocks_vaes512(keys, first as u32, out.as_mut_ptr().cast(), out.len() / 16);
+            },
             Backend::Crate(cipher) => {
                 // the counter blocks first, which initializes every byte
                 for (i, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -135,7 +155,13 @@ impl Backend {
 }
 
 impl Ctr {
-    /// The stream of `pk_seed` from its first byte.
+    /// The stream of `pk_seed` from its first byte. Not inlined on x86, as [`Self::at`] is not:
+    /// the stream is public, and the audit of the instructions applied to secrets (`tools/doit`)
+    /// passes over the functions of this module, but not over their code inlined into the public
+    /// map, where LLVM took `BEXTR` for the offset (`znver4`), an instruction that Intel does not
+    /// list, on a public value. Inlined elsewhere, as in 0.2.4: on AArch64 the audit pins the
+    /// `FMOV` that the key schedule brings into the public functions there (`allow.txt`).
+    #[cfg_attr(any(target_arch = "x86_64", target_arch = "x86"), inline(never))]
     pub(crate) fn new(pk_seed: &[u8; 16]) -> Self {
         Self {
             backend: Backend::new(pk_seed),
@@ -145,7 +171,8 @@ impl Ctr {
         }
     }
 
-    /// The stream of `pk_seed` from byte `offset` on.
+    /// The stream of `pk_seed` from byte `offset` on (not inlined on x86, see [`Self::new`]).
+    #[cfg_attr(any(target_arch = "x86_64", target_arch = "x86"), inline(never))]
     pub(crate) fn at(pk_seed: &[u8; 16], offset: usize) -> Self {
         let mut ctr = Self::new(pk_seed);
         ctr.next = offset / 16;
@@ -330,10 +357,12 @@ mod armv8 {
 mod aesni {
     use core::arch::x86_64::{
         __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,
-        _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_si128,
-        _mm_storeu_si128, _mm_xor_si128, _mm256_aesenc_epi128, _mm256_aesenclast_epi128,
-        _mm256_broadcastsi128_si256, _mm256_set_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
-        _mm256_xor_si256,
+        _mm_loadu_si128, _mm_set_epi8, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32,
+        _mm_slli_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_aesenc_epi128,
+        _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_set_epi32,
+        _mm256_setzero_si256, _mm256_storeu_si256, _mm256_xor_si256, _mm512_add_epi32,
+        _mm512_aesenc_epi128, _mm512_aesenclast_epi128, _mm512_broadcast_i32x4, _mm512_set_epi32,
+        _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_xor_si512,
     };
 
     /// The eleven round keys of AES-128.
@@ -474,6 +503,72 @@ mod aesni {
         // SAFETY: AES-NI, and the rest of the caller's buffer.
         unsafe { blocks(keys, i, out.add(16 * at), count - at) };
     }
+
+    /// Registers of four blocks that VAES encrypts together on 512-bit registers.
+    const QUADS: usize = 8;
+
+    /// [`blocks_vaes`] on 512-bit registers (AVX-512 F): four counter blocks to a register,
+    /// [`QUADS`] registers at a time, the counters kept in a register (each in the last word of
+    /// its 128-bit lane, little-endian, four added a register) and put in the byte order of the
+    /// stream by `VPSHUFB`, the last blocks with [`blocks_vaes`].
+    ///
+    /// # Safety
+    /// The processor has AES-NI, VAES, AVX2 and AVX-512 F and BW, and `out` is as for [`blocks`].
+    #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+    pub(super) unsafe fn blocks_vaes512(keys: &RoundKeys, first: u32, out: *mut u8, count: usize) {
+        let mut wide = [_mm512_setzero_si512(); 11];
+        for (w, &k) in wide.iter_mut().zip(keys) {
+            *w = _mm512_broadcast_i32x4(k);
+        }
+        // bytes 12 to 15 of each lane reversed, the others zero
+        let swap = _mm512_broadcast_i32x4(_mm_set_epi8(
+            12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        ));
+        let step = _mm512_set_epi32(4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0);
+        let mut i = first;
+        let mut at = 0;
+        while at + 4 * QUADS <= count {
+            let mut counter = _mm512_set_epi32(
+                (i + 3) as i32,
+                0,
+                0,
+                0,
+                (i + 2) as i32,
+                0,
+                0,
+                0,
+                (i + 1) as i32,
+                0,
+                0,
+                0,
+                i as i32,
+                0,
+                0,
+                0,
+            );
+            let mut quads = [_mm512_setzero_si512(); QUADS];
+            for q in quads.iter_mut() {
+                *q = _mm512_xor_si512(_mm512_shuffle_epi8(counter, swap), wide[0]);
+                counter = _mm512_add_epi32(counter, step);
+            }
+            for &key in &wide[1..10] {
+                for q in quads.iter_mut() {
+                    *q = _mm512_aesenc_epi128(*q, key);
+                }
+            }
+            for q in quads.iter_mut() {
+                *q = _mm512_aesenclast_epi128(*q, wide[10]);
+            }
+            for (j, q) in quads.into_iter().enumerate() {
+                // SAFETY: `at + 4j + 3 < count`, inside the caller's buffer.
+                unsafe { _mm512_storeu_si512(out.add(16 * (at + 4 * j)).cast(), q) };
+            }
+            i += 4 * QUADS as u32;
+            at += 4 * QUADS;
+        }
+        // SAFETY: AES-NI, VAES and AVX2, and the rest of the caller's buffer.
+        unsafe { blocks_vaes(keys, i, out.add(16 * at), count - at) };
+    }
 }
 
 #[cfg(test)]
@@ -528,7 +623,9 @@ mod tests {
         };
         for round in 0..24 {
             let key: [u8; 16] = core::array::from_fn(|_| next() as u8);
-            let expected = reference(&key, 2000);
+            // the pieces below reach at most an offset below 300 plus 1,600 bytes and a last piece
+            // below 150
+            let expected = reference(&key, 2050);
             for len in [0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 1000, 2000] {
                 for ctr in all_ctrs(&key, 0) {
                     let mut ctr = ctr;
@@ -561,19 +658,48 @@ mod tests {
         }
     }
 
+    /// The stream from counters that take more than one byte, or more than two, read from a block
+    /// other than the first, so that the groups of 32 blocks of VAES on 512-bit registers start
+    /// there, for lengths around 32 blocks, on every backend, against single encryptions of the
+    /// counter blocks.
+    #[test]
+    fn stream_from_high_counters() {
+        let key: [u8; 16] = core::array::from_fn(|i| (7 * i + 3) as u8);
+        let cipher = Aes128::new(&Array::from(key));
+        for first in [1usize, 7, 255, 256, 257, 4095, 65535, 65536, 65537] {
+            for len in [511, 512, 513, 1025] {
+                let mut expected = Vec::with_capacity(len + 16);
+                for i in first..first + len.div_ceil(16) {
+                    let mut block = counter_block(i);
+                    cipher.encrypt_block(&mut block);
+                    expected.extend_from_slice(&block);
+                }
+                expected.truncate(len);
+                for ctr in all_ctrs(&key, 16 * first) {
+                    let mut ctr = ctr;
+                    let mut got = vec![0u8; len];
+                    ctr.fill(&mut got);
+                    assert_eq!(got, expected, "from block {first}, length {len}");
+                }
+            }
+        }
+    }
+
     /// The stream from byte `offset` with the backend of the processor, the `aes` crate, and on
-    /// x86-64 also AES-NI alone where VAES would be chosen.
+    /// x86-64 also AES-NI alone where VAES would be chosen, and VAES on 256-bit registers where
+    /// those of 512 bits would.
     fn all_ctrs(key: &[u8; 16], offset: usize) -> Vec<Ctr> {
         let mut all = vec![Ctr::at(key, offset)];
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        let aesni = match all[0].backend {
-            Backend::Vaes(keys) => Some(Backend::AesNi(keys)),
-            _ => None,
+        let narrower = match all[0].backend {
+            Backend::Vaes(keys) => vec![Backend::AesNi(keys)],
+            Backend::Vaes512(keys) => vec![Backend::AesNi(keys), Backend::Vaes(keys)],
+            _ => vec![],
         };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-        let aesni = None;
+        let narrower = vec![];
         let crate_backend = Backend::Crate(Aes128::new(&Array::from(*key)));
-        for backend in core::iter::once(crate_backend).chain(aesni) {
+        for backend in core::iter::once(crate_backend).chain(narrower) {
             let mut ctr = Ctr::at(key, 0);
             ctr.backend = backend;
             let mut skip = vec![0u8; offset];

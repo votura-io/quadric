@@ -72,48 +72,65 @@
 //! transposed from the columns, whose pivot search takes its masks for a whole column at once.
 //! Vector products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and on
 //! x86-64 AVX2's `VPSHUFB` or else SSSE3's `PSHUFB`, detected at run time with the feature `std`
-//! (see `no_std` below), and the elimination builds the table of each multiplier in registers too
-//! (`PMUL` and `TBL` with NEON, masks and `PSHUFB` on x86-64 over GF(256), logarithms looked up by
-//! `PSHUFB` over GF(16)). The public map of an expanded uov-Is key, whose rows hold one element a
-//! byte, looks each byte up once. The portable path of other targets multiplies without tables,
-//! eight bytes at a time, and its elimination is the reference's. Its masks pass through an
-//! optimization barrier, without which LLVM made the mask of the top bit a branch on x86-64.
-//! Building with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces the portable path and
-//! the `aes` crate on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration
-//! of the final build, for the tests and the constant-time check of these paths on processors that
-//! have more. All paths compute the same bytes.
-//! Secret keys compare without an early exit. Key generation, the expansion of a seed, signing and
-//! the comparison of secret keys run with Arm's DIT set where the processor has it
+//! (see `no_std` below), or else, on x86-64 processors without SSSE3 and on 32-bit x86 targets with
+//! SSE2 (`i686`), SSE2, which multiplies each byte bit by bit (the sign of the byte selects the
+//! multiple of the scalar by that bit's power of x) without lookups, and the elimination builds the
+//! table of each multiplier in registers too (`PMUL` and `TBL` with NEON, masks and `PSHUFB` on
+//! x86-64 over GF(256), logarithms looked up by `PSHUFB` over GF(16)). On x86-64 processors with
+//! AVX-512 (F, BW and VL) and GFNI, the products are the Galois-field instructions instead:
+//! `VGF2P8MULB` over GF(256), the field of AES, by the scalar in every byte, `VGF2P8AFFINEQB` over
+//! GF(16) packed by the matrix of the scalar, picked from sixteen in registers by `VPERMT2Q`, and
+//! the inverse of a pivot by `VGF2P8AFFINEINVQB`, the last bytes of a block of a vector in a
+//! register that overlaps the one before, or under a mask of their length in a block shorter than a
+//! register (a short vector, or the last block of a long one). The public map of an expanded uov-Is
+//! key, whose rows hold one element a byte, looks each byte up once. The portable path of other
+//! targets multiplies without tables, eight bytes at a time, and its elimination is the
+//! reference's. Its masks pass through an optimization barrier, without which LLVM made the mask of
+//! the top bit a branch on x86-64. Building with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'`
+//! forces the portable path and the `aes` crate on every target, `"sse2"` keeps x86-64 from SSSE3
+//! and above and gives the stream of the public seed to the `aes` crate as well, `"ssse3"` keeps it
+//! from AVX2 and VAES, and `"avx2"` from AVX-512 and GFNI: a configuration of the final build, for
+//! the tests and the constant-time check of these paths on processors that have more. The `aes`
+//! crate still detects AES-NI and VAES at run time, unless its own `--cfg aes_backend="soft"`
+//! forces its software AES too. All paths compute the same bytes. Secret keys compare
+//! without an early exit. Key generation, the expansion of a seed, signing and the comparison of
+//! secret keys run with Arm's DIT set where the processor has it
 //! ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of every
 //! data-independent-time instruction not to depend on its data (DDI 0487 M.d, section B1.5.6).
-//! Every instruction that these operations apply to secrets is one, `TBL` included, as the
-//! assembly of the release build for aarch64-apple-darwin showed. Others (`UDIV`, `FMOV`,
-//! branches) appear only on public values. Without the feature, the pivot search, the comparison
-//! of secret keys and the portable products run in variable time, and no guard sets DIT. Signing
-//! retries a vinegar vector exactly when its linear system is singular, which reveals the number
-//! of attempts, as in the reference.
+//! Every instruction that these operations apply to secrets is one, `TBL` included, as the audit of
+//! the AArch64 assembly of the release builds with `constant-time` shows (`tools/doit`, README,
+//! "Side channels"). Others (`UDIV`, `FMOV`, branches) appear only on public values. Without the
+//! feature, the pivot search, the comparison of secret keys and the portable products run in
+//! variable time, and no guard sets DIT. Signing retries a vinegar vector exactly when its linear
+//! system is singular, which reveals the number of attempts, as in the reference.
 //!
 //! The secrets are wiped on drop, eight bytes at a time, and key generation, the expansion of a
 //! seed and signing overwrite the stack below their frames, with the feature `zeroize`, on by
 //! default ([`wipe`]). The test `tests/ctgrind.rs` runs key
 //! generation, signing and the public map at a secret point under Valgrind's Memcheck with every
 //! secret marked undefined ([`ctgrind`], the feature `ctgrind`),
-//! which then reports each branch and each memory address that depends on a secret.
+//! which then reports each branch and each memory address that depends on a secret. Valgrind
+//! 3.26 does not run AVX-512 or GFNI, and its processor reports neither, so under it the crate
+//! takes AVX2. On x86-64 the instructions applied to secrets are checked instead, against Intel's
+//! list of data operand independent timing instructions, in the builds for six target processors
+//! with and without the feature `constant-time` (`tools/doit`, README, "Side channels").
 //!
 //! # Backends
 //!
-//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 or
-//! else SSSE3 on x86-64 processors that have them, and the portable products elsewhere. All give
-//! the same outputs, in both fields. AES-128-CTR, whose inputs are all public, uses the AES
-//! instructions where the processor has them (FEAT_AES, AES-NI, VAES) and the `aes` crate
-//! elsewhere.
+//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, on x86-64
+//! AVX-512 with GFNI, or else AVX2, or else SSSE3, on processors that have them, or else SSE2 on
+//! x86-64 and on 32-bit x86 targets that have it, and the portable products elsewhere. All give the
+//! same outputs, in both fields. AES-128-CTR, whose inputs are all public, uses the AES
+//! instructions where the processor has them (FEAT_AES, AES-NI, VAES, on 512-bit registers with
+//! AVX-512) and the `aes` crate elsewhere.
 //!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
-//! which detects AVX2, SSSE3, AES-NI, VAES, the AES instructions of AArch64 and DIT at run time.
-//! Without `std` the crate is `no_std` and uses only what the target enables at compile time, for
-//! example with `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
+//! which detects AVX-512 (F, BW and VL), GFNI, AVX2, SSSE3, AES-NI, VAES, the AES instructions of
+//! AArch64 and DIT at run time. Without `std` the crate is `no_std` and uses only what the target
+//! enables at compile time, for example with `-C target-feature=+avx2,+aes` or
+//! `-C target-cpu=native`.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -177,21 +194,21 @@ macro_rules! with_field {
 }
 
 mod aligned;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+mod f1600;
 mod gf16;
 mod gf256;
 mod matrix;
+mod opaque;
 mod params;
 mod prng;
+mod sponge;
 #[cfg(feature = "signature")]
 mod traits;
 
 use side_channel_toolkit::{ctgrind, wipe};
 
 use rand_core::CryptoRng;
-use shake::{
-    Shake256,
-    digest::{ExtendableOutput, Update, XofReader},
-};
 use subtle::ConstantTimeEq;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
@@ -200,6 +217,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::aligned::Aligned;
 use crate::gf256::Field;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SALT_BYTES, SK_SEED_BYTES, triangle};
+use crate::sponge::{Shake256, Shake256Reader};
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
 /// re-exported so that callers can name its traits and wrappers without depending on it.
 pub use rand_core;
@@ -217,7 +235,11 @@ pub mod field {
 /// The arithmetic of GF(16) = GF(2)\[x\]/(x⁴ + x + 1), the field of uov-Is (the reference's
 /// `gf16.h`), for proof systems that evaluate the public map: an element is a byte below 16, its
 /// bit `i` the coefficient of `xⁱ`. The sum of two elements is their XOR ([`field::add`] on
-/// vectors). The functions take only the low nibbles of their operands and run in constant time.
+/// vectors). The functions take only the low nibbles of their operands and run in constant time:
+/// the product is one integer product of the bits spread apart on x86 and AArch64, where Intel
+/// lists the multiply instruction and Arm's DIT covers it, and the loop of masks of the bits,
+/// shifts, AND and XOR only, on other targets, whose multiplies may take a time that depends on
+/// their operands ([`field16::mul`]).
 pub mod field16 {
     pub use crate::gf16::{inv, mul, xtime};
 }
@@ -275,14 +297,27 @@ pub enum Backend {
     Ssse3,
     /// The portable products, eight bytes at a time in a `u64`.
     Portable,
+    /// AVX-512 (F, BW and VL) with GFNI on x86-64 processors that have them: the products of the
+    /// Galois-field instructions, 32 or 64 bytes at a time by the length of the vectors,
+    /// `VGF2P8MULB` over GF(256), whose field is AES's and this crate's, and over GF(16) packed two
+    /// elements a byte `VGF2P8AFFINEQB` by the matrix of the scalar, both elements of a byte at
+    /// once. The public map of an expanded uov-Is key, whose rows hold one element a byte, looks
+    /// its bytes up in tables by `VPSHUFB`, as with AVX2.
+    Avx512,
+    /// SSE2 on 32-bit x86 targets that have it (`i686`) and on x86-64 processors without SSSE3:
+    /// each byte multiplied bit by bit, the sign of the byte (`PCMPGTB`) selecting the multiple of
+    /// the scalar by that bit's power of the generator, sixteen bytes at a time, without lookups.
+    Sse2,
 }
 
 impl Backend {
     /// The backend of this build on this processor: NEON on AArch64 targets with NEON, on x86-64
-    /// AVX2 or else SSSE3 where the processor has them (detected at run time with the feature
-    /// `std`, otherwise only if the target enables them), and the portable products elsewhere.
-    /// `--cfg quadric_uov_backend="portable"` forces the portable products everywhere, and
-    /// `"ssse3"` keeps x86-64 from AVX2.
+    /// AVX-512 with GFNI, or else AVX2, or else SSSE3, where the processor has them (detected at
+    /// run time with the feature `std`, otherwise only if the target enables them), or else SSE2,
+    /// which 32-bit x86 targets such as `i686` have too, and the portable products elsewhere.
+    /// `--cfg quadric_uov_backend="portable"` forces the portable products everywhere, `"sse2"`
+    /// keeps x86-64 from SSSE3 and above, `"ssse3"` from AVX2 and AVX-512, and `"avx2"` from
+    /// AVX-512.
     #[must_use]
     pub fn selected() -> Self {
         match gf256::Backend::detect() {
@@ -293,16 +328,26 @@ impl Backend {
             gf256::Backend::Ssse3(_) => Self::Ssse3,
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             gf256::Backend::Avx2(_) => Self::Avx2,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            gf256::Backend::Avx512(_) => Self::Avx512,
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            gf256::Backend::Sse2(_) => Self::Sse2,
         }
     }
 
-    /// The name of the backend: `"neon"`, `"avx2"`, `"ssse3"` or `"portable"`.
+    /// The name of the backend: `"neon"`, `"avx512"`, `"avx2"`, `"ssse3"`, `"sse2"` or
+    /// `"portable"`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Neon => "neon",
+            Self::Avx512 => "avx512",
             Self::Avx2 => "avx2",
             Self::Ssse3 => "ssse3",
+            Self::Sse2 => "sse2",
             Self::Portable => "portable",
         }
     }
@@ -368,7 +413,7 @@ fn encode_into(params: &Params, elements: &[u8], out: &mut Vec<u8>) {
 /// bytes unpacked, the low nibble first (`hash_final_digest` of `_PUB_M_BYTE` or `_V_BYTE` bytes).
 /// The packed bytes of a GF(16) read go through `packed`, a buffer of `count / 2` bytes that the
 /// caller wipes if they are secret.
-fn read_elements(params: &Params, reader: &mut impl XofReader, out: &mut [u8], packed: &mut [u8]) {
+fn read_elements(params: &Params, reader: &mut Shake256Reader, out: &mut [u8], packed: &mut [u8]) {
     if params.gf16() {
         reader.read(packed);
         gf16::unpack_into(packed, out);
@@ -438,15 +483,15 @@ pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
     keygen_from_seed(params, &seed)
 }
 
-/// The bytes of stack that key generation, the expansion of a seed and signing overwrite after
-/// they return ([`wipe::wipe_stack`]): two and a half to three times what they use in an optimized
-/// build, which was at most 2,928 bytes on AArch64 macOS (signing uov-Is from the seed) and 3,176
-/// on x86-64 Linux with AVX2 (key generation of uov-Ip with the feature `constant-time`), as the
-/// test `stack_wipe_covers_the_operations` measures them (rustc 1.100, 2026-12-12,
-/// side-channel-toolkit's `stack_depth` over the four operations of the four sets, with and
-/// without the feature `constant-time`, the most of three new threads, without the feature
-/// `zeroize`). A larger wipe would only cost stack: a thread that runs these needs about this much
-/// more.
+/// The bytes of stack that key generation, the expansion of a seed and signing overwrite after they
+/// return ([`wipe::wipe_stack`]): more than twice what they use in an optimized build, which was at
+/// most 2,928 bytes on AArch64 macOS (signing uov-Is from the seed, 2026-12-13), 3,744 on x86-64
+/// Linux with AVX2 (signing uov-Is from the seed with the feature `constant-time`, AMD EPYC Milan,
+/// 2026-12-13) and 2,872 with AVX-512 and GFNI (the same, under Intel SDE as a Sapphire Rapids,
+/// 2026-12-13), as the test `stack_wipe_covers_the_operations` measures them (rustc 1.100,
+/// side-channel-toolkit's `stack_depth` over the four operations of the four sets, with and without
+/// the feature `constant-time`, the most of three new threads, without the feature `zeroize`). A
+/// larger wipe would only cost stack: a thread that runs these needs about this much more.
 const STACK_WIPE: usize = 8 * 1024;
 
 /// Key generation from the secret seed (`generate_keypair_pkc`).
@@ -550,11 +595,45 @@ impl PartialEq for SecretKey {
         );
         // without the feature `constant-time`, with early exits
         #[cfg(not(feature = "constant-time"))]
-        let same = self.seed == other.seed
-            && self.o == other.o
-            && self.p1 == other.p1
-            && self.s == other.s;
-        self.params == other.params && same
+        let same = equal(&self.seed, &other.seed)
+            && equal(&self.o, &other.o)
+            && equal(&self.p1, &other.p1)
+            && equal(&self.s, &other.s);
+        same_set(&self.params, &other.params) && same
+    }
+}
+
+/// Whether two parameter sets, which are public, are the same, in a function of its own: their
+/// names compare by the C library's `bcmp`, which the audit of the instructions applied to secrets
+/// (`tools/doit`) admits here alone, outside every function that sees a secret.
+#[inline(never)]
+fn same_set(a: &Params, b: &Params) -> bool {
+    a == b
+}
+
+/// `a == b` with early exits, for the comparison of secret keys without the feature
+/// `constant-time`. On x86-64 and 32-bit x86 eight bytes at a time through an optimization barrier
+/// ([`crate::opaque`]): `==` of slices calls the C library's `bcmp`, outside the binary and so
+/// outside its audit (`tools/doit`).
+#[cfg(not(feature = "constant-time"))]
+fn equal(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        let (a8, a_tail) = a.as_chunks::<8>();
+        let (b8, b_tail) = b.as_chunks::<8>();
+        a.len() == b.len()
+            && a8
+                .iter()
+                .zip(b8)
+                .all(|(x, y)| crate::opaque::word(u64::from_ne_bytes(*x)) == u64::from_ne_bytes(*y))
+            && a_tail
+                .iter()
+                .zip(b_tail)
+                .all(|(x, y)| crate::opaque::byte(*x) == *y)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        a == b
     }
 }
 
@@ -793,8 +872,8 @@ impl PartialEq for CompressedSecretKey {
         #[cfg(feature = "constant-time")]
         let same = bool::from(self.seed.ct_eq(&other.seed));
         #[cfg(not(feature = "constant-time"))]
-        let same = self.seed == other.seed;
-        self.params == other.params && same
+        let same = equal(&self.seed, &other.seed);
+        same_set(&self.params, &other.params) && same
     }
 }
 
@@ -994,7 +1073,7 @@ impl CompressedPublicKey {
     /// time into a buffer and added to the public map there, so that no expanded key is stored:
     /// a verifier of many signatures expands once ([`Self::expand`]) and keeps the [`PublicKey`].
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        if sig.params != self.params {
+        if !same_set(&sig.params, &self.params) {
             return false;
         }
         let expected = target(&self.params, msg, &sig.salt);
@@ -1217,7 +1296,7 @@ impl PublicKey {
 
     /// Verifies a signature (`ov_verify`): `P(s) = SHAKE256(msg ‖ salt)` cut to `m` elements.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        if sig.params != self.params {
+        if !same_set(&sig.params, &self.params) {
             return false;
         }
         let expected = target(&self.params, msg, &sig.salt);
@@ -1322,9 +1401,11 @@ mod tests {
     }
 
     /// The report names the backend that the dispatch takes: NEON wherever the target has it, on
-    /// x86-64 AVX2 or else SSSE3 where the processor has them (or the target enables them, without
-    /// `std`), the portable products otherwise, and always with
-    /// `--cfg quadric_uov_backend="portable"`. `"ssse3"` keeps x86-64 from AVX2.
+    /// x86-64 AVX-512 with GFNI, or else AVX2, or else SSSE3, where the processor has them (or the
+    /// target enables them, without `std`), or else SSE2 where the target has it (x86-64 and
+    /// `i686`), the portable products otherwise, and always with `--cfg
+    /// quadric_uov_backend="portable"`. `"sse2"` keeps x86-64 from SSSE3 and above, `"ssse3"`
+    /// from AVX2, and `"avx2"` from AVX-512.
     #[test]
     fn backend_report_follows_the_dispatch() {
         let selected = Backend::selected();
@@ -1335,38 +1416,70 @@ mod tests {
             Backend::Neon
         } else {
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            let (avx2, ssse3) = (
-                has_x86_feature!("avx2") && !cfg!(quadric_uov_backend = "ssse3"),
-                has_x86_feature!("ssse3"),
-            );
+            let (avx512, avx2, ssse3) = {
+                let sse2 = cfg!(quadric_uov_backend = "sse2");
+                (
+                    has_x86_feature!("avx512f")
+                        && has_x86_feature!("avx512bw")
+                        && has_x86_feature!("avx512vl")
+                        && has_x86_feature!("gfni")
+                        && has_x86_feature!("avx2")
+                        && !sse2
+                        && !cfg!(any(
+                            quadric_uov_backend = "ssse3",
+                            quadric_uov_backend = "avx2"
+                        )),
+                    has_x86_feature!("avx2") && !sse2 && !cfg!(quadric_uov_backend = "ssse3"),
+                    has_x86_feature!("ssse3") && !sse2,
+                )
+            };
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            let (avx2, ssse3) = (false, false);
-            if avx2 {
+            let (avx512, avx2, ssse3) = (false, false, false);
+            if avx512 {
+                Backend::Avx512
+            } else if avx2 {
                 Backend::Avx2
             } else if ssse3 {
                 Backend::Ssse3
+            } else if cfg!(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )) {
+                Backend::Sse2
             } else {
                 Backend::Portable
             }
         };
         assert_eq!(selected, expected);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        if !forced && !cfg!(quadric_uov_backend = "ssse3") {
+        if !forced
+            && !cfg!(any(
+                quadric_uov_backend = "sse2",
+                quadric_uov_backend = "ssse3",
+                quadric_uov_backend = "avx2"
+            ))
+        {
             assert_eq!(
-                selected == Backend::Avx2,
-                std::arch::is_x86_feature_detected!("avx2")
+                selected == Backend::Avx512,
+                std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("gfni")
+                    && std::arch::is_x86_feature_detected!("avx2")
             );
         }
         assert_eq!(format!("{selected}"), selected.name());
         assert_eq!(
             [
                 Backend::Neon,
+                Backend::Avx512,
                 Backend::Avx2,
                 Backend::Ssse3,
+                Backend::Sse2,
                 Backend::Portable
             ]
             .map(Backend::name),
-            ["neon", "avx2", "ssse3", "portable"]
+            ["neon", "avx512", "avx2", "ssse3", "sse2", "portable"]
         );
         eprintln!("backend: {selected}");
     }
@@ -1715,9 +1828,9 @@ mod tests {
 
     /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`], as
     /// quadric-mayo's: more than the 520 bytes by which the depth on AArch64 macOS changed from run
-    /// to run there. The deepest operation measured 3,176 bytes on x86-64 with AVX2 (key generation
-    /// of uov-Ip with `constant-time`) and 2,928 on AArch64 macOS (signing uov-Is from the seed,
-    /// 2026-12-12), so a change that deepens it by about 3,480 bytes fails the test while the wipe
-    /// still covers the stack.
+    /// to run there. The deepest operation measured 3,744 bytes on x86-64 with AVX2 (signing uov-Is
+    /// from the seed with `constant-time`, 2026-12-13) and 2,928 on AArch64 macOS (signing uov-Is
+    /// from the seed, 2026-12-13), so a change that deepens it by about 2,900 bytes fails the test
+    /// while the wipe still covers the stack.
     const STACK_MARGIN: usize = 1536;
 }

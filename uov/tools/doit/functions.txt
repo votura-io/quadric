@@ -1,0 +1,114 @@
+# The scope of the audit of tools/doit/doit.py, one entry a line:
+#     <kind> | <targets> | <pattern> | <reason>
+# the fields separated by a bar between spaces, a line that begins with a space continuing the
+# entry before. <targets> is `*`, `x86_64` or `i686`. The patterns are Python regular expressions
+# of a whole name (anchored by ^ and $) as GNU objdump demangles it (`-C`, v0 symbols).
+#
+# root: where the audit starts, the functions `doit_*` of driver.rs, one an operation on secrets.
+# The audit follows every call from there.
+root | * | ^doit::doit_\w+$ | the operations on secrets
+#
+# skip: functions that the calls reach but that see no secret. The audit checks neither them nor,
+# through them, their callees.
+skip | * | ^core::panicking::.*$ | panics, which public conditions decide (an index or a length
+  out of range): they format a message and unwind
+skip | * | ^core::slice::index::slice_\w*fail$ | panics on a range out of bounds, of public lengths
+skip | * | ^core::(result|option)::(unwrap|expect)_failed$ | panics on an error, which public
+  conditions decide
+skip | * | ^std::panicking::.*$ | the panic handler, reached through the panics above only
+skip | * | ^core::fmt::.*$|^<core::fmt::.*$|^<[^<>]* as core::fmt::\w+>::fmt$ | the formatting of
+  panic messages (an index or a length out of bounds, public), whose functions' addresses the
+  panics load
+skip | * | ^__rustc::(rust_begin_unwind|rust_panic|__rust_start_panic|__rust_alloc_error_handler)$
+  | the panic handler, reached through the panics above only
+skip | * | ^std::alloc::rust_oom.*$ | ends the process when an allocation fails
+skip | * | ^alloc::alloc::handle_alloc_error$|^alloc::raw_vec::(handle_error|capacity_overflow)$ |
+  panics when an allocation fails or its size overflows
+skip | * | ^std::process::abort$|^std::sys::pal::unix::abort_internal$ | ends the process
+skip | * | ^__rustc::__r(ust|dl)_(alloc|alloc_zeroed|dealloc|realloc)$ | the allocator: allocates
+  and frees buffers of public sizes through the C library (malloc, realloc, free), which copies
+  the contents when a buffer grows
+skip | * | ^__rustc::__rust_no_alloc_shim_is_unstable\w*$ | does nothing
+skip | * | ^<alloc::raw_vec::RawVec.*$ | allocates and grows the buffers of vectors, of public
+  sizes, through the allocator above
+skip | * | ^std_detect::.*$ | reads the processor's features (CPUID, XGETBV) once, no secret
+skip | * | ^core::core_arch::x86::xsave::_xgetbv$ | reads the operating system's support of the
+  vector registers, no secret
+skip | * | ^std::sys::thread_local::.*$ | registers the destructor of a thread-local buffer on its
+  first use, no secret
+skip | * | ^quadric_uov::prng::.*$|^<quadric_uov::prng::.*$ | AES-128 in counter mode: expands the
+  public seed into P1 and P2, public only
+skip | * | ^aes::.*$|^<aes::.*$|^<u(16|64) as aes::backends::soft::.*$ | the `aes` crate, the
+  expansion of the public seed where the crate does not use AES-NI itself
+skip | * | ^<\[u16; 88\]>::try_map::<.*aes::backends::soft::.*$ | the same, a function of the
+  standard library instantiated by the `aes` crate's software AES
+skip | * | ^<hybrid_array::Array<core::core_arch::.*>>::.*aes::backends::.*$ | the same, a function
+  of `hybrid_array` instantiated by the `aes` crate's VAES backends
+#
+# must: functions that the audit of every build of the targets must check, so that a change of
+# the driver, of the inlining or of the names cannot shrink what it reads (exit status 2). Every
+# instance that these patterns match in a build is pinned in pinned.txt as well (`checked`), so
+# that one instance of a generic function that goes away fails too.
+must | * | ^quadric_uov::keygen_inner$ | key generation
+must | * | ^<quadric_uov::SecretKey>::from_seed_inner$ | the expansion of a secret seed
+must | * | ^quadric_uov::sign_core::<quadric_uov::gf256::Gf256, .*>$ | signing over GF(256)
+must | * | ^quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed, .*>$ | signing over GF(16)
+must | * | ^quadric_uov::matrix::s_and_p3::<.*>$ | S and P3 of key generation
+must | * | ^quadric_uov::matrix::solve::<.*>$ | the linear systems of signing
+must | * | ^quadric_uov::matrix::solve_in::<.*>$ | the scalar elimination
+must | * | ^<quadric_uov::PublicKey>::eval$ | the public map at a point that may be secret
+must | * | ^<quadric_uov::PublicKey>::verify$ | the verification of a signature that may be secret
+must | * | ^<quadric_uov::CompressedPublicKey>::verify$ | the same with the compressed key
+must | * | ^quadric_uov::target$ | the hash of message and salt
+must | * | ^quadric_uov::expand_seed$ | the expansion of the secret seed
+must | * | ^<quadric_uov::SecretKey as core::cmp::PartialEq>::eq$ | the comparison of secret keys
+must | * | ^quadric_uov::f1600::f1600_(plain|bmi)$ | Keccak-f[1600], the crate's own (without
+  BMI1 and BMI2 when the target has them, the plain one goes)
+must | * | ^doit::doit_(csk_eq|sk_clone|csk_clone|pair_clone)$ | the comparison of compressed
+  secret keys and the clones of the secret keys and the key pair (the code of these, inlined into
+  the driver's functions, is checked there)
+must | * | ^quadric_uov::gf256::inv$ | the inverse in GF(256)
+must | * | ^quadric_uov::gf16::packed_table$ | the tables of GF(16) packed
+must | * | ^quadric_uov::same_set$ | the comparison of parameter sets, where bcmp is admitted
+must | x86_64 | ^quadric_uov::gf256::x86::k512::dot_multi::<.*>$ | the AVX-512 kernels
+must | x86_64 | ^quadric_uov::gf256::x86::k256g::dot_multi::<.*>$ | the AVX-512 kernels of 256 bits
+must | x86_64 | ^quadric_uov::gf256::x86::k256::dot_multi::<.*>$ | the AVX2 kernels
+must | x86_64 | ^quadric_uov::gf256::x86::k128::dot_multi::<.*>$ | the SSSE3 kernels
+must | x86_64 | ^quadric_uov::matrix::solve_avx512::<.*>$ | the elimination with AVX-512
+must | x86_64 | ^quadric_uov::matrix::solve_avx2::<.*>$ | the elimination with AVX2
+must | x86_64 | ^quadric_uov::matrix::solve_ssse3::<.*>$ | the elimination with SSSE3
+must | x86_64 | ^quadric_uov::matrix::solve_packed_avx512$ | the elimination of uov-Is with AVX-512
+must | x86_64 | ^quadric_uov::matrix::solve_packed_avx2$ | the elimination of uov-Is with AVX2
+must | x86_64 | ^quadric_uov::matrix::solve_packed_ssse3$ | the elimination of uov-Is with SSSE3
+must | x86_64 | ^<quadric_uov::sponge::x86::Shake256>::update$ | the sponge, absorbing
+must | x86_64 | ^<quadric_uov::sponge::x86::Shake256Reader>::read$ | the sponge, squeezing
+must | x86_64 | ^quadric_uov::gf16::unpack$ | the unpacking of GF(16)
+must | i686 | ^quadric_uov::gf16::table$ | the tables of GF(16)
+must | i686 | ^quadric_uov::matrix::solve_sse2::<quadric_uov::gf256::Gf256>$ | the linear
+  systems over GF(256) with SSE2, the backend of i686, whose products inline there (on x86-64 the
+  backend of processors without SSSE3, which the builds for znver4 and sapphirerapids, whose
+  target has AVX-512 and GFNI, leave out)
+#
+# AArch64 (--aarch64, every function of the crate's assembly is checked but those that the skips
+# above leave out): the operations that the assembly of each build must hold.
+must | aarch64 | ^quadric_uov::sign_core::<.*>$ | signing, both fields
+must | aarch64 | ^quadric_uov::matrix::s_and_p3::<.*>$ | the products of key generation
+must | aarch64 | ^<quadric_uov::PublicKey>::eval$ | the public map at a point that may be secret
+#
+# The builds with one codegen unit and fat LTO (`lto` for x86, `aarch64-lto`), whose functions
+# inline into the driver's: the operations that must stay functions of their own there.
+must | lto | ^doit::doit_(keygen|expand_sk|sign|sign_seed|verify)$ | the driver's operations
+must | lto | ^quadric_uov::sign_core::<.*>$ | signing, which is never inlined
+must | aarch64-lto | ^doit::doit_(keygen|expand_sk|sign|sign_seed|verify)$ | the driver's
+  operations
+must | aarch64-lto | ^quadric_uov::sign_core::<.*>$ | signing, which is never inlined
+#
+# expect: instructions that the checked code of every build holds (one of those that a comma
+# separates): if one is missing, the audit has not reached the code that it must check (exit
+# status 2).
+expect | x86_64 | VGF2P8MULB | the GF(256) products of the AVX-512 path
+expect | x86_64 | VGF2P8AFFINEQB | the packed GF(16) products of the AVX-512 path
+expect | x86_64 | VPSHUFB | the products of the SSSE3 and AVX2 paths
+expect | * | ROL,RORX,VPROLQ,VPROLVQ,SHLD,SHRD | Keccak-f[1600] (SHAKE256), its rotations: RORX
+  with BMI2, VPROLQ or VPROLVQ where LLVM vectorizes it with AVX-512, SHLD and SHRD of 32-bit
+  halves on i686

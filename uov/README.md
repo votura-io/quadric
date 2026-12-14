@@ -74,22 +74,26 @@ random and defines no deterministic signing.
   signatures of the inherent API through `RandomizedSigner`, verification through `Verifier` with
   both forms of the public key, refusals, the encoding without a parameter set, a generator that
   fails, and generic code, for every set.
-* **The expansion of `P1 ‖ P2`** (unit tests): the AES instructions (AArch64, AES-NI, VAES) against
-  the `aes` crate and single encryptions of the counter blocks, for 24 keys, lengths around groups
-  of eight blocks, pieces of any length and any starting offset, and the FIPS 197 block. The public
+* **The expansion of `P1 ‖ P2`** (unit tests): the AES instructions (AArch64, AES-NI, VAES on
+  256-bit and on 512-bit registers) against the `aes` crate and single encryptions of the counter
+  blocks, for 24 keys, lengths around groups of eight blocks, pieces of any length and any starting
+  offset, and the FIPS 197 block. The public
   map of the compressed key, whose rows verification expands one at a time, equals that of the
   expanded key at random points of every set.
 * **Field arithmetic**: every product of GF(256) and of GF(16) against schoolbook multiplication,
   every inverse and square, the FIPS 197 products, the tables that the backends build in registers
-  for every scalar of both fields, and the sums of products of every backend of the processor (NEON,
-  AVX2, SSSE3) equal to the schoolbook ones in both fields for every width up to 300 bytes, rows of
-  entries and rows of longer rows, with tables and with scalars, several outputs over the same
-  entries, and the row operations of the elimination for every scalar. The packing of GF(16)
-  elements both ways, and every product above also on vectors of GF(16) packed two elements a byte.
-  The packed row operations of the uov-Is elimination: the transposes of random 64 × 64 matrices
-  against a scalar one, the products of rows by every element and by its inverse, the search masks
-  for every position of the first nonzero element. The SSSE3 path also runs as x86-64 code under
-  Rosetta 2 on Apple silicon, the AVX2 path on an AMD EPYC. Under AddressSanitizer
+  for every scalar of both fields, the matrices of `GF2P8AFFINEQB` for every scalar of GF(16)
+  against the products of every byte by the instruction's definition, and the sums of products of
+  every backend of the processor (NEON, AVX-512 with GFNI, AVX2, SSSE3, SSE2) equal to the
+  schoolbook ones in both fields for every width up to 300 bytes, rows of entries and rows of longer
+  rows, with tables and with scalars, several outputs over the same entries, and the row operations
+  of the elimination for every scalar. The packing of GF(16) elements both ways, and every product
+  above also on vectors of GF(16) packed two elements a byte. The packed row operations of the
+  uov-Is elimination: the transposes of random 64 × 64 matrices against a scalar one, the products
+  of rows by every element and by its inverse, the search masks for every position of the first
+  nonzero element. The SSSE3 path also runs as x86-64 code under Rosetta 2 on Apple silicon, the
+  AVX2 path on an AMD EPYC (Zen 3), and the AVX-512 path on an AMD EPYC 9B14 (Zen 4), also built
+  without `std` for its features at compile time. Under AddressSanitizer
   (`RUSTFLAGS=-Zsanitizer=address cargo +nightly test -p quadric-uov --target aarch64-apple-darwin`)
   the vector paths stay inside their inputs.
 * **The matrix operations** (unit test): `S` with and without `P3`, `P3`, both linear parts of
@@ -105,11 +109,22 @@ random and defines no deterministic signing.
   map at a secret point, the verification of a secret signature with both forms of the public key,
   the expansion of a secret seed and the comparison of secret keys, for the four parameter sets,
   under Valgrind's Memcheck with every secret marked undefined. CI runs it with the feature
-  `constant-time` on x86-64 Linux (the AVX2 path, and with `--cfg quadric_uov_backend="ssse3"` and
-  `"portable"` the other two), arm64 Linux (NEON, and the portable path) and 32-bit x86 Linux (the
-  portable path), and Memcheck must report nothing. CI also runs the tests and the known answers on
-  each of these paths, and builds the crate without `std` for `aarch64-unknown-none`,
-  `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
+  `constant-time` on x86-64 Linux (the AVX2 path, and with `--cfg quadric_uov_backend="ssse3"`,
+  `"sse2"` and `"portable"` the other three), arm64 Linux (NEON, and the portable path) and 32-bit
+  x86 Linux (the SSE2 path, and with `"portable"` the portable one), and Memcheck must report
+  nothing. On processors with AVX-512 and GFNI the check runs the AVX2 path, since Valgrind 3.26
+  runs neither (see Side channels). CI also runs the tests and the known answers on each of these
+  paths, and builds the crate without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
+  `x86_64-unknown-none`.
+* **The instructions on secrets, x86** (`tools/doit/doit.py`): the audit of Side channels, of the
+  builds for six x86-64 target processors and three i686 ones, and of both default processors with
+  one codegen unit and fat LTO, with and without `constant-time`, compiled and disassembled on any
+  x86-64 Linux host. Its mode `--aarch64` checks AArch64 against Arm's data-independent-time
+  instructions, compile only (Side channels). CI runs both on every push with rustc 1.100.1, pinned,
+  and every week, without blocking, with the latest stable rustc and after `cargo update`. On every
+  push it also runs the tests of the AVX-512 path and the known answers of uov-Ip and uov-Is on
+  processors without AVX-512 under Intel's Software Development Emulator as a Sapphire Rapids
+  (`sde64 -spr`), and every week all the known answers.
 * **Backends** (unit test): `Backend::selected` against the dispatch of the products, with each
   `--cfg quadric_uov_backend`. A key pair clones and prints without its secrets.
 
@@ -142,23 +157,152 @@ search computed at once for a whole column and added by the products of the step
 products use table lookups in registers, not memory: NEON's `TBL` on AArch64, and on x86-64 AVX2's
 `VPSHUFB` (32 bytes) or else SSSE3's `PSHUFB` (16 bytes), which the baseline target lacks and which
 are therefore detected at run time (with the feature `std`, otherwise used where the target enables
-them). Inputs that do not fill a vector are copied into a zeroed buffer first. The elimination and
-the tables of the products build the table of each scalar in registers too, with `PMUL` and `TBL` on
-AArch64 (as the package's NEON build) and with masks of the bits of each index and `PSHUFB` on
-x86-64. Over GF(16) the keys of uov-Is keep their encodings, two elements a byte, and so do the
-vectors of key generation, signing and the public map of the compressed key: a byte is looked up by
-its two nibbles as over GF(256), in a table whose halves hold the products moved to either nibble,
-so that one byte gives the products of both its elements. The table of a GF(16) scalar is the
-carry-less products reduced modulo x⁴ + x + 1 by one more `TBL` on AArch64, and on x86-64
-`EXP[(LOG c + LOG i) mod 15]`, looked up by `PSHUFB`. The expanded public key keeps its rows one
-element a byte, as `PublicKey::row` gives them, and its public map looks each byte up once. The
-portable path of other targets multiplies without tables, eight bytes at a time in a `u64`, and its
-elimination is the reference's. `RUSTFLAGS='--cfg quadric_uov_backend="portable"'` forces that path,
-and the `aes` crate, on every target, and `"ssse3"` keeps x86-64 from AVX2 and VAES: a configuration
-of the final build, for testing these paths on processors that have more. The masks that select the
-multiples of a vector pass through an optimization barrier (`core::hint::black_box`): without it,
-LLVM turned the mask of the top bit of the scalar into a branch on x86-64, as its assembly showed.
-Secret keys compare without an early exit (`subtle`).
+them), or else, on x86-64 processors without SSSE3 and on 32-bit x86 targets with SSE2 (`i686`),
+SSE2, which multiplies each byte bit by bit: the sign of the byte (`PCMPGTB` against zero) selects
+(`PAND`) the multiple of the scalar by that bit's power of x, an exclusive or adds it, the next bit
+comes to the top as the byte is added to itself (`PADDB`), and the multiples are doublings in
+registers, sixteen bytes at a time, without lookups and without a test of a scalar bit, with or
+without `constant-time`. Inputs that do not fill a vector are copied into a zeroed buffer first. The
+elimination and the tables of the products build the table of each scalar in registers too, with
+`PMUL` and `TBL` on AArch64 (as the package's NEON build) and with masks of the bits of each index
+and `PSHUFB` on x86-64. Over GF(16) the keys of uov-Is keep their encodings, two elements a byte,
+and so do the vectors of key generation, signing and the public map of the compressed key: a byte is
+looked up by its two nibbles as over GF(256), in a table whose halves hold the products moved to
+either nibble, so that one byte gives the products of both its elements. The table of a GF(16)
+scalar is the carry-less products reduced modulo x⁴ + x + 1 by one more `TBL` on AArch64, and on
+x86-64 `EXP[(LOG c + LOG i) mod 15]`, looked up by `PSHUFB`. The expanded public key keeps its rows
+one element a byte, as `PublicKey::row` gives them, and its public map looks each byte up once. The
+portable path of other targets (`i586`, 32-bit Arm, RISC-V, WebAssembly) multiplies without tables,
+eight bytes at a time in a `u64`, and its elimination is the reference's. `RUSTFLAGS='--cfg
+quadric_uov_backend="portable"'` forces that path, and the `aes` crate, on every target, `"sse2"`
+keeps x86-64 from SSSE3 and above and gives the stream of the public seed to the `aes` crate as
+well, `"ssse3"` keeps it from AVX2 and VAES, and `"avx2"` from AVX-512 and GFNI: a configuration of
+the final build, for testing these paths on processors that have more. The `aes` crate still detects
+AES-NI and VAES at run time, unless its own `--cfg aes_backend="soft"` is set too. The masks that
+select the multiples of a vector pass through an optimization barrier (`core::hint::black_box`):
+without it, LLVM turned the mask of the top bit of the scalar into a branch on x86-64, as its
+assembly showed. Secret keys compare without an early exit (`subtle`).
+
+On x86-64 processors with AVX-512 (F, BW and VL) and GFNI, detected at run time with the feature
+`std`, the products over GF(256) and over GF(16) packed take the Galois-field instructions instead
+of tables, and those over GF(16) one element a byte stay `VPSHUFB` lookups. Over GF(256), the field
+of AES and of this crate, `VGF2P8MULB` multiplies by the scalar in every byte. Over GF(16) packed,
+`VGF2P8AFFINEQB` applies the 8 × 8 bit matrix of the scalar, which multiplies both elements of a
+byte at once, as the GFNI build of the MAYO package does. The matrix of a scalar is picked from the
+sixteen in two registers by `VPERMT2Q`, whose index is the scalar, and the tables of key generation,
+signing and the public map keep it, so that a product loads it from a fixed address. The elimination
+inverts its pivot over GF(256) by `VGF2P8AFFINEINVQB`, and that of uov-Is multiplies its rows by
+`VGF2P8AFFINEQB`. Vectors below 128 bytes take 256-bit registers and longer ones 512-bit registers.
+The last register of a block of a vector that does not fill it is the one that ends the block,
+overlapping the register before, and blocks shorter than a register (a short vector, or the last
+block of a long one, such as the last 16 bytes of the rows of 1,936 bytes in key generation of
+uov-Ip) are loaded and stored under masks of their lengths (`VMOVDQU8`), as are no rows of the
+elimination, which steps through 32 and 16 bytes. Valgrind 3.26 stops at these instructions, and the
+processor that it emulates reports neither AVX-512 nor GFNI, so on processors that have them the
+constant-time check under Memcheck runs the AVX2 path.
+
+The instructions that x86-64 and 32-bit x86 apply to secrets are checked instead, in twenty-two
+builds: `tools/doit/doit.py` builds a program of every operation on secrets (`tools/doit/driver.rs`)
+for x86-64 Linux with `-C target-cpu` set to `x86-64` (the default), `x86-64-v3`, `x86-64-v4`,
+`znver3`, `znver4` and `sapphirerapids`, and for i686 Linux with its own processor, `znver3` and
+`haswell`, and for both with their default processor, one codegen unit and fat link-time
+optimization (`lto = "fat"`), as many applications build theirs, the crate inlined into the program,
+each with the default features and with `constant-time`, with the dependencies of `Cargo.lock`, in
+cargo's release profile pinned by `--config` whatever the environment says (but a configuration
+file's `[profile.release.package.*]`, `build.rustc` and `build.rustc-wrapper`, which it does not
+override), disassembles it, and follows from these operations every call and jump and every code
+address that a function loads, which it may call (on i686 only the addresses that it loads relative
+to the global offset table in a function that gets that from `__x86.get_pc_thunk.bx`, and not those
+of the slots of R_386_RELATIVE, whose addend objdump does not show: a function that only such an
+address reaches would go unchecked there). It decodes the jump tables of LLVM's x86-64 form from the
+read-only data, whose cases are then jumps within their function, and a call or a jump through a
+register or a stack slot goes where the function's own instructions put an address into it, followed
+back along every path (the fall-through, the direct jumps, the cases of the decoded tables, and from
+every call and every jump that it does not decode to the landing pads and anything else that nothing
+reaches) through moves and spills. One that this does not resolve is a finding, as is a line that
+objdump cannot decode or the script cannot read: in the twenty-two builds every call and jump
+through a register resolves, and the i686 builds have none in the functions checked. Every function
+so reached, less those that see no secret (panics and the formatting of their messages, the
+allocator, the detection of the processor's features, the expansion of the public seed), may hold
+only the instructions of Intel's list of data operand independent timing instructions (ID 768547,
+updated 2026-02-23, in XED's names: SSE2's scalar `movsd` and `cmpsd` are `MOVSD_XMM` and
+`CMPSD_XMM` there and not on it, its `MOVSD` and `CMPSD` the string instructions, the forms with the
+prefix `lock` are `ADD_LOCK` and so on, none on it, and EVEX's `VPCMPD` with the predicate 0, which
+GNU objdump writes as `vpcmpeqd`, as it writes the listed `VPCMPEQD`, is told from it by its bytes),
+jumps, calls and returns, instructions that compute nothing (`NOP`, `ENDBR64`, and `INT3` and `UD2`,
+which never run), and plain moves: Intel lists `MOVUPS`, `MOVAPS` and the VEX and EVEX forms of the
+integer moves, but not every encoding of the floating-point moves, which LLVM picks to copy vectors
+of any type, and this crate judges that `VMOVUPS` and `VMOVAPS`, the VEX and EVEX encodings of the
+listed `MOVUPS` and `MOVAPS`, copy their bits as these do in their forms without a mask register
+(under one, merging or zeroing, such a move is a blend, which would need an entry of its own, per
+function and pinned with its reason: no build has one), that SSE2's `movsd` between an XMM register
+and memory, a load or a store of eight bytes, the legacy encoding of the listed `VMOVSD`, moves its
+bits as `VMOVSD` does (LLVM takes it for the pieces of eight bytes of the copies of memory on i686
+with SSE2, where the builds for `znver3` and `haswell` take `VMOVSD`), its form between two
+registers, which merges into the low half, and `cmpsd` staying findings, and that `VXORPS` of a
+register with itself zeroes it whatever it held. The double-precision moves (`MOVUPD`, `MOVAPD` and
+their VEX forms), which Intel does not list either, are not admitted: no build applies one to a
+secret. The divisions of public lengths are admitted in the functions and the numbers that
+`tools/doit/pinned.txt` fixes for each build. A call may leave the binary only for the C library's
+`memcpy`, `memmove`, `memset` and `bzero`, which copy and fill buffers (their code is the host's and
+outside the audit), its allocator (`malloc`, `calloc`, `posix_memalign` and `free`, into which LTO
+inlines Rust's) and `getauxval` (the detection of the processor's features, which LTO inlines),
+`_Unwind_Resume`, which a panic reaches, and `bcmp` (`memcmp` on AArch64 with LTO) on the names of
+the parameter sets, in one function. A function that uses 256- or 512-bit registers may hold no
+legacy SSE encoding, nor call a function that holds one where a 256- or 512-bit instruction reaches
+the call without `VZEROUPPER` or a call between (the transition penalty of Intel's processors, which
+AMD's timings do not show). A build fails the audit as well when it reaches less than the functions
+and the instructions that `tools/doit/functions.txt` requires, or when an instance of those
+functions comes or goes. With the tables decoded, three calls through a register in the signing over
+GF(256) from a compressed key in the two builds with LTO for x86-64, which wipe and free the buffers
+of an attempt whose linear system has no solution, resolve to the C library's `free`: before, the
+cases of the function's jump tables counted as reached from every call and jump of the function,
+which took the search through the products before them, where the register points into a vector. In
+all twenty-two builds, with rustc 1.100.1 (GNU objdump 2.42, 2026-12-14), the audit finds nothing
+beyond these admissions, among them, pinned per function, the `movsd` loads and stores of the four
+builds for i686 with its own processor (with and without LTO and `constant-time`): 440 in 35
+functions without LTO and 360 in 30 with it, in each feature set, none between registers, in the
+copies of keys, seeds and signatures among others. In 0.2.4 an earlier form of the audit, in the
+fourteen builds that it then had (all but the tuned i686 ones and those with LTO, rustc 1.100.1),
+found on secrets `VXORPS` in every x86-64 build (in the products of the AVX2 path in all twelve, in
+its eliminations without `constant-time`, and in key generation, signing and the `shake` crate's
+sponge in the builds for processors with AVX2), calls of the C library's `bcmp` on the components of
+secret keys in every build without `constant-time`, calls through registers that it could not follow
+(not examined) in the five x86-64 builds for processors with AVX2 without `constant-time`, BMI1's
+`BEXTR` in those for `znver3` and `znver4`, SSE4a's `INSERTQ` in those for `znver3`, AVX-512 VBMI's
+byte permutes `VPERMI2B` and `VPERMT2B` in those for `znver4` and `sapphirerapids` and `VPERMB` in
+those for `sapphirerapids` (the unpacking of GF(16) vectors, their tables, the solver of uov-Is),
+AVX-512 FP16's `VMOVSH` in the one for `sapphirerapids` without `constant-time`, and `VXORPD` in the
+one for `znver4` with `constant-time`: in the i686 build with `constant-time` it found only calls of
+`bcmp` on the public names of the parameter sets, which every build makes (the CHANGELOG counts each
+build's). The crate now unpacks and packs GF(16) vectors with SSE2, has a sponge and a
+Keccak-f\[1600\] of its own on x86-64 and 32-bit x86 (the `keccak` crate dispatches from 0.2.3 on at
+run time to code that the audit of `Cargo.lock`'s 0.2.2 does not see), adds sums back to memory by
+`VPXOR` written out, multiplies in GF(256) and GF(16) by integer products of spread bits rather than
+tests of single bits, compares secret keys without `constant-time` eight bytes at a time, and passes
+values through optimization barriers where LLVM chose these instructions, and where it could choose
+TBM's `BLCIC` for the processors `bdver2` to `bdver4`, which no build audits (an empty `asm!` that
+takes the value in a register, and `core::hint::black_box` in a `const fn`): on targets other than
+x86-64 and 32-bit x86 the barriers are the identity. The audit checks instructions, not whether a
+branch or an address depends on a secret, the constant-time check's question. It covers these
+twenty-two builds and no others: not other rustc versions or dependency versions than
+`Cargo.lock`'s, not the other sets of features (without `std`, `signature`, `ctgrind`), nor builds
+without `std` that enable target features, nor `--cfg quadric_uov_backend`, nor other profiles
+(debug, `opt-level` `s` or `z`, thin LTO, fat LTO or one codegen unit for the other processors,
+`panic = "abort"`) or target processors, nor the functions that a caller compiles in its own crate:
+the generic ones (`keygen` and `sign` with the caller's generator, the traits of the feature
+`signature`) and the `#[inline]` ones of `field` and `field16`, whose instructions that crate's
+compiler chooses, nor the public functions that the driver does not call on secrets:
+`field::portable::dot_entries`, and `field::MulTable::mul`, which is for public operands only (the
+accessors and `Debug` compute nothing on them). Intel describes the timing of the listed
+instructions as independent of their data on its processors from Ice Lake on (and Gracemont on) only
+with DOIT mode enabled, the bit DOITM of IA32_UARCH_MISC_CTL (MSR 1B01H), which privileged software
+sets, and says that software "may assume" it on earlier processors (Intel's guidance, ID 768873).
+The AVX-512 path needs GFNI, which came with Ice Lake, so it runs only where DOITM applies. The
+AVX2, SSSE3 and SSE2 paths also run on earlier processors, AVX-512 ones among them (Skylake-SP and
+Skylake-X, Cannon Lake, Cascade Lake, Cooper Lake), where the listed timing may be assumed without
+it. This crate cannot set the bit, and whether an operating system does was not checked. The list
+says nothing of AMD's processors, on which the paths were measured, nor of power or frequency.
 
 Key generation, the expansion of a secret seed, signing and the comparison of secret keys run with
 Arm's DIT set where the processor has it (side-channel-toolkit's `dit`: FEAT_DIT known at compile
@@ -167,14 +311,34 @@ a speculation barrier, and restored on return. With DIT set, Arm requires the ti
 data-independent-time instruction not to depend on its data (Arm Architecture Reference Manual, DDI
 0487 M.d, section B1.5.6 and the operational information of each instruction), and every instruction
 that these operations apply to secrets is one, `TBL` included: the vector instructions, the moves,
-loads, stores and arithmetic of general-purpose registers, and the SHA3 instructions of SHAKE256, as
-the assembly of the release build for aarch64-apple-darwin showed (checked on 2026-12-01, and again
-on 2026-12-04 for the vector elimination, whose `PMUL`, `SHL` and `LD1R` are data-independent-time
-instructions too). The build also uses instructions outside that list, `UDIV` on lengths, `FMOV` in
-the key schedule of AES for the public seed and branches on counters, but only on public values. On
-Apple's M3 DIT also turned off the data memory-dependent prefetcher in the measurements of the
-GoFetch authors (USENIX Security 2024). A guard costs about 31 ns on the M4, a nested one 1 ns.
-Without DIT, whether `TBL` takes the same time for all data is up to the processor.
+loads, stores and arithmetic of general-purpose registers, and the SHA3 instructions of SHAKE256.
+`tools/doit/doit.py --aarch64` checks this, compile only, in six builds with `constant-time` for
+aarch64-apple-darwin and aarch64-unknown-linux-gnu: the library in the release profile (sixteen
+codegen units), with its own products and with `--cfg quadric_uov_backend="portable"`, every
+function of it, and the driver with one codegen unit and fat LTO, the functions that its operations
+reach. Every instruction must be one whose description in the manual says that it is a
+data-independent-time instruction (`tools/doit/arm-dit.txt`), a branch, a system instruction or one
+without data (`MRS` and `MSR` of DIT alone), or an exception of `tools/doit/allow.txt`, pinned per
+function (`UDIV` on lengths), in the functions that see secrets: as on x86 it leaves out panics, the
+allocator and the AES-128-CTR of the public seed, whose key schedules and software AES move words by
+`FMOV`. An instruction with an operand of SVE or SME (a z, p or za register), which the list read
+here does not cover, is a finding, and every label of the assembly is read, a function's whatever
+its suffix. Outside x86 that stream is inlined, and on macOS its key schedule with it, so the audit
+pins the schedule's `FMOV` where the build with LTO for macOS has it: once in the expansion of `P1`
+and `P2` and four times in the verification with the compressed key. In all six builds, with rustc
+1.100.1 (2026-12-14), it finds nothing else. It finds in 0.2.4, in all four builds of the library,
+two `FMOV` between general and vector registers in each of `gf16::packed_table` (the tables of the
+vinegar values in signing) and `solve_in::<Gf16>` (the elimination over GF(16)), functions that only
+the portable products call, so on targets with NEON only with `--cfg
+quadric_uov_backend="portable"`: LLVM vectorized the loop of masks of GF(16)'s product there. The
+products of GF(16) are now the integer product of spread bits on AArch64 too, as on x86 (other
+targets keep the loop of masks, as their multiplies may take a time that depends on their operands),
+and its tables Horner's rule on words. An earlier check of this kind read the assembly that rustc
+writes as one codegen unit when no number of units is given, which is not the release build's: it
+saw these two functions only with the portable products. On Apple's M3 DIT also turned off the data
+memory-dependent prefetcher in the measurements of the GoFetch authors (USENIX Security 2024). A
+guard costs about 31 ns on the M4, a nested one 1 ns. Without DIT, whether `TBL` takes the same time
+for all data is up to the processor.
 
 Signing retries exactly when a linear system is singular, which reveals the number of attempts,
 as in the reference. Memcheck checks the build that it runs, on the inputs that it runs: it does
@@ -185,32 +349,35 @@ multiplication table (side-channel-toolkit's `wipe`): the secret key over its wh
 compressed secret key and the `O` it expands to sign, the vinegar vector and its tables, the linear
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
-and signing then overwrite 8 KiB of stack below their frames, two and a half to three times what
-they use (at most 3,176 bytes on x86-64 with AVX2, for key generation of uov-Ip with
-`constant-time`, and 2,928 on AArch64 macOS, for signing uov-Is from the seed, as the test
-`stack_wipe_covers_the_operations` measures them), which held copies of secrets that no type owns.
-Wiping is best effort: the compiler may copy a secret where no wiped object reaches.
+and signing then overwrite 8 KiB of stack below their frames, more than twice what they use (at most
+3,744 bytes on x86-64 with AVX2 and 2,872 with AVX-512 and GFNI, for signing uov-Is from the seed
+with `constant-time`, 2,744 on 32-bit x86 (SSE2), and 2,928 on AArch64 macOS, for signing uov-Is
+from the seed, as the test `stack_wipe_covers_the_operations` measures them), which held copies of
+secrets that no type owns. Wiping is best effort: the compiler may copy a secret where no wiped
+object reaches.
 
 ## Features
 
 `std` and `zeroize` are on by default, and `constant-time` is off since it costs time:
 
-* `std`: the standard library, which detects at run time AVX2, SSSE3, AES-NI and VAES on x86-64,
-  the AES instructions on AArch64, and DIT (side-channel-toolkit's `std`). Without it the crate is
+* `std`: the standard library, which detects at run time AVX-512 (F, BW and VL), GFNI, AVX2,
+  SSSE3, AES-NI and VAES on x86-64, the AES instructions on AArch64, and DIT (side-channel-toolkit's
+  `std`). Without it the crate is
   `no_std` and needs only `alloc`, and it uses what the target enables at compile time, for
   example with `-C target-feature=+avx2,+aes`. CI builds it for `aarch64-unknown-none` (NEON),
   `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
 * `constant-time`: the measures that cost time. These are Arm's DIT around the computations on
   secrets, the masked pivot search of the Gaussian elimination, the comparison of secret keys
   without an early exit, and the products without tables of the portable path (every product on
-  targets with neither NEON nor SSSE3, whose elimination is the reference's, and `field::scale`).
+  targets with neither NEON nor SSE2, whose elimination is the reference's, and `field::scale`).
   Without it no guard sets DIT, the elimination adds rows below a zero pivot only until it is not
   zero, keys compare with early exits, and the portable products read 32-byte tables at addresses
   given by the data. The vector paths, the scalar product and inverse, and the barriers on masks
   stay. Enable it wherever an attacker can time the signer.
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
   temporaries of signing, the overwriting of the stack after key generation, the expansion of a
-  seed and signing, and the sponge (`shake/zeroize`). Explicit calls (`Zeroize::zeroize`) and the
+  seed and signing, and the sponge (this crate's on x86-64 and 32-bit x86, `shake/zeroize`
+  elsewhere). Explicit calls (`Zeroize::zeroize`) and the
   `Zeroizing` encodings that the API returns wipe either way, so that no type depends on the
   feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
@@ -218,13 +385,16 @@ Wiping is best effort: the compiler may copy a secret where no wiped object reac
 * `signature` (off by default): the traits of the `signature` crate 3.0 (see Usage), with the
   crate re-exported as `quadric_uov::signature`. It needs `alloc` only, so it builds without `std`.
 
-`Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx2`, `Ssse3`
-or `Portable`. To force the portable products, and the `aes` crate in place of the AES
-instructions, build with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'`, and `"ssse3"` keeps
-x86-64 from AVX2 and VAES. It is a configuration of the final build, as the `aes` crate's
-`--cfg aes_backend="soft"`, not a feature, so that no dependency can slow down every user of the
-crate. The outputs are the same, and CI runs the known answers and the constant-time check with
-each.
+`Backend::selected()` tells which code multiplies on the running processor: `Neon`, `Avx512`,
+`Avx2`, `Ssse3`, `Sse2` or `Portable`. To force the portable products, and the stream of the public
+seed on the `aes` crate, build with `RUSTFLAGS='--cfg quadric_uov_backend="portable"'`, `"sse2"`
+keeps x86-64 from SSSE3 and above (and gives the stream to the `aes` crate as well), `"ssse3"` from
+AVX2 and VAES, and `"avx2"` from AVX-512 and GFNI. The `aes` crate detects AES-NI and VAES at run
+time unless its own `--cfg aes_backend="soft"` is set too. It is a configuration of the final build,
+as the `aes` crate's `--cfg aes_backend="soft"`, not a feature, so that no dependency can slow down
+every user of the crate. The outputs are the same, and CI runs the known answers and the
+constant-time check with `"ssse3"`, `"sse2"` and `"portable"` (`"sse2"` with `--cfg
+aes_backend="soft"` runs the software AES too).
 
 ## Minimum Rust version
 
@@ -340,6 +510,123 @@ uov-V is where the key sits: this version starts its matrices at a multiple of 1
 0.2.2 keeps them where the allocator puts them, which moved its signing of uov-III between 65 and
 75 µs over eight placements of the key on the same machine, and glibc by default puts them at one of
 the slowest.
+
+On x86-64 with AVX-512 and GFNI the crate was measured on an AMD EPYC 9B14 (Zen 4), a Google Cloud
+c3d-standard-8 instance that ran nothing else (Ubuntu 26.04, rustc 1.100.1, gcc 15.2, 2026-12-13),
+before the hardening of the audited builds (Side channels). Against the code before it, alternated
+call by call in one process in the same way, a first form of the hardened code took 0.97 to 1.01
+times the time of every operation there, but the expansion of a uov-Is public key, 0.93. The final
+form was measured only on the AMD EPYC Milan of the AVX2 path: every operation took 0.95 to 1.02
+times its time before, but the verification of uov-Is with the expanded key, 1.07 (1.065 to 1.094 in
+each of seven processes). The kernels of one sum have since lost the bounds check of each entry's
+table, after which that verification takes 0.84 times the instructions of 0.2.4 (Against 0.2.4,
+below). Within one binary the two versions sit at different addresses, which moved an A/B of
+identical code in an earlier round by up to 10 % for one operation. The table below is of the code
+before it, each process pinned to one core whose other hardware thread stayed idle, glibc's
+thresholds raised as above. The AVX-512 path ran in one process with the AVX2 path, a copy of the
+same sources with the detection of AVX-512 turned off under another crate name, the two alternated
+call by call for one second of calls a side per operation. The table gives the median, over five
+such processes with the order of the sets rotated, of each side's median. The C columns are the
+package's AVX2 and GFNI builds (`Optimized_Implementation/avx2` and `gfni`, gcc 15.2 `-O3` with the
+flags of their Makefiles and with `-march=native`, the faster of the two in each cell), the median
+of three runs of `tools/bench/bench_ref.c`, each the median of 50 key generations and 2000
+signatures and verifications.
+
+| AMD EPYC 9B14 | AVX2 path | AVX-512 path | AVX-512 / AVX2 | C AVX2 | C GFNI |
+|---|---|---|---|---|---|
+| uov-Ip key generation | 426.7 µs | 228.4 µs | 0.535 | 607.8 µs | 379.4 µs |
+| uov-Ip expansion of the secret key | 282.8 µs | 152.3 µs | 0.539 |  |  |
+| uov-Ip expansion of the public key | 19.1 µs | 18.3 µs | 0.955 |  |  |
+| uov-Ip signing (expanded key) | 16.9 µs | 9.6 µs | 0.570 | 21.0 µs | 13.8 µs |
+| uov-Ip signing from the seed | 60.8 µs | 36.6 µs | 0.602 | 100.2 µs | 90.5 µs |
+| uov-Ip verification (expanded key) | 13.2 µs | 7.0 µs | 0.532 | 16.3 µs | 16.3 µs |
+| uov-Ip verification (compressed key) | 31.0 µs | 23.7 µs | 0.765 | 46.5 µs | 46.3 µs |
+| uov-Is key generation | 586.3 µs | 360.4 µs | 0.615 | 718.2 µs | 484.5 µs |
+| uov-Is expansion of the secret key | 354.0 µs | 243.9 µs | 0.689 |  |  |
+| uov-Is expansion of the public key | 38.3 µs | 36.3 µs | 0.948 |  |  |
+| uov-Is signing (expanded key) | 16.2 µs | 10.4 µs | 0.640 | 18.7 µs | 16.2 µs |
+| uov-Is signing from the seed | 60.2 µs | 41.5 µs | 0.689 | 99.5 µs | 89.1 µs |
+| uov-Is verification (expanded key) | 13.4 µs | 12.1 µs | 0.902 | 12.0 µs | 12.2 µs |
+| uov-Is verification (compressed key) | 33.7 µs | 24.8 µs | 0.737 | 49.6 µs | 49.6 µs |
+| uov-III key generation | 2,540 µs | 1,298 µs | 0.511 | 3,376 µs | 2,107 µs |
+| uov-III expansion of the secret key | 1,715 µs | 873.6 µs | 0.509 |  |  |
+| uov-III expansion of the public key | 71.3 µs | 63.4 µs | 0.889 |  |  |
+| uov-III signing (expanded key) | 55.3 µs | 29.1 µs | 0.526 | 60.0 µs | 44.3 µs |
+| uov-III signing from the seed | 201.3 µs | 125.2 µs | 0.622 | 328.3 µs | 295.5 µs |
+| uov-III verification (expanded key) | 41.8 µs | 22.9 µs | 0.548 | 49.5 µs | 49.2 µs |
+| uov-III verification (compressed key) | 105.3 µs | 77.8 µs | 0.739 | 179.1 µs | 178.5 µs |
+| uov-V key generation | 6,452 µs | 3,398 µs | 0.527 | 9,068 µs | 4,893 µs |
+| uov-V expansion of the secret key | 4,026 µs | 2,176 µs | 0.540 |  |  |
+| uov-V expansion of the public key | 162.8 µs | 143.5 µs | 0.881 |  |  |
+| uov-V signing (expanded key) | 108.3 µs | 58.4 µs | 0.539 | 118.1 µs | 77.8 µs |
+| uov-V signing from the seed | 420.3 µs | 273.6 µs | 0.651 | 654.2 µs | 531.7 µs |
+| uov-V verification (expanded key) | 70.4 µs | 45.7 µs | 0.649 | 89.7 µs | 89.5 µs |
+| uov-V verification (compressed key) | 218.8 µs | 166.2 µs | 0.759 | 395.8 µs | 396.4 µs |
+
+The AVX-512 path takes 0.51 to 0.77 times the AVX2 path's time in every operation but two: the
+expansion of the public key, AES-128-CTR on 512-bit VAES, 0.88 to 0.96, and the verification of
+uov-Is with the expanded key, 0.90, whose rows of one element a byte take one `VPSHUFB` a register
+on either path. In each cell the ratios of the five processes span at most 0.07, but for that
+verification of uov-Is, 0.88 to 0.98. Against the faster of the package's builds on the same machine
+this crate takes 0.40 to 0.75 times the time in every cell but that verification of uov-Is, 1.01
+times the AVX2 build's (12.1 against 12.0 µs), for the bucketed public map described above. The
+package's GFNI build, whose products and elimination over GF(256) use `GF2P8MULB` and over GF(16)
+`GF2P8AFFINEQB`, is its faster build in key generation and signing, and within 2 % of its AVX2 build
+in verification. Built with `--cfg quadric_uov_backend="avx2"`, this version and 0.2.4 take the same
+time within 2 % on that machine, but for key generation of every set and the expansion of a secret
+key of uov-Ip, uov-III and uov-V, where this version takes 0.88 to 0.98 times the time (three
+processes, alternated as above). In a binary with both versions, their AVX2 elimination and products
+by one scalar have the same mnemonics in the same counts, their sums of products the same but for
+the branches, and their sums of several outputs at once, behind key generation and the expansion of
+a secret key, other counts: the macro that makes them for every backend now also makes the AVX-512
+ones.
+
+Against 0.2.4, both versions in one process and their calls alternated as above (2026-12-13, rustc
+1.100.0 on x86 and 1.100.1 on the M4, seven processes on x86 and five on the M4, the ratio of the
+medians of this version to 0.2.4's in every operation of every set, without and with
+`constant-time`):
+
+* AVX-512 and GFNI (AMD EPYC 9B14), where 0.2.4 takes its AVX2 path: 0.49 to 0.97, the expansion of
+  the public key 0.88 to 0.95, measured before the kernels lost the bounds checks below (their loops
+  spill nothing either way and are two instructions an entry shorter now, not timed since).
+* AVX2 (AMD EPYC Milan): 0.93 to 1.07 without `constant-time` and 0.92 to 1.03 with it, against an
+  A/A run of this version and a copy of itself of 0.98 to 1.02 and 0.99 to 1.06. Every operation
+  takes at most 1.005 of 0.2.4's time but three. The verification of uov-Is with the expanded key
+  without `constant-time` takes 1.07 (with it 1.00), with 0.84 times 0.2.4's instructions
+  (Cachegrind) and the key at the same alignment, where 0.2.4 itself took 16.8 µs in one build and
+  19.3 µs in the other for the same code: the placement of the code. The expansion of the public key
+  of uov-Ip with `constant-time` takes 1.03 (without it 1.00), the same AES code, and the expansion
+  of the secret key of uov-Is 1.01 (0.99 to 1.07 in the seven processes). With the kernels' bounds
+  check of each entry's table this verification took 6 % more instructions than 0.2.4: the kernels
+  of one sum now go without it. Those of several sums keep it on AVX2 and SSSE3, where without it
+  LLVM spilled a register in every entry, and reload two table offsets an entry from the stack that
+  0.2.4 keeps in registers: key generation and the expansion of the secret key of uov-Is, uov-III
+  and uov-V take 1.3 to 3.4 % more instructions than 0.2.4, and 0.97 to 1.01 of its time.
+* SSSE3 (forced with `"ssse3"`, both versions on it): 0.93 to 1.07 with and without the feature. Key
+  generation and the expansion of the secret key of uov-Is, uov-III and uov-V take 1.05 to 1.07
+  (every process 1.05 or more): the SSSE3 kernel of four sums of two vectors stores a register to
+  the stack and loads it back in every entry, which 0.2.4's compiled form of the same code does not.
+  The verification of uov-Is takes 1.05, its loop one instruction shorter than 0.2.4's and without a
+  spill (not explained).
+* x86-64 without SSSE3 (forced with `"sse2"`, against 0.2.4's portable products, which it takes
+  there): 0.19 to 0.81 without `constant-time` and 0.14 to 0.94 with it, the expansion of the public
+  key 0.59 to 1.00.
+* i686 (SSE2, against 0.2.4's portable products): 0.22 to 0.95 without `constant-time` and 0.24 to
+  0.92 with it, the expansion of the public key, the AES of the public seed, 0.96 to 1.03.
+* The Apple M4 (NEON): 0.96 to 1.03 without and with `constant-time`, against an A/A run of 0.98 to
+  1.01. Key generation and the expansion of the secret key take 0.99 of 0.2.4's time in every set
+  (1.02 to 1.04 for uov-Is before the kernels lost the bounds check), the verifications 0.96 to 1.01
+  and signing 0.96 to 1.01. The expansion of the public key takes 1.00 to 1.03, with 0.2.4's
+  instructions (1.000 to 1.009, `/usr/bin/time -l`) and an A/A run of 0.98 to 0.99 for it: the
+  placement of the same AES-128-CTR loop (1.02 to 1.04 before the stream of the public seed was
+  inlined again outside x86).
+
+On 32-bit x86 (i686, with SSE2) and on x86-64 processors without SSSE3 this version multiplies with
+SSE2 where 0.2.4 took the portable products. The portable products, which `--cfg
+quadric_uov_backend="portable"` forces, pass words through optimization barriers on x86 (Side
+channels): with `constant-time` they take 1.03 to 1.9 times 0.2.4's time on x86-64 (one noisier cell
+2.8) and 1.3 to 4.8 times on i686, and without it 0.55 to 1.18 times on x86-64 and 0.89 to 1.08 on
+i686.
 
 ## License
 

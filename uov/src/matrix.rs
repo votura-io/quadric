@@ -218,9 +218,17 @@ pub(crate) fn solve<F: Field>(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Opt
                 Backend::Ssse3(token) => return unsafe { solve_packed_ssse3(token, m, l, rhs) },
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 Backend::Avx2(token) => return unsafe { solve_packed_avx2(token, m, l, rhs) },
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                Backend::Avx512(token) => return unsafe { solve_packed_avx512(token, m, l, rhs) },
+                // one element a byte, below
+                #[cfg(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2"
+                ))]
+                Backend::Sse2(_) => {}
             }
         }
-        // the portable path, and sizes that uov-Is does not have: one element a byte
+        // the portable path and SSE2, and sizes that uov-Is does not have: one element a byte
         let l = Scratch::from_vec(crate::gf16::unpack(l));
         let rhs = Scratch::from_vec(crate::gf16::unpack(rhs));
         return solve::<gf256::Gf16>(b, m, &l, &rhs);
@@ -234,7 +242,24 @@ pub(crate) fn solve<F: Field>(b: Backend, m: usize, l: &[u8], rhs: &[u8]) -> Opt
         Backend::Ssse3(token) => unsafe { solve_ssse3::<F>(token, m, l, rhs) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         Backend::Avx2(token) => unsafe { solve_avx2::<F>(token, m, l, rhs) },
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Backend::Avx512(token) => unsafe { solve_avx512::<F>(token, m, l, rhs) },
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        Backend::Sse2(token) => solve_sse2::<F>(token, m, l, rhs),
     }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+/// [`solve_rows`] with the row operations of SSE2, a function of its own as for the other backends.
+#[inline(never)]
+fn solve_sse2<F: Field>(token: gf256::Sse2, m: usize, l: &[u8], b: &[u8]) -> Option<Vec<u8>> {
+    solve_rows::<_, F>(token, m, l, b)
 }
 
 /// [`solve_rows`] compiled with SSSE3, so that its row operations inline.
@@ -262,6 +287,23 @@ unsafe fn solve_ssse3<F: Field>(
 #[inline(never)]
 unsafe fn solve_avx2<F: Field>(
     token: gf256::Avx2,
+    m: usize,
+    l: &[u8],
+    b: &[u8],
+) -> Option<Vec<u8>> {
+    solve_rows::<_, F>(token, m, l, b)
+}
+
+/// [`solve_rows`] compiled with AVX-512 and GFNI, so that its row operations inline.
+///
+/// # Safety
+/// The processor has AVX-512 F, BW and VL, GFNI and AVX2 (the token's own guarantee, repeated for
+/// the attribute).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+#[inline(never)]
+unsafe fn solve_avx512<F: Field>(
+    token: gf256::Avx512,
     m: usize,
     l: &[u8],
     b: &[u8],
@@ -317,10 +359,18 @@ fn solve_rows<R: Rows, F: Field>(rows: R, m: usize, l: &[u8], b: &[u8]) -> Optio
             for (d, row_j) in (1..).zip(lower.chunks_exact(w)) {
                 z |= u128::from(1 ^ gf256::is_nonzero(row_j[col])) << d;
             }
-            let first = !z & z.wrapping_add(1);
+            // the sum through optimization barriers, a half at a time: `!z & (z + 1)` is the
+            // shape of TBM's `BLCIC` (`bdver2` to `bdver4`), which Intel does not list
+            let next = z.wrapping_add(1);
+            let next = u128::from(crate::opaque::word(next as u64))
+                | (u128::from(crate::opaque::word((next >> 64) as u64)) << 64);
+            let first = !z & next;
             let added = core::hint::black_box(first.wrapping_sub(1) << 1);
             for (d, row_j) in (1..).zip(lower.chunks_exact(w)) {
-                let mask = 0u8.wrapping_sub(((added >> d) & 1) as u8);
+                // the shifted word through an optimization barrier: the shift and the mask
+                // together LLVM made `BEXTR` (`znver3`, `znver4`), which Intel does not list
+                let bit = crate::opaque::word((added >> d) as u64) & 1;
+                let mask = 0u8.wrapping_sub(bit as u8);
                 rows.xor_masked(row_i, &row_j[start..], mask);
             }
         }
@@ -398,6 +448,80 @@ unsafe fn solve_packed_avx2(token: gf256::Avx2, m: usize, l: &[u8], rhs: &[u8]) 
     solve_packed(token, m, l, rhs)
 }
 
+/// [`solve_packed`] compiled with AVX-512 and GFNI, so that its row operations inline.
+///
+/// # Safety
+/// The processor has AVX-512 F, BW and VL, GFNI and AVX2 (the token's own guarantee, repeated for
+/// the attribute).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+#[inline(never)]
+unsafe fn solve_packed_avx512(
+    token: gf256::Avx512,
+    m: usize,
+    l: &[u8],
+    rhs: &[u8],
+) -> Option<Vec<u8>> {
+    solve_packed(token, m, l, rhs)
+}
+
+/// `out[i] = x[i] & 0x0f`, or `x[i] >> 4` with `HIGH` (as long as `out`). On x86-64 and 32-bit x86
+/// eight bytes at a time in general purpose registers, each word through an optimization barrier
+/// ([`crate::opaque`]): a loop of bytes that only loads, masks and stores LLVM may vectorize in the
+/// floating-point domain (`VANDPS`), which Intel does not list.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn nibbles<const HIGH: bool>(out: &mut [u8], x: &[u8]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let (out, x) = {
+        let (out8, out_tail) = out.as_chunks_mut::<8>();
+        let (x8, x_tail) = x.as_chunks::<8>();
+        for (o, w) in out8.iter_mut().zip(x8) {
+            let w = crate::opaque::word(u64::from_le_bytes(*w));
+            let n = if HIGH { w >> 4 } else { w };
+            *o = (n & 0x0f0f_0f0f_0f0f_0f0f).to_le_bytes();
+        }
+        (out_tail, x_tail)
+    };
+    for (e, &b) in out.iter_mut().zip(x) {
+        *e = if HIGH { b >> 4 } else { b & 0x0f };
+    }
+}
+
+/// `out[i] = e[i] | (s[i] & 0x80)`, the multipliers of a step with the masks of the next search,
+/// as [`nibbles`] on x86.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )),
+    allow(dead_code)
+)]
+#[inline(always)]
+fn with_masks(out: &mut [u8], e: &[u8], s: &[u8]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let (out, e, s) = {
+        let (out8, out_tail) = out.as_chunks_mut::<8>();
+        let (e8, e_tail) = e.as_chunks::<8>();
+        let (s8, s_tail) = s.as_chunks::<8>();
+        for ((o, e), s) in out8.iter_mut().zip(e8).zip(s8) {
+            let e = crate::opaque::word(u64::from_le_bytes(*e));
+            let s = crate::opaque::word(u64::from_le_bytes(*s));
+            *o = (e | (s & 0x8080_8080_8080_8080)).to_le_bytes();
+        }
+        (out_tail, e_tail, s_tail)
+    };
+    for (c, (&e, &s)) in out.iter_mut().zip(e.iter().zip(s)) {
+        *c = e | (s & 0x80);
+    }
+}
+
 /// Solves `A x = b` over GF(16) for `m ≤ 64` (even), `A[e][j]` element `e` of the vector
 /// `l[j·m/2..(j + 1)·m/2]` and `b = rhs`, both packed two elements a byte, as the package's AVX2
 /// `gf16mat_GE_64x64` and `gf16mat_BS_64x64` do, on rows of 64 elements (32 bytes) in registers:
@@ -473,9 +597,11 @@ fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Opt
     let mut pivot = [0u8];
     let mut element = [0u8];
 
-    // step 0, the right-hand side apart
+    // step 0, the right-hand side apart. Here and below the bytes gathered from the rows or
+    // scattered to them go through optimization barriers, as LLVM vectorized these loops with
+    // AVX-512 VBMI's byte permutes (`znver4`, `sapphirerapids`), which Intel does not list
     for (c, row) in col.iter_mut().zip(&a.as_chunks::<32>().0[..m]) {
-        *c = row[0] & 0x0f;
+        *c = crate::opaque::byte(row[0]) & 0x0f;
     }
     search(col, searched);
     {
@@ -506,7 +632,7 @@ fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Opt
     let r0 = r[0];
     p.madd::<gf256::Gf16>(&mut r[1..65], &col[1..65], r0);
     for (row, &b) in a.as_chunks_mut::<32>().0.iter_mut().zip(&r[..m]) {
-        row[0] = (row[0] & 0xf0) | b;
+        row[0] = (crate::opaque::byte(row[0]) & 0xf0) | b;
     }
     if m == 2 {
         // step 1 alone
@@ -523,8 +649,8 @@ fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Opt
             .zip(bytes.iter_mut())
             .zip(&a.as_chunks::<32>().0[1..m])
         {
-            *c = row[0] >> 4;
-            *b = row[1];
+            *c = crate::opaque::byte(row[0]) >> 4;
+            *b = crate::opaque::byte(row[1]);
         }
         // bytes[d] is of row 2 + d
         bytes.copy_within(1..65, 0);
@@ -548,10 +674,15 @@ fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Opt
             let Some((row_next, rest)) = lower.split_first_mut() else {
                 break;
             };
-            // column i + 1 after this step, and the search of step i + 1 over it
+            // column i + 1 after this step, and the search of step i + 1 over it: the nibble by
+            // a branch on the parity of the step, which is public, as the shift by a variable
+            // count LLVM vectorized with a mask that AVX-512 VBMI's VPERMB spread
+            // (`sapphirerapids`), an instruction that Intel does not list
             let shift = 4 * ((i + 1) % 2);
-            for (e, &b) in next[..64].iter_mut().zip(&bytes[..64]) {
-                *e = (b >> shift) & 0x0f;
+            if shift == 0 {
+                nibbles::<false>(&mut next[..64], &bytes[..64]);
+            } else {
+                nibbles::<true>(&mut next[..64], &bytes[..64]);
             }
             element[0] = (row_i[i.div_ceil(2) % 32] >> shift) & 0x0f;
             p.madd::<gf256::Gf16>(&mut next[..64], &col[1..65], element[0]);
@@ -562,12 +693,7 @@ fn solve_packed<P: Packed16 + Rows>(p: P, m: usize, l: &[u8], rhs: &[u8]) -> Opt
                 search(next, searched);
                 // the multipliers of rows i + 1 + d with the masks of the search of step i + 1
                 // (of the same rows)
-                for (c, (&e, &s)) in multipliers[1..65]
-                    .iter_mut()
-                    .zip(col[1..65].iter().zip(&searched[..64]))
-                {
-                    *c = e | (s & 0x80);
-                }
+                with_masks(&mut multipliers[1..65], &col[1..65], &searched[..64]);
             } else {
                 multipliers[1..65].copy_from_slice(&col[1..65]);
             }
@@ -642,18 +768,15 @@ fn solve_in<F: Field>(m: usize, l: &[u8], b: &[u8], a: &mut [u8]) -> Option<Vec<
                 // path, which no CI job had run before 0.2.0)
                 let zero_pivot = 1 ^ gf256::is_nonzero(row_i[i]);
                 let mask = core::hint::black_box(0u8.wrapping_sub(zero_pivot));
-                for c in i..w {
-                    row_i[c] ^= row_j[c] & mask;
-                }
+                // as `add` adds, which keeps x86-64 from `VXORPS`
+                gf256::add_masked(&mut row_i[i..w], &row_j[i..w], mask);
             }
             #[cfg(not(feature = "constant-time"))]
             {
                 if row_i[i] != 0 {
                     break;
                 }
-                for c in i..w {
-                    row_i[c] ^= row_j[c];
-                }
+                gf256::add(&mut row_i[i..w], &row_j[i..w]);
             }
         }
         let pivot = row_i[i];
@@ -766,8 +889,9 @@ mod tests {
                 let p2 = random_vector::<F>(&mut rng, p.p2_len());
                 let o = random(&mut rng, &p, p.o_len());
                 let vinegar = random(&mut rng, &p, p.v());
-                let vt = Backend::Portable.tables::<F>(&vinegar);
                 let run = |b: Backend| {
+                    // each backend's tables, which serve that backend (`Backend::tables`)
+                    let vt = b.tables::<F>(&vinegar);
                     let mut p3 = vec![0u8; F::bytes(p.p3_len())];
                     let s = s_of::<F>(b, &p, &p1, &p2, &o, Some(&mut p3));
                     assert_eq!(s, s_of::<F>(b, &p, &p1, &p2, &o, None), "{b:?}");

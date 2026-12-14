@@ -9,30 +9,84 @@
 //! instructions (`TBL`), which read registers, not memory (crate docs, "Side channels"). The row
 //! operations of the vector elimination ([`Rows`]) build the table of their scalar in registers as
 //! well. Inputs shorter than sixteen bytes, [`scale`], and the [`portable`] path of other targets
-//! (available on AArch64 for the tests) multiply without tables instead, eight bytes at a time in
-//! a `u64` (`swar`). The paths compute the same bytes (tested). [`MulTable::mul`] itself reads the
-//! table in memory and is for public operands only.
+//! (available on AArch64 for the tests) multiply without tables instead, eight bytes at a time in a
+//! `u64` (`swar`). On x86-64 with AVX-512 and GFNI the products over GF(256) and over GF(16) packed
+//! need no tables: `VGF2P8MULB` multiplies in this very field, and over GF(16) packed
+//! `VGF2P8AFFINEQB` applies the matrix of the scalar to both nibbles of a byte. GF(16) one element
+//! a byte still looks its bytes up by `VPSHUFB` there. The paths compute the same bytes (tested).
+//! [`MulTable::mul`] itself reads the table in memory and is for public operands only.
 
 use alloc::vec::Vec;
 
-/// $`a \cdot x`$ (multiplication by the generator $`x`$, "xtime").
+/// $`a \cdot x`$ (multiplication by the generator $`x`$, "xtime"). The mask of the top bit passes
+/// through an optimization barrier on the targets other than x86 and AArch64.
 #[inline(always)]
 pub const fn xtime(a: u8) -> u8 {
-    (a << 1) ^ (0u8.wrapping_sub(a >> 7) & 0x1b)
+    (a << 1) ^ (crate::opaque::mask(a >> 7) & 0x1b)
 }
 
-/// $`a \cdot b`$, constant time (the reference's `gf256_mul`).
+/// $`a \cdot b`$, constant time (the reference's `gf256_mul`). On x86-64 and 32-bit x86 the
+/// carry-less product of the bits of `a` and `b`, each spread four bits apart, is one integer
+/// product, whose every fourth bit is the parity of the terms of a coefficient (at most eight, so
+/// no carry leaves its four bits), and the reduction by $`x^8 = x^4 + x^3 + x + 1`$ two more:
+/// `IMUL`, shifts and logic, all on Intel's list, with no test of a single bit. The loop of masks
+/// of the bits of `b` that other targets run (below) LLVM vectorized there with SSE4a's `INSERTQ`
+/// (`znver3`), which Intel does not list (README, "Side channels"). This form takes less time than
+/// the loop: 4.4 to 4.9 against 5.6 ns a product on an AMD EPYC Milan (two binaries). On the
+/// targets other than x86 and AArch64 each mask of the loop passes through an optimization
+/// barrier: knowing a mask all zeros or all ones, LLVM may make `a & mask` a select, which Thumb-1
+/// (thumbv6m-none-eabi) has to branch for.
 #[inline]
 pub const fn mul(a: u8, b: u8) -> u8 {
-    let mut a = a;
-    let mut r = a & 0u8.wrapping_sub(b & 1);
-    let mut i = 1;
-    while i < 8 {
-        a = xtime(a);
-        r ^= a & 0u8.wrapping_sub((b >> i) & 1);
-        i += 1;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        // the parity bit of every coefficient, four bits apart
+        const PARITY: u64 = 0x1111_1111_1111_1111;
+        // x⁴ + x³ + x + 1, its bits spread
+        const REDUCE: u64 = 0x1_1011;
+        let p = spread8(a).wrapping_mul(spread8(b)) & PARITY;
+        // the coefficients from x⁸ on (bits 32 on) times x⁴ + x³ + x + 1, twice: from degree 14
+        // to 10, then to 6
+        let p = (p & 0xffff_ffff) ^ ((p >> 32).wrapping_mul(REDUCE) & PARITY);
+        let p = (p & 0xffff_ffff) ^ ((p >> 32).wrapping_mul(REDUCE) & PARITY);
+        compact8(p)
     }
-    r
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        let mut a = a;
+        let mut r = a & crate::opaque::mask(b & 1);
+        let mut i = 1;
+        while i < 8 {
+            a = xtime(a);
+            r ^= a & crate::opaque::mask((b >> i) & 1);
+            i += 1;
+        }
+        r
+    }
+}
+
+/// The bits of `x`, bit `i` at bit `4i` ([`mul`]).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(always)]
+const fn spread8(x: u8) -> u64 {
+    let mut v = x as u64;
+    v = (v | (v << 12)) & 0x000f_000f;
+    v = (v | (v << 6)) & 0x0303_0303;
+    (v | (v << 3)) & 0x1111_1111
+}
+
+/// Bit `4i` of `v` at bit `i`, the inverse of [`spread8`] ([`mul`]). The last step puts the two
+/// nibbles at the top of the word by a product and shifts them down: a shift and a mask of
+/// contiguous bits, or a shift and a truncation, LLVM made BMI1's `BEXTR` there (`znver3`,
+/// `znver4`), which Intel does not list.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(always)]
+const fn compact8(v: u64) -> u8 {
+    let mut v = v & 0x1111_1111;
+    v = (v | (v >> 3)) & 0x0303_0303;
+    v = (v | (v >> 6)) & 0x000f_000f;
+    // bits 0 to 3 to 56 to 59, bits 16 to 19 to 60 to 63, the other terms below or beyond
+    (v.wrapping_mul(0x0100_1000_0000_0000) >> 56) as u8
 }
 
 /// `a²`, constant time and without masks: squaring maps $`a(x)`$ to $`a(x^2)`$, so the bits of
@@ -47,7 +101,10 @@ pub const fn square(a: u8) -> u8 {
     s = (s | (s << 4)) & 0x0f0f;
     s = (s | (s << 2)) & 0x3333;
     s = (s | (s << 1)) & 0x5555;
-    let h = s >> 8;
+    // the high byte has its bits at even positions, so that `h ⊕ (h << 1)` is `h · 3`, which LLVM
+    // made an integer product on thumbv6m-none-eabi: `h` passes through a barrier off x86 and
+    // AArch64 ([`crate::opaque`])
+    let h = crate::opaque::bits_const((s >> 8) as u64) as u16;
     let mut t = h ^ (h << 1);
     t ^= t << 3;
     let g = t >> 8;
@@ -57,7 +114,8 @@ pub const fn square(a: u8) -> u8 {
 }
 
 /// $`a^{-1} = a^{254}`$, with $`0^{-1} = 0`$, constant time: the chain of the package's
-/// optimized builds (Fermat), seven squarings and four multiplications.
+/// optimized builds (Fermat), seven squarings and four multiplications ([`mul`], whose form on x86
+/// makes it 55 to 57 ns against 60 with the loop of masks, AMD EPYC Milan).
 pub const fn inv(a: u8) -> u8 {
     let a2 = square(a);
     let a4 = square(a2);
@@ -131,6 +189,23 @@ impl MulTable {
     #[inline(always)]
     pub const fn scalar(&self) -> u8 {
         self.lo[1]
+    }
+
+    /// [`Self::mul`] for this crate's products on secrets without the feature `constant-time`,
+    /// which leave the addresses of the lookups to the value, as documented. Where the target has
+    /// BMI1 the index of the high half goes through an optimization barrier ([`crate::opaque`]):
+    /// LLVM made the shift `BEXTR` there (`znver3`, `znver4`), which Intel does not list and which
+    /// needs BMI1, so that the other builds keep the loop without it (the barrier costs the
+    /// lookups about 40 %, AMD EPYC Milan). The mask after it spares the bounds check.
+    #[inline(always)]
+    #[cfg_attr(feature = "constant-time", allow(dead_code))]
+    pub(crate) fn mul_lookup(&self, x: u8) -> u8 {
+        let high = if cfg!(target_feature = "bmi1") {
+            crate::opaque::byte(x >> 4)
+        } else {
+            x >> 4
+        };
+        self.lo[(x & 15) as usize] ^ self.hi[(high & 15) as usize]
     }
 }
 
@@ -261,22 +336,64 @@ pub(crate) fn scale_in<F: Field>(x: &mut [u8], c: u8) {
     {
         let table = F::table(c);
         for b in x.iter_mut() {
-            *b = table.mul(*b);
+            *b = table.mul_lookup(*b);
         }
     }
 }
 
-/// `acc += x` (both of the same length).
+/// `acc += x & mask` over the common length, as [`add`] on x86-64 and 32-bit x86.
+#[cfg_attr(not(feature = "constant-time"), allow(dead_code))]
+#[inline]
+pub(crate) fn add_masked(acc: &mut [u8], x: &[u8], mask: u8) {
+    debug_assert_eq!(acc.len(), x.len());
+    // the common length, as the loop of bytes zips them
+    let n = acc.len().min(x.len());
+    let (acc, x) = (&mut acc[..n], &x[..n]);
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let (acc, x) = {
+        let wide = u64::from(mask) * 0x0101_0101_0101_0101;
+        let (acc8, acc_tail) = acc.as_chunks_mut::<8>();
+        let (x8, x_tail) = x.as_chunks::<8>();
+        for (a, b) in acc8.iter_mut().zip(x8) {
+            let sum = u64::from_ne_bytes(*a) ^ (crate::opaque::word(u64::from_ne_bytes(*b)) & wide);
+            *a = sum.to_ne_bytes();
+        }
+        (acc_tail, x_tail)
+    };
+    for (a, b) in acc.iter_mut().zip(x) {
+        *a ^= crate::opaque::byte(*b) & mask;
+    }
+}
+
+/// `acc += x` over the common length of the two (of the same length in this crate). On x86-64 and
+/// 32-bit x86 eight bytes at a time in general purpose registers, each word of `x` through an
+/// optimization barrier (an empty `asm!`): the loop of bytes LLVM vectorized there with `VXORPS`
+/// where the target has AVX, which Intel does not list. It takes 60 ns a KiB against 40 for the
+/// vectorized loop on an AMD EPYC 9B14, about 80 against 50 on an AMD EPYC Milan.
 #[inline]
 pub fn add(acc: &mut [u8], x: &[u8]) {
     debug_assert_eq!(acc.len(), x.len());
+    // the common length, as the loop of bytes zips them
+    let n = acc.len().min(x.len());
+    let (acc, x) = (&mut acc[..n], &x[..n]);
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let (acc, x) = {
+        let (acc8, acc_tail) = acc.as_chunks_mut::<8>();
+        let (x8, x_tail) = x.as_chunks::<8>();
+        for (a, b) in acc8.iter_mut().zip(x8) {
+            let sum = u64::from_ne_bytes(*a) ^ crate::opaque::word(u64::from_ne_bytes(*b));
+            *a = sum.to_ne_bytes();
+        }
+        (acc_tail, x_tail)
+    };
     for (a, b) in acc.iter_mut().zip(x) {
-        *a ^= *b;
+        *a ^= crate::opaque::byte(*b);
     }
 }
 
 /// `acc += c · x` for the scalar of `table` (both slices of the same length): NEON on AArch64,
-/// AVX2 or SSSE3 on x86-64 where the processor has them, the portable path elsewhere.
+/// AVX-512 with GFNI, AVX2 or SSSE3 on x86-64 where the processor has them, the portable path
+/// elsewhere.
 #[inline]
 pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
     debug_assert_eq!(acc.len(), x.len());
@@ -285,20 +402,21 @@ pub fn madd_table(acc: &mut [u8], x: &[u8], table: &MulTable) {
 
 /// `acc += c · x`. On NEON, AVX2 and SSSE3 the table of `c` is built in registers, as the vector
 /// elimination of signing builds it, so that many products by different scalars do not each
-/// store a table and load it back.
+/// store a table and load it back, and with AVX-512 and GFNI `c` itself is.
 #[inline]
 pub fn madd(acc: &mut [u8], x: &[u8], c: u8) {
     debug_assert_eq!(acc.len(), x.len());
     Backend::detect().madd::<Gf256>(acc, x, c);
 }
 
-/// The vector backend of the products, chosen once per operation ([`Backend::detect`]) and
-/// passed down, so that the loops of an operation call kernels that run with the widest table
-/// lookups of the processor: NEON on AArch64 (part of the target), AVX2 (32 bytes per lookup) or
-/// else SSSE3 (16 bytes) on x86-64, detected at run time with the feature `std`, and the portable
-/// code otherwise. Each
-/// kernel takes a whole sum of products, as the `gf256mat_prod_multab` functions of the package's
-/// optimized builds, with its accumulators in registers.
+/// The vector backend of the products, chosen once per operation ([`Backend::detect`]) and passed
+/// down, so that the loops of an operation call kernels that run with the widest instructions of
+/// the processor: NEON on AArch64 (part of the target), on x86-64 AVX-512 with GFNI (32 or 64 bytes
+/// per product by `VGF2P8MULB` or `VGF2P8AFFINEQB`, by the length of the vectors), or else AVX2 (32
+/// bytes per lookup), or else SSSE3 (16 bytes), detected at run time with the feature `std`, and
+/// the portable code otherwise. Each kernel takes a whole sum of products, as the
+/// `gf256mat_prod_multab` functions of the package's optimized builds, with its accumulators in
+/// registers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Backend {
     /// The portable code ([`portable`]).
@@ -312,12 +430,23 @@ pub(crate) enum Backend {
     /// AVX2, detected.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Avx2(x86::Avx2),
+    /// AVX-512 (F, BW and VL) and GFNI, detected.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Avx512(x86::Avx512),
+    /// SSE2 alone ([`sse2`]), where nothing better is detected: part of the target.
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    Sse2(sse2::Sse2),
 }
 
 impl Backend {
-    /// The backend of this processor (`has_x86_feature!`), at most the
-    /// one that `--cfg quadric_uov_backend` allows: `"portable"` forces the portable code
-    /// everywhere, `"ssse3"` keeps x86-64 from AVX2.
+    /// The backend of this processor (`has_x86_feature!`), at most the one that `--cfg
+    /// quadric_uov_backend` allows: `"portable"` forces the portable code everywhere, `"sse2"`
+    /// keeps x86-64 from SSSE3 and above, `"ssse3"` from AVX2 and `"avx2"` from AVX-512. Where
+    /// SSE2 is part of the target and nothing better is detected (32-bit x86, processors without
+    /// SSSE3), SSE2.
     #[inline]
     pub(crate) fn detect() -> Self {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -330,22 +459,47 @@ impl Backend {
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
+            let avx512 = !cfg!(any(
+                quadric_uov_backend = "portable",
+                quadric_uov_backend = "sse2",
+                quadric_uov_backend = "ssse3",
+                quadric_uov_backend = "avx2"
+            ));
             let avx2 = !cfg!(any(
                 quadric_uov_backend = "portable",
+                quadric_uov_backend = "sse2",
                 quadric_uov_backend = "ssse3"
             ));
-            let ssse3 = !cfg!(quadric_uov_backend = "portable");
-            if let Some(token) = x86::Avx2::detect().filter(|_| avx2) {
+            let ssse3 = !cfg!(any(
+                quadric_uov_backend = "portable",
+                quadric_uov_backend = "sse2"
+            ));
+            if let Some(token) = x86::Avx512::detect().filter(|_| avx512) {
+                Self::Avx512(token)
+            } else if let Some(token) = x86::Avx2::detect().filter(|_| avx2) {
                 Self::Avx2(token)
             } else if let Some(token) = x86::Ssse3::detect().filter(|_| ssse3) {
                 Self::Ssse3(token)
-            } else {
+            } else if cfg!(quadric_uov_backend = "portable") {
                 Self::Portable
+            } else {
+                Self::Sse2(sse2::Sse2::new())
+            }
+        }
+        #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+        {
+            if cfg!(quadric_uov_backend = "portable") {
+                Self::Portable
+            } else {
+                Self::Sse2(sse2::Sse2::new())
             }
         }
         #[cfg(not(any(
             all(target_arch = "aarch64", target_feature = "neon"),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         )))]
         {
             Self::Portable
@@ -362,7 +516,13 @@ impl Backend {
         {
             all.extend(x86::Ssse3::detect().map(Self::Ssse3));
             all.extend(x86::Avx2::detect().map(Self::Avx2));
+            all.extend(x86::Avx512::detect().map(Self::Avx512));
         }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        all.push(Self::Sse2(sse2::Sse2::new()));
         all
     }
 
@@ -398,6 +558,13 @@ impl Backend {
             Self::Ssse3(_) => unsafe { x86::k128::dot::<true, F>(acc, src, stride, tables, &[]) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2(_) => unsafe { x86::k256::dot::<true, F>(acc, src, stride, tables, &[]) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe { x86::gdot::<true, F>(acc, src, stride, tables, &[]) },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => unsafe { sse2::dot::<F>(acc, src, stride, tables) },
         }
     }
 
@@ -431,6 +598,13 @@ impl Backend {
             Self::Ssse3(_) => unsafe { x86::k128::dot::<false, F>(acc, src, stride, &[], scalars) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2(_) => unsafe { x86::k256::dot::<false, F>(acc, src, stride, &[], scalars) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe { x86::gdot::<false, F>(acc, src, stride, &[], scalars) },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => unsafe { sse2::dot_scalars::<F>(acc, src, stride, scalars) },
         }
     }
 
@@ -487,11 +661,28 @@ impl Backend {
             Self::Avx2(_) => unsafe {
                 x86::k256::dot_multi::<F>(accs, len, src, stride, tables, tstride, count)
             },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe {
+                x86::gdot_multi::<F>(accs, len, src, stride, tables, tstride, count)
+            },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => {
+                for (o, acc) in accs.chunks_exact_mut(len).enumerate() {
+                    // SAFETY: SSE2 is part of the target.
+                    unsafe { sse2::dot::<F>(acc, src, stride, &tables[o * tstride..][..count]) };
+                }
+            }
         }
     }
 
     /// The tables of `values` in the field `F`, built in vector registers where the backend has
-    /// them (as [`Field::table`], without loads at addresses that depend on a value).
+    /// them (as [`Field::table`], without loads at addresses that depend on a value), for this
+    /// backend's products: with AVX-512 the tables of GF(16) packed hold the matrix of
+    /// `VGF2P8AFFINEQB` of their scalar in place of the high half of [`Field::table`]'s, which that
+    /// backend's products read alone, so that they serve only that backend.
     pub(crate) fn tables<F: Field>(self, values: &[u8]) -> Vec<MulTable> {
         match self {
             Self::Portable => values.iter().map(|&c| F::table(c)).collect(),
@@ -501,6 +692,13 @@ impl Backend {
             Self::Neon => unsafe { neon::tables::<F>(values) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Ssse3(_) | Self::Avx2(_) => unsafe { x86::tables::<F>(values) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe { x86::tables_gfni::<F>(values) },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => values.iter().map(|&c| F::table(c)).collect(),
         }
     }
 
@@ -517,6 +715,13 @@ impl Backend {
             Self::Ssse3(_) => unsafe { x86::k128::madd::<true, F>(acc, x, table, 0) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2(_) => unsafe { x86::k256::madd::<true, F>(acc, x, table, 0) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe { x86::gmadd::<true, F>(acc, x, table, 0) },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => unsafe { sse2::madd_table::<F>(acc, x, table) },
         }
     }
 
@@ -537,29 +742,67 @@ impl Backend {
             Self::Ssse3(_) => unsafe { x86::k128::madd::<false, F>(acc, x, &NONE, c) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Avx2(_) => unsafe { x86::k256::madd::<false, F>(acc, x, &NONE, c) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Avx512(_) => unsafe { x86::gmadd::<false, F>(acc, x, &NONE, c) },
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
+            Self::Sse2(_) => unsafe { sse2::madd::<F>(acc, x, c) },
         }
     }
 }
 
-/// `x = c · x`: constant time without tables (the private module `swar`), or by table lookups at
-/// addresses given by `x` without the feature `constant-time`.
+/// `x = c · x`: constant time without tables, with the feature `constant-time`, by the products of
+/// SSE2 on x86-64 and 32-bit x86 targets that have it (as [`crate::Backend::Sse2`]'s, but with
+/// `--cfg quadric_uov_backend="portable"`) and the private module `swar` elsewhere, or by table
+/// lookups at addresses given by `x` without the feature. There, where the target has BMI1, the
+/// index of each high half goes through an optimization barrier, against `BEXTR`, which costs the
+/// lookups about 40 % (AMD EPYC Milan): builds without BMI1, the default target's among them, take
+/// the time of 0.2.4.
 #[inline]
 pub fn scale(x: &mut [u8], c: u8) {
-    #[cfg(feature = "constant-time")]
+    #[cfg(all(
+        feature = "constant-time",
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    if cfg!(quadric_uov_backend = "portable") {
+        swar::scale(x, c);
+    } else {
+        // SAFETY: SSE2 is part of the target, as the cfg requires.
+        unsafe { sse2::scale::<Gf256>(x, c) }
+    }
+    #[cfg(all(
+        feature = "constant-time",
+        not(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))
+    ))]
     swar::scale(x, c);
     #[cfg(not(feature = "constant-time"))]
     {
         let table = MulTable::new(c);
         for b in x.iter_mut() {
-            *b = table.mul(*b);
+            *b = table.mul_lookup(*b);
         }
     }
 }
 
-/// Whether `a ≠ 0`, as `0` or `1`, constant time.
+/// Whether `a ≠ 0`, as `0` or `1`, constant time. On x86-64 and 32-bit x86 bit 15 of `0 − a`,
+/// shifted down alone and through an optimization barrier ([`crate::opaque`]): bit 8 under a mask
+/// LLVM made `BEXTR` where the target favors it (`znver3`, `znver4`), which Intel does not list.
 #[inline(always)]
-pub const fn is_nonzero(a: u8) -> u8 {
-    ((0u16.wrapping_sub(a as u16)) >> 8) as u8 & 1
+pub(crate) fn is_nonzero(a: u8) -> u8 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        crate::opaque::byte((0u16.wrapping_sub(u16::from(a)) >> 15) as u8)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        ((0u16.wrapping_sub(a as u16)) >> 8) as u8 & 1
+    }
 }
 
 /// The row operations of the vector elimination (`matrix::solve`), on rows of a multiple of
@@ -725,7 +968,9 @@ static LOGINV16: [u8; 16] = {
 )]
 #[inline(always)]
 fn search_bits(z: u64) -> u64 {
-    let first = !z & z.wrapping_add(1);
+    // the sum through an optimization barrier: `!z & (z + 1)` is the shape of TBM's `BLCIC`
+    // (`bdver2` to `bdver4`), which Intel does not list
+    let first = !z & crate::opaque::word(z.wrapping_add(1));
     first.wrapping_sub(1) << 1
 }
 
@@ -745,8 +990,13 @@ pub(crate) fn transpose64_reference(dst: &mut [u8; 2048], src: &[u8; 2048]) {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) use neon::Neon;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+pub(crate) use sse2::Sse2;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) use x86::{Avx2, Ssse3};
+pub(crate) use x86::{Avx2, Avx512, Ssse3};
 
 /// `REDUCE[k] = k·x⁸`, `k < 16`: the reduction of the bits `x⁸` to `x¹¹` of a product (the
 /// package's `__gf256_bit8_11_reduce`).
@@ -777,20 +1027,35 @@ mod swar {
     const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
     const ONES: u64 = 0x0101_0101_0101_0101;
 
-    /// `xtime` on each of the eight bytes of `v` (`0x1b · 1` stays inside its byte).
+    /// `xtime` on each of the eight bytes of `v` (`0x1b · 1` stays inside its byte). The product
+    /// by `0x1b` is an integer product on x86 and AArch64, elsewhere four shifts of the top bits,
+    /// `0x1b = 1 + 2 + 8 + 16`, which pass through an optimization barrier first: knowing them one
+    /// a byte, LLVM put the shifts together into the product again ([`crate::opaque`]).
     #[inline(always)]
     fn xtime8(v: u64) -> u64 {
-        ((v & LOW7) << 1) ^ (((v >> 7) & ONES) * 0x1b)
+        let t = (v >> 7) & ONES;
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+        let t27 = t * 0x1b;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        let t27 = {
+            let t = crate::opaque::bits(t);
+            t ^ (t << 1) ^ (t << 3) ^ (t << 4)
+        };
+        ((v & LOW7) << 1) ^ t27
     }
 
     /// The masks `0 − c_i` of the bits `c_i` of `c`, computed once per vector and passed through
     /// an optimization barrier. Without it LLVM knows each mask to be 0 or all ones, turns
     /// `v & mask` into a select, and on x86-64 turned the select of bit 7 into a branch that
     /// skips the last doubling (rustc 1.100, LLVM 23), so that the time depended on the scalar.
+    ///
+    /// Each bit is shifted down through an optimization barrier ([`crate::opaque`]): the shift
+    /// and the mask together LLVM made `BEXTR` where the target favors it (`znver3`, `znver4`),
+    /// which Intel does not list.
     #[inline(always)]
     pub(super) fn masks(c: u8) -> [u64; 8] {
         core::hint::black_box(core::array::from_fn(|i| {
-            0u64.wrapping_sub(u64::from((c >> i) & 1))
+            0u64.wrapping_sub(u64::from(crate::opaque::byte(c >> i) & 1))
         }))
     }
 
@@ -816,7 +1081,9 @@ mod swar {
         u64::from_le_bytes(b)
     }
 
-    /// `acc += c · x` over the common length of the two slices.
+    /// `acc += c · x` over the common length of the two slices. Each word of `x` passes through
+    /// an optimization barrier ([`crate::opaque`]), so that the words stay in general purpose
+    /// registers: LLVM vectorized the loop with `VXORPD` (`znver4`), which Intel does not list.
     #[inline]
     pub(super) fn madd(acc: &mut [u8], x: &[u8], c: u8) {
         let n = acc.len().min(x.len());
@@ -824,30 +1091,285 @@ mod swar {
         let (acc8, acc_tail) = acc[..n].as_chunks_mut::<8>();
         let (x8, x_tail) = x[..n].as_chunks::<8>();
         for (a, b) in acc8.iter_mut().zip(x8) {
-            *a = (u64::from_le_bytes(*a) ^ mul8(u64::from_le_bytes(*b), &m)).to_le_bytes();
+            let product = mul8(crate::opaque::word(u64::from_le_bytes(*b)), &m);
+            *a = (u64::from_le_bytes(*a) ^ product).to_le_bytes();
         }
         if !acc_tail.is_empty() {
-            let r = load_tail(acc_tail) ^ mul8(load_tail(x_tail), &m);
+            let r = load_tail(acc_tail) ^ mul8(crate::opaque::word(load_tail(x_tail)), &m);
             acc_tail.copy_from_slice(&r.to_le_bytes()[..x_tail.len()]);
         }
     }
 
-    /// `x = c · x`.
+    /// `x = c · x`, each word through an optimization barrier as in [`madd`].
     #[inline]
     pub(super) fn scale(x: &mut [u8], c: u8) {
         let m = masks(c);
         let (x8, x_tail) = x.as_chunks_mut::<8>();
         for b in x8.iter_mut() {
-            *b = mul8(u64::from_le_bytes(*b), &m).to_le_bytes();
+            *b = mul8(crate::opaque::word(u64::from_le_bytes(*b)), &m).to_le_bytes();
         }
         if !x_tail.is_empty() {
-            let r = mul8(load_tail(x_tail), &m).to_le_bytes();
+            let r = mul8(crate::opaque::word(load_tail(x_tail)), &m).to_le_bytes();
             let n = x_tail.len();
             x_tail.copy_from_slice(&r[..n]);
         }
     }
 }
 
+/// The products with SSE2 alone, part of every x86-64 target and of the 32-bit x86 targets that
+/// enable it (`i686`): the backend of processors without SSSE3, whose `PSHUFB` the other x86
+/// backends look their tables up with. A product takes the bits of each byte one by one, from the
+/// top: the sign of the byte (`PCMPGTB` against zero) selects (`PAND`) the multiple of the scalar
+/// by that bit's power of $`x`$, an exclusive or (`PXOR`) adds it, and the next bit comes to the
+/// top as the byte is added to itself (`PADDB`). The multiples of the scalar are doublings in
+/// registers too (`xtime` by `PADDB`, `PCMPGTB`, `PAND` and `PXOR`), so that no scalar bit is
+/// tested. Every instruction is on Intel's list, no address and no branch depends on the data,
+/// with the feature `constant-time` or without it.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+mod sse2 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_slli_epi16, _mm_storeu_si128, _mm_xor_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_set1_epi8,
+        _mm_setzero_si128, _mm_slli_epi16, _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    use super::{Field, MulTable, Rows};
+
+    /// The backend's token. SSE2 is part of the target, so that any code may make one.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Sse2(());
+
+    impl Sse2 {
+        /// The token.
+        #[inline(always)]
+        pub(crate) const fn new() -> Self {
+            Self(())
+        }
+    }
+
+    /// The multiples `c·xⁱ`, `i < 8`, of a scalar in the layout of the field, each in every byte.
+    type Bits = [__m128i; 8];
+
+    /// [`Bits`] of the scalar of `table`: entry `1 << (i mod 4)` of its low half for `i < 4` and
+    /// of its high half from 4 on (zero over GF(16) one element a byte, the high nibbles packed),
+    /// at addresses that do not depend on the scalar.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn bits(table: &MulTable) -> Bits {
+        core::array::from_fn(|i| {
+            let half = if i < 4 { &table.lo } else { &table.hi };
+            _mm_set1_epi8(half[1 << (i % 4)] as i8)
+        })
+    }
+
+    /// [`Bits`] of the scalar `c` in the field `F`, doubled in registers: over GF(256) `xtime` of
+    /// each byte, over GF(16) the element below 16 doubled and reduced by `x⁴ = x + 1` where it
+    /// reaches 16 (`0x13` adds `x + 1` and clears bit 4), its multiples moved to the high nibbles
+    /// for the packed layout.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn bits_of<F: Field>(c: u8) -> Bits {
+        let zero = _mm_setzero_si128();
+        let mut k = [zero; 8];
+        if F::GF16 {
+            let fifteen = _mm_set1_epi8(15);
+            let reduce = _mm_set1_epi8(0x13);
+            let mut v = _mm_and_si128(_mm_set1_epi8(c as i8), _mm_set1_epi8(0x0f));
+            for i in 0..4 {
+                k[i] = v;
+                if F::PACKED {
+                    // the elements are below 16: the shift of the 16-bit lanes moves no bit into
+                    // the next byte
+                    k[i + 4] = _mm_slli_epi16::<4>(v);
+                }
+                let doubled = _mm_add_epi8(v, v);
+                v = _mm_xor_si128(
+                    doubled,
+                    _mm_and_si128(_mm_cmpgt_epi8(doubled, fifteen), reduce),
+                );
+            }
+        } else {
+            let reduce = _mm_set1_epi8(0x1b);
+            let mut v = _mm_set1_epi8(c as i8);
+            for slot in &mut k {
+                *slot = v;
+                let top = _mm_cmpgt_epi8(zero, v);
+                v = _mm_xor_si128(_mm_add_epi8(v, v), _mm_and_si128(top, reduce));
+            }
+        }
+        k
+    }
+
+    /// `c · x` for the sixteen bytes of `x` and the multiples `k` of `c`: the bits of each byte
+    /// from the top. Over GF(16) one element a byte only its low nibble counts, moved to the top
+    /// first.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn product<F: Field>(k: &Bits, x: __m128i) -> __m128i {
+        let zero = _mm_setzero_si128();
+        let (mut t, top) = if F::ONE_LOOKUP {
+            let low = _mm_and_si128(x, _mm_set1_epi8(0x0f));
+            (_mm_slli_epi16::<4>(low), 3)
+        } else {
+            (x, 7)
+        };
+        let mut r = _mm_and_si128(_mm_cmpgt_epi8(zero, t), k[top]);
+        for i in (0..top).rev() {
+            t = _mm_add_epi8(t, t);
+            r = _mm_xor_si128(r, _mm_and_si128(_mm_cmpgt_epi8(zero, t), k[i]));
+        }
+        r
+    }
+
+    /// `acc += c · x` over the common length of the two, sixteen bytes at a time, the last block
+    /// of fewer through buffers on the stack, which the wipe of the stack after the operations on
+    /// secrets covers.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn madd_bits<F: Field>(acc: &mut [u8], x: &[u8], k: &Bits) {
+        let n = acc.len().min(x.len());
+        let (acc16, acc_tail) = acc[..n].as_chunks_mut::<16>();
+        let (x16, x_tail) = x[..n].as_chunks::<16>();
+        for (a, b) in acc16.iter_mut().zip(x16) {
+            // SAFETY: loads and a store of sixteen bytes, each inside its chunk.
+            unsafe {
+                let p = product::<F>(k, _mm_loadu_si128(b.as_ptr().cast()));
+                let v = _mm_xor_si128(_mm_loadu_si128(a.as_ptr().cast()), p);
+                _mm_storeu_si128(a.as_mut_ptr().cast(), v);
+            }
+        }
+        if !acc_tail.is_empty() {
+            let len = acc_tail.len();
+            let (mut a, mut b) = ([0u8; 16], [0u8; 16]);
+            a[..len].copy_from_slice(acc_tail);
+            b[..len].copy_from_slice(x_tail);
+            // SAFETY: loads and a store of sixteen bytes, each inside its buffer.
+            unsafe {
+                let p = product::<F>(k, _mm_loadu_si128(b.as_ptr().cast()));
+                let v = _mm_xor_si128(_mm_loadu_si128(a.as_ptr().cast()), p);
+                _mm_storeu_si128(a.as_mut_ptr().cast(), v);
+            }
+            acc_tail.copy_from_slice(&a[..len]);
+        }
+    }
+
+    /// `x = c · x`, as [`madd_bits`].
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn scale_bits<F: Field>(x: &mut [u8], k: &Bits) {
+        let (x16, x_tail) = x.as_chunks_mut::<16>();
+        for b in x16.iter_mut() {
+            // SAFETY: a load and a store of sixteen bytes inside the chunk.
+            unsafe {
+                let p = product::<F>(k, _mm_loadu_si128(b.as_ptr().cast()));
+                _mm_storeu_si128(b.as_mut_ptr().cast(), p);
+            }
+        }
+        if !x_tail.is_empty() {
+            let len = x_tail.len();
+            let mut b = [0u8; 16];
+            b[..len].copy_from_slice(x_tail);
+            // SAFETY: a load and a store of sixteen bytes inside the buffer.
+            unsafe {
+                let p = product::<F>(k, _mm_loadu_si128(b.as_ptr().cast()));
+                _mm_storeu_si128(b.as_mut_ptr().cast(), p);
+            }
+            x_tail.copy_from_slice(&b[..len]);
+        }
+    }
+
+    /// `acc += c · x` for the scalar of `table`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn madd_table<F: Field>(acc: &mut [u8], x: &[u8], table: &MulTable) {
+        madd_bits::<F>(acc, x, &bits(table));
+    }
+
+    /// `acc += c · x`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn madd<F: Field>(acc: &mut [u8], x: &[u8], c: u8) {
+        madd_bits::<F>(acc, x, &bits_of::<F>(c));
+    }
+
+    /// `x = c · x`.
+    #[cfg_attr(not(feature = "constant-time"), allow(dead_code))]
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn scale<F: Field>(x: &mut [u8], c: u8) {
+        scale_bits::<F>(x, &bits_of::<F>(c));
+    }
+
+    /// [`super::Backend::dot`], product by product, the multiples of each scalar made once.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn dot<F: Field>(acc: &mut [u8], src: &[u8], stride: usize, tables: &[MulTable]) {
+        let n = acc.len();
+        for (i, table) in tables.iter().enumerate() {
+            madd_bits::<F>(acc, &src[i * stride..][..n], &bits(table));
+        }
+    }
+
+    /// [`super::Backend::dot_scalars`], as [`dot`].
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn dot_scalars<F: Field>(acc: &mut [u8], src: &[u8], stride: usize, scalars: &[u8]) {
+        let n = acc.len();
+        for (i, &c) in scalars.iter().enumerate() {
+            madd_bits::<F>(acc, &src[i * stride..][..n], &bits_of::<F>(c));
+        }
+    }
+
+    /// `dst ^= src & mask` over the common length.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    fn xor_masked(dst: &mut [u8], src: &[u8], mask: u8) {
+        let m = _mm_set1_epi8(mask as i8);
+        let n = dst.len().min(src.len());
+        let (d16, d_tail) = dst[..n].as_chunks_mut::<16>();
+        let (s16, s_tail) = src[..n].as_chunks::<16>();
+        for (d, s) in d16.iter_mut().zip(s16) {
+            // SAFETY: loads and a store of sixteen bytes, each inside its chunk.
+            unsafe {
+                let v = _mm_xor_si128(
+                    _mm_loadu_si128(d.as_ptr().cast()),
+                    _mm_and_si128(_mm_loadu_si128(s.as_ptr().cast()), m),
+                );
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
+        for (d, s) in d_tail.iter_mut().zip(s_tail) {
+            *d ^= crate::opaque::byte(*s) & mask;
+        }
+    }
+
+    // SAFETY (of each call below): SSE2 is part of the target, as the cfg of this module requires.
+    impl Rows for Sse2 {
+        /// The mask through an optimization barrier, as with SSSE3, so that its `PAND` stays.
+        #[inline(always)]
+        fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
+            unsafe { xor_masked(dst, src, crate::opaque::byte(mask)) }
+        }
+
+        #[inline(always)]
+        fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8) {
+            unsafe { scale_bits::<F>(x, &bits_of::<F>(F::inv(c))) }
+        }
+
+        #[inline(always)]
+        fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
+            unsafe { madd::<F>(acc, x, c) }
+        }
+    }
+}
 /// The portable vector operations: the path of targets with neither NEON nor SSSE3, the products
 /// of fewer than sixteen bytes on the others, and the reference against which the vector paths
 /// are tested. With the feature `constant-time` they multiply without lookup tables (the module
@@ -876,7 +1398,7 @@ pub mod portable {
         }
         #[cfg(not(feature = "constant-time"))]
         for (a, &b) in acc.iter_mut().zip(x) {
-            *a ^= table.mul(b);
+            *a ^= table.mul_lookup(b);
         }
     }
 
@@ -937,16 +1459,76 @@ struct Job<'a> {
 /// defines the vector type `Vector`, its width `W` in bytes, the register plan (`MAX_VECTORS`, the
 /// most vectors of one sum, and `plan`, the outputs that a group sums together and the vectors of
 /// its blocks), and `#[inline]` functions with that target feature: `zero`, `load`, `store`,
-/// `xor`, `and`, `nibbles` (the low and the high nibble of each byte), `lookup` (the products of
-/// the bytes whose nibbles are given, by a table), `lookup1` (the products of bytes below 16, each
-/// its own low nibble, by the low half of a table: the GF(16) path), `table` (a [`MulTable`] in
-/// registers) and `multab_of` (the table of a scalar of `F` built in registers).
+/// `xor`, `and` and `multab_of` (the scalar of `F` in the registers its products take). A product
+/// is `mul::<F>(table, split::<F>(x))`: `table_of::<F>` puts a [`MulTable`] in registers, and
+/// `split::<F>` prepares a vector of bytes. The backends that look tables up (`dot_kernels!` with
+/// the target feature alone) define instead `nibbles` (the low and the high nibble of each byte),
+/// `lookup` (the products of the bytes whose nibbles are given, by a table), `lookup1` (the
+/// products of bytes below 16, each its own low nibble, by the low half of a table: the GF(16)
+/// path) and `table` (a [`MulTable`] in registers), from which the macro makes `split`, `mul` and
+/// `table_of`, and their tails go through zero-padded copies. Those that multiply otherwise
+/// (`dot_kernels!(@custom …)`, AVX-512 and GFNI) define `split`, `mul` and `table_of`
+/// themselves, and with `MASKED` the masked `load_n` and `store_n` of the first `n ≤ W` bytes of
+/// a vector: every entry is read in place, the last vector of a block that does not fill a
+/// register is the register that ends the block, overlapping the one before, its old bytes loaded
+/// before any store, and only blocks shorter than a register (a short input, or the last block of a
+/// long one) go under masks. The overlapping stores took less time than masked ones on the AMD EPYC
+/// 9B14 (Zen 4): uov-Ip key generation 0.535 of AVX2's time against 0.575 (five processes each,
+/// 2026-12-13), likely because loads of bytes just stored wait for a masked store (inferred from
+/// the times, not counted).
 #[cfg(any(
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "x86_64", target_feature = "sse2")
 ))]
 macro_rules! dot_kernels {
     ($feature:literal) => {
+        /// The vector `x` as the products take it: its nibbles, or over GF(16) one element a byte
+        /// the vector itself.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn split<F: Field>(x: Vector) -> (Vector, Vector) {
+            if F::ONE_LOOKUP { (x, x) } else { nibbles(x) }
+        }
+
+        /// The products of the bytes split into `(lo, hi)` by the table `(tl, th)`.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn mul<F: Field>(tl: Vector, th: Vector, lo: Vector, hi: Vector) -> Vector {
+            if F::ONE_LOOKUP {
+                lookup1(tl, lo)
+            } else {
+                lookup(tl, th, lo, hi)
+            }
+        }
+
+        /// The table `t` in registers.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        fn table_of<F: Field>(t: &MulTable) -> (Vector, Vector) {
+            table(t)
+        }
+
+        /// Without masked loads and stores: the tails go through copies.
+        const MASKED: bool = false;
+
+        /// Not called without masked loads.
+        #[inline]
+        unsafe fn load_n(_: *const u8, _: usize) -> Vector {
+            unreachable!("no masked loads")
+        }
+
+        /// Not called without masked stores.
+        #[inline]
+        unsafe fn store_n(_: *mut u8, _: usize, _: Vector) {
+            unreachable!("no masked stores")
+        }
+
+        dot_kernels!(@kernels $feature);
+    };
+    (@custom $feature:literal) => {
+        dot_kernels!(@kernels $feature);
+    };
+    (@kernels $feature:literal) => {
         /// `acc += Σ_i c_i · src[i·stride..][..acc.len()]` with the scalars of `tables`
         /// (`TABLES`) or `scalars` (without, their tables built in registers): the accumulator in
         /// blocks of up to `MAX_VECTORS` vectors, each block the sum over every product in
@@ -1101,13 +1683,9 @@ macro_rules! dot_kernels {
                 count,
             } = *job;
             debug_assert_eq!(bl.div_ceil(W), V);
-            debug_assert!(TABLES || G == 1);
+            // several sums only with tables, which `step` may index unchecked (`CHECKED_GROUPS`)
+            const { assert!(TABLES || G == 1) };
             let src = &src[off..];
-            // the entries i with i·stride + W·V ≤ src.len(), whose loads stay inside `src`
-            let direct = src
-                .len()
-                .checked_sub(W * V)
-                .map_or(0, |r| (r / stride + 1).min(count));
             let tab: [&[MulTable]; G] = core::array::from_fn(|g| {
                 if TABLES {
                     &tables[g * tstride..][..count]
@@ -1117,32 +1695,78 @@ macro_rules! dot_kernels {
             });
             let sc = if TABLES { &[][..] } else { &scalars[..count] };
             let mut sum = [[zero(); V]; G];
+            // the bytes of the last vector of an entry
+            let last = bl - W * (V - 1);
             let mut ptr = src.as_ptr();
-            for i in 0..direct {
-                // SAFETY: the loads of entry i < direct read src[i·stride..][..W·V], inside
-                // `src` by the choice of `direct`.
-                unsafe { step::<V, G, TABLES, F>(&mut sum, ptr, &tab, sc, i) };
-                ptr = ptr.wrapping_add(stride);
-            }
-            let mut padded = [0u8; W * MAX_VECTORS];
-            for i in direct..count {
-                padded[..bl].copy_from_slice(&src[i * stride..][..bl]);
-                // SAFETY: `padded` holds W·MAX_VECTORS ≥ W·V bytes.
-                unsafe { step::<V, G, TABLES, F>(&mut sum, padded.as_ptr(), &tab, sc, i) };
+            if MASKED {
+                for i in 0..count {
+                    // SAFETY: the loads of entry i read src[i·stride..][..bl], the last vector
+                    // under a mask of its `last` bytes, inside `src` by the caller's condition.
+                    unsafe { step::<V, G, TABLES, F>(&mut sum, ptr, last, &tab, sc, i) };
+                    ptr = ptr.wrapping_add(stride);
+                }
+            } else {
+                // the entries i with i·stride + W·V ≤ src.len(), whose loads stay inside `src`
+                let direct = src
+                    .len()
+                    .checked_sub(W * V)
+                    .map_or(0, |r| (r / stride + 1).min(count));
+                for i in 0..direct {
+                    // SAFETY: the loads of entry i < direct read src[i·stride..][..W·V], inside
+                    // `src` by the choice of `direct`.
+                    unsafe { step::<V, G, TABLES, F>(&mut sum, ptr, W, &tab, sc, i) };
+                    ptr = ptr.wrapping_add(stride);
+                }
+                let mut padded = [0u8; W * MAX_VECTORS];
+                for i in direct..count {
+                    padded[..bl].copy_from_slice(&src[i * stride..][..bl]);
+                    // SAFETY: `padded` holds W·MAX_VECTORS ≥ W·V bytes.
+                    unsafe { step::<V, G, TABLES, F>(&mut sum, padded.as_ptr(), W, &tab, sc, i) };
+                }
             }
             for (g, s) in sum.iter().enumerate() {
                 let a = &mut acc[g * len + off..][..bl];
+                if MASKED && V >= 2 && last < W {
+                    // the last sum covers the last W bytes, its first lanes the same sums as the
+                    // vector before: both are added to the bytes as they were, the last loaded
+                    // before either store, so that no store is masked and both write the same
+                    // bytes where they overlap
+                    // SAFETY: whole vectors inside `a` (bl > W), every pointer derived from one
+                    // borrow of `a`, which `end` must outlive.
+                    unsafe {
+                        let base = a.as_mut_ptr();
+                        let end = base.add(bl - W);
+                        let tail = add_to(load(end), s[V - 1]);
+                        for (v, x) in s[..V - 1].iter().enumerate() {
+                            let p = base.add(W * v);
+                            store(p, add_to(load(p), *x));
+                        }
+                        store(end, tail);
+                    }
+                    continue;
+                }
                 for (v, x) in s.iter().enumerate() {
                     if W * (v + 1) <= bl {
                         // SAFETY: a whole vector inside `a`.
                         unsafe {
                             let p = a.as_mut_ptr().add(W * v);
-                            store(p, xor(load(p), *x));
+                            store(p, add_to(load(p), *x));
+                        }
+                    } else if MASKED {
+                        // SAFETY: the `last` bytes of `a`, one vector, under a mask.
+                        unsafe {
+                            let p = a.as_mut_ptr().add(W * v);
+                            store_n(p, last, add_to(load_n(p, last), *x));
                         }
                     } else {
                         let mut out = [0u8; W];
                         // SAFETY: `out` has W bytes.
                         unsafe { store(out.as_mut_ptr(), *x) };
+                        // on x86-64 a word at a time, as `add` adds (a loop of bytes became
+                        // `VXORPS` there)
+                        #[cfg(target_arch = "x86_64")]
+                        super::super::add(&mut a[W * v..], &out[..bl - W * v]);
+                        #[cfg(not(target_arch = "x86_64"))]
                         for (b, o) in a[W * v..].iter_mut().zip(&out) {
                             *b ^= o;
                         }
@@ -1154,7 +1778,9 @@ macro_rules! dot_kernels {
         /// `acc += c · x` in place (over the common length), for the scalar of `t` (`TABLES`) or
         /// `c` (without, the table built in registers): whole vectors, then the last vector of a
         /// longer input once more with its product masked to the lanes not yet added, and an
-        /// input shorter than a vector through zero-padded copies.
+        /// input shorter than a vector through zero-padded copies. With `MASKED`, the last vector
+        /// is the one that ends the input, added to the bytes as they were before the other
+        /// stores, and an input shorter than a vector goes under a mask.
         ///
         /// # Safety
         /// The processor has the backend's instructions.
@@ -1166,8 +1792,38 @@ macro_rules! dot_kernels {
             c: u8,
         ) {
             let n = acc.len().min(x.len());
-            let (tl, th) = if TABLES { table(t) } else { multab_of::<F>(c) };
-            if n >= W {
+            let (tl, th) = if TABLES {
+                table_of::<F>(t)
+            } else {
+                multab_of::<F>(c)
+            };
+            if MASKED && n > W && !n.is_multiple_of(W) {
+                // the last W bytes, which overlap the vector before, added to the bytes as they
+                // were, loaded before the other stores, as in `block`
+                // SAFETY: whole vectors inside both slices (n > W), every pointer into `acc`
+                // derived from one borrow of it, which `end` must outlive.
+                unsafe {
+                    let base = acc.as_mut_ptr();
+                    let source = x.as_ptr();
+                    let end = base.add(n - W);
+                    let tail = xor(load(end), product::<F>(tl, th, load(source.add(n - W))));
+                    for v in 0..n / W {
+                        let p = base.add(W * v);
+                        let product = product::<F>(tl, th, load(source.add(W * v)));
+                        store(p, xor(load(p), product));
+                    }
+                    store(end, tail);
+                }
+            } else if MASKED && n < W {
+                if n > 0 {
+                    // SAFETY: the n bytes of both slices, under a mask.
+                    unsafe {
+                        let p = acc.as_mut_ptr();
+                        let product = product::<F>(tl, th, load_n(x.as_ptr(), n));
+                        store_n(p, n, xor(load_n(p, n), product));
+                    }
+                }
+            } else if n >= W {
                 for v in 0..n / W {
                     // SAFETY: W·v + W ≤ n, inside both slices.
                     unsafe {
@@ -1201,18 +1857,13 @@ macro_rules! dot_kernels {
             }
         }
 
-        /// The products of the bytes of `x` by the table `(tl, th)` of a scalar of `F`: by the
-        /// two nibbles of each byte, or over GF(16), where a byte is an element below 16, by the
-        /// byte itself in the low half.
+        /// The products of the bytes of `x` by the table `(tl, th)` of a scalar of `F` (`split`
+        /// and `mul`).
         #[inline]
         #[target_feature(enable = $feature)]
         fn product<F: Field>(tl: Vector, th: Vector, x: Vector) -> Vector {
-            if F::ONE_LOOKUP {
-                lookup1(tl, x)
-            } else {
-                let (lo, hi) = nibbles(x);
-                lookup(tl, th, lo, hi)
-            }
+            let (lo, hi) = split::<F>(x);
+            mul::<F>(tl, th, lo, hi)
         }
 
         /// `W` zero bytes, then `W` bytes `0xff`: the `W` bytes from `t < W` select the last `t`
@@ -1227,31 +1878,61 @@ macro_rules! dot_kernels {
             m
         };
 
+        /// Vector `v` of the entry at `ptr`, whole but for the last (`v = V − 1`) with `MASKED`
+        /// when it has `last < W` bytes: then the vector that ends with them, `W − last` bytes into
+        /// the one before (at least two vectors), or those bytes under a mask (one vector).
+        ///
+        /// # Safety
+        /// The processor has the backend's instructions, and `ptr` is valid for reads of
+        /// `W·(V − 1) + last` bytes with `MASKED`, of `W·V` without.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        unsafe fn entry_vector<const V: usize>(ptr: *const u8, v: usize, last: usize) -> Vector {
+            // SAFETY: the caller's, for vector v (the overlapping one ends where the bytes do).
+            unsafe {
+                if MASKED && v == V - 1 && last < W {
+                    if V >= 2 {
+                        load(ptr.add(W * v - (W - last)))
+                    } else {
+                        load_n(ptr, last)
+                    }
+                } else {
+                    load(ptr.add(W * v))
+                }
+            }
+        }
+
         /// The products of one entry at `ptr` (`V` vectors) added to the `G` sums: with one sum,
         /// vector by vector, and with several, the nibbles of every vector first, shared by the
         /// sums (over GF(16) the vectors themselves, an element being its own low nibble).
         ///
         /// # Safety
-        /// The processor has the backend's instructions, `ptr` is valid for reads of `W·V`
-        /// bytes, and `i` is below the lengths of the slices of `tab` (`TABLES`) or of `sc`.
+        /// The processor has the backend's instructions, `ptr` is valid for reads of
+        /// `W·(V − 1) + last` bytes with `MASKED` (`1 ≤ last ≤ W`), of `W·V` without, `i` is
+        /// below the lengths of the slices of `tab` (`TABLES`) or of `sc`, and several sums come
+        /// with tables (`block` asserts it at compile time).
         #[inline]
         #[target_feature(enable = $feature)]
         unsafe fn step<const V: usize, const G: usize, const TABLES: bool, F: Field>(
             sum: &mut [[Vector; V]; G],
             ptr: *const u8,
+            last: usize,
             tab: &[&[MulTable]; G],
             sc: &[u8],
             i: usize,
         ) {
             if G == 1 {
+                // SAFETY (of both): `i` is below the lengths of the slices, the caller's
+                // condition. Unchecked, the innermost loop loses a bounds check an entry: the
+                // public map of uov-Is takes a fifth fewer instructions on AVX2 (Cachegrind)
                 let (tl, th) = if TABLES {
-                    table(&tab[0][i])
+                    table_of::<F>(unsafe { tab[0].get_unchecked(i) })
                 } else {
-                    multab_of::<F>(sc[i])
+                    multab_of::<F>(unsafe { *sc.get_unchecked(i) })
                 };
                 for (v, s) in sum[0].iter_mut().enumerate() {
-                    // SAFETY: W·v + W ≤ W·V, inside what `ptr` is valid for.
-                    let x = unsafe { load(ptr.add(W * v)) };
+                    // SAFETY: vector v of what `ptr` is valid for.
+                    let x = unsafe { entry_vector::<V>(ptr, v, last) };
                     *s = xor(*s, product::<F>(tl, th, x));
                 }
             } else {
@@ -1259,22 +1940,20 @@ macro_rules! dot_kernels {
                 let mut hi = [zero(); V];
                 for v in 0..V {
                     // SAFETY: as above.
-                    let x = unsafe { load(ptr.add(W * v)) };
-                    if F::ONE_LOOKUP {
-                        lo[v] = x;
-                    } else {
-                        (lo[v], hi[v]) = nibbles(x);
-                    }
+                    let x = unsafe { entry_vector::<V>(ptr, v, last) };
+                    (lo[v], hi[v]) = split::<F>(x);
                 }
                 for (s, t) in sum.iter_mut().zip(tab) {
-                    let (tl, th) = table(&t[i]);
+                    let t = if CHECKED_GROUPS {
+                        &t[i]
+                    } else {
+                        // SAFETY: `i` is below the length of each slice of `tab`, the caller's
+                        // condition, as several sums come with tables.
+                        unsafe { t.get_unchecked(i) }
+                    };
+                    let (tl, th) = table_of::<F>(t);
                     for v in 0..V {
-                        let product = if F::ONE_LOOKUP {
-                            lookup1(tl, lo[v])
-                        } else {
-                            lookup(tl, th, lo[v], hi[v])
-                        };
-                        s[v] = xor(s[v], product);
+                        s[v] = xor(s[v], mul::<F>(tl, th, lo[v], hi[v]));
                     }
                 }
             }
@@ -1292,14 +1971,18 @@ macro_rules! dot_kernels {
 mod x86 {
     use core::arch::x86_64::{
         __m128i, __m256i, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8,
-        _mm_cmpgt_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-        _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16,
-        _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
-        _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
-        _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_adds_epu8, _mm256_and_si256,
-        _mm256_broadcastsi128_si256, _mm256_cmpgt_epi8, _mm256_loadu_si256, _mm256_min_epu8,
-        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
+        _mm_cmpgt_epi8, _mm_gf2p8mul_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi8,
+        _mm_slli_epi16, _mm_srli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
+        _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+        _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+        _mm256_adds_epu8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
+        _mm256_cmpgt_epi8, _mm256_gf2p8affine_epi64_epi8, _mm256_gf2p8affineinv_epi64_epi8,
+        _mm256_gf2p8mul_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_set1_epi8,
+        _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
         _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
+        _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_loadu_si512,
+        _mm512_permutex2var_epi64, _mm512_set1_epi8,
     };
 
     use alloc::vec::Vec;
@@ -1564,9 +2247,12 @@ mod x86 {
 
     // SAFETY (of each call below): an `Ssse3` token exists only where the processor has SSSE3.
     impl Rows for Ssse3 {
+        /// The mask through an optimization barrier, so that its `PAND` stays where it is all
+        /// ones (`xor_masked` with a constant mask, `XORPS` on secrets loaded from memory, which
+        /// became `VXORPS` with AVX, Intel listing the first alone).
         #[inline(always)]
         fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
-            unsafe { xor_masked(dst, src, mask) }
+            unsafe { xor_masked(dst, src, crate::opaque::byte(mask)) }
         }
 
         #[inline(always)]
@@ -1665,6 +2351,31 @@ mod x86 {
         }
     }
 
+    /// `a ⊕ b` where a sum is added to the bytes loaded from memory (`dot_kernels!`), by `VPXOR`
+    /// written out where the target has AVX: LLVM moves an exclusive or of vectors whose values
+    /// all come from memory (loads and spilled sums) to the floating point domain, `VXORPS`,
+    /// which Intel does not list (README, "Side channels"), and an `asm!` it cannot move. Without
+    /// AVX the code of SSSE3 has the legacy encodings, whose `XORPS` Intel lists.
+    #[inline(always)]
+    fn xor128(a: __m128i, b: __m128i) -> __m128i {
+        if cfg!(target_feature = "avx") {
+            let mut a = a;
+            // SAFETY: AVX, which the target has, and an instruction on the two registers alone.
+            unsafe {
+                core::arch::asm!(
+                    "vpxor {0}, {0}, {1}",
+                    inout(xmm_reg) a,
+                    in(xmm_reg) b,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            }
+            a
+        } else {
+            // SAFETY: SSE2, which every x86-64 processor has.
+            unsafe { _mm_xor_si128(a, b) }
+        }
+    }
+
     /// The sums of products with SSSE3 (`dot_kernels!`), sixteen bytes per vector.
     pub(super) mod k128 {
         use core::arch::x86_64::{
@@ -1680,6 +2391,14 @@ mod x86 {
         /// One sum of eight vectors, with the vector, its nibbles, the table and the mask, in the
         /// sixteen vector registers.
         const MAX_VECTORS: usize = 8;
+        /// Whether `step` checks the index of the table of each of several sums. With sixteen
+        /// registers LLVM spilled more without the check: unchecked, the AVX2 kernels of two sums
+        /// of three vectors and of four sums of two stored a register to the stack and loaded it
+        /// back in every entry (checked, neither did), and the expansion of the secret key of
+        /// uov-III and uov-V took 1.2 times as long (AMD EPYC Milan, 2026-12-13), and the SSSE3
+        /// kernel of four sums of two spilled two registers an entry instead of one. One sum
+        /// needs no check (`step`).
+        const CHECKED_GROUPS: bool = true;
 
         /// The outputs that a group sums together and the vectors of its blocks, for entries of
         /// `v` vectors: the sums of the group, the nibbles of one block of the entry, the table
@@ -1719,6 +2438,13 @@ mod x86 {
         #[target_feature(enable = "ssse3")]
         fn xor(a: Vector, b: Vector) -> Vector {
             _mm_xor_si128(a, b)
+        }
+
+        /// A sum added to the bytes loaded from memory ([`super::xor128`]).
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        fn add_to(a: Vector, b: Vector) -> Vector {
+            super::xor128(a, b)
         }
 
         #[inline]
@@ -1779,6 +2505,8 @@ mod x86 {
         const W: usize = 32;
         /// As for SSSE3, in the sixteen 256-bit registers.
         const MAX_VECTORS: usize = 8;
+        /// As for SSSE3.
+        const CHECKED_GROUPS: bool = true;
 
         /// As for SSSE3.
         const fn plan(v: usize) -> (usize, usize) {
@@ -1816,6 +2544,24 @@ mod x86 {
         #[target_feature(enable = "avx2")]
         fn xor(a: Vector, b: Vector) -> Vector {
             _mm256_xor_si256(a, b)
+        }
+
+        /// A sum added to the bytes loaded from memory, by `VPXOR` written out (as
+        /// [`super::xor128`] says).
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        fn add_to(a: Vector, b: Vector) -> Vector {
+            let mut a = a;
+            // SAFETY: AVX2, and an instruction on the two registers alone.
+            unsafe {
+                core::arch::asm!(
+                    "vpxor {0}, {0}, {1}",
+                    inout(ymm_reg) a,
+                    in(ymm_reg) b,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            }
+            a
         }
 
         #[inline]
@@ -1872,6 +2618,648 @@ mod x86 {
         dot_kernels!("avx2");
     }
 
+    /// A token that AVX-512 (F, BW and VL), GFNI and AVX2 are available: only
+    /// [`Avx512::detect`] makes one.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Avx512(());
+
+    impl Avx512 {
+        /// The token, where the processor has AVX-512 F, BW and VL, GFNI and AVX2
+        /// (`has_x86_feature!`).
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (has_x86_feature!("avx512f")
+                && has_x86_feature!("avx512bw")
+                && has_x86_feature!("avx512vl")
+                && has_x86_feature!("gfni")
+                && has_x86_feature!("avx2"))
+            .then_some(Self(()))
+        }
+
+        /// The token of AVX2, which this token's features include.
+        #[inline(always)]
+        pub(crate) fn avx2(self) -> Avx2 {
+            Avx2(())
+        }
+    }
+
+    /// `GF16_AFFINE[c]`: the matrix of `GF2P8AFFINEQB` that multiplies both nibbles of a byte by
+    /// the GF(16) element `c`, each nibble an element. Column `j` of the map, the image of bit
+    /// `j`, is `c·xʲ` in the low nibble for `j < 4` and `c·xʲ⁻⁴` in the high nibble from 4 on, and
+    /// the instruction takes bit `i` of a product from byte `7 − i` of the matrix, whose bit `j`
+    /// is bit `i` of column `j` (Intel's SDM, `GF2P8AFFINEQB`). The matrix of `1` is
+    /// `0x0102_0408_1020_4080`.
+    static GF16_AFFINE: [u64; 16] = {
+        let mut t = [0u64; 16];
+        let mut c = 0;
+        while c < 16 {
+            let mut q = 0u64;
+            let mut i = 0;
+            while i < 8 {
+                let mut row = 0u64;
+                let mut j = 0;
+                while j < 8 {
+                    let column = if j < 4 {
+                        crate::gf16::mul(c as u8, 1 << j)
+                    } else {
+                        crate::gf16::mul(c as u8, 1 << (j - 4)) << 4
+                    };
+                    row |= (((column >> i) & 1) as u64) << j;
+                    j += 1;
+                }
+                q |= row << (8 * (7 - i));
+                i += 1;
+            }
+            t[c] = q;
+            c += 1;
+        }
+        t
+    };
+
+    /// The matrix of the GF(16) element `c` (below 16), for the tests.
+    #[cfg(test)]
+    pub(super) fn gf16_affine(c: u8) -> u64 {
+        GF16_AFFINE[usize::from(c & 15)]
+    }
+
+    /// The sums of products with AVX-512 and GFNI (`dot_kernels!(@custom …)`), 64 bytes per
+    /// vector: over GF(256) `VGF2P8MULB`, the multiplication of the AES field, by the scalar in
+    /// every byte, over GF(16) packed `VGF2P8AFFINEQB` by the matrix of the scalar
+    /// ([`GF16_AFFINE`], picked from registers by `VPERMT2Q`), both nibbles of a byte at once, and
+    /// over GF(16) one element a byte `VPSHUFB` by the low half of the table, as with AVX2. No
+    /// memory address depends on a scalar or on a vector.
+    pub(super) mod k512 {
+        use core::arch::x86_64::{
+            __m512i, _mm_loadu_si128, _mm512_and_si512, _mm512_broadcast_i32x4,
+            _mm512_gf2p8affine_epi64_epi8, _mm512_gf2p8mul_epi8, _mm512_loadu_si512,
+            _mm512_mask_storeu_epi8, _mm512_maskz_loadu_epi8, _mm512_permutex2var_epi64,
+            _mm512_set1_epi8, _mm512_set1_epi64, _mm512_setzero_si512, _mm512_shuffle_epi8,
+            _mm512_storeu_si512, _mm512_xor_si512,
+        };
+
+        use super::GF16_AFFINE;
+        use crate::gf256::{Field, Job, MulTable};
+
+        type Vector = __m512i;
+        const W: usize = 64;
+        /// One sum of eight vectors, well inside the 32 vector registers.
+        const MAX_VECTORS: usize = 8;
+        /// Unchecked (SSSE3's `CHECKED_GROUPS`): in 32 registers the kernels of several sums
+        /// spill nothing either way, and unchecked they take two instructions fewer an entry.
+        const CHECKED_GROUPS: bool = false;
+
+        /// As for AVX2.
+        const fn plan(v: usize) -> (usize, usize) {
+            match v {
+                3 => (2, 3),
+                _ => (4, 2),
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn zero() -> Vector {
+            _mm512_setzero_si512()
+        }
+
+        /// # Safety
+        /// `p` is valid for reads of 64 bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn load(p: *const u8) -> Vector {
+            // SAFETY: the caller's.
+            unsafe { _mm512_loadu_si512(p.cast()) }
+        }
+
+        /// # Safety
+        /// `p` is valid for writes of 64 bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn store(p: *mut u8, x: Vector) {
+            // SAFETY: the caller's.
+            unsafe { _mm512_storeu_si512(p.cast(), x) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn xor(a: Vector, b: Vector) -> Vector {
+            _mm512_xor_si512(a, b)
+        }
+
+        /// A sum added to the bytes loaded from memory, by `VPXORQ` written out (as
+        /// [`super::xor128`] says).
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn add_to(a: Vector, b: Vector) -> Vector {
+            let mut a = a;
+            // SAFETY: AVX-512 F, and an instruction on the two registers alone.
+            unsafe {
+                core::arch::asm!(
+                    "vpxorq {0}, {0}, {1}",
+                    inout(zmm_reg) a,
+                    in(zmm_reg) b,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            }
+            a
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn and(a: Vector, b: Vector) -> Vector {
+            _mm512_and_si512(a, b)
+        }
+
+        /// Masked loads and stores (AVX-512 BW): the tails without copies.
+        const MASKED: bool = true;
+
+        /// The first `n ≤ 64` bytes at `p`, zeros in the other lanes.
+        ///
+        /// # Safety
+        /// `p` is valid for reads of `n` bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn load_n(p: *const u8, n: usize) -> Vector {
+            // SAFETY: the caller's, the lanes past `n` masked off (they do not fault).
+            unsafe { _mm512_maskz_loadu_epi8(super::lanes(n), p.cast()) }
+        }
+
+        /// Stores the first `n ≤ 64` bytes of `x` at `p`.
+        ///
+        /// # Safety
+        /// `p` is valid for writes of `n` bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn store_n(p: *mut u8, n: usize, x: Vector) {
+            // SAFETY: the caller's, the lanes past `n` masked off.
+            unsafe { _mm512_mask_storeu_epi8(p.cast(), super::lanes(n), x) }
+        }
+
+        /// The bytes as they are: every field here multiplies whole bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn split<F: Field>(x: Vector) -> (Vector, Vector) {
+            (x, x)
+        }
+
+        /// The products of the bytes of `x` by the scalar `t` as [`scalar`] gives it.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn mul<F: Field>(t: Vector, _: Vector, x: Vector, _: Vector) -> Vector {
+            if !F::GF16 {
+                _mm512_gf2p8mul_epi8(x, t)
+            } else if F::ONE_LOOKUP {
+                _mm512_shuffle_epi8(t, x)
+            } else {
+                _mm512_gf2p8affine_epi64_epi8::<0>(x, t)
+            }
+        }
+
+        /// The scalar in every byte of `c` as the products of `F` take it: itself over GF(256),
+        /// over GF(16) packed the matrix of its low nibble, by `VPERMT2Q` of the sixteen matrices
+        /// in two registers by the low four bits of each 64-bit lane.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn scalar<F: Field>(c: Vector) -> Vector {
+            if F::GF16 {
+                // SAFETY: two loads of 64 bytes inside the static matrices.
+                let (low, high) = unsafe {
+                    (
+                        load(GF16_AFFINE.as_ptr().cast()),
+                        load(GF16_AFFINE.as_ptr().add(8).cast()),
+                    )
+                };
+                _mm512_permutex2var_epi64(low, c, high)
+            } else {
+                c
+            }
+        }
+
+        /// The table `t` in registers, as this backend builds it ([`super::tables_gfni`]): over
+        /// GF(256) its scalar in every byte, over GF(16) packed the matrix in its high half in
+        /// every 64-bit lane, and over GF(16) one element a byte its low half in the four 128-bit
+        /// lanes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn table_of<F: Field>(t: &MulTable) -> (Vector, Vector) {
+            if F::ONE_LOOKUP {
+                // SAFETY: the low half of sixteen bytes of the table.
+                let lo = unsafe { _mm_loadu_si128(t.lo.as_ptr().cast()) };
+                (_mm512_broadcast_i32x4(lo), zero())
+            } else if F::PACKED {
+                // SAFETY: the first eight bytes of the high half.
+                let m = unsafe { core::ptr::read_unaligned(t.hi.as_ptr().cast::<u64>()) };
+                (_mm512_set1_epi64(m as i64), zero())
+            } else {
+                (_mm512_set1_epi8(t.scalar() as i8), zero())
+            }
+        }
+
+        /// The scalar `c` of `F` in registers, as [`table_of`] puts its table.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn multab_of<F: Field>(c: u8) -> (Vector, Vector) {
+            if F::ONE_LOOKUP {
+                let (lo, _) = super::multab_of::<F>(c);
+                (_mm512_broadcast_i32x4(lo), zero())
+            } else {
+                (scalar::<F>(_mm512_set1_epi8(c as i8)), zero())
+            }
+        }
+
+        dot_kernels!(@custom "avx512f,avx512bw,avx512vl,gfni");
+    }
+
+    /// [`k512`] on 256-bit vectors (AVX-512 VL), 32 bytes per vector.
+    pub(super) mod k256g {
+        use core::arch::x86_64::{
+            __m256i, _mm_loadu_si128, _mm256_and_si256, _mm256_broadcastsi128_si256,
+            _mm256_gf2p8affine_epi64_epi8, _mm256_gf2p8mul_epi8, _mm256_loadu_si256,
+            _mm256_mask_storeu_epi8, _mm256_maskz_loadu_epi8, _mm256_set1_epi8, _mm256_set1_epi64x,
+            _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256,
+            _mm512_castsi512_si256, _mm512_loadu_si512, _mm512_permutex2var_epi64,
+            _mm512_set1_epi8,
+        };
+
+        use super::GF16_AFFINE;
+        use crate::gf256::{Field, Job, MulTable};
+
+        type Vector = __m256i;
+        const W: usize = 32;
+        /// One sum of eight vectors, well inside the 32 vector registers.
+        const MAX_VECTORS: usize = 8;
+        /// As for `k512`.
+        const CHECKED_GROUPS: bool = false;
+
+        /// As for AVX2.
+        const fn plan(v: usize) -> (usize, usize) {
+            match v {
+                3 => (2, 3),
+                _ => (4, 2),
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn zero() -> Vector {
+            _mm256_setzero_si256()
+        }
+
+        /// # Safety
+        /// `p` is valid for reads of 32 bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn load(p: *const u8) -> Vector {
+            // SAFETY: the caller's.
+            unsafe { _mm256_loadu_si256(p.cast()) }
+        }
+
+        /// # Safety
+        /// `p` is valid for writes of 32 bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn store(p: *mut u8, x: Vector) {
+            // SAFETY: the caller's.
+            unsafe { _mm256_storeu_si256(p.cast(), x) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn xor(a: Vector, b: Vector) -> Vector {
+            _mm256_xor_si256(a, b)
+        }
+
+        /// A sum added to the bytes loaded from memory, by `VPXOR` written out (as
+        /// [`super::xor128`] says).
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn add_to(a: Vector, b: Vector) -> Vector {
+            let mut a = a;
+            // SAFETY: AVX2, and an instruction on the two registers alone.
+            unsafe {
+                core::arch::asm!(
+                    "vpxor {0}, {0}, {1}",
+                    inout(ymm_reg) a,
+                    in(ymm_reg) b,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+            }
+            a
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn and(a: Vector, b: Vector) -> Vector {
+            _mm256_and_si256(a, b)
+        }
+
+        /// Masked loads and stores (AVX-512 BW and VL).
+        const MASKED: bool = true;
+
+        /// The first `n ≤ 32` bytes at `p`, zeros in the other lanes.
+        ///
+        /// # Safety
+        /// `p` is valid for reads of `n` bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn load_n(p: *const u8, n: usize) -> Vector {
+            // SAFETY: the caller's, the lanes past `n` masked off.
+            unsafe { _mm256_maskz_loadu_epi8(super::lanes(n) as u32, p.cast()) }
+        }
+
+        /// Stores the first `n ≤ 32` bytes of `x` at `p`.
+        ///
+        /// # Safety
+        /// `p` is valid for writes of `n` bytes.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        unsafe fn store_n(p: *mut u8, n: usize, x: Vector) {
+            // SAFETY: the caller's, the lanes past `n` masked off.
+            unsafe { _mm256_mask_storeu_epi8(p.cast(), super::lanes(n) as u32, x) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn split<F: Field>(x: Vector) -> (Vector, Vector) {
+            (x, x)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn mul<F: Field>(t: Vector, _: Vector, x: Vector, _: Vector) -> Vector {
+            if !F::GF16 {
+                _mm256_gf2p8mul_epi8(x, t)
+            } else if F::ONE_LOOKUP {
+                _mm256_shuffle_epi8(t, x)
+            } else {
+                _mm256_gf2p8affine_epi64_epi8::<0>(x, t)
+            }
+        }
+
+        /// As [`super::k512`]'s, the matrix picked in a 512-bit register.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn scalar<F: Field>(c: u8) -> Vector {
+            if F::GF16 {
+                // SAFETY: two loads of 64 bytes inside the static matrices.
+                let (low, high) = unsafe {
+                    (
+                        _mm512_loadu_si512(GF16_AFFINE.as_ptr().cast()),
+                        _mm512_loadu_si512(GF16_AFFINE.as_ptr().add(8).cast()),
+                    )
+                };
+                _mm512_castsi512_si256(_mm512_permutex2var_epi64(
+                    low,
+                    _mm512_set1_epi8(c as i8),
+                    high,
+                ))
+            } else {
+                _mm256_set1_epi8(c as i8)
+            }
+        }
+
+        /// As [`super::k512`]'s.
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn table_of<F: Field>(t: &MulTable) -> (Vector, Vector) {
+            if F::ONE_LOOKUP {
+                // SAFETY: the low half of sixteen bytes of the table.
+                let lo = unsafe { _mm_loadu_si128(t.lo.as_ptr().cast()) };
+                (_mm256_broadcastsi128_si256(lo), zero())
+            } else if F::PACKED {
+                // SAFETY: the first eight bytes of the high half.
+                let m = unsafe { core::ptr::read_unaligned(t.hi.as_ptr().cast::<u64>()) };
+                (_mm256_set1_epi64x(m as i64), zero())
+            } else {
+                (_mm256_set1_epi8(t.scalar() as i8), zero())
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+        fn multab_of<F: Field>(c: u8) -> (Vector, Vector) {
+            if F::ONE_LOOKUP {
+                let (lo, _) = super::multab_of::<F>(c);
+                (_mm256_broadcastsi128_si256(lo), zero())
+            } else {
+                (scalar::<F>(c), zero())
+            }
+        }
+
+        dot_kernels!(@custom "avx512f,avx512bw,avx512vl,gfni");
+    }
+
+    /// [`super::Backend::tables`] with AVX-512 and GFNI: the tables of [`tables`], and over
+    /// GF(16) packed the matrix of `VGF2P8AFFINEQB` of each scalar, picked from the sixteen in
+    /// registers ([`GF16_AFFINE`]), in both halves of the high half, in place of the products
+    /// shifted to the high nibble, which the kernels of this backend do not read. So each product
+    /// takes its matrix by one load.
+    ///
+    /// # Safety
+    /// AVX-512 F, BW and VL, GFNI and AVX2 must be available.
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+    pub(super) unsafe fn tables_gfni<F: Field>(values: &[u8]) -> Vec<MulTable> {
+        // SAFETY: SSSE3 is part of the features above.
+        let mut tables = unsafe { tables::<F>(values) };
+        if F::PACKED {
+            // SAFETY: two loads of 64 bytes inside the static matrices.
+            let (low, high) = unsafe {
+                (
+                    _mm512_loadu_si512(GF16_AFFINE.as_ptr().cast()),
+                    _mm512_loadu_si512(GF16_AFFINE.as_ptr().add(8).cast()),
+                )
+            };
+            for t in &mut tables {
+                let m = _mm512_permutex2var_epi64(low, _mm512_set1_epi8(t.scalar() as i8), high);
+                // SAFETY: a store of sixteen bytes into the high half.
+                unsafe { _mm_storeu_si128(t.hi.as_mut_ptr().cast(), _mm512_castsi512_si128(m)) };
+            }
+        }
+        tables
+    }
+
+    /// The vectors of at least this many bytes go to the products on 512-bit registers
+    /// ([`k512`]), shorter ones to those on 256-bit registers ([`k256g`]). On the AMD EPYC 9B14
+    /// (Zen 4), which is reported to execute a 512-bit operation as two of 256 bits, the entries
+    /// of 32 to 96 bytes of the parameter sets took less time in 256-bit registers, whose loads
+    /// and products leave fewer lanes idle, and the long rows (the linear part of signing, the
+    /// products of `P3`) took about the same on both (measured on 2026-12-13).
+    const WIDE: usize = 128;
+
+    /// `dot` of the GFNI kernels, on 512-bit or 256-bit registers by the length ([`WIDE`]).
+    ///
+    /// # Safety
+    /// As [`k512::dot`].
+    #[inline]
+    pub(super) unsafe fn gdot<const TABLES: bool, F: Field>(
+        acc: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        tables: &[MulTable],
+        scalars: &[u8],
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            if acc.len() < WIDE {
+                k256g::dot::<TABLES, F>(acc, src, stride, tables, scalars);
+            } else {
+                k512::dot::<TABLES, F>(acc, src, stride, tables, scalars);
+            }
+        }
+    }
+
+    /// `dot_multi` of the GFNI kernels, as [`gdot`].
+    ///
+    /// # Safety
+    /// As [`k512::dot_multi`].
+    #[inline]
+    pub(super) unsafe fn gdot_multi<F: Field>(
+        accs: &mut [u8],
+        len: usize,
+        src: &[u8],
+        stride: usize,
+        tables: &[MulTable],
+        tstride: usize,
+        count: usize,
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            if len < WIDE {
+                k256g::dot_multi::<F>(accs, len, src, stride, tables, tstride, count);
+            } else {
+                k512::dot_multi::<F>(accs, len, src, stride, tables, tstride, count);
+            }
+        }
+    }
+
+    /// `madd` of the GFNI kernels, as [`gdot`].
+    ///
+    /// # Safety
+    /// As [`k512::madd`].
+    #[inline]
+    pub(super) unsafe fn gmadd<const TABLES: bool, F: Field>(
+        acc: &mut [u8],
+        x: &[u8],
+        t: &MulTable,
+        c: u8,
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            if acc.len().min(x.len()) < WIDE {
+                k256g::madd::<TABLES, F>(acc, x, t, c);
+            } else {
+                k512::madd::<TABLES, F>(acc, x, t, c);
+            }
+        }
+    }
+
+    /// The mask of the first `n` lanes of 64.
+    #[inline(always)]
+    fn lanes(n: usize) -> u64 {
+        if n >= 64 { u64::MAX } else { (1u64 << n) - 1 }
+    }
+
+    /// `acc += c · x` over GF(256) with GFNI for the element `c` in every byte of `c`, on rows of a
+    /// multiple of sixteen bytes ([`Rows`]): 32 bytes per step and a last step of sixteen, whole
+    /// vectors, as AVX2's [`Rows::madd`]. Masked 512-bit steps had made the elimination of uov-Ip
+    /// (rows of 48 bytes) take longer than AVX2's on the AMD EPYC 9B14 (Zen 4), and that of
+    /// uov-III (80 bytes, of which 64 in one unmasked step) less, likely because the following
+    /// steps read single bytes of the rows just stored (the times measured on 2026-12-13, the cause
+    /// inferred from them, not counted).
+    #[inline]
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+    fn madd_rows(acc: &mut [u8], x: &[u8], c: __m256i) {
+        debug_assert!(acc.len() == x.len() && acc.len().is_multiple_of(16));
+        let (a32, a16) = acc.as_chunks_mut::<32>();
+        let (x32, x16) = x.as_chunks::<32>();
+        for (d, s) in a32.iter_mut().zip(x32) {
+            // SAFETY: one chunk of 32 bytes each.
+            unsafe {
+                let p = _mm256_gf2p8mul_epi8(_mm256_loadu_si256(s.as_ptr().cast()), c);
+                let v = _mm256_xor_si256(_mm256_loadu_si256(d.as_ptr().cast()), p);
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
+            }
+        }
+        // the step of sixteen bytes, if any, by `first_chunk`: the zip of the chunks of the two
+        // tails LLVM counted with `BEXTR` of bit 4 of their lengths (`znver3`, `znver4`), which
+        // Intel does not list (on public lengths, in a function on secrets)
+        if let (Some(d), Some(s)) = (a16.first_chunk_mut::<16>(), x16.first_chunk::<16>()) {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let p = _mm_gf2p8mul_epi8(
+                    _mm_loadu_si128(s.as_ptr().cast()),
+                    _mm256_castsi256_si128(c),
+                );
+                let v = _mm_xor_si128(_mm_loadu_si128(d.as_ptr().cast()), p);
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
+    }
+
+    /// `x = c · x` over GF(256) with GFNI, as [`madd_rows`].
+    #[inline]
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+    fn scale_rows(x: &mut [u8], c: __m256i) {
+        debug_assert!(x.len().is_multiple_of(16));
+        let (x32, x16) = x.as_chunks_mut::<32>();
+        for d in x32 {
+            // SAFETY: one chunk of 32 bytes.
+            unsafe {
+                let p = _mm256_gf2p8mul_epi8(_mm256_loadu_si256(d.as_ptr().cast()), c);
+                _mm256_storeu_si256(d.as_mut_ptr().cast(), p);
+            }
+        }
+        // the step of sixteen bytes, if any, as in `madd_rows`
+        if let Some(d) = x16.first_chunk_mut::<16>() {
+            // SAFETY: one chunk of sixteen bytes.
+            unsafe {
+                let p = _mm_gf2p8mul_epi8(
+                    _mm_loadu_si128(d.as_ptr().cast()),
+                    _mm256_castsi256_si128(c),
+                );
+                _mm_storeu_si128(d.as_mut_ptr().cast(), p);
+            }
+        }
+    }
+
+    /// The matrix of `GF2P8AFFINEINVQB` that leaves the inverse as it is.
+    const IDENTITY: u64 = 0x0102_0408_1020_4080;
+
+    // SAFETY (of each call below): an `Avx512` token exists only where the processor has AVX-512 F,
+    // BW and VL, GFNI and AVX2. Over GF(16) the row operations are those of AVX2, and so is the
+    // masked sum of rows, which has no product.
+    impl Rows for Avx512 {
+        #[inline(always)]
+        fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
+            self.avx2().xor_masked(dst, src, mask);
+        }
+
+        #[inline(always)]
+        fn scale_inverse<F: Field>(self, x: &mut [u8], c: u8) {
+            if F::GF16 {
+                self.avx2().scale_inverse::<F>(x, c);
+            } else {
+                unsafe {
+                    // c⁻¹ in every byte, 0 for 0, the identity applied after the inversion
+                    let inverse = _mm256_gf2p8affineinv_epi64_epi8::<0>(
+                        _mm256_set1_epi8(c as i8),
+                        _mm256_set1_epi64x(IDENTITY as i64),
+                    );
+                    scale_rows(x, inverse);
+                }
+            }
+        }
+
+        #[inline(always)]
+        fn madd<F: Field>(self, acc: &mut [u8], x: &[u8], c: u8) {
+            if F::GF16 {
+                self.avx2().madd::<F>(acc, x, c);
+            } else {
+                unsafe { madd_rows(acc, x, _mm256_set1_epi8(c as i8)) }
+            }
+        }
+    }
+
     /// [`Rows::xor_masked`] with AVX2, 32 bytes per step and a last step of sixteen.
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -1890,7 +3278,20 @@ mod x86 {
                 _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
         }
-        xor_masked(d16, s16, mask);
+        // the step of sixteen bytes, if any, as in `madd_rows`
+        if let (Some(d), Some(s)) = (d16.first_chunk_mut::<16>(), s16.first_chunk::<16>()) {
+            // SAFETY: one chunk of sixteen bytes each.
+            unsafe {
+                let v = _mm_xor_si128(
+                    _mm_loadu_si128(d.as_ptr().cast()),
+                    _mm_and_si128(
+                        _mm_loadu_si128(s.as_ptr().cast()),
+                        _mm256_castsi256_si128(m),
+                    ),
+                );
+                _mm_storeu_si128(d.as_mut_ptr().cast(), v);
+            }
+        }
     }
 
     /// `x = c · x` with AVX2 for the table `(lo, hi)` of `c` in the field `F`.
@@ -1911,7 +3312,8 @@ mod x86 {
                 _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
         }
-        for d in x16.as_chunks_mut::<16>().0 {
+        // the step of sixteen bytes, if any, as in `madd_rows`
+        if let Some(d) = x16.first_chunk_mut::<16>() {
             // SAFETY: one chunk of sixteen bytes.
             unsafe {
                 let v = product_of::<F>(
@@ -1946,12 +3348,10 @@ mod x86 {
                 _mm256_storeu_si256(d.as_mut_ptr().cast(), v);
             }
         }
-        for (d, s) in a16
-            .as_chunks_mut::<16>()
-            .0
-            .iter_mut()
-            .zip(x16.as_chunks::<16>().0)
-        {
+        // the step of sixteen bytes, if any, by `first_chunk`: the zip of the chunks of the two
+        // tails LLVM counted with `BEXTR` of bit 4 of their lengths (`znver3`, `znver4`), which
+        // Intel does not list (on public lengths, in a function on secrets)
+        if let (Some(d), Some(s)) = (a16.first_chunk_mut::<16>(), x16.first_chunk::<16>()) {
             // SAFETY: one chunk of sixteen bytes each.
             unsafe {
                 let p = product_of::<F>(
@@ -1968,9 +3368,10 @@ mod x86 {
 
     // SAFETY (of each call below): an `Avx2` token exists only where the processor has AVX2.
     impl Rows for Avx2 {
+        /// The mask through an optimization barrier, as with SSSE3.
         #[inline(always)]
         fn xor_masked(self, dst: &mut [u8], src: &[u8], mask: u8) {
-            unsafe { xor_masked256(dst, src, mask) }
+            unsafe { xor_masked256(dst, src, crate::opaque::byte(mask)) }
         }
 
         #[inline(always)]
@@ -2351,6 +3752,107 @@ mod x86 {
         #[inline(always)]
         fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
             unsafe { transpose64(dst, src, tmp) }
+        }
+    }
+
+    /// `GF16_AFFINE_INV[c]`: the matrix of `c⁻¹` as [`GF16_AFFINE`] has that of `c`, `0` for `0`.
+    static GF16_AFFINE_INV: [u64; 16] = {
+        let mut t = [0u64; 16];
+        let mut c = 0;
+        while c < 16 {
+            t[c] = GF16_AFFINE[crate::gf16::inv(c as u8) as usize];
+            c += 1;
+        }
+        t
+    };
+
+    /// The matrix of the GF(16) element in bits 0 to 3 of the byte at `c` (the other bits ignored)
+    /// from `matrices` ([`GF16_AFFINE`] or [`GF16_AFFINE_INV`]), picked in registers by
+    /// `VPERMT2Q`, whose index is the low four bits of each 64-bit lane, in every lane of 256 bits.
+    #[inline]
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,gfni")]
+    fn matrix16(c: &u8, matrices: &[u64; 16]) -> __m256i {
+        // SAFETY: two loads of 64 bytes inside the static matrices.
+        let (low, high) = unsafe {
+            (
+                _mm512_loadu_si512(matrices.as_ptr().cast()),
+                _mm512_loadu_si512(matrices.as_ptr().add(8).cast()),
+            )
+        };
+        _mm512_castsi512_si256(_mm512_permutex2var_epi64(
+            low,
+            _mm512_set1_epi8(*c as i8),
+            high,
+        ))
+    }
+
+    // The elimination of uov-Is with AVX-512: the products of a row by an element in one
+    // `VGF2P8AFFINEQB` by its matrix, which needs no preparation of the row, the rest as with
+    // AVX2. SAFETY (of each block below): an `Avx512` token exists only where the processor has
+    // AVX-512 F, BW and VL, GFNI and AVX2.
+    impl Packed16 for Avx512 {
+        type Row = __m256i;
+        type Prepared = __m256i;
+
+        #[inline(always)]
+        fn load(self, src: &[u8; 32]) -> Self::Row {
+            self.avx2().load(src)
+        }
+
+        #[inline(always)]
+        fn store(self, dst: &mut [u8; 32], row: Self::Row) {
+            self.avx2().store(dst, row);
+        }
+
+        #[inline(always)]
+        fn xor(self, a: Self::Row, b: Self::Row) -> Self::Row {
+            self.avx2().xor(a, b)
+        }
+
+        #[inline(always)]
+        fn masked(self, row: Self::Row, mask: u8) -> Self::Row {
+            self.avx2().masked(row, mask)
+        }
+
+        #[inline(always)]
+        fn prepare(self, row: Self::Row) -> Self::Prepared {
+            row
+        }
+
+        #[inline(always)]
+        fn product(self, c: &u8, row: Self::Prepared) -> Self::Row {
+            unsafe { _mm256_gf2p8affine_epi64_epi8::<0>(row, matrix16(c, &GF16_AFFINE)) }
+        }
+
+        #[inline(always)]
+        fn scale_by_inverse(self, c: &u8, row: Self::Row) -> Self::Row {
+            unsafe { _mm256_gf2p8affine_epi64_epi8::<0>(row, matrix16(c, &GF16_AFFINE_INV)) }
+        }
+
+        #[inline(always)]
+        fn eliminate(
+            self,
+            r: Self::Row,
+            c: &u8,
+            p: Self::Prepared,
+            acc: Self::Row,
+        ) -> (Self::Row, Self::Row) {
+            unsafe {
+                let row = _mm256_xor_si256(r, self.product(c, p));
+                // bit 7 of c, spread over its byte (a signed comparison with zero)
+                let m = _mm256_cmpgt_epi8(_mm256_setzero_si256(), _mm256_set1_epi8(*c as i8));
+                (row, _mm256_xor_si256(acc, _mm256_and_si256(row, m)))
+            }
+        }
+
+        #[inline(always)]
+        fn search(self, col: &[u8; 64], out: &mut [u8; 64]) {
+            self.avx2().search(col, out);
+        }
+
+        #[inline(always)]
+        fn transpose(self, dst: &mut [u8; 2048], src: &[u8; 2048], tmp: &mut [u8; 2048]) {
+            self.avx2().transpose(dst, src, tmp);
         }
     }
 }
@@ -2860,6 +4362,10 @@ mod neon {
         const W: usize = 16;
         /// One sum of eight vectors, well inside the 32 vector registers.
         const MAX_VECTORS: usize = 8;
+        /// Unchecked (SSSE3's `CHECKED_GROUPS`): with 32 registers, key generation and the
+        /// expansion of the secret key went from 1.01 to 1.04 times 0.2.4's time on the Apple M4
+        /// (checked) to 0.99 (2026-12-13).
+        const CHECKED_GROUPS: bool = false;
 
         /// The outputs that a group sums together and the vectors of its blocks, for entries of
         /// `v` vectors: the sums of the group, the nibbles of one block of the entry, the table
@@ -2899,6 +4405,13 @@ mod neon {
         #[target_feature(enable = "neon")]
         fn xor(a: Vector, b: Vector) -> Vector {
             veorq_u8(a, b)
+        }
+
+        /// A sum added to the bytes loaded from memory.
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn add_to(a: Vector, b: Vector) -> Vector {
+            xor(a, b)
         }
 
         #[inline]
@@ -3014,15 +4527,57 @@ mod tests {
         }
     }
 
+    /// `add` and `add_masked` over the common length of slices of unequal lengths, as 0.2.4's
+    /// loop of bytes (release builds: debug builds assert equal lengths).
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn sums_over_the_common_length() {
+        let mut rng = StdRng::seed_from_u64(0x6164_6421);
+        for la in 0..40 {
+            for lx in 0..40 {
+                let acc: Vec<u8> = (0..la).map(|_| rng.random()).collect();
+                let x: Vec<u8> = (0..lx).map(|_| rng.random()).collect();
+                for mask in [0u8, 0x5a, 0xff] {
+                    let mut expected = acc.clone();
+                    for (a, b) in expected.iter_mut().zip(&x) {
+                        *a ^= b & mask;
+                    }
+                    let mut a = acc.clone();
+                    add_masked(&mut a, &x, mask);
+                    assert_eq!(a, expected, "add_masked, {la} and {lx} bytes, {mask:#04x}");
+                    if mask == 0xff {
+                        let mut a = acc.clone();
+                        add(&mut a, &x);
+                        assert_eq!(a, expected, "add, {la} and {lx} bytes");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn multiplication_matches_schoolbook_on_every_pair() {
+        // the products of the FIPS 197 example, evaluated at compile time too
+        const PRODUCT: u8 = mul(0x57, 0x83);
+        const PRODUCT16: u8 = crate::gf16::mul(0x0b, 0x0d);
+        assert_eq!((PRODUCT, PRODUCT16), (0xc1, mul16_reference(0x0b, 0x0d)));
         for a in 0..=255u8 {
             let table = MulTable::new(a);
             for b in 0..=255u8 {
                 let expected = mul_reference(a, b);
                 assert_eq!(mul(a, b), expected, "{a} * {b}");
                 assert_eq!(table.mul(b), expected, "{a} * {b} by table");
+                assert_eq!(table.mul_lookup(b), expected, "{a} * {b} by lookups");
+                // GF(16): the low nibbles alone count
+                let expected16 = mul16_reference(a & 15, b & 15);
+                assert_eq!(crate::gf16::mul(a, b), expected16, "GF(16) {a} * {b}");
             }
+            // a⁻¹ = a²⁵⁴ by the schoolbook product
+            let mut power = 1u8;
+            for _ in 0..254 {
+                power = mul_reference(power, a);
+            }
+            assert_eq!(inv(a), power, "{a}⁻¹");
         }
         for a in 0..16u8 {
             let table = Gf16::table(a);
@@ -3059,7 +4614,19 @@ mod tests {
             let all = elements::<F>();
             let expected: Vec<MulTable> = all.iter().map(|&a| F::table(a)).collect();
             for b in Backend::all() {
-                assert_eq!(b.tables::<F>(&all), expected, "{b:?} ({field})");
+                let tables = b.tables::<F>(&all);
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if F::PACKED && matches!(b, Backend::Avx512(_)) {
+                    // the matrix of each scalar in both halves of the high half
+                    for ((t, e), &a) in tables.iter().zip(&expected).zip(&all) {
+                        assert_eq!(t.lo, e.lo, "{b:?} ({field}) low half of {a}");
+                        let m = x86::gf16_affine(a).to_le_bytes();
+                        assert_eq!(t.hi[..8], m, "{b:?} ({field}) matrix of {a}");
+                        assert_eq!(t.hi[8..], m, "{b:?} ({field}) matrix of {a}");
+                    }
+                    continue;
+                }
+                assert_eq!(tables, expected, "{b:?} ({field})");
             }
         }
         for a in 0..=255u8 {
@@ -3068,17 +4635,34 @@ mod tests {
         check::<Gf256>();
         check::<Gf16>();
         check::<Gf16Packed>();
-        // the packed table of every scalar gives the packed products of every byte
+        // the packed table of every scalar gives the packed products of every byte, and so does
+        // its matrix for GF2P8AFFINEQB, applied as Intel's SDM defines the instruction
         for a in 0..16u8 {
             let table = Gf16Packed::table(a);
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let m = x86::gf16_affine(a);
             for b in 0..=255u8 {
                 assert_eq!(
                     table.mul(b),
                     reference::<Gf16Packed>(a, b),
                     "{a} * {b:#04x} packed"
                 );
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    let affine = (0..8).fold(0u8, |r, i| {
+                        let row = (m >> (8 * (7 - i))) as u8;
+                        r | (((row & b).count_ones() & 1) as u8) << i
+                    });
+                    assert_eq!(
+                        affine,
+                        reference::<Gf16Packed>(a, b),
+                        "matrix of {a}, {b:#04x}"
+                    );
+                }
             }
         }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        assert_eq!(x86::gf16_affine(1), 0x0102_0408_1020_4080, "the identity");
     }
 
     #[test]
@@ -3102,11 +4686,11 @@ mod tests {
         assert!((1..=255u8).all(|a| is_nonzero(a) == 1));
     }
 
-    /// The sums of products of every backend agree with the portable ones, with tables and with
-    /// scalars, in both fields, for every width up to 300 (every block size and tail of the vector
-    /// backends, and several blocks), rows of entries (`stride` the width) and rows of longer
-    /// rows, and several counts (with AddressSanitizer, also that no load leaves the source, as
-    /// 0.2.0 and 0.2.1 read up to 14 bytes past the entries for m < 15).
+    /// The sums of products of every backend agree with the portable ones, with tables (each
+    /// backend's) and with scalars, in both fields, for every width up to 300 (every block size
+    /// and tail of the vector backends, and several blocks), rows of entries (`stride` the width)
+    /// and rows of longer rows, and several counts (with AddressSanitizer, also that no load
+    /// leaves the source, as 0.2.0 and 0.2.1 read up to 14 bytes past the entries for m < 15).
     #[test]
     fn dot_paths_agree() {
         fn check<F: Field>(rng: &mut StdRng) {
@@ -3116,7 +4700,6 @@ mod tests {
                     for extra in [0, 5, 64] {
                         let stride = len + extra;
                         let scalars: Vec<u8> = (0..count).map(|_| scalar::<F>(rng)).collect();
-                        let tables: Vec<MulTable> = scalars.iter().map(|&c| F::table(c)).collect();
                         let src: Vec<u8> = (0..(count - 1) * stride + len)
                             .map(|_| element::<F>(rng))
                             .collect();
@@ -3128,6 +4711,7 @@ mod tests {
                             }
                         }
                         for b in Backend::all() {
+                            let tables = b.tables::<F>(&scalars);
                             let mut a = acc.clone();
                             b.dot::<F>(&mut a, &src, stride, &tables);
                             assert_eq!(
@@ -3152,13 +4736,13 @@ mod tests {
     }
 
     /// Several outputs over the same entries ([`Backend::dot_multi`]) against the sums one by one,
-    /// in both fields, for the widths of the outputs of the parameter sets and the groups of one
-    /// to nine outputs.
+    /// in both fields, for the widths of the outputs of the parameter sets, longer outputs, and
+    /// the groups of one to nine outputs, with each backend's tables.
     #[test]
     fn dot_multi_agrees_with_single_sums() {
         fn check<F: Field>(rng: &mut StdRng) {
             let field = F::NAME;
-            for len in [1, 16, 31, 45, 64, 72, 96, 100] {
+            for len in [1, 16, 31, 32, 45, 64, 72, 96, 100, 128, 200] {
                 for outputs in 1..=9 {
                     let count = 11;
                     let stride = len + 3;
@@ -3166,15 +4750,17 @@ mod tests {
                     let src: Vec<u8> = (0..(count - 1) * stride + len)
                         .map(|_| element::<F>(rng))
                         .collect();
-                    let tables: Vec<MulTable> = (0..(outputs - 1) * tstride + count)
-                        .map(|_| F::table(scalar::<F>(rng)))
+                    let scalars: Vec<u8> = (0..(outputs - 1) * tstride + count)
+                        .map(|_| scalar::<F>(rng))
                         .collect();
+                    let tables: Vec<MulTable> = scalars.iter().map(|&c| F::table(c)).collect();
                     let accs: Vec<u8> = (0..outputs * len).map(|_| element::<F>(rng)).collect();
                     let mut expected = accs.clone();
                     for (o, acc) in expected.chunks_exact_mut(len).enumerate() {
                         portable::dot_in::<F>(acc, &src, stride, &tables[o * tstride..][..count]);
                     }
                     for b in Backend::all() {
+                        let tables = b.tables::<F>(&scalars);
                         let mut a = accs.clone();
                         b.dot_multi::<F>(&mut a, len, &src, stride, &tables, tstride, count);
                         assert_eq!(a, expected, "{b:?} {field}, len {len}, {outputs} outputs");
@@ -3183,6 +4769,106 @@ mod tests {
             }
         }
         let mut rng = StdRng::seed_from_u64(0x6d75_6c74);
+        check::<Gf256>(&mut rng);
+        check::<Gf16>(&mut rng);
+        check::<Gf16Packed>(&mut rng);
+    }
+
+    /// The long vectors that the products on 512-bit registers take with AVX-512 (128 bytes and
+    /// more): sums of one output whose blocks of eight vectors end with six, seven or eight vectors
+    /// and a partial last one, lengths of 512k + r with 0 < r < 64 (a last block shorter than a
+    /// register, under masks), sums of several outputs whose blocks of two vectors end with one
+    /// partial vector (1,936 = 15·128 + 16, the rows of uov-Ip), and `acc += c · x` in both forms
+    /// (with a table, with a scalar, and the public `field::madd` and `field::madd_table`) for
+    /// every scalar, against the schoolbook products, on every backend with its own tables.
+    #[test]
+    fn long_products_agree() {
+        fn check<F: Field>(rng: &mut StdRng) {
+            let field = F::NAME;
+            for len in [
+                321, 350, 383, 384, 449, 480, 511, 512, 513, 540, 575, 1025, 1087, 1599, 1936,
+            ] {
+                for count in [1, 2, 7] {
+                    for extra in [0, 5] {
+                        let stride = len + extra;
+                        let scalars: Vec<u8> = (0..count).map(|_| scalar::<F>(rng)).collect();
+                        let src: Vec<u8> = (0..(count - 1) * stride + len)
+                            .map(|_| element::<F>(rng))
+                            .collect();
+                        let acc: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                        let mut expected = acc.clone();
+                        for (i, &c) in scalars.iter().enumerate() {
+                            for (e, &x) in expected.iter_mut().zip(&src[i * stride..][..len]) {
+                                *e ^= reference::<F>(c, x);
+                            }
+                        }
+                        for b in Backend::all() {
+                            let tables = b.tables::<F>(&scalars);
+                            let mut a = acc.clone();
+                            b.dot::<F>(&mut a, &src, stride, &tables);
+                            assert_eq!(a, expected, "{b:?} {field} dot, len {len}, count {count}");
+                            let mut a = acc.clone();
+                            b.dot_scalars::<F>(&mut a, &src, stride, &scalars);
+                            assert_eq!(a, expected, "{b:?} {field} scalars, len {len}");
+                        }
+                    }
+                }
+            }
+            for len in [129, 200, 640, 1000, 1936, 2048] {
+                for outputs in 1..=5 {
+                    let count = 5;
+                    let stride = len + 3;
+                    let tstride = count + 1;
+                    let src: Vec<u8> = (0..(count - 1) * stride + len)
+                        .map(|_| element::<F>(rng))
+                        .collect();
+                    let scalars: Vec<u8> = (0..(outputs - 1) * tstride + count)
+                        .map(|_| scalar::<F>(rng))
+                        .collect();
+                    let tables: Vec<MulTable> = scalars.iter().map(|&c| F::table(c)).collect();
+                    let accs: Vec<u8> = (0..outputs * len).map(|_| element::<F>(rng)).collect();
+                    let mut expected = accs.clone();
+                    for (o, acc) in expected.chunks_exact_mut(len).enumerate() {
+                        portable::dot_in::<F>(acc, &src, stride, &tables[o * tstride..][..count]);
+                    }
+                    for b in Backend::all() {
+                        let tables = b.tables::<F>(&scalars);
+                        let mut a = accs.clone();
+                        b.dot_multi::<F>(&mut a, len, &src, stride, &tables, tstride, count);
+                        assert_eq!(a, expected, "{b:?} {field} dot_multi, len {len}, {outputs}");
+                    }
+                }
+            }
+            for len in [128, 129, 191, 192, 200, 255, 256, 300, 383, 512, 513, 1000] {
+                for c in elements::<F>() {
+                    let x: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                    let acc: Vec<u8> = (0..len).map(|_| element::<F>(rng)).collect();
+                    let expected: Vec<u8> = acc
+                        .iter()
+                        .zip(&x)
+                        .map(|(&s, &t)| s ^ reference::<F>(c, t))
+                        .collect();
+                    for b in Backend::all() {
+                        let table = &b.tables::<F>(&[c])[0];
+                        let mut a = acc.clone();
+                        b.madd_table::<F>(&mut a, &x, table);
+                        assert_eq!(a, expected, "{b:?} {field} madd_table, len {len}, c {c}");
+                        let mut a = acc.clone();
+                        b.madd::<F>(&mut a, &x, c);
+                        assert_eq!(a, expected, "{b:?} {field} madd, len {len}, c {c}");
+                    }
+                    if !F::GF16 {
+                        let mut a = acc.clone();
+                        madd(&mut a, &x, c);
+                        assert_eq!(a, expected, "field::madd, len {len}, c {c}");
+                        let mut a = acc.clone();
+                        madd_table(&mut a, &x, &MulTable::new(c));
+                        assert_eq!(a, expected, "field::madd_table, len {len}, c {c}");
+                    }
+                }
+            }
+        }
+        let mut rng = StdRng::seed_from_u64(0x6c6f_6e67);
         check::<Gf256>(&mut rng);
         check::<Gf16>(&mut rng);
         check::<Gf16Packed>(&mut rng);
@@ -3335,6 +5021,20 @@ mod tests {
                 check::<_, Gf16>(token, "AVX2");
                 check::<_, Gf16Packed>(token, "AVX2");
             }
+            if let Some(token) = x86::Avx512::detect() {
+                check::<_, Gf256>(token, "AVX-512");
+                check::<_, Gf16>(token, "AVX-512");
+                check::<_, Gf16Packed>(token, "AVX-512");
+            }
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        {
+            check::<_, Gf256>(sse2::Sse2::new(), "SSE2");
+            check::<_, Gf16>(sse2::Sse2::new(), "SSE2");
+            check::<_, Gf16Packed>(sse2::Sse2::new(), "SSE2");
         }
     }
 
@@ -3431,6 +5131,9 @@ mod tests {
             }
             if let Some(token) = x86::Avx2::detect() {
                 check(token, "AVX2");
+            }
+            if let Some(token) = x86::Avx512::detect() {
+                check(token, "AVX-512");
             }
         }
     }

@@ -1,0 +1,111 @@
+# The exceptions to Intel's list in the audit of tools/doit/doit.py, one entry a line:
+#     [pin] <what> | <functions> | <builds> | <reason>
+# the fields separated by a bar between spaces, a line that begins with a space continuing the
+# entry before. <what> is a mnemonic as GNU objdump prints it (here in upper case), alone or with
+# its operands as objdump prints them, or with `=` for "all operands the same register" (an idiom
+# that zeroes a register), with `unmasked` for the forms without a mask register of AVX-512,
+# `masked` for those with one (`{k1}`, merging or zeroing), and `memory` for the forms with an
+# operand in memory (loads and stores, none under a mask), or `call <name>` for a call of a
+# function outside the binary, `jmp ?` or `call ?` for a jump or a call that the audit cannot
+# resolve.
+# <functions> is a Python regular expression of a whole demangled name (anchored by ^ and $), or
+# `.` for every function, <builds> `*` or a set of features (`default`, `constant-time`). `pin`
+# marks the exceptions whose functions and numbers in each build must also be those of
+# pinned.txt, so that any change fails until someone looks at it (`doit.py --pin`). Jumps, calls
+# of the functions of the binary and returns need no entry: the audit follows the calls and
+# checks the instructions, not the conditions of the branches (README, "Side channels").
+#
+# Instructions that compute nothing.
+NOP | . | * | does nothing: its memory operand, if any, is not accessed
+XCHG ax,ax | . | * | the two-byte NOP (66 90)
+ENDBR64 | . | * | marks the targets of indirect branches (CET), computes nothing
+INT3 | . | * | the padding between functions, never executed
+UD2 | . | * | the trap after a call that does not return, never executed
+#
+# Plain moves and the zeroing idiom (README, "Side channels"): Intel lists MOVUPS, MOVAPS and the
+# VEX and EVEX encodings of the integer moves (VMOVDQU, VMOVDQU8 to 64, VMOVDQA), but not the VEX
+# and EVEX encodings of MOVUPS and MOVAPS, which LLVM picks to copy a vector of any type. They copy
+# bits without computing on them: a judgment, as Intel does not list them, for their forms without
+# a mask register only. Under a mask (merging or zeroing) such a move is a blend, which the
+# judgment does not cover: each would need an entry of its own, per function and pinned, with the
+# reason (none of the builds has one, 2026-12-14). The double-precision moves (MOVUPD, MOVAPD,
+# VMOVUPD, VMOVAPD), which Intel does not list either, are not admitted: none of the builds
+# applies one to a secret (2026-12-13).
+VMOVUPS unmasked | . | * | a plain move, the VEX or EVEX encoding of MOVUPS (listed)
+VMOVAPS unmasked | . | * | a plain move, the VEX or EVEX encoding of MOVAPS (listed)
+VXORPS = | . | * | the idiom that zeroes a register (VXORPS x, x, x), whatever the register
+  held (XORPS is listed)
+#
+# A judgment as well, pinned: SSE2's scalar double move between an XMM register and memory, the
+# loads `movsd xmm, QWORD PTR [m]` and the stores `movsd QWORD PTR [m], xmm` (MOVSD_XMM in XED's
+# names, which Intel does not list), is the legacy encoding of VMOVSD, which Intel lists: a plain
+# load or store of eight bytes, whose timing does not depend on the data. LLVM takes it for the
+# pieces of eight bytes of the copies of memory on i686 with SSE2 (the builds for i686's own
+# processor, in the copies of keys, seeds and signatures among others), where the builds for
+# `znver3` and `haswell` take VMOVSD itself. Its form between two registers, which merges into the
+# low half (a blend), stays a finding, as does SSE2's `cmpsd` (CMPSD_XMM). Pinned per function and
+# build (pinned.txt), so that a change shows.
+pin MOVSD_XMM memory | . | * | a load or a store of eight bytes, the legacy encoding of VMOVSD
+  (listed): a judgment, the plain move of VMOVSD
+#
+# Calls of the C library: they copy and fill buffers, deciding on lengths and addresses, which
+# are public. Their code is the host's (glibc's), outside the binary and so outside this audit.
+call memcpy | . | * | copies a buffer
+call memmove | . | * | copies a buffer
+call memset | . | * | fills a buffer
+call _Unwind_Resume | . | * | resumes the unwinding of a panic after a cleanup, reached on a
+  panic only
+pin call bcmp | ^quadric_uov::same_set$ | * | compares the names of two parameter sets, which
+  are public, in a function of its own
+pin call memcmp | ^quadric_uov::same_set$ | * | the same on AArch64 with LTO
+call bzero | . | * | fills a buffer with zeros (Darwin's `memset` of zeros)
+call malloc | . | * | the C library's allocator, into which LTO inlines Rust's: allocates buffers
+  of public sizes
+call calloc | . | * | the same, zeroed
+call posix_memalign | . | * | the same, aligned
+call free | . | * | the same, frees a buffer
+call getauxval | . | * | reads the processor's features from the auxiliary vector (Linux), which
+  LTO inlines from the detection of the features: no secret
+#
+# Divisions, of public lengths alone (README, "Side channels"), pinned.
+pin DIV | ^<quadric_uov::gf256::Backend>::dot_multi::<.*>$ | * | the number of outputs of
+  `dot_multi`, the length of the sums over the length of one
+pin DIV | ^quadric_uov::gf256::x86::k(128|256|256g|512)::dot_multi::<.*>$ | * | the same in the
+  kernels of each backend
+pin DIV | ^quadric_uov::gf256::x86::k(128|256)::dot(_multi)?::<.*>$ | * | the entries whose
+  loads stay inside the source in `block` without masked loads, the length of the source less a
+  block over the stride
+pin DIV | ^quadric_uov::matrix::(s_and_p3|linear_part_implicit)::<.*>$ | * | the rows of a matrix
+  (`chunks_exact`), its length over the length of a row
+pin DIV | ^quadric_uov::matrix::solve_(sse2|ssse3|avx2|avx512)::<.*>$ | * | the rows of the system
+  (`chunks_exact`), its length over the length of a row
+pin DIV | ^quadric_uov::matrix::solve_packed_(ssse3|avx2|avx512)$ | * | the same in the solver
+  of uov-Is
+pin DIV | ^quadric_uov::sign_core::<.*>$ | * | the rows of the linear system (`chunks_exact`),
+  inlined there with LTO
+#
+# AArch64 (--aarch64): the instructions outside Arm's list of data-independent-time instructions
+# (arm-dit.txt), pinned like the others. The AES of the public seed, whose key schedules and
+# software AES move words between general and vector registers by FMOV, the skips of
+# functions.txt leave out, as on x86. The forms of FMOV are kept apart: `FMOV (general)` between a
+# general register and an FP or vector one, `FMOV (register)` between two of the latter (Arm's
+# DIT covers neither), an FMOV of an immediate without data.
+pin UDIV | ^<quadric_uov::gf256::Backend>::dot_(multi|scalars)::<.*>$ | * | the number of outputs
+  of `dot_multi`, and the entries whose loads stay inside the source, its length over the stride
+pin UDIV | ^quadric_uov::gf256::neon::k::dot(_multi)?::<.*>$ | * | the same in the NEON kernels
+pin UDIV | ^<quadric_uov::PublicKey>::eval$|^<quadric_uov::Evaluation<.*>>::add_row$ | * | the
+  same in the products of the public map, whose point may be secret
+pin UDIV | ^quadric_uov::matrix::(s_and_p3|solve|linear_part_implicit)::<.*>$ | * | the rows of
+  a matrix (`chunks_exact`), its length over the length of a row
+pin UDIV | ^quadric_uov::matrix::solve_packed_neon$ | * | the same in the solver of uov-Is
+pin UDIV | ^<core::slice::iter::ChunksExact<u8> as core::.*::TrustedRandomAccessNoCoerce>::size$ |
+  * | the number of chunks of a slice (`chunks_exact`), its length over a chunk's, in the
+  functions of `core` that a codegen unit of the crate holds
+pin UDIV | ^<core::iter::adapters::zip::Zip<.*> as core::iter::adapters::zip::ZipImpl<.*>>::new$ |
+  * | the same
+pin UDIV | ^quadric_uov::sign_core::<.*>$ | * | the same for the rows of the linear system
+pin FMOV (general) | ^quadric_uov::expand_p1_p2$|^doit::doit_verify_compressed$ | * | the key
+  schedule of AES-128 of the public seed, which moves words of the round keys to general
+  registers: the stream (`prng::Ctr`) is inlined outside x86, and in the build with LTO for
+  macOS, whose target has the AES instructions, the schedule with it, into the expansion of `P1`
+  and `P2` and the verification with the compressed key
