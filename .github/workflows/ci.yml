@@ -574,6 +574,10 @@ jobs:
           if [ ${{ matrix.crate }} = qruov ]; then
             cargo update --manifest-path qruov/tools/doit/driver/Cargo.toml
           fi
+      # Every package of the lock into Cargo's cache, for every platform: quadric-mqom's audit
+      # checks the sources with `cargo metadata --frozen`, which reads them all and downloads
+      # nothing, where a build fetches only those of its target.
+      - run: cargo fetch --locked
       - name: audit (${{ matrix.crate }}, ${{ matrix.arch }})
         run: |
           case ${{ matrix.crate }}-${{ matrix.arch }} in
