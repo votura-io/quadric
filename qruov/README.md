@@ -684,68 +684,69 @@ samples the public matrices with shuffle masks looked up in tables of 2 MB, wher
 computes its shuffles.)
 
 On x86-64 with AVX-512 (an AMD EPYC 9B14, Zen 4, in a Google Cloud c3d-standard-8 instance with
-nothing else running, rustc 1.100.1, gcc 15.2 for the package, measured on 2026-12-13), the AVX-512
-code without VNNI on secrets and without the hardening of the audit, against its own AVX2 code
-(`--cfg quadric_qruov_backend="avx2"` in a copy of the same sources, the two interleaved in one
-program call by call, every function and loop aligned to 64 bytes, glibc's thresholds raised, the
-medians, each instance under five layouts of the heap), took 0.93 to 0.97 times the time for key
-generation with AES, 0.81 to 0.91 for signing and 0.63 to 0.79 for verification, and with SHAKE 0.73
-to 0.85, 0.58 to 0.72 and 0.56 to 0.58. The AVX2 code moves with the layout of the heap, the SHAKE
-instances by up to 2.4 times and key generation of qruov5q7l10v1490m190aes by 1.46 times, the
-AVX-512 code by 1.2 % in the median cell and at most 7.2 %: the ratios take the AVX2 code's best
-layout. Most of the gain of AES comes from keeping its counters in a register (VAES on 256-bit
-registers then ran at 18.7 to 19.2 GB/s, on 512-bit ones 19.8 to 22.1, against 14.7 to 15.2 in
-0.1.4).
+nothing else running, rustc 1.100.1, gcc 15.2 for the package, the dependencies at the versions of
+the repository's lock, this version as published, measured on 2026-12-14), the AVX-512 code against
+its own AVX2 code (`--cfg quadric_qruov_backend="avx2"` in a copy of the same sources, the two
+interleaved in one program call by call, every function and loop aligned to 64 bytes, glibc's
+thresholds raised, the medians, each instance under five layouts of the heap) took 0.67 to 0.86
+times the time for key generation with AES, 0.74 to 0.88 for signing and 0.63 to 0.76 for
+verification, and with SHAKE 0.63 to 0.75, 0.61 to 0.71 and 0.56 to 0.58. With `constant-time`,
+which keeps VNNI off secrets, it took 0.93 to 0.98, 0.81 to 0.90 and 0.64 to 0.76 with AES, and 0.79
+to 0.85, 0.62 to 0.71 and 0.55 to 0.58 with SHAKE. The AVX2 code moves with the layout of the heap,
+the SHAKE instances by up to 2.4 times and the AES ones by up to 1.42 times, the AVX-512 code by
+1.9 % in the median cell (1.2 % with `constant-time`) and by 32 % in one, the signing of
+qruov3q127l10v820m90shake under one layout, which ran at its usual time under the same layout in the
+program against 0.1.4 below: the ratios take each side at its best layout. Most of the gain of AES
+comes from keeping its counters in a register (VAES on 256-bit registers then ran at 18.7 to 19.2
+GB/s, on 512-bit ones 19.8 to 22.1, against 14.7 to 15.2 in 0.1.4).
 
-Against 0.1.4 from crates.io on the same kind of instance (2026-12-13, nothing else running, vCPU 2,
-the two in one program, alternated call by call, every function and block not reached by fallthrough
-aligned to 64 bytes on both sides, glibc's thresholds raised, the medians under five layouts of the
-heap, all 30 instances), where 0.1.4, which has no AVX-512 code, runs its AVX2 code, this version's
-default build takes 0.67 to 0.87 times its time for key generation with AES, 0.77 to 0.88 for
-signing and 0.63 to 0.78 for verification, and with SHAKE 0.58 to 0.75, 0.50 to 0.68 and 0.42 to
-0.57. With `constant-time` it takes 0.94 to 0.96 for key generation with AES, 0.82 to 0.92 for
-signing and 0.63 to 0.78 for verification, and with SHAKE 0.61 to 0.85, 0.50 to 0.70 and 0.43 to
+Against 0.1.4 from crates.io on the same instance (2026-12-14, nothing else running, vCPU 2, the two
+in one program, alternated call by call, every function and block not reached by fallthrough aligned
+to 64 bytes on both sides, glibc's thresholds raised, the medians under five layouts of the heap,
+all 30 instances), where 0.1.4, which has no AVX-512 code, runs its AVX2 code, this version's
+default build takes 0.67 to 0.87 times its time for key generation with AES, 0.74 to 0.88 for
+signing and 0.64 to 0.77 for verification, and with SHAKE 0.58 to 0.75, 0.48 to 0.70 and 0.42 to
+0.57. With `constant-time` it takes 0.92 to 0.97 for key generation with AES, 0.80 to 0.90 for
+signing and 0.64 to 0.79 for verification, and with SHAKE 0.69 to 0.85, 0.49 to 0.70 and 0.42 to
 0.57. Against the package's AVX2 build at its best, with its own flags or with `-march=native`
 (which turns on its VNNI code: `VPDPBUSD` on its secret values too), the median of 11 runs before
 and after, the default build takes 0.22 to 0.51 times its time for the SHAKE instances, and with AES
-0.76 to 0.96 for key generation, 0.69 to 0.97 for signing and 0.46 to 0.83 for verification. With
-`constant-time`, key generation with AES and ℓ = 3 takes 1.09 to 1.19 times the package's time (its
-`VPDPBUSD` against `VPMADDUBSW` and `VPMADDWD` here), with ℓ = 10 0.87 to 1.04, the rest 0.22 to
-1.00. These c3d measurements predate the last changes of this version (the permutation of SHAKE256
-with BMI, the barriers that the audit no longer needs in the builds without the target features
-named above), which were measured on the EPYC (below) and not on the c3d again.
+0.76 to 0.94 for key generation, 0.67 to 0.96 for signing and 0.46 to 0.82 for verification. With
+`constant-time`, key generation with AES and ℓ = 3 takes 1.08 to 1.17 times the package's time (its
+`VPDPBUSD` against `VPMADDUBSW` and `VPMADDWD` here), with ℓ = 10 0.86 to 1.02, the rest 0.22 to
+0.99.
 
 | instance | default build ÷ the package: keygen, sign, verify | with `constant-time` ÷ the package: keygen, sign, verify |
 |---|---|---|
-| qruov1q127l3v156m54aes | 0.96, 0.86, 0.83 | 1.19, 0.91, 0.86 |
+| qruov1q127l3v156m54aes | 0.94, 0.82, 0.82 | 1.17, 0.88, 0.84 |
 | qruov1q127l3v156m54shake | 0.49, 0.31, 0.24 | 0.58, 0.32, 0.24 |
-| qruov1q127l10v540m60aes | 0.86, 0.91, 0.68 | 0.95, 0.95, 0.67 |
-| qruov1q127l10v540m60shake | 0.48, 0.39, 0.23 | 0.52, 0.40, 0.24 |
-| qruov1q31l3v165m60aes | 0.94, 0.73, 0.69 | 1.09, 0.76, 0.69 |
-| qruov1q31l3v165m60shake | 0.46, 0.29, 0.23 | 0.52, 0.30, 0.23 |
-| qruov1q31l10v600m70aes | 0.86, 0.97, 0.67 | 0.93, 1.00, 0.67 |
+| qruov1q127l10v540m60aes | 0.85, 0.91, 0.65 | 0.95, 0.94, 0.65 |
+| qruov1q127l10v540m60shake | 0.48, 0.39, 0.24 | 0.52, 0.39, 0.23 |
+| qruov1q31l3v165m60aes | 0.92, 0.71, 0.68 | 1.08, 0.74, 0.69 |
+| qruov1q31l3v165m60shake | 0.46, 0.29, 0.23 | 0.52, 0.29, 0.23 |
+| qruov1q31l10v600m70aes | 0.84, 0.96, 0.67 | 0.94, 0.99, 0.67 |
 | qruov1q31l10v600m70shake | 0.45, 0.39, 0.24 | 0.48, 0.40, 0.24 |
-| qruov1q7l10v740m100aes | 0.95, 0.89, 0.57 | 1.04, 0.90, 0.57 |
-| qruov1q7l10v740m100shake | 0.51, 0.36, 0.23 | 0.56, 0.36, 0.23 |
-| qruov3q127l3v228m78aes | 0.78, 0.75, 0.65 | 1.09, 0.82, 0.66 |
-| qruov3q127l3v228m78shake | 0.45, 0.29, 0.24 | 0.59, 0.30, 0.24 |
-| qruov3q127l10v820m90aes | 0.79, 0.89, 0.49 | 0.94, 0.91, 0.49 |
+| qruov1q7l10v740m100aes | 0.91, 0.87, 0.57 | 1.02, 0.88, 0.57 |
+| qruov1q7l10v740m100shake | 0.50, 0.36, 0.23 | 0.55, 0.36, 0.23 |
+| qruov3q127l3v228m78aes | 0.79, 0.73, 0.65 | 1.09, 0.80, 0.65 |
+| qruov3q127l3v228m78shake | 0.45, 0.29, 0.23 | 0.59, 0.30, 0.23 |
+| qruov3q127l10v820m90aes | 0.78, 0.89, 0.49 | 0.94, 0.89, 0.49 |
 | qruov3q127l10v820m90shake | 0.46, 0.38, 0.23 | 0.53, 0.38, 0.23 |
-| qruov3q31l3v246m87aes | 0.91, 0.69, 0.65 | 1.14, 0.72, 0.65 |
-| qruov3q31l3v246m87shake | 0.50, 0.28, 0.23 | 0.60, 0.29, 0.23 |
-| qruov3q31l10v890m100aes | 0.77, 0.90, 0.62 | 0.87, 0.92, 0.62 |
-| qruov3q31l10v890m100shake | 0.44, 0.37, 0.23 | 0.48, 0.37, 0.23 |
-| qruov3q7l10v1100m140aes | 0.87, 0.87, 0.55 | 1.00, 0.89, 0.55 |
-| qruov3q7l10v1100m140shake | 0.49, 0.35, 0.22 | 0.54, 0.36, 0.22 |
-| qruov5q127l3v306m105aes | 0.77, 0.70, 0.54 | 1.10, 0.75, 0.54 |
+| qruov3q31l3v246m87aes | 0.90, 0.67, 0.65 | 1.14, 0.71, 0.65 |
+| qruov3q31l3v246m87shake | 0.51, 0.28, 0.23 | 0.61, 0.29, 0.23 |
+| qruov3q31l10v890m100aes | 0.76, 0.90, 0.62 | 0.87, 0.90, 0.62 |
+| qruov3q31l10v890m100shake | 0.43, 0.37, 0.23 | 0.47, 0.37, 0.23 |
+| qruov3q7l10v1100m140aes | 0.86, 0.86, 0.54 | 0.98, 0.87, 0.54 |
+| qruov3q7l10v1100m140shake | 0.49, 0.35, 0.22 | 0.54, 0.35, 0.22 |
+| qruov5q127l3v306m105aes | 0.77, 0.68, 0.53 | 1.10, 0.73, 0.54 |
 | qruov5q127l3v306m105shake | 0.47, 0.28, 0.23 | 0.62, 0.29, 0.23 |
-| qruov5q127l10v1040m110aes | 0.76, 0.89, 0.46 | 0.92, 0.93, 0.46 |
-| qruov5q127l10v1040m110shake | 0.44, 0.36, 0.23 | 0.51, 0.38, 0.23 |
-| qruov5q31l3v324m114aes | 0.86, 0.71, 0.65 | 1.13, 0.74, 0.65 |
+| qruov5q127l10v1040m110aes | 0.76, 0.89, 0.46 | 0.91, 0.91, 0.46 |
+| qruov5q127l10v1040m110shake | 0.44, 0.36, 0.23 | 0.51, 0.37, 0.23 |
+| qruov5q31l3v324m114aes | 0.86, 0.69, 0.65 | 1.13, 0.73, 0.65 |
 | qruov5q31l3v324m114shake | 0.49, 0.27, 0.24 | 0.61, 0.28, 0.24 |
-| qruov5q31l10v1120m120aes | 0.76, 0.91, 0.63 | 0.87, 0.93, 0.63 |
-| qruov5q31l10v1120m120shake | 0.42, 0.34, 0.23 | 0.46, 0.37, 0.23 |
-| qruov5q7l10v1490m190aes | 0.84, 0.89, 0.53 | 0.97, 0.90, 0.53 |
+| qruov5q31l10v1120m120aes | 0.76, 0.90, 0.63 | 0.86, 0.91, 0.64 |
+| qruov5q31l10v1120m120shake | 0.42, 0.34, 0.23 | 0.46, 0.36, 0.23 |
+| qruov5q7l10v1490m190aes | 0.83, 0.89, 0.53 | 0.96, 0.89, 0.53 |
 | qruov5q7l10v1490m190shake | 0.49, 0.35, 0.23 | 0.55, 0.36, 0.23 |
 
 On the other paths, against 0.1.4 from crates.io with the same driver (the twelve instances of the

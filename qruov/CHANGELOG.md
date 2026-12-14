@@ -3,6 +3,22 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The README's figures of the AVX-512 code (Performance) are those of 0.1.5 as published, measured
+  again on the AMD EPYC 9B14 (2026-12-14), where the entry of 0.1.5 below gives its code before the
+  last changes. Against 0.1.4 the default build takes 0.67 to 0.87 of the time of key generation
+  with AES and 0.58 to 0.75 with SHAKE, of signing 0.74 to 0.88 and 0.48 to 0.70, of verification
+  0.64 to 0.77 and 0.42 to 0.57, and with `constant-time` 0.92 to 0.97 and 0.69 to 0.85, 0.80 to
+  0.90 and 0.49 to 0.70, 0.64 to 0.79 and 0.42 to 0.57. Against the package's AVX2 build at its best
+  the default build takes 0.22 to 0.51 of its time with SHAKE, and with AES 0.76 to 0.94 for key
+  generation, 0.67 to 0.96 for signing and 0.46 to 0.82 for verification. With `constant-time` key
+  generation with AES takes 1.08 to 1.17 times its time with ℓ = 3 and 0.86 to 1.02 with ℓ = 10, the
+  rest 0.22 to 0.99. Against its own AVX2 code the AVX-512 code takes 0.67 to 0.86, 0.74 to 0.88 and
+  0.63 to 0.76 with AES and 0.56 to 0.75 with SHAKE (each side at its best heap layout).
+
 ## [0.1.5] - 2026-12-14
 
 ### Changed

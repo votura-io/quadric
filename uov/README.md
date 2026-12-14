@@ -512,83 +512,75 @@ uov-V is where the key sits: this version starts its matrices at a multiple of 1
 the slowest.
 
 On x86-64 with AVX-512 and GFNI the crate was measured on an AMD EPYC 9B14 (Zen 4), a Google Cloud
-c3d-standard-8 instance that ran nothing else (Ubuntu 26.04, rustc 1.100.1, gcc 15.2, 2026-12-13),
-before the hardening of the audited builds (Side channels). Against the code before it, alternated
-call by call in one process in the same way, a first form of the hardened code took 0.97 to 1.01
-times the time of every operation there, but the expansion of a uov-Is public key, 0.93. The final
-form was measured only on the AMD EPYC Milan of the AVX2 path: every operation took 0.95 to 1.02
-times its time before, but the verification of uov-Is with the expanded key, 1.07 (1.065 to 1.094 in
-each of seven processes). The kernels of one sum have since lost the bounds check of each entry's
-table, after which that verification takes 0.84 times the instructions of 0.2.4 (Against 0.2.4,
-below). Within one binary the two versions sit at different addresses, which moved an A/B of
-identical code in an earlier round by up to 10 % for one operation. The table below is of the code
-before it, each process pinned to one core whose other hardware thread stayed idle, glibc's
-thresholds raised as above. The AVX-512 path ran in one process with the AVX2 path, a copy of the
-same sources with the detection of AVX-512 turned off under another crate name, the two alternated
-call by call for one second of calls a side per operation. The table gives the median, over five
-such processes with the order of the sets rotated, of each side's median. The C columns are the
-package's AVX2 and GFNI builds (`Optimized_Implementation/avx2` and `gfni`, gcc 15.2 `-O3` with the
-flags of their Makefiles and with `-march=native`, the faster of the two in each cell), the median
-of three runs of `tools/bench/bench_ref.c`, each the median of 50 key generations and 2000
-signatures and verifications.
+c3d-standard-8 instance that ran nothing else (Ubuntu 26.04, rustc 1.100.1, gcc 15.2, the
+dependencies at the versions of the repository's lock), this version as published (2026-12-14), each
+process pinned to one core whose other hardware thread stayed idle, glibc's thresholds raised as
+above. The AVX-512 path ran in one process with the AVX2 path, a copy of the same sources with the
+detection of AVX-512 turned off under another crate name, the two alternated call by call for one
+second of calls a side per operation. The table gives the median, over five such processes with the
+order of the sets rotated, of each side's median. Within one binary the two sit at different
+addresses, which moved an A/B of identical code in an earlier round by up to 10 % for one operation.
+The C columns are the package's AVX2 and GFNI builds (`Optimized_Implementation/avx2` and `gfni`,
+gcc 15.2 `-O3` with the flags of their Makefiles and with `-march=native`, the faster of the two in
+each cell), the median of three runs of `tools/bench/bench_ref.c`, each the median of 50 key
+generations and 2000 signatures and verifications.
 
 | AMD EPYC 9B14 | AVX2 path | AVX-512 path | AVX-512 / AVX2 | C AVX2 | C GFNI |
 |---|---|---|---|---|---|
-| uov-Ip key generation | 426.7 µs | 228.4 µs | 0.535 | 607.8 µs | 379.4 µs |
-| uov-Ip expansion of the secret key | 282.8 µs | 152.3 µs | 0.539 |  |  |
-| uov-Ip expansion of the public key | 19.1 µs | 18.3 µs | 0.955 |  |  |
-| uov-Ip signing (expanded key) | 16.9 µs | 9.6 µs | 0.570 | 21.0 µs | 13.8 µs |
-| uov-Ip signing from the seed | 60.8 µs | 36.6 µs | 0.602 | 100.2 µs | 90.5 µs |
-| uov-Ip verification (expanded key) | 13.2 µs | 7.0 µs | 0.532 | 16.3 µs | 16.3 µs |
-| uov-Ip verification (compressed key) | 31.0 µs | 23.7 µs | 0.765 | 46.5 µs | 46.3 µs |
-| uov-Is key generation | 586.3 µs | 360.4 µs | 0.615 | 718.2 µs | 484.5 µs |
-| uov-Is expansion of the secret key | 354.0 µs | 243.9 µs | 0.689 |  |  |
-| uov-Is expansion of the public key | 38.3 µs | 36.3 µs | 0.948 |  |  |
-| uov-Is signing (expanded key) | 16.2 µs | 10.4 µs | 0.640 | 18.7 µs | 16.2 µs |
-| uov-Is signing from the seed | 60.2 µs | 41.5 µs | 0.689 | 99.5 µs | 89.1 µs |
-| uov-Is verification (expanded key) | 13.4 µs | 12.1 µs | 0.902 | 12.0 µs | 12.2 µs |
-| uov-Is verification (compressed key) | 33.7 µs | 24.8 µs | 0.737 | 49.6 µs | 49.6 µs |
-| uov-III key generation | 2,540 µs | 1,298 µs | 0.511 | 3,376 µs | 2,107 µs |
-| uov-III expansion of the secret key | 1,715 µs | 873.6 µs | 0.509 |  |  |
-| uov-III expansion of the public key | 71.3 µs | 63.4 µs | 0.889 |  |  |
-| uov-III signing (expanded key) | 55.3 µs | 29.1 µs | 0.526 | 60.0 µs | 44.3 µs |
-| uov-III signing from the seed | 201.3 µs | 125.2 µs | 0.622 | 328.3 µs | 295.5 µs |
-| uov-III verification (expanded key) | 41.8 µs | 22.9 µs | 0.548 | 49.5 µs | 49.2 µs |
-| uov-III verification (compressed key) | 105.3 µs | 77.8 µs | 0.739 | 179.1 µs | 178.5 µs |
-| uov-V key generation | 6,452 µs | 3,398 µs | 0.527 | 9,068 µs | 4,893 µs |
-| uov-V expansion of the secret key | 4,026 µs | 2,176 µs | 0.540 |  |  |
-| uov-V expansion of the public key | 162.8 µs | 143.5 µs | 0.881 |  |  |
-| uov-V signing (expanded key) | 108.3 µs | 58.4 µs | 0.539 | 118.1 µs | 77.8 µs |
-| uov-V signing from the seed | 420.3 µs | 273.6 µs | 0.651 | 654.2 µs | 531.7 µs |
-| uov-V verification (expanded key) | 70.4 µs | 45.7 µs | 0.649 | 89.7 µs | 89.5 µs |
-| uov-V verification (compressed key) | 218.8 µs | 166.2 µs | 0.759 | 395.8 µs | 396.4 µs |
+| uov-Ip key generation | 423.1 µs | 229.7 µs | 0.543 | 608.7 µs | 380.3 µs |
+| uov-Ip expansion of the secret key | 282.3 µs | 152.1 µs | 0.539 |  |  |
+| uov-Ip expansion of the public key | 18.8 µs | 17.9 µs | 0.953 |  |  |
+| uov-Ip signing (expanded key) | 17.1 µs | 9.8 µs | 0.575 | 21.0 µs | 13.8 µs |
+| uov-Ip signing from the seed | 60.8 µs | 38.2 µs | 0.628 | 101.4 µs | 91.0 µs |
+| uov-Ip verification (expanded key) | 13.1 µs | 7.2 µs | 0.549 | 16.3 µs | 16.4 µs |
+| uov-Ip verification (compressed key) | 30.5 µs | 23.5 µs | 0.769 | 46.4 µs | 46.4 µs |
+| uov-Is key generation | 594.4 µs | 361.2 µs | 0.608 | 709.3 µs | 497.2 µs |
+| uov-Is expansion of the secret key | 364.1 µs | 247.9 µs | 0.681 |  |  |
+| uov-Is expansion of the public key | 35.9 µs | 34.1 µs | 0.951 |  |  |
+| uov-Is signing (expanded key) | 16.2 µs | 11.1 µs | 0.680 | 18.7 µs | 16.2 µs |
+| uov-Is signing from the seed | 59.5 µs | 42.9 µs | 0.721 | 100.3 µs | 90.4 µs |
+| uov-Is verification (expanded key) | 13.5 µs | 12.6 µs | 0.933 | 12.2 µs | 12.3 µs |
+| uov-Is verification (compressed key) | 32.6 µs | 24.9 µs | 0.764 | 49.6 µs | 49.7 µs |
+| uov-III key generation | 2,530 µs | 1,298 µs | 0.513 | 3,359 µs | 2,123 µs |
+| uov-III expansion of the secret key | 1,711 µs | 877.3 µs | 0.513 |  |  |
+| uov-III expansion of the public key | 71.0 µs | 63.4 µs | 0.893 |  |  |
+| uov-III signing (expanded key) | 55.5 µs | 29.5 µs | 0.532 | 61.6 µs | 44.7 µs |
+| uov-III signing from the seed | 201.7 µs | 128.3 µs | 0.636 | 328.2 µs | 298.1 µs |
+| uov-III verification (expanded key) | 40.7 µs | 22.8 µs | 0.561 | 49.4 µs | 49.8 µs |
+| uov-III verification (compressed key) | 104.6 µs | 77.6 µs | 0.742 | 179.9 µs | 181.4 µs |
+| uov-V key generation | 6,503 µs | 3,399 µs | 0.523 | 9,113 µs | 4,924 µs |
+| uov-V expansion of the secret key | 4,027 µs | 2,169 µs | 0.539 |  |  |
+| uov-V expansion of the public key | 162.8 µs | 143.8 µs | 0.883 |  |  |
+| uov-V signing (expanded key) | 107.8 µs | 58.8 µs | 0.545 | 117.8 µs | 79.0 µs |
+| uov-V signing from the seed | 423.2 µs | 281.6 µs | 0.665 | 654.6 µs | 537.7 µs |
+| uov-V verification (expanded key) | 69.6 µs | 46.1 µs | 0.663 | 89.7 µs | 89.4 µs |
+| uov-V verification (compressed key) | 217.6 µs | 166.2 µs | 0.764 | 397.2 µs | 399.4 µs |
 
 The AVX-512 path takes 0.51 to 0.77 times the AVX2 path's time in every operation but two: the
-expansion of the public key, AES-128-CTR on 512-bit VAES, 0.88 to 0.96, and the verification of
-uov-Is with the expanded key, 0.90, whose rows of one element a byte take one `VPSHUFB` a register
-on either path. In each cell the ratios of the five processes span at most 0.07, but for that
-verification of uov-Is, 0.88 to 0.98. Against the faster of the package's builds on the same machine
-this crate takes 0.40 to 0.75 times the time in every cell but that verification of uov-Is, 1.01
-times the AVX2 build's (12.1 against 12.0 µs), for the bucketed public map described above. The
+expansion of the public key, AES-128-CTR on 512-bit VAES, 0.88 to 0.95, and the verification of
+uov-Is with the expanded key, 0.93, whose rows of one element a byte take one `VPSHUFB` a register
+on either path. In each cell the ratios of the five processes span at most 0.04, but for that
+verification of uov-Is, 0.88 to 0.97. Against the faster of the package's builds on the same machine
+this crate takes 0.42 to 0.74 times the time in every cell but that verification of uov-Is, 1.03
+times the AVX2 build's (12.6 against 12.2 µs), for the bucketed public map described above. The
 package's GFNI build, whose products and elimination over GF(256) use `GF2P8MULB` and over GF(16)
 `GF2P8AFFINEQB`, is its faster build in key generation and signing, and within 2 % of its AVX2 build
-in verification. Built with `--cfg quadric_uov_backend="avx2"`, this version and 0.2.4 take the same
-time within 2 % on that machine, but for key generation of every set and the expansion of a secret
-key of uov-Ip, uov-III and uov-V, where this version takes 0.88 to 0.98 times the time (three
-processes, alternated as above). In a binary with both versions, their AVX2 elimination and products
-by one scalar have the same mnemonics in the same counts, their sums of products the same but for
-the branches, and their sums of several outputs at once, behind key generation and the expansion of
-a secret key, other counts: the macro that makes them for every backend now also makes the AVX-512
-ones.
+in verification. Built with `--cfg quadric_uov_backend="avx2"`, the code of this version before the
+hardening of the audited builds (Side channels) took the time of 0.2.4 within 2 % on that machine
+(2026-12-13), but for key generation of every set and the expansion of a secret key of uov-Ip,
+uov-III and uov-V, where it took 0.88 to 0.98 times the time (three processes, alternated as above).
+In a binary with both, their AVX2 elimination and products by one scalar had the same mnemonics in
+the same counts, their sums of products the same but for the branches, and their sums of several
+outputs at once, behind key generation and the expansion of a secret key, other counts: the macro
+that makes them for every backend now also makes the AVX-512 ones.
 
 Against 0.2.4, both versions in one process and their calls alternated as above (2026-12-13, rustc
 1.100.0 on x86 and 1.100.1 on the M4, seven processes on x86 and five on the M4, the ratio of the
 medians of this version to 0.2.4's in every operation of every set, without and with
 `constant-time`):
 
-* AVX-512 and GFNI (AMD EPYC 9B14), where 0.2.4 takes its AVX2 path: 0.49 to 0.97, the expansion of
-  the public key 0.88 to 0.95, measured before the kernels lost the bounds checks below (their loops
-  spill nothing either way and are two instructions an entry shorter now, not timed since).
+* AVX-512 and GFNI (AMD EPYC 9B14, 2026-12-14, rustc 1.100.1, this version as published), where
+  0.2.4 takes its AVX2 path: 0.468 to 0.953, the expansion of the public key 0.885 to 0.953.
 * AVX2 (AMD EPYC Milan): 0.93 to 1.07 without `constant-time` and 0.92 to 1.03 with it, against an
   A/A run of this version and a copy of itself of 0.98 to 1.02 and 0.99 to 1.06. Every operation
   takes at most 1.005 of 0.2.4's time but three. The verification of uov-Is with the expanded key

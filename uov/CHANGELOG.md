@@ -3,6 +3,16 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The README's figures of the AVX-512 path (Performance) are those of 0.2.5 as published, measured
+  again on the AMD EPYC 9B14 (2026-12-14), where the entry of 0.2.5 below gives its code before the
+  last changes: 0.468 to 0.953 times the time of 0.2.4 with and without `constant-time`, 0.51 to
+  0.95 times its own AVX2 path's, and 0.42 to 0.74 times the faster of the package's builds but in
+  the verification of uov-Is with the expanded key, 1.03 (12.6 against 12.2 µs, 1.01 before).
+
 ## [0.2.5] - 2026-12-14
 
 ### Added
