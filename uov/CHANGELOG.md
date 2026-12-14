@@ -224,6 +224,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   GF(16) against the definition of `GF2P8AFFINEQB` on every byte, and compare the stream of
   AES-128-CTR with a reference long enough for their longest pieces (2,050 bytes: with one more
   backend the random pieces ran past the 2,000 it had).
+- The requirement of side-channel-toolkit is 0.2 (0.1.8 before). The modules of it that this crate
+  uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.0 as in 0.1.10, the version of the
+  repository's lock before, and the crate takes the same features of it.
 
 ## [0.2.4] - 2026-12-12
 

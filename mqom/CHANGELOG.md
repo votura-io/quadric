@@ -112,6 +112,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   permutation as such a processor runs it) 0.84 to 0.96, 0.84 to 0.95 and 0.82 to 0.90, on i686
   0.46 to 0.78, 0.48 to 0.77 and 0.34 to 0.54, and on the Apple M4 0.92 to 1.03, 0.91 to 1.04 and
   0.96 to 1.02. No call takes more heap than with 0.1.5, in either mode.
+- The requirement of side-channel-toolkit is 0.2 (0.1.8 before). The modules of it that this crate
+  uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.0 as in 0.1.10, the version of the
+  repository's lock before, and the crate takes the same features of it.
 
 ### Fixed
 

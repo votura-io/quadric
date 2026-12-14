@@ -197,6 +197,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 - The deepest stack on x86-64: key generation 13,536 bytes with AVX-512 (under Intel's emulator) and
   with AVX2, signing 4,776 and 4,792, signing with an expanded key 4,840 on both (0.1.4 with AVX2:
   13,672, 4,984 and 4,488).
+- The requirement of side-channel-toolkit is 0.2 (0.1.8 before). The modules of it that this crate
+  uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.0 as in 0.1.10, the version
+  of the repository's lock before, and the crate takes the same features of it.
 
 ## [0.1.4] - 2026-12-12
 

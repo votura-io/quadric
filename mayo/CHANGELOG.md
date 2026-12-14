@@ -192,6 +192,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   call (signing 1.005 to 1.016). On an AMD EPYC 9B14 with GFNI and AVX-512 the operations take 0.43
   to 0.92 times 0.2.4's time (median 0.63), with `constant-time` alike (per call, eight and six
   rounds alternated, 2026-12-13).
+- The requirement of side-channel-toolkit is 0.2 (0.1.10 before). The modules of it that this crate
+  uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.0 as in 0.1.10, the version
+  of the repository's lock before, and the crate takes the same features of it.
 
 ## [0.2.4] - 2026-12-12
 
