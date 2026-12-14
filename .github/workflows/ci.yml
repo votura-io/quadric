@@ -66,20 +66,23 @@ jobs:
       # The traits of the `signature` crate, behind the feature of that name.
       - run: cargo test --locked -p ${{ matrix.crate }} --features signature --lib --test signature
 
-  # 32-bit x86, where the vector paths are compiled out: the portable arithmetic against the known
-  # answers, and the constant-time check of that portable code under Valgrind's 32-bit Memcheck,
-  # which no other job runs. Memcheck must redirect `strlen` in the 32-bit dynamic linker, which
-  # has no symbols in `libc6-i386`, so the binaries run on the i386 C library of the multiarch
-  # (`libc6:i386`, which then provides `/lib/ld-linux.so.2`), whose symbols `libc6-dbg:i386`
-  # brings. Valgrind comes from the baseline amd64 build: the runners select the `amd64v3` variant,
-  # whose Valgrind builds its 32-bit preload libraries for x86-64-v3, and its 32-bit emulation stops
-  # at their `SHRX`.
+  # 32-bit x86: the tests and known answers, and the constant-time check under Valgrind's 32-bit
+  # Memcheck, which no other job runs, of the code that i686 takes by default (SSE2, which the
+  # target enables) and of the portable code (the crate's backend `--cfg` set to "portable"), and
+  # the tests of a build for Haswell (`-C target-cpu=haswell`, the VEX encodings of the assembly),
+  # which Valgrind's 32-bit emulation cannot run (no AVX).
+  # Memcheck must redirect `strlen` in the 32-bit dynamic linker, which has no symbols in
+  # `libc6-i386`, so the binaries run on the i386 C library of the multiarch (`libc6:i386`, which
+  # then provides `/lib/ld-linux.so.2`), whose symbols `libc6-dbg:i386` brings. Valgrind comes from
+  # the baseline amd64 build: the runners select the `amd64v3` variant, whose Valgrind builds its
+  # 32-bit preload libraries for x86-64-v3, and its 32-bit emulation stops at their `SHRX`.
   i686:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         crate: [quadric-mayo, quadric-mqom, quadric-qruov, quadric-uov]
+        backend: [default, portable, haswell]
     env:
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
@@ -96,10 +99,22 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update
           sudo apt-get install -y gcc-multilib valgrind libc6-dbg:i386
+      - name: --cfg <crate>_backend="portable"
+        if: matrix.backend == 'portable'
+        run: |
+          c=${{ matrix.crate }}
+          echo "RUSTFLAGS=--cfg ${c//-/_}_backend=\"portable\"" >> "$GITHUB_ENV"
+      - name: -C target-cpu=haswell
+        if: matrix.backend == 'haswell'
+        run: echo "RUSTFLAGS=-C target-cpu=haswell" >> "$GITHUB_ENV"
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu
       - run: cargo test --locked -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time
-      - run: cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time,ctgrind --test ctgrind --no-run
+      - if: matrix.backend == 'haswell'
+        run: cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time
+      - if: matrix.backend != 'haswell'
+        run: cargo test --locked --release -p ${{ matrix.crate }} --target i686-unknown-linux-gnu --features constant-time,ctgrind --test ctgrind --no-run
       - name: valgrind --tool=memcheck
+        if: matrix.backend != 'haswell'
         env:
           CTGRIND_REQUIRED: "1"
         run: |
@@ -107,12 +122,24 @@ jobs:
             --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+      # quadric-mqom's comparison of secret keys without `constant-time` (`xor::equal` in general
+      # registers, no early exit), which the step above does not run: one instance's operations.
+      - name: valgrind --tool=memcheck without constant-time (xor::equal)
+        if: matrix.crate == 'quadric-mqom' && matrix.backend == 'default'
+        env:
+          CTGRIND_REQUIRED: "1"
+          CTGRIND_PARAMS: MQOM3-L1-gf16-fast-ct
+        run: |
+          bin=$(cargo test --locked --release -p quadric-mqom --target i686-unknown-linux-gnu --features ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
 
   # The constant-time check: with the features `constant-time` and `ctgrind` the secrets are
   # undefined to Valgrind's Memcheck, which then reports every branch and every memory address
   # that depends on them in the release binary as built here, but for what the code reveals on
-  # purpose and marks public. x86-64 runs the AVX2 paths (the runners have AVX2), arm64 the NEON
-  # paths.
+  # purpose and marks public. x86-64 runs the AVX2 paths (the runners have AVX2, and Valgrind
+  # runs neither AVX-512 nor GFNI), arm64 the NEON paths.
   valgrind:
     strategy:
       fail-fast: false
@@ -129,10 +156,36 @@ jobs:
         with:
           toolchain: stable
       - run: sudo apt-get update && sudo apt-get install -y valgrind
+      # Valgrind does not decode `EOR3` of the SHA-3 instructions, which the runners have: the
+      # `keccak` crate's portable permutation, quadric-mayo's products on two `EOR` for each `EOR3`
+      # (its backend "neon"), whatever the detection under Valgrind reports, and quadric-qruov's 15
+      # AES instances, as its SHAKE instances expand the public seed two streams at a time on
+      # `EOR3` (its portable path, in `qruov-portable`, runs all 30).
+      - name: arm64, no EOR3 under Valgrind
+        if: runner.arch == 'ARM64'
+        run: |
+          f='--cfg keccak_backend="soft"'
+          if [ ${{ matrix.crate }} = quadric-mayo ]; then f="$f --cfg quadric_mayo_backend=\"neon\""; fi
+          echo "RUSTFLAGS=$f" >> "$GITHUB_ENV"
+          if [ ${{ matrix.crate }} = quadric-qruov ]; then
+            echo "CTGRIND_PARAMS=qruov1q127l3v156m54aes,qruov1q127l10v540m60aes,qruov1q31l3v165m60aes,qruov1q31l10v600m70aes,qruov1q7l10v740m100aes,qruov3q127l3v228m78aes,qruov3q127l10v820m90aes,qruov3q31l3v246m87aes,qruov3q31l10v890m100aes,qruov3q7l10v1100m140aes,qruov5q127l3v306m105aes,qruov5q127l10v1040m110aes,qruov5q31l3v324m114aes,qruov5q31l10v1120m120aes,qruov5q7l10v1490m190aes" >> "$GITHUB_ENV"
+          fi
       - run: cargo test --locked --release -p ${{ matrix.crate }} --features constant-time,ctgrind --test ctgrind --no-run
       - name: valgrind --tool=memcheck
         run: |
           bin=$(cargo test --locked --release -p ${{ matrix.crate }} --features constant-time,ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+      # quadric-mqom's comparison of secret keys without `constant-time` (`xor::equal` in general
+      # registers, no early exit), which the step above does not run: one instance's operations. On
+      # arm64 that build compares with `==`, which may exit early (README).
+      - name: valgrind --tool=memcheck without constant-time (xor::equal)
+        if: matrix.crate == 'quadric-mqom' && runner.arch == 'X64'
+        env:
+          CTGRIND_PARAMS: MQOM3-L1-gf16-fast-ct
+        run: |
+          bin=$(cargo test --locked --release -p quadric-mqom --features ctgrind --test ctgrind --no-run \
             --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
@@ -230,20 +283,25 @@ jobs:
       - run: cargo clippy --locked -p quadric-mayo --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p quadric-mayo
 
-  # quadric-uov with a smaller backend forced (`--cfg quadric_uov_backend`): SSSE3 on x86-64
-  # runners, which have AVX2, and the portable products on both: the tests and known answers, and
-  # the constant-time check.
+  # quadric-uov with a backend forced (`--cfg quadric_uov_backend`): on x86-64 runners AVX2 (which
+  # runners with AVX-512 and GFNI do not take by themselves), SSSE3, SSE2 (also with the `aes`
+  # crate's software AES for the public matrices, which otherwise detects AES-NI and VAES) and the
+  # portable products, on arm64 runners the portable products (with the `keccak` crate's portable
+  # permutation, for Valgrind): the tests and known answers, and the constant-time check.
   uov-backends:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, backend: ssse3 }
-          - { os: ubuntu-latest, backend: portable }
-          - { os: ubuntu-24.04-arm, backend: portable }
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_uov_backend="avx2"' }
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_uov_backend="ssse3"' }
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_uov_backend="sse2"' }
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_uov_backend="sse2" --cfg aes_backend="soft"' }
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_uov_backend="portable"' }
+          - { os: ubuntu-24.04-arm, rustflags: '--cfg quadric_uov_backend="portable" --cfg keccak_backend="soft"' }
     runs-on: ${{ matrix.os }}
     env:
-      RUSTFLAGS: '--cfg quadric_uov_backend="${{ matrix.backend }}"'
+      RUSTFLAGS: ${{ matrix.rustflags }}
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
@@ -254,12 +312,55 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y valgrind
       - run: cargo clippy --locked -p quadric-uov --all-targets --all-features -- -D warnings
       - run: cargo test --locked --release -p quadric-uov
+      - run: cargo test --locked --release -p quadric-uov --features constant-time,signature
       - run: cargo test --locked --release -p quadric-uov --features constant-time,ctgrind --test ctgrind --no-run
       - name: valgrind --tool=memcheck
         env:
           CTGRIND_REQUIRED: "1"
         run: |
           bin=$(cargo test --locked --release -p quadric-uov --features constant-time,ctgrind --test ctgrind --no-run \
+            --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
+          valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
+
+  # The x86-64 paths of quadric-mayo, quadric-mqom and quadric-qruov that a runner does not take by
+  # itself, forced by the crate's backend `--cfg`: AVX2 on runners with AVX-512 (quadric-mqom in
+  # both memory modes), and the code of processors without AVX2, for quadric-mayo also built for
+  # x86-64-v3, where its assembly takes the VEX encodings: clippy, the tests and known answers with
+  # and without `constant-time`, and the constant-time check. quadric-uov's are in `uov-backends`,
+  # and quadric-mqom's SSE2 code is its portable backend (`mqom-portable`).
+  x86-backends:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: quadric-mayo, rustflags: '--cfg quadric_mayo_backend="avx2"' }
+          - { crate: quadric-mayo, rustflags: '--cfg quadric_mayo_backend="sse2"' }
+          - { crate: quadric-mayo, rustflags: '-C target-cpu=x86-64-v3 --cfg quadric_mayo_backend="sse2"' }
+          - { crate: quadric-mqom, rustflags: '--cfg quadric_mqom_backend="avx2"' }
+          - { crate: quadric-mqom, rustflags: '--cfg quadric_mqom_backend="avx2" --cfg quadric_mqom_memory="low"' }
+          - { crate: quadric-qruov, rustflags: '--cfg quadric_qruov_backend="avx2"' }
+          - { crate: quadric-qruov, rustflags: '--cfg quadric_qruov_backend="sse2"' }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo clippy --locked -p ${{ matrix.crate }} --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --release -p ${{ matrix.crate }}
+      - run: cargo test --locked --release -p ${{ matrix.crate }} --features constant-time
+      - run: cargo test --locked --release -p ${{ matrix.crate }} --features constant-time,ctgrind --test ctgrind --no-run
+      - name: valgrind --tool=memcheck
+        env:
+          CTGRIND_REQUIRED: "1"
+        run: |
+          bin=$(cargo test --locked --release -p ${{ matrix.crate }} --features constant-time,ctgrind --test ctgrind --no-run \
             --message-format=json \
             | jq -r 'select(.executable != null and .target.name == "ctgrind") | .executable')
           valgrind --error-exitcode=1 --track-origins=yes --num-callers=40 "$bin"
@@ -345,10 +446,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        include:
+          - { os: ubuntu-latest, rustflags: '--cfg quadric_qruov_backend="portable"' }
+          - { os: ubuntu-24.04-arm, rustflags: '--cfg quadric_qruov_backend="portable" --cfg keccak_backend="soft"' }
     runs-on: ${{ matrix.os }}
     env:
-      RUSTFLAGS: '--cfg quadric_qruov_backend="portable"'
+      RUSTFLAGS: ${{ matrix.rustflags }}
       CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
@@ -437,6 +540,138 @@ jobs:
           targets: ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-uov --no-default-features --target ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-uov --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
+
+  # The instruction audits (each crate's tools/doit, compile only): the builds of the crate's list
+  # (target processors, i686, one codegen unit with fat LTO, with and without `constant-time`)
+  # compiled in release and disassembled, and the functions that take secrets checked against
+  # Intel's list of data-operand-independent-timing instructions, and in the mode `--aarch64`
+  # against the instructions that Arm's DIT covers. With the rustc that the exceptions were counted
+  # with, pinned. Every week also with the latest stable rustc after `cargo update`, without
+  # blocking: a failure there is a change in the compiler or a dependency to read.
+  audit:
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.toolchain == 'stable' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [mayo, mqom, qruov, uov]
+        arch: [x86, aarch64]
+        toolchain: ${{ github.event_name == 'schedule' && fromJSON('["1.100.1", "stable"]') || fromJSON('["1.100.1"]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: i686-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin
+          components: llvm-tools
+      - if: matrix.arch == 'x86'
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      # qruov's driver has a lock of its own, whose versions its audit checks against Cargo.lock.
+      - name: cargo update
+        if: matrix.toolchain == 'stable'
+        run: |
+          cargo update
+          if [ ${{ matrix.crate }} = qruov ]; then
+            cargo update --manifest-path qruov/tools/doit/driver/Cargo.toml
+          fi
+      - name: audit (${{ matrix.crate }}, ${{ matrix.arch }})
+        run: |
+          case ${{ matrix.crate }}-${{ matrix.arch }} in
+            mayo-x86) python3 mayo/tools/doit/doit.py --jobs 4 ;;
+            mayo-aarch64) python3 mayo/tools/doit/doit.py --aarch64 --jobs 4 ;;
+            mqom-x86) python3 mqom/tools/doit/doit.py --jobs 4 --toolchain ${{ matrix.toolchain }} ;;
+            mqom-aarch64) python3 mqom/tools/doit/doit.py --aarch64 --jobs 4 --toolchain ${{ matrix.toolchain }} ;;
+            qruov-x86)
+              python3 qruov/tools/doit/audit.py --self-test
+              python3 qruov/tools/doit/audit.py --toolchain ${{ matrix.toolchain }}
+              ;;
+            qruov-aarch64) python3 qruov/tools/doit/audit.py --aarch64 --toolchain ${{ matrix.toolchain }} ;;
+            uov-x86) python3 uov/tools/doit/doit.py ;;
+            uov-aarch64) python3 uov/tools/doit/doit.py --aarch64 ;;
+          esac
+
+  # The paths of AVX-512 with GFNI and VAES, which the runners need not have, under Intel's
+  # Software Development Emulator 10.13.1 as a Sapphire Rapids (`-spr`), and for quadric-mqom also
+  # as an Alder Lake (`-adl`: GFNI and VAES on 256-bit registers) in both memory modes. On pushes
+  # the unit tests, the refusals, the constant-time test's operations (outside Valgrind, which runs
+  # none of these paths) and the known answers of some parameter sets, every week all the tests
+  # (quadric-qruov's but one known answer, which takes hours under the emulator).
+  sde:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: quadric-mayo, cpu: spr, rustflags: "", features: "" }
+          - { crate: quadric-mqom, cpu: spr, rustflags: "", features: "" }
+          - { crate: quadric-mqom, cpu: spr, rustflags: '--cfg quadric_mqom_memory="low"', features: "" }
+          - { crate: quadric-mqom, cpu: adl, rustflags: "", features: "" }
+          - { crate: quadric-mqom, cpu: adl, rustflags: '--cfg quadric_mqom_memory="low"', features: "" }
+          - { crate: quadric-qruov, cpu: spr, rustflags: "", features: "" }
+          - { crate: quadric-qruov, cpu: spr, rustflags: "", features: "--features constant-time" }
+          - { crate: quadric-uov, cpu: spr, rustflags: "", features: "" }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      WEEKLY: ${{ github.event_name == 'schedule' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - name: Intel SDE 10.13.1
+        run: |
+          curl -sSfL -o sde.tar.xz https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
+          echo "94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50  sde.tar.xz" | sha256sum -c
+          mkdir sde && tar -xJf sde.tar.xz -C sde --strip-components=1
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$PWD/sde/sde64 -${{ matrix.cpu }} --" >> "$GITHUB_ENV"
+      - name: cargo test under sde64 -${{ matrix.cpu }} (${{ matrix.crate }} ${{ matrix.rustflags }} ${{ matrix.features }})
+        shell: bash
+        run: |
+          t="cargo test --locked --release -p ${{ matrix.crate }}"
+          case ${{ matrix.crate }} in
+            quadric-mayo)
+              $t
+              $t --features constant-time
+              ;;
+            quadric-mqom)
+              if $WEEKLY; then
+                $t --features constant-time
+              else
+                $t --features constant-time --lib
+                $t --features constant-time --test negative
+                CTGRIND_PARAMS=MQOM3-L1-gf16-fast-ct,MQOM3-L1-gf2-shorter-ct $t --features constant-time --test ctgrind
+                $t --features constant-time --test kat -- l1_gf16_fast
+              fi
+              ;;
+            quadric-qruov)
+              f="${{ matrix.features }}"
+              $t $f --lib
+              if $WEEKLY; then
+                $t $f --test ctgrind
+                $t $f --test negative
+                $t $f --test expanded
+                # qruov5_q7_l10_shake takes hours under SDE (22 s natively), its levels 1 and 3 run
+                $t $f --test kat -- --skip qruov5_q7_l10_shake
+              else
+                CTGRIND_PARAMS=qruov1q127l3v156m54aes,qruov1q127l3v156m54shake $t $f --test ctgrind
+                $t $f --test negative -- --skip honest_signatures_verify_in_every_instance \
+                  --skip encodings_round_trip_and_lengths_are_checked --skip tampered_bytes_are_refused_for_q7
+                $t $f --test kat -- qruov1_q127_l3
+                $t $f --test expanded -- sizes_are_those_of_table_19 public_keys_holding_q_do_not_expand
+              fi
+              ;;
+            quadric-uov)
+              kat="uov_ip uov_is"
+              if $WEEKLY; then kat=""; fi
+              $t --lib
+              $t --test negative
+              $t --test kat -- $kat
+              # the backend that the emulated processor gets
+              $t --features constant-time,ctgrind --test ctgrind 2>&1 | tee ctgrind.log
+              grep -q 'backend avx512' ctgrind.log
+              $t --no-default-features --features std,constant-time --lib stack_wipe_covers_the_operations -- --nocapture
+              ;;
+          esac
 
   docs:
     runs-on: ubuntu-latest
