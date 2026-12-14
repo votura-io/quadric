@@ -8,7 +8,10 @@
 //! (the τ repetitions, or one), as follows: for each `k` it forms the 256 multiples `v·X_k` of
 //! the lanes, and each public entry of column k selects one of them. No branch and no address
 //! depends on the vectors, only on the public matrices. The triangles are stored column by
-//! column, so that each column reads in one stream. Key generation streams the equations instead
+//! column, so that each column reads in one stream. Where the processor has GFNI
+//! ([`crate::x86::gfni`]) the triangles stay row by row as the PRG gives them, and each row's sum
+//! stays in registers: each public entry, broadcast to every lane, multiplies `X_k` by
+//! `VGF2P8MULB` (the module `gfni`). Key generation streams the equations instead
 //! ([`public_values`]).
 
 use alloc::vec;
@@ -18,7 +21,16 @@ use side_channel_toolkit::wipe;
 
 #[cfg(not(quadric_mqom_memory = "low"))]
 use crate::field::XI5;
-use crate::field::{lift16, mul8, times_xi5_word, xtime_word};
+#[cfg(any(
+    not(quadric_mqom_memory = "low"),
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+use crate::field::mul8_rt;
+use crate::field::{lift16, times_xi5_word, xtime_word};
 use crate::params::{Base, Ext, Params};
 use crate::rijndael::Cipher;
 use crate::xof::{domain, xof_of_inputs};
@@ -76,13 +88,21 @@ pub(crate) struct Equations {
     ext: Ext,
     n: usize,
     m_hat: usize,
+    /// The triangles row by row, for the products with GFNI, rather than column by column (read on
+    /// x86-64 only).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    by_rows: bool,
     /// The entries of each lower triangle, column by column (column `k` holds the rows
-    /// `k, …, n − 1`): the low bytes `e0`.
+    /// `k, …, n − 1`), or with `by_rows` row by row (row `j` holds the columns `0, …, j`): the low
+    /// bytes `e0`.
     a_lo: Vec<u8>,
     /// The high bytes `e1` (GF(2¹⁶) only).
     a_hi: Vec<u8>,
-    /// `ξ⁵·e1` (GF(2¹⁶) only).
-    a_hi5: Vec<u8>,
+    /// `ξ⁵·e1`, or with `by_rows` `e0 + e1` (GF(2¹⁶) only).
+    a_third: Vec<u8>,
     /// `b̂_i`, n elements per equation.
     b: Vec<u16>,
 }
@@ -115,60 +135,86 @@ impl Equations {
     /// `ExpandEquations(mseed_eq)` (Algorithm 2), for the products of [`Equations::rows`] (key
     /// generation streams the equations instead, [`public_values`]).
     pub(crate) fn expand(params: &Params, mseed_eq: &[u8]) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let by_rows = crate::x86::gfni();
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let by_rows = false;
+        Self::expand_as(params, mseed_eq, by_rows)
+    }
+
+    /// [`Equations::expand`], the triangles row by row (only where the processor has AVX2 and
+    /// GFNI) or column by column.
+    fn expand_as(params: &Params, mseed_eq: &[u8], by_rows: bool) -> Self {
         let (n, m_hat, ext) = (params.n(), params.m_hat(), params.ext());
         let lambda = params.lambda();
         let kb = params.ext_bytes();
         let tri = triangle(n);
         let mut a_lo = vec![0u8; m_hat * tri];
-        let (mut a_hi, mut a_hi5) = match ext {
+        let (mut a_hi, mut a_third) = match ext {
             Ext::Gf256 => (Vec::new(), Vec::new()),
             Ext::Gf65536 => (vec![0u8; m_hat * tri], vec![0u8; m_hat * tri]),
         };
         let mut b = vec![0u16; m_hat * n];
         // the rows of a triangle over GF(2¹⁶), its low bytes and its high ones apart
-        let (mut rows_lo, mut rows_hi) = match ext {
-            Ext::Gf256 => (Vec::new(), Vec::new()),
-            Ext::Gf65536 => (vec![0u8; tri], vec![0u8; tri]),
+        let (mut rows_lo, mut rows_hi) = match (ext, by_rows) {
+            (Ext::Gf65536, false) => (vec![0u8; tri], vec![0u8; tri]),
+            _ => (Vec::new(), Vec::new()),
         };
         let mut stream = vec![0u8; ((tri + n) * kb).div_ceil(lambda) * lambda];
         for (i, seed_eq) in equation_seeds(lambda, mseed_eq, m_hat).iter().enumerate() {
             prg_into(seed_eq, &mut stream);
             // the PRG gives the rows of the triangle, row j with its j + 1 first entries
             let (rows, b_bytes) = stream.split_at(tri * kb);
-            let lo = &mut a_lo[i * tri..(i + 1) * tri];
-            match ext {
-                Ext::Gf256 => transpose_triangle(n, rows, lo),
-                Ext::Gf65536 => {
+            let at = i * tri..(i + 1) * tri;
+            match (ext, by_rows) {
+                (Ext::Gf256, false) => transpose_triangle(n, rows, &mut a_lo[at]),
+                (Ext::Gf256, true) => a_lo[at].copy_from_slice(rows),
+                (Ext::Gf65536, false) => {
                     let (pairs, _) = rows.as_chunks::<2>();
                     for ((l, h), &[v0, v1]) in rows_lo.iter_mut().zip(rows_hi.iter_mut()).zip(pairs)
                     {
                         *l = v0;
                         *h = v1;
                     }
-                    transpose_triangle(n, &rows_lo, lo);
-                    transpose_triangle(n, &rows_hi, &mut a_hi[i * tri..(i + 1) * tri]);
+                    transpose_triangle(n, &rows_lo, &mut a_lo[at.clone()]);
+                    transpose_triangle(n, &rows_hi, &mut a_hi[at]);
+                }
+                (Ext::Gf65536, true) => {
+                    let (pairs, _) = rows.as_chunks::<2>();
+                    let entries = a_lo[at.clone()]
+                        .iter_mut()
+                        .zip(&mut a_hi[at.clone()])
+                        .zip(&mut a_third[at]);
+                    for (((l, h), t), &[v0, v1]) in entries.zip(pairs) {
+                        *l = v0;
+                        *h = v1;
+                        *t = v0 ^ v1;
+                    }
                 }
             }
             for j in 0..n {
                 b[i * n + j] = ext.get(b_bytes, j);
             }
         }
-        // ξ⁵·e1 for every entry, eight at a time
-        let (words5, tail5) = a_hi5.as_chunks_mut::<8>();
-        let (words, tail) = a_hi.as_chunks::<8>();
-        for (d, s) in words5.iter_mut().zip(words) {
-            *d = times_xi5_word(u64::from_le_bytes(*s)).to_le_bytes();
-        }
-        for (d, &s) in tail5.iter_mut().zip(tail) {
-            *d = mul8(XI5, s);
+        if !by_rows {
+            // ξ⁵·e1 for every entry, eight at a time
+            let (words5, tail5) = a_third.as_chunks_mut::<8>();
+            let (words, tail) = a_hi.as_chunks::<8>();
+            for (d, s) in words5.iter_mut().zip(words) {
+                *d = times_xi5_word(u64::from_le_bytes(*s)).to_le_bytes();
+            }
+            for (d, &s) in tail5.iter_mut().zip(tail) {
+                *d = mul8_rt(XI5, s);
+            }
         }
         Self {
             ext,
             n,
             m_hat,
+            by_rows,
             a_lo,
             a_hi,
-            a_hi5,
+            a_third,
             b,
         }
     }
@@ -182,9 +228,25 @@ impl Equations {
     pub(crate) fn rows(&self, x: &Lanes) -> Lanes {
         assert_eq!(x.vectors, self.n);
         debug_assert!(
-            self.ext == Ext::Gf256 || self.a_hi5.len() == self.a_hi.len(),
+            self.ext == Ext::Gf256 || self.a_third.len() == self.a_hi.len(),
             "equations expanded for the products (`Equations::expand`)"
         );
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if self.by_rows {
+            // SAFETY: the triangles are row by row only where the processor has AVX2 and GFNI
+            // (`Equations::expand`).
+            return unsafe {
+                match x.words {
+                    1 => gfni::rows::<1>(self, x),
+                    2 => gfni::rows::<2>(self, x),
+                    3 => gfni::rows::<3>(self, x),
+                    4 => gfni::rows::<4>(self, x),
+                    5 => gfni::rows::<5>(self, x),
+                    6 => gfni::rows::<6>(self, x),
+                    _ => unreachable!("at most 48 lanes"),
+                }
+            };
+        }
         match x.words {
             1 => self.rows_of::<1>(x),
             2 => self.rows_of::<2>(x),
@@ -215,10 +277,7 @@ impl Equations {
                     for i in 0..m_hat {
                         let column = &self.a_lo[i * tri + column_start(n, k)..][..n - k];
                         for (t, &a) in out_lo[i * n + k..i * n + n].iter_mut().zip(column) {
-                            let m = &mul[usize::from(a)];
-                            for w in 0..W {
-                                t[w] ^= m[w];
-                            }
+                            add_words(t, &mul[usize::from(a)]);
                         }
                     }
                 }
@@ -234,7 +293,7 @@ impl Equations {
                 let (out_hi, _) = out.hi.as_chunks_mut::<W>();
                 for k in 0..n {
                     let (lo, hi) = (word(&x.lo, k), word(&x.hi, k));
-                    let sum: [u64; W] = core::array::from_fn(|w| lo[w] ^ hi[w]);
+                    let sum: [u64; W] = core::array::from_fn(|w| crate::xor::xor_u64(lo[w], hi[w]));
                     multiples::<W>(&lo, mul);
                     multiples::<W>(&hi, mul_hi);
                     multiples::<W>(&sum, mul_sum);
@@ -243,7 +302,7 @@ impl Equations {
                         let (lo, hi, hi5) = (
                             &self.a_lo[at..][..n - k],
                             &self.a_hi[at..][..n - k],
-                            &self.a_hi5[at..][..n - k],
+                            &self.a_third[at..][..n - k],
                         );
                         let rows = i * n + k..i * n + n;
                         for (r, (t_lo, t_hi)) in out_lo[rows.clone()]
@@ -256,6 +315,12 @@ impl Equations {
                                 (&mul[usize::from(lo[r])], &mul_hi[usize::from(hi5[r])]);
                             let (h0, s1) =
                                 (&mul_hi[usize::from(lo[r])], &mul_sum[usize::from(hi[r])]);
+                            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                            {
+                                add_words2(t_lo, m0, m15);
+                                add_words2(t_hi, h0, s1);
+                            }
+                            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
                             for w in 0..W {
                                 t_lo[w] ^= m0[w] ^ m15[w];
                                 t_hi[w] ^= h0[w] ^ s1[w];
@@ -266,6 +331,262 @@ impl Equations {
             }
         }
         out
+    }
+}
+
+/// [`Equations::rows`] with GFNI, on triangles stored row by row: for each row `j` of each
+/// equation, `Σ_{k ≤ j} Â_i[j][k]·X_k` in registers, each public entry broadcast to every lane
+/// (`VPBROADCASTB`) and multiplied into `X_k` by `VGF2P8MULB` (the field's polynomial, `0x11b`).
+/// Over GF(2¹⁶), with `X_k = c0 + c1·ν` and an entry `a0 + a1·ν`, three sums run apart, of
+/// `a0·c0`, `a1·c1` and `(a0 + a1)(c0 + c1)`, and each row ends as `Σ a0c0 + ξ⁵·Σ a1c1` and
+/// `Σ a0c0 + Σ (a0 + a1)(c0 + c1)` ([`crate::field::mul16`]). The vectors `X_k` (secret in
+/// signing) go through loads and stores at public addresses, `VGF2P8MULB` and `VPXOR` only, all
+/// on Intel's list of data-operand-independent-timing instructions. No branch and no address
+/// depends on them.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(quadric_mqom_memory = "low")
+))]
+mod gfni {
+    use alloc::vec::Vec;
+    use core::arch::x86_64::{
+        __m256i, _mm_srli_si128, _mm_storeu_si128, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_gf2p8mul_epi8, _mm256_loadu_si256,
+        _mm256_set1_epi8, _mm256_setzero_si256, _mm256_storeu_si256, _mm256_xor_si256,
+    };
+
+    use crate::x86::v256;
+
+    use side_channel_toolkit::wipe;
+
+    use super::{Equations, Lanes, equation_seeds, prg_into, triangle};
+    use crate::field::avx2::{regs, store, times_xi5_gfni};
+    use crate::field::lift16_rt;
+    use crate::params::{Base, Ext, Params};
+
+    /// The words of a vector in [`packed`]: eight, two 256-bit registers.
+    const STRIDE: usize = 8;
+
+    /// The vectors of a plane of `x` (`W` words each) at a stride of two registers, the words
+    /// past `W` zero, so that each loads with whole-register loads. Wiped on drop.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn packed<const W: usize>(plane: &[u64], vectors: usize) -> wipe::SecretVec<u64> {
+        let mut out = wipe::SecretVec::from_vec(alloc::vec![0u64; vectors * STRIDE]);
+        for (d, s) in out
+            .as_chunks_mut::<STRIDE>()
+            .0
+            .iter_mut()
+            .zip(plane.as_chunks::<W>().0)
+        {
+            d[..W].copy_from_slice(s);
+            // a vector a step (no instruction): across the vectors LLVM stores the words by
+            // `VPSCATTERQQ` where the target has AVX-512, which Intel's list does not name
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        out
+    }
+
+    /// The registers of the vector at word `at` of a [`packed`] plane.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn vector<const R: usize>(plane: &[u64], at: usize) -> [__m256i; 2] {
+        let v = &plane[at..at + STRIDE];
+        // SAFETY: eight readable words, two unaligned loads of four.
+        unsafe {
+            [
+                _mm256_loadu_si256(v.as_ptr().cast()),
+                if R == 2 {
+                    _mm256_loadu_si256(v.as_ptr().add(4).cast())
+                } else {
+                    _mm256_setzero_si256()
+                },
+            ]
+        }
+    }
+
+    /// `acc + e·v`, lane by lane, over the registers in use.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    fn madd<const R: usize>(acc: &mut [__m256i; 2], v: [__m256i; 2], e: u8) {
+        let e = _mm256_set1_epi8(e as i8);
+        for r in 0..R {
+            acc[r] = _mm256_xor_si256(acc[r], _mm256_gf2p8mul_epi8(v[r], e));
+        }
+    }
+
+    /// [`Equations::rows`] for `W` words of lanes, the triangles row by row.
+    ///
+    /// # Safety
+    /// The processor has AVX2 and GFNI.
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn rows<const W: usize>(eqs: &Equations, x: &Lanes) -> Lanes {
+        match regs(W) {
+            1 => rows_in::<W, 1>(eqs, x),
+            _ => rows_in::<W, 2>(eqs, x),
+        }
+    }
+
+    /// [`rows`] on `R` registers of lanes.
+    #[target_feature(enable = "avx2,gfni")]
+    fn rows_in<const W: usize, const R: usize>(eqs: &Equations, x: &Lanes) -> Lanes {
+        let (n, m_hat) = (eqs.n, eqs.m_hat);
+        let tri = triangle(n);
+        let mut out = Lanes::zeroed(eqs.ext, m_hat * n, x.lanes);
+        let zero = [_mm256_setzero_si256(); 2];
+        match eqs.ext {
+            Ext::Gf256 => {
+                let c0 = packed::<W>(&x.lo, n);
+                for i in 0..m_hat {
+                    let a = &eqs.a_lo[i * tri..(i + 1) * tri];
+                    for j in 0..n {
+                        let row = &a[triangle(j)..triangle(j + 1)];
+                        let mut acc = zero;
+                        for (k, &e) in row.iter().enumerate() {
+                            madd::<R>(&mut acc, vector::<R>(&c0, k * STRIDE), e);
+                        }
+                        store::<W>(&mut out.lo[(i * n + j) * W..], acc);
+                    }
+                }
+            }
+            Ext::Gf65536 => {
+                let c0 = packed::<W>(&x.lo, n);
+                let c1 = packed::<W>(&x.hi, n);
+                let mut c2 = packed::<W>(&x.lo, n);
+                for (s, h) in c2.iter_mut().zip(c1.iter()) {
+                    // in a general register: a chain of loads, XORs and stores (`XORPS` otherwise)
+                    *s = crate::xor::xor_u64(*s, *h);
+                }
+                for i in 0..m_hat {
+                    let at = i * tri..(i + 1) * tri;
+                    let (a0, a1, a2) = (
+                        &eqs.a_lo[at.clone()],
+                        &eqs.a_hi[at.clone()],
+                        &eqs.a_third[at],
+                    );
+                    for j in 0..n {
+                        let row = triangle(j)..triangle(j + 1);
+                        let (r0, r1, r2) = (&a0[row.clone()], &a1[row.clone()], &a2[row]);
+                        let (mut p0, mut p1, mut p2) = (zero, zero, zero);
+                        for (k, ((&e0, &e1), &e2)) in r0.iter().zip(r1).zip(r2).enumerate() {
+                            madd::<R>(&mut p0, vector::<R>(&c0, k * STRIDE), e0);
+                            madd::<R>(&mut p1, vector::<R>(&c1, k * STRIDE), e1);
+                            madd::<R>(&mut p2, vector::<R>(&c2, k * STRIDE), e2);
+                        }
+                        let (mut lo, mut hi) = (zero, zero);
+                        for r in 0..R {
+                            lo[r] = _mm256_xor_si256(p0[r], times_xi5_gfni(p1[r]));
+                            hi[r] = _mm256_xor_si256(p0[r], p2[r]);
+                        }
+                        let v = (i * n + j) * W;
+                        store::<W>(&mut out.lo[v..], lo);
+                        store::<W>(&mut out.hi[v..], hi);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// [`super::public_values`] over GF(16) with GFNI. The lift into K is a field embedding, so
+    /// `lift(x_j·x_k) = lift(x_j)·lift(x_k)`: those products (`VGF2P8MULB` of the lifted x by
+    /// each `lift(x_j)` broadcast), then the lifted `x_j` of `b̂`, are laid out once in the order
+    /// of the PRG's stream, each doubled over GF(2¹⁶) (an element of GF(256) times `e0 + e1·ν` is
+    /// the products of `e0` and `e1`). Each equation is then one `VGF2P8MULB` and one `VPXOR` per
+    /// 32 bytes of its stream, and a fold of the sum's bytes (the even and the odd ones apart
+    /// over GF(2¹⁶)). x goes through `VPBROADCASTB`, `VGF2P8MULB`, `VPUNPCKLBW`, `VPUNPCKHBW`,
+    /// `VPXOR`, `VEXTRACTI128`, `VPSRLDQ` and `VMOVD`, and loads and stores at public addresses.
+    ///
+    /// # Safety
+    /// The processor has AVX2 and GFNI.
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn public_values(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
+        let (n, m_hat, ext, base) = (params.n(), params.m_hat(), params.ext(), params.base());
+        debug_assert_eq!(base, Base::Gf16);
+        let (lambda, kb) = (params.lambda(), params.ext_bytes());
+        let tri = triangle(n);
+        let len = (tri + n) * kb;
+        // whole registers, and room for the stores past the end of the last row
+        let padded = len.next_multiple_of(32) + 64;
+        let mut lx = wipe::Scratch::zeroed(n.next_multiple_of(32));
+        for (k, l) in lx.iter_mut().enumerate().take(n) {
+            *l = lift16_rt(base.get(x, k));
+        }
+        // lz: the stream's layout, row j of the triangle at j(j + 1)/2, then b̂ at tri
+        let mut lz = wipe::Scratch::zeroed(padded);
+        let place = |lz: &mut [u8], at: usize, p: __m256i| {
+            assert!(kb * (at + 32) <= lz.len(), "within the padding");
+            // SAFETY: 32 (or, doubled, 64) bytes from byte kb·at, checked above.
+            unsafe {
+                if kb == 1 {
+                    _mm256_storeu_si256(lz.as_mut_ptr().add(at).cast(), p);
+                } else {
+                    let (a, b) = (_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+                    let d = lz.as_mut_ptr().add(2 * at);
+                    _mm_storeu_si128(d.cast(), _mm_unpacklo_epi8(a, a));
+                    _mm_storeu_si128(d.add(16).cast(), _mm_unpackhi_epi8(a, a));
+                    _mm_storeu_si128(d.add(32).cast(), _mm_unpacklo_epi8(b, b));
+                    _mm_storeu_si128(d.add(48).cast(), _mm_unpackhi_epi8(b, b));
+                }
+            }
+        };
+        let lxv = |c: usize| {
+            // SAFETY: lx holds a whole number of registers.
+            unsafe { _mm256_loadu_si256(lx[c..c + 32].as_ptr().cast()) }
+        };
+        // rows in order: a row's stores past its end are overwritten by the next row, the last
+        // row's by b̂, whose own by the zeros below
+        for j in 0..n {
+            let s = _mm256_set1_epi8(lx[j] as i8);
+            for c in (0..=j).step_by(32) {
+                place(&mut lz, triangle(j) + c, _mm256_gf2p8mul_epi8(lxv(c), s));
+            }
+        }
+        for c in (0..n).step_by(32) {
+            place(&mut lz, tri + c, lxv(c));
+        }
+        lz[len..].fill(0);
+        let prg_len = len.div_ceil(lambda) * lambda;
+        let mut stream = alloc::vec![0u8; prg_len.max(padded)];
+        let mut y = alloc::vec![0u8; m_hat * kb];
+        for (i, seed_eq) in equation_seeds(lambda, mseed_eq, m_hat).iter().enumerate() {
+            prg_into(seed_eq, &mut stream[..prg_len]);
+            let mut acc = _mm256_setzero_si256();
+            for (s, z) in stream[..len.next_multiple_of(32)]
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(lz.as_chunks::<32>().0)
+            {
+                // SAFETY: 32 bytes each, unaligned loads.
+                let (s, z) = unsafe {
+                    (
+                        _mm256_loadu_si256(s.as_ptr().cast()),
+                        _mm256_loadu_si256(z.as_ptr().cast()),
+                    )
+                };
+                acc = _mm256_xor_si256(acc, _mm256_gf2p8mul_epi8(s, z));
+            }
+            // `VPXOR` in assembly (`v256::xor128`): LLVM took `VXORPD` for this fold where the
+            // target has AVX-512, which Intel's list does not name
+            let v = v256::xor128(
+                _mm256_castsi256_si128(acc),
+                _mm256_extracti128_si256::<1>(acc),
+            );
+            let v = v256::xor128(v, _mm_srli_si128::<8>(v));
+            let v = v256::xor128(v, _mm_srli_si128::<4>(v));
+            let v = v256::xor128(v, _mm_srli_si128::<2>(v));
+            let e = if kb == 1 {
+                v256::xor128(v, _mm_srli_si128::<1>(v))
+            } else {
+                v
+            };
+            // `VMOVD` in assembly (LLVM took `VEXTRACTPS`, or `VMOVW` of AVX-512 FP16)
+            let w = v256::cvtsi128_si32(e) as u16;
+            ext.set(&mut y, i, if kb == 1 { w & 0xff } else { w });
+        }
+        y
     }
 }
 
@@ -323,6 +644,17 @@ fn swap<const D: usize>(w: &mut [u64; 8], lo: u64) {
 /// address depends on x.
 #[cfg(not(quadric_mqom_memory = "low"))]
 pub(crate) fn public_values(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if params.base() == Base::Gf16 && crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::public_values(params, mseed_eq, x) };
+    }
+    public_values_masked(params, mseed_eq, x)
+}
+
+/// [`public_values`] by the planes of masks of [`keygen_masks`].
+#[cfg(not(quadric_mqom_memory = "low"))]
+fn public_values_masked(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
     let (n, m_hat, ext, base) = (params.n(), params.m_hat(), params.ext(), params.base());
     let (lambda, kb) = (params.lambda(), params.ext_bytes());
     let len = (triangle(n) + n) * kb;
@@ -372,9 +704,7 @@ fn keygen_masks(base: Base, n: usize, kb: usize, x: &[u8], chunks: usize) -> wip
     }
     let mut xm = wipe::Scratch::zeroed(bits * n);
     for (c, m) in xm.chunks_exact_mut(n).enumerate() {
-        for (o, &v) in m.iter_mut().zip(xs.iter()) {
-            *o = 0u8.wrapping_sub((v >> c) & 1);
-        }
+        bit_masks(m, &xs, c);
     }
     let mut xr = wipe::Scratch::zeroed(bits * n);
     xr[..n].copy_from_slice(&xs[..]);
@@ -470,8 +800,42 @@ fn double_masks(out: &mut [u8], m: &[u8]) {
         }
         (tail, rest)
     };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let (out, m) = {
+        let (chunks, rest) = m.as_chunks::<16>();
+        let (head, tail) = out.split_at_mut(32 * chunks.len());
+        for (o, s) in head.as_chunks_mut::<32>().0.iter_mut().zip(chunks) {
+            double16(o, s);
+        }
+        (tail, rest)
+    };
     for (o, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(m) {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        ))]
+        let v = crate::barrier::opaque(u64::from(v)) as u8;
         *o = [v, v];
+    }
+}
+
+/// Sixteen bytes doubled into 32 (`b_0, b_0, b_1, b_1, …`) by `PUNPCKLBW` and `PUNPCKHBW` in
+/// assembly ([`crate::x86::v128`]): with AVX-512 VBMI LLVM took `VPERMB` for the loops of
+/// [`double_masks`] and [`spread_masks`], which Intel's list does not name.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(quadric_mqom_memory = "low")
+))]
+#[inline(always)]
+fn double16(out: &mut [u8; 32], m: &[u8; 16]) {
+    use crate::x86::v128;
+    use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+    // SAFETY: sixteen bytes read and 32 written, unaligned loads and stores, SSE2 in the target.
+    unsafe {
+        let v = _mm_loadu_si128(m.as_ptr().cast());
+        _mm_storeu_si128(out.as_mut_ptr().cast(), v128::unpacklo_epi8(v, v));
+        _mm_storeu_si128(out.as_mut_ptr().add(16).cast(), v128::unpackhi_epi8(v, v));
     }
 }
 
@@ -538,6 +902,39 @@ unsafe fn triangle_masks_neon(
     }
 }
 
+/// The masks of bit `c` of the bytes `v` into `out` (`0 − ((v >> c) & 1)`, the same length). On
+/// x86-64 eight bytes a word in a general register (`SHR`, `AND`, `SHL`, `SUB`): with AVX-512
+/// VBMI LLVM built the mask of the byte shift by `VPERMB`, which Intel's list of
+/// data-operand-independent-timing instructions does not name (on constants there, but the audit
+/// would have to take that on trust).
+#[inline(always)]
+fn bit_masks(out: &mut [u8], v: &[u8], c: usize) {
+    debug_assert_eq!(out.len(), v.len());
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_arch = "x86"
+    ))]
+    let (out, v) = {
+        let (ow, ot) = out.as_chunks_mut::<8>();
+        let (vw, vt) = v.as_chunks::<8>();
+        for (o, w) in ow.iter_mut().zip(vw) {
+            let x = (crate::barrier::opaque(u64::from_le_bytes(*w)) >> c) & 0x0101_0101_0101_0101;
+            // each byte 0 or 1 into 0 or 0xff, without borrows between bytes
+            *o = (x << 8).wrapping_sub(x).to_le_bytes();
+        }
+        (ot, vt)
+    };
+    let one = crate::barrier::mask8(1);
+    for (o, &z) in out.iter_mut().zip(v) {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        ))]
+        let z = crate::barrier::opaque(u64::from(z)) as u8;
+        *o = 0u8.wrapping_sub((z >> c) & one);
+    }
+}
+
 /// The masks of bit `b` of the values `v` into `out`, `kb` bytes each.
 #[cfg(all(
     not(quadric_mqom_memory = "low"),
@@ -550,12 +947,27 @@ unsafe fn triangle_masks_neon(
 #[inline(always)]
 fn spread_masks(out: &mut [u8], v: &[u8], b: usize, kb: usize) {
     if kb == 1 {
-        for (o, &z) in out.iter_mut().zip(v) {
-            *o = 0u8.wrapping_sub((z >> b) & 1);
-        }
+        bit_masks(&mut out[..v.len()], v, b);
     } else {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let (out, v) = {
+            let (chunks, rest) = v.as_chunks::<16>();
+            let (head, tail) = out.split_at_mut(32 * chunks.len());
+            for (o, s) in head.as_chunks_mut::<32>().0.iter_mut().zip(chunks) {
+                let mut m = [0u8; 16];
+                bit_masks(&mut m, s, b);
+                double16(o, &m);
+            }
+            (tail, rest)
+        };
+        let one = crate::barrier::mask8(1);
         for (o, &z) in out.as_chunks_mut::<2>().0.iter_mut().zip(v) {
-            let m = 0u8.wrapping_sub((z >> b) & 1);
+            let m = 0u8.wrapping_sub((z >> b) & one);
+            #[cfg(any(
+                all(target_arch = "x86_64", target_feature = "sse2"),
+                target_arch = "x86"
+            ))]
+            let m = crate::barrier::opaque(u64::from(m)) as u8;
             *o = [m, m];
         }
     }
@@ -581,20 +993,59 @@ fn fold_masked<const P: usize>(stream: &[u8], planes: &[u8], kb: usize) -> u16 {
         target_endian = "little"
     )))]
     {
-        let mut acc = [[0u64; 2]; P];
-        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes"));
-        for (c, s) in stream.as_chunks::<16>().0.iter().enumerate() {
-            let (s0, s1) = (word(&s[..8]), word(&s[8..]));
-            for (p, a) in acc.iter_mut().enumerate() {
-                let m = &planes[(p * chunks + c) * 16..][..16];
-                a[0] ^= s0 & word(&m[..8]);
-                a[1] ^= s1 & word(&m[8..]);
+        // on x86-64 with AVX2 thirty-two bytes a step ([`fold_avx2`], for streams of four chunks
+        // and more: the low-memory mode folds single chunks, which its set-up would slow), else
+        // sixteen by `PAND` and `PXOR` in assembly (`crate::x86::v128`): a chain of loads, ANDs
+        // and XORs, which the compiler may give `ANDPS` and `XORPS`
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let acc: [[u64; 2]; P] = if chunks >= 4 && crate::field::avx2::available() {
+            // SAFETY: the processor has AVX2 (`available`).
+            unsafe { fold_avx2::<P>(stream, planes, chunks) }
+        } else {
+            use crate::x86::v128;
+            use core::arch::x86_64::{_mm_loadu_si128, _mm_setzero_si128, _mm_storeu_si128};
+            // the planes' chunks, so that the loop indexes arrays of the stream's length
+            let pl: [&[[u8; 16]]; P] =
+                core::array::from_fn(|p| planes[p * chunks * 16..][..chunks * 16].as_chunks().0);
+            // SAFETY: SSE2 is in the target (the cfg), loads of sixteen bytes within the slices.
+            unsafe {
+                let mut acc = [_mm_setzero_si128(); P];
+                for (c, s) in stream.as_chunks::<16>().0.iter().enumerate() {
+                    let s = _mm_loadu_si128(s.as_ptr().cast());
+                    for (a, m) in acc.iter_mut().zip(&pl) {
+                        *a = v128::xor(*a, v128::and(s, _mm_loadu_si128(m[c].as_ptr().cast())));
+                    }
+                }
+                acc.map(|a| {
+                    let mut w = [0u64; 2];
+                    _mm_storeu_si128(w.as_mut_ptr().cast(), a);
+                    w
+                })
             }
-        }
+        };
+        // elsewhere by words, on x86 in general registers: LLVM vectorized this loop with SSE2's
+        // `SHUFPS`, `MOVLHPS` and `UNPCKHPD`, outside Intel's list
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let acc = {
+            let mut acc = [[0u64; 2]; P];
+            let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes"));
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            let word = |b: &[u8]| crate::barrier::opaque(word(b));
+            for (c, s) in stream.as_chunks::<16>().0.iter().enumerate() {
+                let (s0, s1) = (word(&s[..8]), word(&s[8..]));
+                for (p, a) in acc.iter_mut().enumerate() {
+                    let m = &planes[(p * chunks + c) * 16..][..16];
+                    a[0] ^= s0 & word(&m[..8]);
+                    a[1] ^= s1 & word(&m[8..]);
+                }
+            }
+            acc
+        };
         let mut out = 0u16;
         for (a, &l) in acc.iter().zip(&LIFT_BASIS) {
-            // the XOR of the 2-byte (or 1-byte) elements of the sixteen bytes
-            let w = a[0] ^ a[1];
+            // the XOR of the 2-byte (or 1-byte) elements of the sixteen bytes, in a general
+            // register on x86-64 (LLVM took `UNPCKHPD` and `SHUFPS` there, not on Intel's list)
+            let w = crate::xor::xor_u64(a[0], a[1]);
             let w = w ^ (w >> 32);
             let w = w ^ (w >> 16);
             let (e0, e1) = if kb == 1 {
@@ -602,10 +1053,51 @@ fn fold_masked<const P: usize>(stream: &[u8], planes: &[u8], kb: usize) -> u16 {
             } else {
                 (w as u8, (w >> 8) as u8)
             };
-            out ^= u16::from(mul8(l, e0)) | (u16::from(mul8(l, e1)) << 8);
+            out ^= u16::from(mul8_rt(l, e0)) | (u16::from(mul8_rt(l, e1)) << 8);
         }
         out
     }
+}
+
+/// The sums of [`fold_masked`] on AVX2, `Σ_c (plane_p[c] & stream[c])` for each plane `p` as two
+/// words: thirty-two bytes a step by `VPAND` and `VPXOR` in assembly (`crate::x86::v256`, which the
+/// compiler would otherwise give `VANDPS` and `VXORPS`, outside Intel's list), an odd last chunk by
+/// 64-bit words in general registers ([`crate::barrier::opaque`]), the halves of each sum added
+/// there too. The SSE2 loop, sixteen bytes a step with one sum a plane, had made key generation
+/// over GF(2) slower than 0.1.5's, whose loop the compiler vectorized.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx2")]
+fn fold_avx2<const P: usize>(stream: &[u8], planes: &[u8], chunks: usize) -> [[u64; 2]; P] {
+    use crate::barrier::opaque;
+    use crate::x86::v256;
+    use core::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm256_setzero_si256, _mm256_storeu_si256,
+    };
+    let pairs = chunks / 2;
+    let stream = &stream[..16 * chunks];
+    let pl: [&[u8]; P] = core::array::from_fn(|p| &planes[p * chunks * 16..][..chunks * 16]);
+    let mut acc: [__m256i; P] = [_mm256_setzero_si256(); P];
+    for (c, s) in stream.as_chunks::<32>().0[..pairs].iter().enumerate() {
+        // SAFETY: loads of thirty-two bytes within the slices (`c < pairs`).
+        let s = unsafe { _mm256_loadu_si256(s.as_ptr().cast()) };
+        for (a, m) in acc.iter_mut().zip(&pl) {
+            let m = m[32 * c..].first_chunk().expect("32 bytes");
+            *a = v256::xor(*a, v256::and_load(s, m));
+        }
+    }
+    let word = |b: &[u8]| opaque(u64::from_le_bytes(b.try_into().expect("eight bytes")));
+    core::array::from_fn(|p| {
+        let mut w = [0u64; 4];
+        // SAFETY: a store of thirty-two bytes.
+        unsafe { _mm256_storeu_si256(w.as_mut_ptr().cast(), acc[p]) };
+        let mut sum = [opaque(w[0]) ^ w[2], opaque(w[1]) ^ w[3]];
+        if chunks % 2 == 1 {
+            let (s, m) = (&stream[16 * pairs * 2..], &pl[p][16 * pairs * 2..]);
+            sum[0] = opaque(sum[0] ^ (word(&s[..8]) & word(&m[..8])));
+            sum[1] = opaque(sum[1] ^ (word(&s[8..16]) & word(&m[8..16])));
+        }
+        sum
+    })
 }
 
 /// [`fold_masked`] on NEON: `LD1`, `AND`, `EOR`, the products by `lift(ρᵇ)` by `TBL` on the
@@ -628,8 +1120,8 @@ unsafe fn fold_masked_neon<const P: usize>(stream: &[u8], planes: &[u8], kb: usi
         let mut t = [[0u8; 16]; 2];
         let mut v = 0;
         while v < 16 {
-            t[0][v] = mul8(l, v as u8);
-            t[1][v] = mul8(l, (v as u8) << 4);
+            t[0][v] = crate::field::mul8(l, v as u8);
+            t[1][v] = crate::field::mul8(l, (v as u8) << 4);
             v += 1;
         }
         t
@@ -685,19 +1177,69 @@ unsafe fn fold_masked_neon<const P: usize>(stream: &[u8], planes: &[u8], kb: usi
     }
 }
 
+/// `t ⊕= a` for W words of a running sum of multiples (products of secrets), a chain of loads, XORs
+/// and stores, which the compiler may give the floating-point `XORPS`, outside Intel's list: on
+/// x86-64 two words a step by `PXOR` in assembly ([`crate::x86::v128`]), an odd last word in a
+/// general register ([`crate::barrier::opaque`]), on x86 every word in general registers, and
+/// elsewhere the plain loop.
+#[inline(always)]
+fn add_words<const W: usize>(t: &mut [u64; W], a: &[u64; W]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        use crate::x86::v128;
+        use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+        let mut w = 0;
+        while w + 2 <= W {
+            // SAFETY: SSE2 is in the target, two words read and written within the arrays.
+            unsafe {
+                let x = _mm_loadu_si128(t.as_ptr().add(w).cast());
+                let y = _mm_loadu_si128(a.as_ptr().add(w).cast());
+                _mm_storeu_si128(t.as_mut_ptr().add(w).cast(), v128::xor(x, y));
+            }
+            w += 2;
+        }
+        if W % 2 == 1 {
+            t[W - 1] ^= crate::barrier::opaque(a[W - 1]);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    for w in 0..W {
+        t[w] ^= crate::barrier::opaque(a[w]);
+    }
+}
+
+/// [`add_words`] of two terms, `t ⊕= a ⊕ b` (x86: elsewhere the callers keep their loop of before,
+/// so that the code of other targets stays the same).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(always)]
+fn add_words2<const W: usize>(t: &mut [u64; W], a: &[u64; W], b: &[u64; W]) {
+    add_words(t, a);
+    add_words(t, b);
+}
+
 /// `v·X` for every byte `v`, into `out` (256 rows of W words): the multiples by the powers of ξ
 /// by doubling, then the 256 sums in Gray-code order, a running sum to which step `i` adds
 /// `ξᵇ·X` for the bit `b` that changes (the trailing zeros of `i`), so that no row is read back.
 /// The order of the stores depends on `i` alone.
 fn multiples<const W: usize>(x: &[u64; W], out: &mut [[u64; W]]) {
+    // on x86-64 and x86 the words in general registers (`crate::barrier::opaque`): on x86 LLVM
+    // vectorized them with SSE2's `SHUFPS` and `MOVLHPS`, outside Intel's list
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let step = |w: u64| crate::barrier::opaque(xtime_word(crate::barrier::opaque(w)));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    let step = xtime_word;
     let mut powers = [*x; 8];
     for b in 1..8 {
-        powers[b] = powers[b - 1].map(xtime_word);
+        powers[b] = powers[b - 1].map(step);
     }
     let mut sum = [0u64; W];
     out[0] = sum;
     for i in 1..256usize {
         let p = &powers[i.trailing_zeros() as usize];
+        // on x86-64 and x86 by `PXOR` in assembly or in general registers ([`add_words`])
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        add_words(&mut sum, p);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
         for w in 0..W {
             sum[w] ^= p[w];
         }
@@ -964,6 +1506,22 @@ pub(crate) fn transposed_products(
     bs: &mut [Vec<u16>],
 ) {
     assert_eq!(x.vectors, n);
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        unsafe {
+            match x.words {
+                1 => gfni_low::transposed::<1>(ext, n, streams, x, accs, bs),
+                2 => gfni_low::transposed::<2>(ext, n, streams, x, accs, bs),
+                3 => gfni_low::transposed::<3>(ext, n, streams, x, accs, bs),
+                4 => gfni_low::transposed::<4>(ext, n, streams, x, accs, bs),
+                5 => gfni_low::transposed::<5>(ext, n, streams, x, accs, bs),
+                6 => gfni_low::transposed::<6>(ext, n, streams, x, accs, bs),
+                _ => unreachable!("at most 48 lanes"),
+            }
+        }
+        return;
+    }
     match x.words {
         1 => transposed_of::<1>(ext, n, streams, x, accs, bs),
         2 => transposed_of::<2>(ext, n, streams, x, accs, bs),
@@ -972,6 +1530,109 @@ pub(crate) fn transposed_products(
         5 => transposed_of::<5>(ext, n, streams, x, accs, bs),
         6 => transposed_of::<6>(ext, n, streams, x, accs, bs),
         _ => unreachable!("at most 48 lanes"),
+    }
+}
+
+/// [`transposed_products`] with GFNI: no table of multiples, each public entry `a` of row `j`,
+/// broadcast to every lane, multiplies `X_j` by `VGF2P8MULB` into its column's sum. Over GF(2¹⁶)
+/// four products an entry, `a0·c0 + (ξ⁵a1)·c1` and `a0·c1 + a1·(c0 + c1)`, the sums staying in
+/// their final form. The lanes (secret in signing) go through loads and stores at public
+/// addresses, `VGF2P8MULB` and `VPXOR` only. The memory is that of the table version or less.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    quadric_mqom_memory = "low"
+))]
+mod gfni_low {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::arch::x86_64::{
+        __m256i, _mm256_gf2p8mul_epi8, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_xor_si256,
+    };
+
+    use super::{EquationStream, Lanes, times_xi5_word};
+    use crate::field::avx2::{load, regs, store};
+    use crate::params::Ext;
+
+    /// `acc + e·v`, lane by lane, over the registers in use.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    fn madd(acc: [__m256i; 2], v: [__m256i; 2], e: u8, r: usize) -> [__m256i; 2] {
+        let e = _mm256_set1_epi8(e as i8);
+        let mut out = acc;
+        for k in 0..r {
+            out[k] = _mm256_xor_si256(acc[k], _mm256_gf2p8mul_epi8(v[k], e));
+        }
+        out
+    }
+
+    /// [`super::transposed_products`] for `W` words of lanes.
+    ///
+    /// # Safety
+    /// The processor has AVX2 and GFNI.
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn transposed<const W: usize>(
+        ext: Ext,
+        n: usize,
+        streams: &mut [EquationStream],
+        x: &Lanes,
+        accs: &mut [Lanes],
+        bs: &mut [Vec<u16>],
+    ) {
+        let r = regs(W);
+        let wide = ext == Ext::Gf65536;
+        let kb = if wide { 2 } else { 1 };
+        let mut row = vec![0u8; n * kb];
+        // ξ⁵·e1 of a row's entries over GF(2¹⁶), public
+        let mut hi5 = vec![0u8; if wide { n.next_multiple_of(8) } else { 0 }];
+        let zero = [_mm256_setzero_si256(); 2];
+        for j in 0..n {
+            let c0 = load::<W>(&x.lo[j * W..]);
+            let (c1, c2) = if wide {
+                let c1 = load::<W>(&x.hi[j * W..]);
+                (
+                    c1,
+                    [
+                        _mm256_xor_si256(c0[0], c1[0]),
+                        _mm256_xor_si256(c0[1], c1[1]),
+                    ],
+                )
+            } else {
+                (zero, zero)
+            };
+            for (stream, acc) in streams.iter_mut().zip(accs.iter_mut()) {
+                debug_assert_eq!(acc.words, W);
+                let entries = &mut row[..(j + 1) * kb];
+                stream.read(entries);
+                if wide {
+                    let (pairs, _) = entries.as_chunks::<2>();
+                    for (h, &[_, a1]) in hi5.iter_mut().zip(pairs) {
+                        *h = a1;
+                    }
+                    for word in hi5[..(j + 1).next_multiple_of(8)].as_chunks_mut::<8>().0 {
+                        *word = times_xi5_word(u64::from_le_bytes(*word)).to_le_bytes();
+                    }
+                    for (k, (&[a0, a1], &a15)) in pairs.iter().zip(hi5.iter()).enumerate() {
+                        let (lo, hi) = (&mut acc.lo[k * W..], &mut acc.hi[k * W..]);
+                        let t_lo = madd(madd(load::<W>(lo), c0, a0, r), c1, a15, r);
+                        let t_hi = madd(madd(load::<W>(hi), c1, a0, r), c2, a1, r);
+                        store::<W>(lo, t_lo);
+                        store::<W>(hi, t_hi);
+                    }
+                } else {
+                    for (k, &a) in entries.iter().enumerate() {
+                        let lo = &mut acc.lo[k * W..];
+                        store::<W>(lo, madd(load::<W>(lo), c0, a, r));
+                    }
+                }
+            }
+        }
+        for (stream, b) in streams.iter_mut().zip(bs.iter_mut()) {
+            stream.read(&mut row[..n * kb]);
+            for (j, v) in b.iter_mut().enumerate() {
+                *v = ext.get(&row, j);
+            }
+        }
     }
 }
 
@@ -1016,7 +1677,7 @@ fn transposed_of<const W: usize>(
         multiples::<W>(&lo, mul);
         if let Some((mul_hi, mul_sum)) = wide_tables.as_mut() {
             let hi = word(&x.hi, j);
-            let sum: [u64; W] = core::array::from_fn(|w| lo[w] ^ hi[w]);
+            let sum: [u64; W] = core::array::from_fn(|w| crate::xor::xor_u64(lo[w], hi[w]));
             multiples::<W>(&hi, &mut mul_hi[..]);
             multiples::<W>(&sum, &mut mul_sum[..]);
         }
@@ -1043,6 +1704,12 @@ fn transposed_of<const W: usize>(
                 {
                     let (m0, m15) = (&mul[usize::from(a0)], &mul_hi[usize::from(a15)]);
                     let (h0, s1) = (&mul_hi[usize::from(a0)], &mul_sum[usize::from(a1)]);
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                    {
+                        add_words2(t_lo, m0, m15);
+                        add_words2(t_hi, h0, s1);
+                    }
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
                     for w in 0..W {
                         t_lo[w] ^= m0[w] ^ m15[w];
                         t_hi[w] ^= h0[w] ^ s1[w];
@@ -1050,10 +1717,7 @@ fn transposed_of<const W: usize>(
                 }
             } else {
                 for (t, &a) in acc_lo[..=j].iter_mut().zip(entries.iter()) {
-                    let m = &mul[usize::from(a)];
-                    for w in 0..W {
-                        t[w] ^= m[w];
-                    }
+                    add_words(t, &mul[usize::from(a)]);
                 }
             }
         }
@@ -1097,9 +1761,7 @@ pub(crate) fn public_values(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u
         }
         let mut xm = wipe::Scratch::zeroed(bits * n);
         for (c, m) in xm.chunks_exact_mut(n).enumerate() {
-            for (o, &v) in m.iter_mut().zip(xs.iter()) {
-                *o = 0u8.wrapping_sub((v >> c) & 1);
-            }
+            bit_masks(m, &xs, c);
         }
         xm
     };
@@ -1374,6 +2036,9 @@ impl Rows<'_> {
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
         let word = |b: &[u8]| u64::from_le_bytes(*b.first_chunk::<8>().expect("eight bytes"));
+        // on x86-64 and x86 the words of the rows in general registers, as in `add` below
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let word = |b: &[u8]| crate::barrier::opaque(word(b));
         let pl: [&[[u8; 16]]; P] =
             core::array::from_fn(|c| self.planes[c * width..(c + 1) * width].as_chunks::<16>().0);
         /// `t[c]` plus chunk `q` of a row (`s0`, `s1`) against chunk `q` of plane `c`.
@@ -1384,10 +2049,18 @@ impl Rows<'_> {
             pl: &[&[[u8; 16]]; P],
             q: usize,
         ) -> [[u64; 2]; P] {
+            // on x86-64 and x86 the words in general registers: on x86 LLVM vectorized them with
+            // SSE2's `ANDPS` and `SHUFPS`, outside Intel's list
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            let word = |b: &[u8]| {
+                crate::barrier::opaque(u64::from_le_bytes(b.try_into().expect("eight bytes")))
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+            let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes"));
             for (tc, pc) in t.iter_mut().zip(pl) {
                 let (m0, m1) = pc[q].split_at(8);
-                tc[0] ^= s[0] & u64::from_le_bytes(m0.try_into().expect("eight bytes"));
-                tc[1] ^= s[1] & u64::from_le_bytes(m1.try_into().expect("eight bytes"));
+                tc[0] ^= s[0] & word(m0);
+                tc[1] ^= s[1] & word(m1);
             }
             t
         }
@@ -1412,9 +2085,19 @@ impl Rows<'_> {
                 for d in 0..P {
                     // the mask of bit d of x_j: 0 or all ones
                     let m = i64::from(self.xm[d * n + j] as i8) as u64;
+                    // on x86-64 and x86 in general registers, as in `add` above
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                    let m = crate::barrier::opaque(m);
                     for (c, tc) in t.iter().enumerate() {
-                        v[c + d][0] ^= m & tc[0];
-                        v[c + d][1] ^= m & tc[1];
+                        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                        let tc = [
+                            crate::barrier::opaque(m & tc[0]),
+                            crate::barrier::opaque(m & tc[1]),
+                        ];
+                        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+                        let tc = [m & tc[0], m & tc[1]];
+                        v[c + d][0] ^= tc[0];
+                        v[c + d][1] ^= tc[1];
                     }
                 }
                 at += row;
@@ -1548,14 +2231,15 @@ impl Rows<'_> {
     /// bytes ([`row_planes`]): each row 32 bytes a step, the bytes past its end in its last step
     /// masked out ([`TAIL32`]), against the plane by `VPAND` and `VPXOR`, then under the mask of
     /// `x_j` broadcast to every byte (`VPBROADCASTB`). The two halves of the sum fold together at
-    /// the end, the elements lying alike in both. No branch and no address depends on x.
+    /// the end, the elements lying alike in both. No branch and no address depends on x. The ANDs
+    /// and XORs are single instructions in assembly ([`crate::x86::v256`]): a chain of loads, ANDs
+    /// and XORs, which the compiler may give the floating-point `VANDPS` and `VXORPS`, outside
+    /// Intel's list.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx2")]
     fn sums_avx2_gf2(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 64]) {
-        use core::arch::x86_64::{
-            _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256, _mm256_set1_epi8,
-            _mm256_setzero_si256, _mm256_xor_si256,
-        };
+        use crate::x86::v256::{and, and_load, xor, xor128};
+        use core::arch::x86_64::{_mm_storeu_si128, _mm256_set1_epi8, _mm256_setzero_si256};
         use rows_avx2::{halves, load32};
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
@@ -1570,17 +2254,17 @@ impl Rows<'_> {
                 let mut t = _mm256_setzero_si256();
                 let (chunks, _) = group[at..at + 32 * full].as_chunks::<32>();
                 for (s, p) in chunks.iter().zip(plane) {
-                    t = _mm256_xor_si256(t, _mm256_and_si256(load32(s), load32(p)));
+                    t = xor(t, and_load(load32(s), p));
                 }
                 if rest != 0 {
                     let s = group[at + 32 * full..].first_chunk().expect("32 bytes");
                     let tail = TAIL32[32 - rest..].first_chunk().expect("32 bytes");
-                    let s = _mm256_and_si256(load32(s), load32(tail));
-                    t = _mm256_xor_si256(t, _mm256_and_si256(s, load32(&plane[full])));
+                    let s = and_load(load32(s), tail);
+                    t = xor(t, and_load(s, &plane[full]));
                 }
                 // the mask of x_j: 0 or all ones
                 let m = _mm256_set1_epi8(mask as i8);
-                u = _mm256_xor_si256(u, _mm256_and_si256(m, t));
+                u = xor(u, and(m, t));
                 at += row;
             }
         }
@@ -1588,11 +2272,11 @@ impl Rows<'_> {
         prg.read(group, width);
         let (chunks, _) = group[..32 * plane.len()].as_chunks::<32>();
         for (s, p) in chunks.iter().zip(plane) {
-            u = _mm256_xor_si256(u, _mm256_and_si256(load32(s), load32(p)));
+            u = xor(u, and_load(load32(s), p));
         }
         let [lo, hi] = halves(u);
         // SAFETY: sixteen bytes.
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_xor_si128(lo, hi)) };
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), xor128(lo, hi)) };
     }
 
     /// [`Rows::sums`] on AVX2 over GF(16), the four planes interleaved by chunks of sixteen bytes
@@ -1602,15 +2286,16 @@ impl Rows<'_> {
     /// the bits of `x_j` broadcast to every byte (`VPBROADCASTB`), each pair goes into the sums
     /// `U_{d,c} = Σ_j (x_{j,d} ? T_{j,c} : 0)`, eight registers: eight `VPAND` and eight `VPXOR` a
     /// row, half as many as with sixteen bytes a register. At the end `v[e]` of [`Rows::sums`] is
-    /// the sum of the `U_{d,c}` with `c + d = e`. No branch and no address depends on x.
+    /// the sum of the `U_{d,c}` with `c + d = e`. No branch and no address depends on x. The ANDs
+    /// and XORs in assembly, as in [`Rows::sums_avx2_gf2`].
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx2")]
     fn sums_avx2_gf16(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 64]) {
+        use crate::x86::v256::{and, and_load, xor, xor128};
         use core::arch::x86_64::{
-            _mm_setzero_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256, _mm256_set1_epi8,
-            _mm256_setzero_si256, _mm256_xor_si256,
+            _mm_setzero_si128, _mm_storeu_si128, _mm256_set1_epi8, _mm256_setzero_si256,
         };
-        use rows_avx2::{both16, halves, load32};
+        use rows_avx2::{both16, halves};
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
         // quads[q]: chunk q of planes 0 and 1, then of planes 2 and 3
@@ -1628,24 +2313,24 @@ impl Rows<'_> {
                 let (chunks, _) = group[at..at + 16 * full].as_chunks::<16>();
                 for (s, [p01, p23]) in chunks.iter().zip(quads) {
                     let s = both16(s);
-                    a = _mm256_xor_si256(a, _mm256_and_si256(s, load32(p01)));
-                    b = _mm256_xor_si256(b, _mm256_and_si256(s, load32(p23)));
+                    a = xor(a, and_load(s, p01));
+                    b = xor(b, and_load(s, p23));
                 }
                 if rest != 0 {
                     let s = group[at + 16 * full..]
                         .first_chunk()
                         .expect("sixteen bytes");
                     let tail = TAIL[16 - rest..].first_chunk().expect("sixteen bytes");
-                    let s = _mm256_and_si256(both16(s), both16(tail));
+                    let s = and(both16(s), both16(tail));
                     let [p01, p23] = &quads[full];
-                    a = _mm256_xor_si256(a, _mm256_and_si256(s, load32(p01)));
-                    b = _mm256_xor_si256(b, _mm256_and_si256(s, load32(p23)));
+                    a = xor(a, and_load(s, p01));
+                    b = xor(b, and_load(s, p23));
                 }
                 for (d, (uda, udb)) in ua.iter_mut().zip(ub.iter_mut()).enumerate() {
                     // the mask of bit d of x_j: 0 or all ones
                     let m = _mm256_set1_epi8(self.xm[d * n + j] as i8);
-                    *uda = _mm256_xor_si256(*uda, _mm256_and_si256(m, a));
-                    *udb = _mm256_xor_si256(*udb, _mm256_and_si256(m, b));
+                    *uda = xor(*uda, and(m, a));
+                    *udb = xor(*udb, and(m, b));
                 }
                 at += row;
             }
@@ -1656,8 +2341,8 @@ impl Rows<'_> {
         let (chunks, _) = group[..width].as_chunks::<16>();
         for (s, [p01, p23]) in chunks.iter().zip(quads) {
             let s = both16(s);
-            ba = _mm256_xor_si256(ba, _mm256_and_si256(s, load32(p01)));
-            bb = _mm256_xor_si256(bb, _mm256_and_si256(s, load32(p23)));
+            ba = xor(ba, and_load(s, p01));
+            bb = xor(bb, and_load(s, p23));
         }
         let [b0, b1] = halves(ba);
         let [b2, b3] = halves(bb);
@@ -1674,15 +2359,15 @@ impl Rows<'_> {
             let [u0, u1] = halves(*uda);
             let [u2, u3] = halves(*udb);
             for (c, u) in [u0, u1, u2, u3].into_iter().enumerate() {
-                v[c + d] = _mm_xor_si128(v[c + d], u);
+                v[c + d] = xor128(v[c + d], u);
             }
         }
         // ρ⁴ = ρ + 1, ρ⁵ = ρ² + ρ, ρ⁶ = ρ³ + ρ²
         let sums = [
-            _mm_xor_si128(v[0], v[4]),
-            _mm_xor_si128(_mm_xor_si128(v[1], v[4]), v[5]),
-            _mm_xor_si128(_mm_xor_si128(v[2], v[5]), v[6]),
-            _mm_xor_si128(v[3], v[6]),
+            xor128(v[0], v[4]),
+            xor128(xor128(v[1], v[4]), v[5]),
+            xor128(xor128(v[2], v[5]), v[6]),
+            xor128(v[3], v[6]),
         ];
         let (outs, _) = out.as_chunks_mut::<16>();
         for (o, s) in outs.iter_mut().zip(sums) {
@@ -1750,6 +2435,149 @@ mod tests {
             let mut out = vec![0u8; tri];
             transpose_triangle(n, &rows, &mut out);
             assert_eq!(out, expected, "n = {n}");
+        }
+    }
+
+    /// The public values of key generation with GFNI against those of the planes of masks, for
+    /// the instances over GF(16) at every level (where the processor has AVX2 and GFNI).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn public_values_with_gfni_match_the_masks() {
+        if !crate::x86::gfni() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(17);
+        for params in Params::ALL.iter().filter(|p| p.base() == Base::Gf16) {
+            for _ in 0..3 {
+                let mut mseed_eq = vec![0u8; 2 * params.lambda()];
+                rng.fill(&mut mseed_eq[..]);
+                let mut x = vec![0u8; params.x_bytes()];
+                rng.fill(&mut x[..]);
+                // SAFETY: the processor has AVX2 and GFNI, checked above.
+                let with_gfni = unsafe { gfni::public_values(params, &mseed_eq, &x) };
+                assert_eq!(
+                    with_gfni,
+                    public_values_masked(params, &mseed_eq, &x),
+                    "{}",
+                    params.name()
+                );
+            }
+        }
+    }
+
+    /// The products of triangles stored row by row (with GFNI) against those of the same
+    /// triangles stored column by column, over GF(256) and GF(2¹⁶), for one to 48 lanes (where
+    /// the processor has AVX2 and GFNI).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn rows_by_rows_match_rows_by_columns() {
+        if !crate::x86::gfni() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(16);
+        for params in [
+            Params::L1_GF16_FAST_CT,
+            Params::L1_GF2_SHORTER_OT,
+            Params::L1_GF16_SHORT_CT,
+        ] {
+            let mut mseed_eq = vec![0u8; 2 * params.lambda()];
+            rng.fill(&mut mseed_eq[..]);
+            let by_columns = Equations::expand_as(&params, &mseed_eq, false);
+            let by_rows = Equations::expand_as(&params, &mseed_eq, true);
+            let mask = match params.ext() {
+                Ext::Gf256 => 0xff,
+                Ext::Gf65536 => 0xffff,
+            };
+            for lanes in [1usize, 7, 8, 9, 17, 25, 33, 48] {
+                let mut x = Lanes::zeroed(params.ext(), params.n(), lanes);
+                for v in 0..params.n() {
+                    for lane in 0..lanes {
+                        x.set(v, lane, rng.random::<u16>() & mask);
+                    }
+                }
+                let (a, b) = (by_columns.rows(&x), by_rows.rows(&x));
+                assert_eq!(&a.lo[..], &b.lo[..], "{} lanes {lanes}", params.name());
+                assert_eq!(&a.hi[..], &b.hi[..], "{} lanes {lanes}", params.name());
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    quadric_mqom_memory = "low",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+mod low_tests {
+    use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    /// [`transposed_products`]' two ways on the same equations and lanes: with GFNI
+    /// ([`gfni_low::transposed`]) and with the tables of multiples ([`transposed_of`]).
+    fn compare<const W: usize>(params: &Params, seeds: &[Vec<u8>], x: &Lanes) {
+        let (ext, n) = (params.ext(), params.n());
+        let run = |gfni: bool| {
+            let mut streams: Vec<EquationStream> =
+                seeds.iter().map(|s| EquationStream::new(s)).collect();
+            let mut accs: Vec<Lanes> = (0..seeds.len())
+                .map(|_| Lanes::zeroed(ext, n, x.lanes))
+                .collect();
+            let mut bs = vec![vec![0u16; n]; seeds.len()];
+            if gfni {
+                // SAFETY: the caller checked that the processor has AVX2 and GFNI.
+                unsafe { gfni_low::transposed::<W>(ext, n, &mut streams, x, &mut accs, &mut bs) };
+            } else {
+                transposed_of::<W>(ext, n, &mut streams, x, &mut accs, &mut bs);
+            }
+            (accs, bs)
+        };
+        let ((a, ab), (b, bb)) = (run(true), run(false));
+        for (u, v) in a.iter().zip(&b) {
+            assert_eq!(&u.lo[..], &v.lo[..], "{} lanes {}", params.name(), x.lanes);
+            assert_eq!(&u.hi[..], &v.hi[..], "{} lanes {}", params.name(), x.lanes);
+        }
+        assert_eq!(ab, bb, "{}", params.name());
+    }
+
+    /// The low-memory mode's products with GFNI against those of the tables of multiples, from the
+    /// same equations, over GF(256) and GF(2¹⁶), for one to 48 lanes (where the processor has AVX2
+    /// and GFNI).
+    #[test]
+    fn transposed_products_with_gfni_match_the_tables() {
+        if !crate::x86::gfni() {
+            return;
+        }
+        let mut rng = StdRng::seed_from_u64(18);
+        for params in [
+            Params::L1_GF16_FAST_CT,
+            Params::L1_GF2_SHORTER_OT,
+            Params::L1_GF16_SHORT_CT,
+        ] {
+            let mut mseed_eq = vec![0u8; 2 * params.lambda()];
+            rng.fill(&mut mseed_eq[..]);
+            let seeds = seeds(&params, &mseed_eq, 0, 3);
+            let mask = match params.ext() {
+                Ext::Gf256 => 0xff,
+                Ext::Gf65536 => 0xffff,
+            };
+            for lanes in [1usize, 7, 9, 17, 25, 33, 48] {
+                let mut x = Lanes::zeroed(params.ext(), params.n(), lanes);
+                for v in 0..params.n() {
+                    for lane in 0..lanes {
+                        x.set(v, lane, rng.random::<u16>() & mask);
+                    }
+                }
+                match x.words {
+                    1 => compare::<1>(&params, &seeds, &x),
+                    2 => compare::<2>(&params, &seeds, &x),
+                    3 => compare::<3>(&params, &seeds, &x),
+                    4 => compare::<4>(&params, &seeds, &x),
+                    5 => compare::<5>(&params, &seeds, &x),
+                    6 => compare::<6>(&params, &seeds, &x),
+                    _ => unreachable!("at most 48 lanes"),
+                }
+            }
         }
     }
 }

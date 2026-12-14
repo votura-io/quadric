@@ -3,41 +3,17 @@
 //! is `EOR3` and `RAX1`, its last XOR, ρ and π one `XAR` per lane, χ `BCAX`, all of them
 //! data-independent-time instructions (DDI 0487 M.d, C7.2.42, C7.2.260, C7.2.460, C7.2.12). It
 //! hashes the commitments `com1[e]` of two repetitions together (`Hash_7`, whose inputs have one
-//! length), as the four-way sponge of the module `keccak4` does on AVX2. No branch and no address
-//! depends on the data.
+//! length), as the four-way sponge of the module `keccak4` does on AVX2, and permutes the state of
+//! the crate's single sponge (`crate::xof::sponge`, [`permute1`]). No branch and no address depends
+//! on the data.
 
 use core::arch::aarch64::{
     uint64x2_t, vbcaxq_u64, vcombine_u64, vdupq_n_u64, veor3q_u64, veorq_u64, vld1_u64, vrax1q_u64,
     vst1q_u64, vxarq_u64,
 };
+use core::arch::asm;
 
-/// The round constants of ι (FIPS 202, section 3.2.5).
-const RC: [u64; 24] = [
-    0x0000_0000_0000_0001,
-    0x0000_0000_0000_8082,
-    0x8000_0000_0000_808a,
-    0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a,
-    0x0000_0000_0000_0088,
-    0x0000_0000_8000_8009,
-    0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b,
-    0x8000_0000_0000_008b,
-    0x8000_0000_0000_8089,
-    0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002,
-    0x8000_0000_0000_0080,
-    0x0000_0000_0000_800a,
-    0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8080,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8008,
-];
+use crate::xof::sponge::RC;
 
 /// The largest rate, SHAKE-128's, in bytes.
 const RATE_MAX: usize = 168;
@@ -247,6 +223,45 @@ fn pair(msgs: &[&[u8]; 2], at: usize) -> uint64x2_t {
     unsafe { vcombine_u64(vld1_u64(p0), vld1_u64(p1)) }
 }
 
+/// Keccak-f\[1600\] on one state by the two-way permutation: each lane loaded into both halves of
+/// its register (`LD1R`), the low halves stored back (`ST1`), both in assembly. No half is a known
+/// zero, which the compiler may clear by `FMOV` (register), outside DIT (the `keccak` crate's
+/// permutation of one state, which pairs it with a state of zeros, did so with fat LTO on macOS),
+/// and no lane passes to a general register: with the stores left to it, the compiler kept the
+/// first lane for the output by `FMOV` (general), outside DIT too (fat LTO on macOS, where the
+/// SHA-3 instructions are in the target and the permutation inlines into the sponge). The
+/// instructions are the two-way permutation's, at its cost.
+///
+/// # Safety
+/// The processor has the SHA-3 instructions.
+#[target_feature(enable = "sha3")]
+pub(crate) unsafe fn permute1(a: &mut [u64; 25]) {
+    let mut v = [vdupq_n_u64(0); 25];
+    for (x, w) in v.iter_mut().zip(a.iter()) {
+        // SAFETY: one load of the eight bytes of `w`, into both halves of a register.
+        unsafe {
+            asm!(
+                "ld1r {{{x:v}.2d}}, [{p}]",
+                x = lateout(vreg) *x,
+                p = in(reg) core::ptr::from_ref(w),
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+    }
+    permute(&mut v);
+    for (w, x) in a.iter_mut().zip(&v) {
+        // SAFETY: one store of the low half of a register into the eight bytes of `w`.
+        unsafe {
+            asm!(
+                "st1 {{{x:v}.d}}[0], [{p}]",
+                x = in(vreg) *x,
+                p = in(reg) core::ptr::from_mut(w),
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
 /// Lane `x + 5y` XORed with `d[x]` and rotated left by its offset `R` (`XAR`, a rotation right by
 /// 64 − R).
 macro_rules! xar {
@@ -321,6 +336,29 @@ mod tests {
     use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 
     use super::*;
+
+    /// The single state's permutation by the SHA-3 instructions against the portable one, on
+    /// states of a walk.
+    #[test]
+    fn permute1_is_keccak_f1600() {
+        if !available() {
+            return;
+        }
+        let mut x = 0x6b65_6363_616bu64;
+        for _ in 0..64 {
+            let a: [u64; 25] = core::array::from_fn(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            });
+            let (mut ours, mut want) = (a, a);
+            // SAFETY: the processor has the SHA-3 instructions (`available`).
+            unsafe { permute1(&mut ours) };
+            crate::xof::sponge::keccak_f1600(&mut want);
+            assert_eq!(ours, want);
+        }
+    }
 
     /// The two-way sponge against the `shake` crate's, for both rates, messages around the block
     /// boundaries and outputs of 2λ bytes, then outputs around the rates.

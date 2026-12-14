@@ -17,6 +17,12 @@
 //! `CTGRIND_PARAMS` names the instances (comma-separated labels, all 18 by default). Without the
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
+//!
+//! Without `constant-time` (`--features ctgrind`) on x86-64 and x86, the comparison of secret keys
+//! is `xor::equal`, which no build with the feature runs: one instance checks it there
+//! (`CTGRIND_PARAMS=MQOM3-L1-gf16-fast-ct`, the comparison being one function for all), and
+//! Memcheck must report nothing. Elsewhere that comparison is `==` without the feature, with an
+//! early exit.
 
 use quadric_mqom::{Params, SecretKey};
 use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};

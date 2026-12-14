@@ -259,9 +259,23 @@ const fn gray_bucket(i: usize, n_leaves: usize, log2_n: usize) -> usize {
     }
 }
 
-/// `dst ⊕= src`, byte by byte over the length of `dst`.
+/// `dst ⊕= src`, byte by byte over the shorter length. On x86-64 and x86 by 64-bit words in
+/// general registers ([`crate::xor::xor_in`]): a chain of loads, XORs and stores, which the
+/// compiler may vectorize with `XORPS`, outside Intel's list.
 #[inline]
 fn xor_into(dst: &mut [u8], src: &[u8]) {
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_arch = "x86"
+    ))]
+    {
+        let n = dst.len().min(src.len());
+        crate::xor::xor_in(&mut dst[..n], &src[..n]);
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_arch = "x86"
+    )))]
     for (d, s) in dst.iter_mut().zip(src) {
         *d ^= s;
     }
@@ -302,6 +316,12 @@ const FOLD_GF256: [[u16; 4]; 8] = fold_constants::<8>(false);
 /// [`fold_constants`] over GF(2¹⁶), N up to 2¹⁶.
 const FOLD_GF65536: [[u16; 4]; 16] = fold_constants::<16>(true);
 
+#[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+use core::arch::x86 as arch;
+/// The intrinsics of SSE2 for the folding, on x86-64 and on 32-bit x86 alike.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use core::arch::x86_64 as arch;
+
 /// The folding of one block of a group's tapes (Algorithm 37), leaf by leaf in their order:
 /// `Σ raw_i ⊕= tape_i` but for the hidden leaf, whose tape is zero, then the Gray-code bucket of
 /// leaf `i` `⊕= Σ raw_i`, over the bytes `at..` of each tape. The leaves are `first..`, the hidden
@@ -317,7 +337,12 @@ struct Fold {
 }
 
 impl Fold {
-    /// Full blocks of `L` = λ bytes, XORs of a size known at compile time.
+    /// Full blocks of `L` = λ bytes, XORs of a size known at compile time (the code audited for
+    /// DIT on AArch64).
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "x86", target_feature = "sse2")
+    )))]
     fn full<const L: usize>(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8]) {
         let acc: &mut [u8; L] = acc.try_into().expect("a block");
         let (tapes, _) = tape.as_chunks::<L>();
@@ -336,18 +361,335 @@ impl Fold {
         }
     }
 
-    /// The last block of the tapes, of `acc.len()` bytes, shorter than λ.
+    /// [`Fold::full`] on x86-64 with SSE2: the running sum is a local, which stays in a register
+    /// from leaf to leaf. In the buffer, each leaf stored it and loaded it back (the bounds checks
+    /// between them may panic, so the compiler kept the buffer up to date), a chain of
+    /// store-to-load forwarding that took most of the time of the folding on an AMD EPYC 9B14.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
+    fn full<const L: usize>(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8]) {
+        let acc: &mut [u8; L] = acc.try_into().expect("a block");
+        let (tapes, _) = tape.as_chunks::<L>();
+        if let Ok(group) = <&[[u8; L]; 32]>::try_from(tapes)
+            && self.first.is_multiple_of(32)
+        {
+            self.full32(acc, fd, group);
+            return;
+        }
+        // the sums in SSE2 registers ([`Blk`]): left to it, the compiler gave these loops of
+        // bytes `XORPS` and `MOVLPS`, outside Intel's list, where no integer instruction stood
+        // next to them
+        let mut sum = Blk::load(acc);
+        for (i, t) in tapes.iter().enumerate() {
+            let leaf = self.first + i;
+            if leaf != self.hidden {
+                sum = sum.xor::<L>(Blk::load(t));
+            }
+            let at = gray_bucket(leaf, self.n_leaves, self.log2_n) * self.stride + self.at;
+            let bucket: &mut [u8; L] = (&mut fd[at..at + L]).try_into().expect("a block");
+            Blk::load(bucket).xor::<L>(sum).store(bucket);
+        }
+        sum.store(acc);
+    }
+
+    /// [`Fold::full`] of 32 leaves from a multiple of 32, unrolled: leaf `m < 31` of the group
+    /// adds into bucket `tz(m + 1)`, from 0 to 4, sums kept in registers and added into the buffer
+    /// once, and leaf 31 into bucket `tz(first + 32)` (5 or more, N being 256 or more) or, for the
+    /// last leaf, `log2 N − 1`. No index of a leaf is computed, and the blocks are SSE2 registers
+    /// ([`Blk`]): on an AMD EPYC 9B14 the computed addresses, their checks and the buffer's
+    /// buckets took most of the time of the folding, and the compiler turned arrays of bytes
+    /// unrolled this way into byte-by-byte code.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "x86", target_feature = "sse2")
+    ))]
+    fn full32<const L: usize>(&self, acc: &mut [u8; L], fd: &mut [u8], t: &[[u8; L]; 32]) {
+        debug_assert!(self.log2_n >= 6, "N of 64 or more");
+        // the hidden leaf's place in the group, 32 or more if it is not in it
+        let hidden = self.hidden.wrapping_sub(self.first);
+        let mut sum = Blk::load(acc);
+        let zero = Blk::zero();
+        let (mut b0, mut b1, mut b2, mut b3, mut b4) = (zero, zero, zero, zero, zero);
+        macro_rules! leaf {
+            ($m:literal, $b:ident) => {
+                if hidden != $m {
+                    sum = sum.xor::<L>(Blk::load(&t[$m]));
+                }
+                $b = $b.xor::<L>(sum);
+            };
+        }
+        leaf!(0, b0);
+        leaf!(1, b1);
+        leaf!(2, b0);
+        leaf!(3, b2);
+        leaf!(4, b0);
+        leaf!(5, b1);
+        leaf!(6, b0);
+        leaf!(7, b3);
+        leaf!(8, b0);
+        leaf!(9, b1);
+        leaf!(10, b0);
+        leaf!(11, b2);
+        leaf!(12, b0);
+        leaf!(13, b1);
+        leaf!(14, b0);
+        leaf!(15, b4);
+        leaf!(16, b0);
+        leaf!(17, b1);
+        leaf!(18, b0);
+        leaf!(19, b2);
+        leaf!(20, b0);
+        leaf!(21, b1);
+        leaf!(22, b0);
+        leaf!(23, b3);
+        leaf!(24, b0);
+        leaf!(25, b1);
+        leaf!(26, b0);
+        leaf!(27, b2);
+        leaf!(28, b0);
+        leaf!(29, b1);
+        leaf!(30, b0);
+        if hidden != 31 {
+            sum = sum.xor::<L>(Blk::load(&t[31]));
+        }
+        let into = |fd: &mut [u8], j: usize, v: Blk| {
+            let at = j * self.stride + self.at;
+            let d: &mut [u8; L] = (&mut fd[at..at + L]).try_into().expect("a block");
+            Blk::load(d).xor::<L>(v).store(d);
+        };
+        into(
+            fd,
+            gray_bucket(self.first + 31, self.n_leaves, self.log2_n),
+            sum,
+        );
+        for (j, b) in [b0, b1, b2, b3, b4].into_iter().enumerate() {
+            into(fd, j, b);
+        }
+        sum.store(acc);
+    }
+
+    /// The last block of the tapes, of `acc.len()` bytes, shorter than λ. On x86-64 and x86 with
+    /// SSE2 the running sum is a local, as in [`Fold::full`] (on the buffer, each leaf stored it
+    /// and loaded it back), copied in and out by words in general registers ([`copy_words`]): the
+    /// compiler's copies of it took `MOVLPS`, outside Intel's list.
     fn partial(&self, acc: &mut [u8], fd: &mut [u8], tape: &[u8], lambda: usize) {
         let len = acc.len();
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "x86", target_feature = "sse2")
+        ))]
+        let mut local = [0u8; 32];
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "x86", target_feature = "sse2")
+        ))]
+        let sum = {
+            copy_words(&mut local[..len], acc);
+            &mut local[..len]
+        };
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "x86", target_feature = "sse2")
+        )))]
+        let sum = &mut *acc;
         for (i, t) in tape.chunks_exact(lambda).enumerate() {
             let leaf = self.first + i;
             if leaf != self.hidden {
-                xor_into(acc, &t[..len]);
+                xor_into(sum, &t[..len]);
             }
             let at = gray_bucket(leaf, self.n_leaves, self.log2_n) * self.stride + self.at;
-            xor_into(&mut fd[at..at + len], acc);
+            xor_into(&mut fd[at..at + len], sum);
+        }
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "x86", target_feature = "sse2")
+        ))]
+        copy_words(acc, &local[..len]);
+    }
+}
+
+/// A block of λ = 16, 24 or 32 bytes in SSE2 registers, for the folding: sixteen bytes, then eight
+/// or sixteen more (zero for λ = 16). Only where the target enables SSE2 (every x86-64 target but
+/// the soft-float ones, such as `x86_64-unknown-none`, whose folding is the portable code).
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[derive(Clone, Copy)]
+struct Blk([arch::__m128i; 2]);
+
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+impl Blk {
+    #[inline(always)]
+    fn zero() -> Self {
+        use arch::_mm_setzero_si128;
+        // SAFETY: the target enables SSE2 (the cfg of `Blk`).
+        Blk([unsafe { _mm_setzero_si128() }; 2])
+    }
+
+    /// The eight bytes past sixteen (λ = 24) by `MOVQ` in assembly: the XORs are, and next to them
+    /// the compiler took `MOVLPS` for these loads and stores, outside Intel's list.
+    #[inline(always)]
+    fn load<const L: usize>(b: &[u8; L]) -> Self {
+        use arch::{_mm_loadu_si128, _mm_setzero_si128};
+        const { assert!(L == 16 || L == 24 || L == 32, "λ of 16, 24 or 32 bytes") };
+        let p = b.as_ptr();
+        // SAFETY: L readable bytes, loads of sixteen and of eight within them.
+        unsafe {
+            match L {
+                16 => Blk([_mm_loadu_si128(p.cast()), _mm_setzero_si128()]),
+                24 => Blk([_mm_loadu_si128(p.cast()), movq_load(p.add(16))]),
+                32 => Blk([_mm_loadu_si128(p.cast()), _mm_loadu_si128(p.add(16).cast())]),
+                _ => unreachable!("λ of 16, 24 or 32 bytes"),
+            }
         }
     }
+
+    #[inline(always)]
+    fn store<const L: usize>(self, b: &mut [u8; L]) {
+        use arch::_mm_storeu_si128;
+        const { assert!(L == 16 || L == 24 || L == 32, "λ of 16, 24 or 32 bytes") };
+        let p = b.as_mut_ptr();
+        // SAFETY: L writable bytes (16, 24 or 32), stores of sixteen and of eight within them.
+        unsafe {
+            match L {
+                16 => _mm_storeu_si128(p.cast(), self.0[0]),
+                24 => {
+                    _mm_storeu_si128(p.cast(), self.0[0]);
+                    movq_store(p.add(16), self.0[1]);
+                }
+                32 => {
+                    _mm_storeu_si128(p.cast(), self.0[0]);
+                    _mm_storeu_si128(p.add(16).cast(), self.0[1]);
+                }
+                _ => unreachable!("λ of 16, 24 or 32 bytes"),
+            }
+        }
+    }
+
+    /// The XOR of two blocks of `L` bytes by `PXOR` (`VPXOR` where the target has AVX) in
+    /// assembly: the folding is a chain of loads, XORs and stores, which the compiler may give the
+    /// floating-point `XORPS` (`VXORPS`), outside Intel's list. The second half for λ > 16 only.
+    #[inline(always)]
+    fn xor<const L: usize>(self, o: Self) -> Self {
+        if L == 16 {
+            Blk([pxor(self.0[0], o.0[0]), self.0[1]])
+        } else {
+            Blk([pxor(self.0[0], o.0[0]), pxor(self.0[1], o.0[1])])
+        }
+    }
+}
+
+/// `dst = src` (equal lengths) by 64-bit words in general registers ([`crate::barrier::opaque`]),
+/// the tail by bytes: a copy of secrets that the compiler would make with vector moves, `MOVLPS`
+/// among them.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[inline]
+fn copy_words(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len(), "equal lengths");
+    let (d8, dt) = dst.as_chunks_mut::<8>();
+    let (s8, st) = src.as_chunks::<8>();
+    for (d, s) in d8.iter_mut().zip(s8) {
+        *d = crate::barrier::opaque(u64::from_ne_bytes(*s)).to_ne_bytes();
+    }
+    for (d, &s) in dt.iter_mut().zip(st) {
+        *d = crate::barrier::opaque(u64::from(s)) as u8;
+    }
+}
+
+/// The eight bytes at `p` into the low half of a register (`MOVQ`, `VMOVQ` with AVX), in assembly.
+///
+/// # Safety
+/// Eight readable bytes at `p`.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[inline(always)]
+unsafe fn movq_load(p: *const u8) -> arch::__m128i {
+    let r: arch::__m128i;
+    // SAFETY: eight readable bytes (the caller's), one instruction.
+    unsafe {
+        #[cfg(target_feature = "avx")]
+        core::arch::asm!(
+            "vmovq {r}, qword ptr [{p}]",
+            r = lateout(xmm_reg) r,
+            p = in(reg) p,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        #[cfg(not(target_feature = "avx"))]
+        core::arch::asm!(
+            "movq {r}, qword ptr [{p}]",
+            r = lateout(xmm_reg) r,
+            p = in(reg) p,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    r
+}
+
+/// The low eight bytes of `v` to `p` (`MOVQ`, `VMOVQ` with AVX), in assembly.
+///
+/// # Safety
+/// Eight writable bytes at `p`.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[inline(always)]
+unsafe fn movq_store(p: *mut u8, v: arch::__m128i) {
+    // SAFETY: eight writable bytes (the caller's), one instruction.
+    unsafe {
+        #[cfg(target_feature = "avx")]
+        core::arch::asm!(
+            "vmovq qword ptr [{p}], {v}",
+            p = in(reg) p,
+            v = in(xmm_reg) v,
+            options(nostack, preserves_flags),
+        );
+        #[cfg(not(target_feature = "avx"))]
+        core::arch::asm!(
+            "movq qword ptr [{p}], {v}",
+            p = in(reg) p,
+            v = in(xmm_reg) v,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+/// `a ⊕ b` by `PXOR` (`VPXOR` where the target has AVX), one instruction in assembly.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "x86", target_feature = "sse2")
+))]
+#[inline(always)]
+fn pxor(mut a: arch::__m128i, b: arch::__m128i) -> arch::__m128i {
+    // SAFETY: one instruction on registers, the target enables SSE2 (and AVX for the VEX form).
+    unsafe {
+        #[cfg(target_feature = "avx")]
+        core::arch::asm!(
+            "vpxor {a}, {a}, {b}",
+            a = inout(xmm_reg) a,
+            b = in(xmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        #[cfg(not(target_feature = "avx"))]
+        core::arch::asm!(
+            "pxor {a}, {b}",
+            a = inout(xmm_reg) a,
+            b = in(xmm_reg) b,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    a
 }
 
 /// The block ciphers of repetition `e`'s leaves: the two halves of `SeedCommit` and the blocks of
@@ -503,12 +845,15 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
     let mut x_fold = wipe::SecretVec::from_vec(vec![0u16; n]);
     let mut u_fold = wipe::SecretVec::from_vec(vec![0u16; eta]);
     let mut nibbles = wipe::Scratch::zeroed(if base == Base::Gf16 { n } else { 0 });
+    // the masks of the bits and nibbles hidden on x86 (`crate::barrier::mask8`): the shifts and
+    // the `AND`s of the secret buckets stay `SHR` and `AND`, never BMI's `BEXTR`
+    let (one, nibble) = (crate::barrier::mask8(1), crate::barrier::mask8(0xf));
     for j in 0..log2_n {
         let fdj = &fd[j * raw_bytes..(j + 1) * raw_bytes];
         match base {
             Base::Gf2 => {
                 for (k, xf) in x_fold.iter_mut().enumerate() {
-                    *xf ^= u16::from((fdj[k / 8] >> (k % 8)) & 1) << j;
+                    *xf ^= u16::from((fdj[k / 8] >> (k % 8)) & one) << j;
                 }
             }
             Base::Gf16 => {
@@ -521,11 +866,11 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
                 // of one coordinate it took the sum back from a vector register by FMOV (general),
                 // which DIT does not cover
                 for (k, v) in nibbles.iter_mut().enumerate() {
-                    *v = (fdj[k / 2] >> (4 * (k % 2))) & 0xf;
+                    *v = (fdj[k / 2] >> (4 * (k % 2))) & nibble;
                 }
                 for (bit, &cb) in c.iter().enumerate() {
                     for (xf, &v) in x_fold.iter_mut().zip(nibbles.iter()) {
-                        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> bit) & 1));
+                        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> bit) & one));
                     }
                 }
             }
@@ -666,11 +1011,8 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         let mut input = com1.buffer(com1_input_bytes(params));
         let folded = process_leaves(params, salt, e, NO_LEAF, None, &mut bufs, &mut input);
         // ∆x[e] = x − x̄_Acc, public once signed
-        let mut dx: Vec<u8> = x
-            .iter()
-            .zip(&folded.acc[..x_bytes])
-            .map(|(a, b)| a ^ b)
-            .collect();
+        let mut dx = x[..x_bytes].to_vec();
+        crate::xor::xor_in(&mut dx, &folded.acc[..x_bytes]);
         if params.variant() == Variant::Ct {
             debug_assert!(dx[..lambda].iter().all(|&b| b == 0), "correlated trees");
             dx.drain(..lambda);
@@ -1247,11 +1589,8 @@ pub(crate) fn commit(params: &Params, mseed: &[u8], salt: &[u8], x: &[u8]) -> Co
         |e, fold| {
             let folded = finish_fold(params, fold, NO_LEAF);
             // ∆x[e] = x − x̄_Acc, public once signed
-            let mut dx: Vec<u8> = x
-                .iter()
-                .zip(&folded.acc[..x_bytes])
-                .map(|(a, b)| a ^ b)
-                .collect();
+            let mut dx = x[..x_bytes].to_vec();
+            crate::xor::xor_in(&mut dx, &folded.acc[..x_bytes]);
             if params.variant() == Variant::Ct {
                 debug_assert!(dx[..lambda].iter().all(|&b| b == 0), "correlated trees");
                 dx.drain(..lambda);

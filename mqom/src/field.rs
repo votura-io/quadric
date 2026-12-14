@@ -30,6 +30,58 @@ pub(crate) const fn mul8(a: u8, b: u8) -> u8 {
     r
 }
 
+/// [`mul8`] at run time: on x86-64 the running product and `b` in general registers
+/// ([`crate::barrier::opaque`]). LLVM vectorized the eight steps of [`mul8`] where the target has
+/// AVX2, with `VMOVMSKPS` and, for AMD Zen 3, `INSERTQ` (SSE4a), neither on Intel's list of
+/// data-operand-independent-timing instructions. Elsewhere [`mul8`].
+#[cfg_attr(
+    all(
+        quadric_mqom_memory = "low",
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ),
+    allow(dead_code)
+)]
+#[inline]
+pub(crate) fn mul8_rt(a: u8, b: u8) -> u8 {
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_arch = "x86"
+    ))]
+    {
+        let b = crate::barrier::opaque(u64::from(b));
+        // the bit's mask hidden too: `(b >> i) & 1` stays `SHR` and `AND`, not `BEXTR`
+        let one = crate::barrier::opaque(1);
+        let mut a = a;
+        let mut r = 0u64;
+        for i in 0..8 {
+            r = crate::barrier::opaque(r ^ (u64::from(a) & 0u64.wrapping_sub((b >> i) & one)));
+            a = xtime(a);
+        }
+        r as u8
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        target_arch = "x86"
+    )))]
+    {
+        mul8(a, b)
+    }
+}
+
+/// [`mul16`] at run time, by [`mul8_rt`].
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[inline]
+pub(crate) fn mul16_rt(a: u16, b: u16) -> u16 {
+    let (a0, a1) = (a as u8, (a >> 8) as u8);
+    let (b0, b1) = (b as u8, (b >> 8) as u8);
+    let lead = mul8_rt(a1, b1);
+    let cnst = mul8_rt(a0, b0);
+    let r0 = cnst ^ mul8_rt(XI5, lead);
+    let r1 = cnst ^ mul8_rt(a0 ^ a1, b0 ^ b1);
+    u16::from(r0) | (u16::from(r1) << 8)
+}
+
 /// `a·b` in GF(2¹⁶): `(a0 + a1ν)(b0 + b1ν) = a0b0 + ξ⁵a1b1 + (a0b1 + a1b0 + a1b1)ν`, with three
 /// products of GF(256) (`F2to16.__mul__`). On AArch64 [`Ext::mul`] takes the assembly product, and
 /// this one checks it in the tests and computes constants at compile time.
@@ -48,14 +100,36 @@ pub(crate) const fn mul16(a: u16, b: u16) -> u16 {
 /// which is GF(2)-linear, as the sum of the images of its bits (`LUT_LIFTING_F16_F256`).
 #[inline]
 pub(crate) const fn lift16(v: u8) -> u8 {
-    const IMAGES: [u8; 4] = [0x01, 0xe0, 0x5d, 0xb0];
     let mut r = 0;
     let mut i = 0;
     while i < 4 {
-        r ^= IMAGES[i] & 0u8.wrapping_sub((v >> i) & 1);
+        r ^= LIFT_IMAGES[i] & 0u8.wrapping_sub((v >> i) & 1);
         i += 1;
     }
     r
+}
+
+/// The images of the four bits of a nibble under [`lift16`].
+const LIFT_IMAGES: [u8; 4] = [0x01, 0xe0, 0x5d, 0xb0];
+
+/// [`lift16`] at run time, of secrets: on x86-64 and x86 the mask of each bit hidden
+/// ([`crate::barrier::mask8`]), so that `(v >> i) & 1` stays `SHR` and `AND` and does not become
+/// `BEXTR` (BMI), which Intel's list does not name. Elsewhere [`lift16`].
+#[inline]
+pub(crate) fn lift16_rt(v: u8) -> u8 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        let one = crate::barrier::mask8(1);
+        let mut r = 0;
+        for (i, &image) in LIFT_IMAGES.iter().enumerate() {
+            r ^= image & 0u8.wrapping_sub((v >> i) & one);
+        }
+        r
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        lift16(v)
+    }
 }
 
 impl Ext {
@@ -81,8 +155,8 @@ impl Ext {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         match self {
-            Ext::Gf256 => u16::from(mul8(a as u8, b as u8)),
-            Ext::Gf65536 => mul16(a, b),
+            Ext::Gf256 => u16::from(mul8_rt(a as u8, b as u8)),
+            Ext::Gf65536 => mul16_rt(a, b),
         }
     }
 
@@ -113,12 +187,26 @@ impl Ext {
 }
 
 impl Base {
-    /// Element `j` of a serialized vector over F: a bit or a nibble.
+    /// Element `j` of a serialized vector over F: a bit or a nibble. On x86-64 and x86 the byte
+    /// goes through a general register ([`crate::barrier::opaque`]): LLVM vectorized the loops over
+    /// `j` that unpack x with `VPERMB` where the target has AVX-512 VBMI, which Intel's list of
+    /// data-operand-independent-timing instructions does not name. The mask is hidden there too
+    /// ([`crate::barrier::mask8`]), so that the shift and the `AND` do not become `BEXTR`.
     #[inline]
     pub(crate) fn get(self, bytes: &[u8], j: usize) -> u8 {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        ))]
+        let byte = |i: usize| crate::barrier::opaque(u64::from(bytes[i])) as u8;
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        )))]
+        let byte = |i: usize| bytes[i];
         match self {
-            Base::Gf2 => (bytes[j / 8] >> (j % 8)) & 1,
-            Base::Gf16 => (bytes[j / 2] >> (4 * (j % 2))) & 0xf,
+            Base::Gf2 => (byte(j / 8) >> (j % 8)) & crate::barrier::mask8(1),
+            Base::Gf16 => (byte(j / 2) >> (4 * (j % 2))) & crate::barrier::mask8(0xf),
         }
     }
 
@@ -127,7 +215,7 @@ impl Base {
     pub(crate) fn lift(self, v: u8) -> u16 {
         match self {
             Base::Gf2 => u16::from(v),
-            Base::Gf16 => u16::from(lift16(v)),
+            Base::Gf16 => u16::from(lift16_rt(v)),
         }
     }
 }
@@ -181,7 +269,11 @@ fn clmul_bytes(a: u64, b: u64) -> u64 {
 /// Eight GF(256) products in a word, byte by byte: shift and add under the masks of the bits of
 /// `b`, `a` doubled each time (no branch, no table).
 #[cfg_attr(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64",
+        target_arch = "x86"
+    ),
     allow(dead_code)
 )]
 #[inline(always)]
@@ -197,6 +289,36 @@ pub(crate) const fn mul_word(a: u64, b: u64) -> u64 {
         i += 1;
     }
     r
+}
+
+/// [`mul_word`] at run time: on x86-64 and x86 the running sum and `b` in general registers
+/// ([`crate::barrier::opaque`]): on x86 LLVM vectorized the products of the lanes with SSE2's
+/// `ANDPD`, `SHUFPS`, `UNPCKLPS` and `MOVLHPS`, which Intel's list of data-operand-independent-
+/// timing instructions does not name, and x86-64 has the same chains. Elsewhere [`mul_word`].
+#[cfg_attr(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn mul_word_rt(a: u64, b: u64) -> u64 {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        const LOW: u64 = 0x0101_0101_0101_0101;
+        let b = crate::barrier::opaque(b);
+        let mut a = crate::barrier::opaque(a);
+        let mut r = 0u64;
+        for i in 0..8 {
+            // bytes of 0 or 1 into 0 or 0xff without borrows between them
+            let m = (b >> i) & LOW;
+            r = crate::barrier::opaque(r ^ (a & (m << 8).wrapping_sub(m)));
+            a = crate::barrier::opaque(xtime_word(a));
+        }
+        r
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        mul_word(a, b)
+    }
 }
 
 /// Eight GF(256) elements times ξ⁵ in a word.
@@ -259,7 +381,7 @@ impl<const W: usize> LaneDot<W> {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for w in 0..W {
-            self.acc[0][w] ^= mul_word(a[w], b[w]);
+            self.acc[0][w] ^= mul_word_rt(a[w], b[w]);
         }
     }
 
@@ -285,9 +407,9 @@ impl<const W: usize> LaneDot<W> {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for w in 0..W {
-            self.acc[0][w] ^= mul_word(a0[w], b0[w]);
-            self.acc[1][w] ^= mul_word(a1[w], b1[w]);
-            self.acc[2][w] ^= mul_word(a0[w] ^ a1[w], b0[w] ^ b1[w]);
+            self.acc[0][w] ^= mul_word_rt(a0[w], b0[w]);
+            self.acc[1][w] ^= mul_word_rt(a1[w], b1[w]);
+            self.acc[2][w] ^= mul_word_rt(a0[w] ^ a1[w], b0[w] ^ b1[w]);
         }
     }
 
@@ -312,7 +434,7 @@ impl<const W: usize> LaneDot<W> {
         {
             let b = splat_byte(*s as u8);
             for w in 0..W {
-                self.acc[0][w] ^= mul_word(a[w], b);
+                self.acc[0][w] ^= mul_word_rt(a[w], b);
             }
         }
     }
@@ -342,9 +464,9 @@ impl<const W: usize> LaneDot<W> {
         {
             let (b0, b1) = (splat_byte(*s as u8), splat_byte((*s >> 8) as u8));
             for w in 0..W {
-                self.acc[0][w] ^= mul_word(a0[w], b0);
-                self.acc[1][w] ^= mul_word(a1[w], b1);
-                self.acc[2][w] ^= mul_word(a0[w] ^ a1[w], b0 ^ b1);
+                self.acc[0][w] ^= mul_word_rt(a0[w], b0);
+                self.acc[1][w] ^= mul_word_rt(a1[w], b1);
+                self.acc[2][w] ^= mul_word_rt(a0[w] ^ a1[w], b0 ^ b1);
             }
         }
     }
@@ -398,7 +520,7 @@ impl<const W: usize> LaneDot<W> {
 pub(crate) mod avx2 {
     use core::arch::x86_64::{
         __m256i, _mm_loadl_epi64, _mm_loadu_si128, _mm256_add_epi8, _mm256_blendv_epi8,
-        _mm256_loadu_si256, _mm256_maskload_epi64, _mm256_set_epi64x, _mm256_set1_epi8,
+        _mm256_gf2p8mul_epi8, _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_set1_epi8,
         _mm256_setzero_si256, _mm256_slli_epi64, _mm256_storeu_si256, _mm256_xor_si256,
         _mm256_zextsi128_si256,
     };
@@ -446,14 +568,14 @@ pub(crate) mod avx2 {
     }
 
     /// The registers of `W` words.
-    const fn regs(w: usize) -> usize {
+    pub(crate) const fn regs(w: usize) -> usize {
         w.div_ceil(4)
     }
 
     /// The `W` words of `s` (one to six) in two registers, the rest zero: loads of their size.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn load<const W: usize>(s: &[u64]) -> [__m256i; 2] {
+    pub(crate) fn load<const W: usize>(s: &[u64]) -> [__m256i; 2] {
         let s = s.first_chunk::<W>().expect("W words");
         let p = s.as_ptr();
         let zero = _mm256_setzero_si256();
@@ -462,8 +584,14 @@ pub(crate) mod avx2 {
             match W {
                 1 => [_mm256_zextsi128_si256(_mm_loadl_epi64(p.cast())), zero],
                 2 => [_mm256_zextsi128_si256(_mm_loadu_si128(p.cast())), zero],
+                // two words and one, joined by `VINSERTI128`: `VPMASKMOVQ`, which loaded them
+                // before, is not on Intel's list of data-operand-independent-timing
+                // instructions, and the lanes are secret
                 3 => [
-                    _mm256_maskload_epi64(p.cast(), _mm256_set_epi64x(0, -1, -1, -1)),
+                    _mm256_inserti128_si256::<1>(
+                        _mm256_zextsi128_si256(_mm_loadu_si128(p.cast())),
+                        _mm_loadl_epi64(p.add(2).cast()),
+                    ),
                     zero,
                 ],
                 4 => [_mm256_loadu_si256(p.cast()), zero],
@@ -483,7 +611,7 @@ pub(crate) mod avx2 {
     /// Stores the `W` first words of the two registers into `out`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn store<const W: usize>(out: &mut [u64], v: [__m256i; 2]) {
+    pub(crate) fn store<const W: usize>(out: &mut [u64], v: [__m256i; 2]) {
         let mut words = [0u64; 8];
         // SAFETY: eight words, two unaligned stores of four.
         unsafe {
@@ -500,92 +628,139 @@ pub(crate) mod avx2 {
         xtime(xtime(xtime(xtime(xtime(a)))))
     }
 
-    /// [`LaneDot`](super::LaneDot) on AVX2: the three sums of a GF(2¹⁶) product kept apart, as
-    /// there, each reduced.
-    pub(crate) struct Dot<const W: usize> {
-        acc: [[__m256i; 2]; 3],
+    /// The 32 products of GF(256) of the bytes of `a` and `b` by `VGF2P8MULB`, whose polynomial
+    /// is the field's (`0x11b`): one instruction for the 15 of [`mul`]. It is on Intel's list of
+    /// data-operand-independent-timing instructions.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    fn mul_gfni(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_gf2p8mul_epi8(a, b)
     }
 
-    impl<const W: usize> Dot<W> {
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn new() -> Self {
-            Self {
-                acc: [[_mm256_setzero_si256(); 2]; 3],
-            }
-        }
-
-        /// Adds the products of GF(256) of the low words of `a` and `b` (W words each).
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn add256(&mut self, a: &[u64], b: &[u64]) {
-            let (a, b) = (load::<W>(a), load::<W>(b));
-            for r in 0..regs(W) {
-                self.acc[0][r] = _mm256_xor_si256(self.acc[0][r], mul(a[r], b[r]));
-            }
-        }
-
-        /// Adds the products of GF(2¹⁶) of `(a_lo, a_hi)` and `(b_lo, b_hi)` (W words each).
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn add65536(&mut self, a_lo: &[u64], a_hi: &[u64], b_lo: &[u64], b_hi: &[u64]) {
-            let (a0, a1) = (load::<W>(a_lo), load::<W>(a_hi));
-            let (b0, b1) = (load::<W>(b_lo), load::<W>(b_hi));
-            for r in 0..regs(W) {
-                let [c, l, m] = &mut self.acc;
-                c[r] = _mm256_xor_si256(c[r], mul(a0[r], b0[r]));
-                l[r] = _mm256_xor_si256(l[r], mul(a1[r], b1[r]));
-                let (s, t) = (
-                    _mm256_xor_si256(a0[r], a1[r]),
-                    _mm256_xor_si256(b0[r], b1[r]),
-                );
-                m[r] = _mm256_xor_si256(m[r], mul(s, t));
-            }
-        }
-
-        /// [`LaneDot::add256_scalar`](super::LaneDot::add256_scalar): `s` in every lane.
-        #[cfg(quadric_mqom_memory = "low")]
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn add256_scalar(&mut self, a: &[u64], s: &u16) {
-            self.add256(a, &[super::splat_byte(*s as u8); W]);
-        }
-
-        /// [`LaneDot::add65536_scalar`](super::LaneDot::add65536_scalar): `s` in every lane.
-        #[cfg(quadric_mqom_memory = "low")]
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn add65536_scalar(&mut self, a_lo: &[u64], a_hi: &[u64], s: &u16) {
-            let (b0, b1) = (
-                [super::splat_byte(*s as u8); W],
-                [super::splat_byte((*s >> 8) as u8); W],
-            );
-            self.add65536(a_lo, a_hi, &b0, &b1);
-        }
-
-        /// The sums of GF(256), into the W words of `out`.
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn finish256(&self, out: &mut [u64]) {
-            store::<W>(out, self.acc[0]);
-        }
-
-        /// The sums of GF(2¹⁶): `Σ a0b0 + ξ⁵·Σ a1b1` into `out_lo`, `Σ a0b0 + Σ (a0 + a1)(b0 + b1)`
-        /// into `out_hi`.
-        #[target_feature(enable = "avx2")]
-        #[inline]
-        pub(crate) fn finish65536(&self, out_lo: &mut [u64], out_hi: &mut [u64]) {
-            let [c, l, m] = &self.acc;
-            let mut lo = [_mm256_setzero_si256(); 2];
-            let mut hi = [_mm256_setzero_si256(); 2];
-            for r in 0..2 {
-                lo[r] = _mm256_xor_si256(c[r], times_xi5(l[r]));
-                hi[r] = _mm256_xor_si256(c[r], m[r]);
-            }
-            store::<W>(out_lo, lo);
-            store::<W>(out_hi, hi);
-        }
+    /// `ξ⁵·a`, byte by byte, by `VGF2P8MULB`.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    pub(crate) fn times_xi5_gfni(a: __m256i) -> __m256i {
+        _mm256_gf2p8mul_epi8(a, _mm256_set1_epi8(super::XI5 as i8))
     }
+
+    /// The accumulator `$name` of [`LaneDot`](super::LaneDot), compiled for `$feature`, its
+    /// products by `$mul` and `$times_xi5`.
+    macro_rules! dot {
+        ($(#[$doc:meta])* $name:ident, $feature:tt, $mul:ident, $times_xi5:ident) => {
+            $(#[$doc])*
+            pub(crate) struct $name<const W: usize> {
+                acc: [[__m256i; 2]; 3],
+            }
+
+            impl<const W: usize> $name<W> {
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn new() -> Self {
+                    Self {
+                        acc: [[_mm256_setzero_si256(); 2]; 3],
+                    }
+                }
+
+                /// Adds the products of GF(256) of the low words of `a` and `b` (W words each).
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn add256(&mut self, a: &[u64], b: &[u64]) {
+                    let (a, b) = (load::<W>(a), load::<W>(b));
+                    for r in 0..regs(W) {
+                        self.acc[0][r] = _mm256_xor_si256(self.acc[0][r], $mul(a[r], b[r]));
+                    }
+                }
+
+                /// Adds the products of GF(2¹⁶) of `(a_lo, a_hi)` and `(b_lo, b_hi)` (W words
+                /// each).
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn add65536(
+                    &mut self,
+                    a_lo: &[u64],
+                    a_hi: &[u64],
+                    b_lo: &[u64],
+                    b_hi: &[u64],
+                ) {
+                    let (a0, a1) = (load::<W>(a_lo), load::<W>(a_hi));
+                    let (b0, b1) = (load::<W>(b_lo), load::<W>(b_hi));
+                    for r in 0..regs(W) {
+                        let [c, l, m] = &mut self.acc;
+                        c[r] = _mm256_xor_si256(c[r], $mul(a0[r], b0[r]));
+                        l[r] = _mm256_xor_si256(l[r], $mul(a1[r], b1[r]));
+                        let (s, t) = (
+                            _mm256_xor_si256(a0[r], a1[r]),
+                            _mm256_xor_si256(b0[r], b1[r]),
+                        );
+                        m[r] = _mm256_xor_si256(m[r], $mul(s, t));
+                    }
+                }
+
+                /// [`LaneDot::add256_scalar`](super::LaneDot::add256_scalar): `s` in every lane.
+                #[cfg(quadric_mqom_memory = "low")]
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn add256_scalar(&mut self, a: &[u64], s: &u16) {
+                    self.add256(a, &[super::splat_byte(*s as u8); W]);
+                }
+
+                /// [`LaneDot::add65536_scalar`](super::LaneDot::add65536_scalar): `s` in every
+                /// lane.
+                #[cfg(quadric_mqom_memory = "low")]
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn add65536_scalar(&mut self, a_lo: &[u64], a_hi: &[u64], s: &u16) {
+                    let (b0, b1) = (
+                        [super::splat_byte(*s as u8); W],
+                        [super::splat_byte((*s >> 8) as u8); W],
+                    );
+                    self.add65536(a_lo, a_hi, &b0, &b1);
+                }
+
+                /// The sums of GF(256), into the W words of `out`.
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn finish256(&self, out: &mut [u64]) {
+                    store::<W>(out, self.acc[0]);
+                }
+
+                /// The sums of GF(2¹⁶): `Σ a0b0 + ξ⁵·Σ a1b1` into `out_lo`,
+                /// `Σ a0b0 + Σ (a0 + a1)(b0 + b1)` into `out_hi`.
+                #[target_feature(enable = $feature)]
+                #[inline]
+                pub(crate) fn finish65536(&self, out_lo: &mut [u64], out_hi: &mut [u64]) {
+                    let [c, l, m] = &self.acc;
+                    let mut lo = [_mm256_setzero_si256(); 2];
+                    let mut hi = [_mm256_setzero_si256(); 2];
+                    for r in 0..2 {
+                        lo[r] = _mm256_xor_si256(c[r], $times_xi5(l[r]));
+                        hi[r] = _mm256_xor_si256(c[r], m[r]);
+                    }
+                    store::<W>(out_lo, lo);
+                    store::<W>(out_hi, hi);
+                }
+            }
+        };
+    }
+
+    dot!(
+        /// [`LaneDot`](super::LaneDot) on AVX2: the three sums of a GF(2¹⁶) product kept apart,
+        /// as there, each reduced.
+        Dot,
+        "avx2",
+        mul,
+        times_xi5
+    );
+
+    dot!(
+        /// [`Dot`] with GFNI: each product of GF(256) one `VGF2P8MULB` ([`mul_gfni`]). Its
+        /// functions run after [`crate::x86::gfni`].
+        DotGfni,
+        "avx2,gfni",
+        mul_gfni,
+        times_xi5_gfni
+    );
 }
 
 /// The NEON steps of [`LaneDot`].
@@ -786,6 +961,26 @@ mod tests {
         r
     }
 
+    /// The products at run time (on x86-64 in general registers) against the constant ones: every
+    /// pair over GF(256), pairs of a walk over GF(2¹⁶).
+    #[test]
+    fn run_time_products_match() {
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                assert_eq!(mul8_rt(a, b), mul8(a, b), "{a:#04x} {b:#04x}");
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            let (mut a, mut b) = (1u16, 0xbeefu16);
+            for _ in 0..20_000 {
+                assert_eq!(mul16_rt(a, b), mul16(a, b), "{a:#06x} {b:#06x}");
+                a = a.wrapping_mul(25_173).wrapping_add(13_849);
+                b = b.rotate_left(3) ^ a;
+            }
+        }
+    }
+
     #[test]
     fn gf256_against_schoolbook() {
         for a in 0..=255u8 {
@@ -929,82 +1124,109 @@ mod tests {
         check::<6>(6);
     }
 
-    /// The AVX2 lane sums against the scalar products, over GF(256) and GF(2¹⁶), for one to six
-    /// words and sums of up to 130 terms (where the processor has AVX2).
+    /// The lane sums of `$dot` (compiled for `$feature`) against the scalar products, over GF(256)
+    /// and GF(2¹⁶), for one to six words and sums of up to 130 terms (where `$available`).
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    #[test]
-    fn avx2_lane_sums_are_sums_of_products() {
-        #[target_feature(enable = "avx2")]
-        fn check<const W: usize>(seed: u64) {
-            let mut state = seed | 1;
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state
-            };
-            for terms in [1usize, 2, 17, 130] {
-                let mut words = |n: usize| -> Vec<u64> { (0..n).map(|_| next()).collect() };
-                let (a_lo, a_hi, b_lo, b_hi) = (
-                    words(terms * W),
-                    words(terms * W),
-                    words(terms * W),
-                    words(terms * W),
-                );
-                let byte =
-                    |v: &[u64], t: usize, lane: usize| v[t * W + lane / 8].to_le_bytes()[lane % 8];
-                let mut acc = avx2::Dot::<W>::new();
-                for t in 0..terms {
-                    acc.add256(&a_lo[t * W..], &b_lo[t * W..]);
+    macro_rules! lane_sums_test {
+        ($test:ident, $dot:ident, $feature:tt, $available:expr) => {
+            #[test]
+            fn $test() {
+                #[target_feature(enable = $feature)]
+                fn check<const W: usize>(seed: u64) {
+                    let mut state = seed | 1;
+                    let mut next = move || {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state
+                    };
+                    for terms in [1usize, 2, 17, 130] {
+                        let mut words = |n: usize| -> Vec<u64> { (0..n).map(|_| next()).collect() };
+                        let (a_lo, a_hi, b_lo, b_hi) = (
+                            words(terms * W),
+                            words(terms * W),
+                            words(terms * W),
+                            words(terms * W),
+                        );
+                        let byte = |v: &[u64], t: usize, lane: usize| {
+                            v[t * W + lane / 8].to_le_bytes()[lane % 8]
+                        };
+                        let mut acc = avx2::$dot::<W>::new();
+                        for t in 0..terms {
+                            acc.add256(&a_lo[t * W..], &b_lo[t * W..]);
+                        }
+                        let mut out = [0u64; W];
+                        acc.finish256(&mut out);
+                        let mut acc = avx2::$dot::<W>::new();
+                        for t in 0..terms {
+                            acc.add65536(
+                                &a_lo[t * W..],
+                                &a_hi[t * W..],
+                                &b_lo[t * W..],
+                                &b_hi[t * W..],
+                            );
+                        }
+                        let (mut lo, mut hi) = ([0u64; W], [0u64; W]);
+                        acc.finish65536(&mut lo, &mut hi);
+                        for lane in 0..8 * W {
+                            let want = (0..terms).fold(0u8, |s, t| {
+                                s ^ mul8(byte(&a_lo, t, lane), byte(&b_lo, t, lane))
+                            });
+                            assert_eq!(
+                                out[lane / 8].to_le_bytes()[lane % 8],
+                                want,
+                                "GF(256), W {W}"
+                            );
+                            let want = (0..terms).fold(0u16, |s, t| {
+                                let x = u16::from_le_bytes([
+                                    byte(&a_lo, t, lane),
+                                    byte(&a_hi, t, lane),
+                                ]);
+                                let y = u16::from_le_bytes([
+                                    byte(&b_lo, t, lane),
+                                    byte(&b_hi, t, lane),
+                                ]);
+                                s ^ mul16(x, y)
+                            });
+                            let got = u16::from_le_bytes([
+                                lo[lane / 8].to_le_bytes()[lane % 8],
+                                hi[lane / 8].to_le_bytes()[lane % 8],
+                            ]);
+                            assert_eq!(got, want, "GF(2¹⁶), W {W}");
+                        }
+                    }
                 }
-                let mut out = [0u64; W];
-                acc.finish256(&mut out);
-                let mut acc = avx2::Dot::<W>::new();
-                for t in 0..terms {
-                    acc.add65536(
-                        &a_lo[t * W..],
-                        &a_hi[t * W..],
-                        &b_lo[t * W..],
-                        &b_hi[t * W..],
-                    );
+                if !$available {
+                    return;
                 }
-                let (mut lo, mut hi) = ([0u64; W], [0u64; W]);
-                acc.finish65536(&mut lo, &mut hi);
-                for lane in 0..8 * W {
-                    let want = (0..terms).fold(0u8, |s, t| {
-                        s ^ mul8(byte(&a_lo, t, lane), byte(&b_lo, t, lane))
-                    });
-                    assert_eq!(
-                        out[lane / 8].to_le_bytes()[lane % 8],
-                        want,
-                        "GF(256), W {W}"
-                    );
-                    let want = (0..terms).fold(0u16, |s, t| {
-                        let x = u16::from_le_bytes([byte(&a_lo, t, lane), byte(&a_hi, t, lane)]);
-                        let y = u16::from_le_bytes([byte(&b_lo, t, lane), byte(&b_hi, t, lane)]);
-                        s ^ mul16(x, y)
-                    });
-                    let got = u16::from_le_bytes([
-                        lo[lane / 8].to_le_bytes()[lane % 8],
-                        hi[lane / 8].to_le_bytes()[lane % 8],
-                    ]);
-                    assert_eq!(got, want, "GF(2¹⁶), W {W}");
+                // SAFETY: the processor has the instructions, checked above.
+                unsafe {
+                    check::<1>(1);
+                    check::<2>(2);
+                    check::<3>(3);
+                    check::<4>(4);
+                    check::<5>(5);
+                    check::<6>(6);
                 }
             }
-        }
-        if !avx2::available() {
-            return;
-        }
-        // SAFETY: the processor has AVX2.
-        unsafe {
-            check::<1>(1);
-            check::<2>(2);
-            check::<3>(3);
-            check::<4>(4);
-            check::<5>(5);
-            check::<6>(6);
-        }
+        };
     }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    lane_sums_test!(
+        avx2_lane_sums_are_sums_of_products,
+        Dot,
+        "avx2",
+        avx2::available()
+    );
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    lane_sums_test!(
+        gfni_lane_sums_are_sums_of_products,
+        DotGfni,
+        "avx2,gfni",
+        crate::x86::gfni()
+    );
 
     #[test]
     fn gf65536_is_a_field() {

@@ -66,27 +66,90 @@ trait Slice:
     fn rotr16(self) -> Self;
     /// Each 64-bit word rotated left by 32.
     fn rotl32(self) -> Self;
+    /// The value out of the optimizer's sight: on x86 (32-bit) the words in general registers
+    /// (`crate::barrier::opaque`), where LLVM vectorized the transposition [`ortho`] with SSE2's
+    /// `SHUFPS`, outside Intel's list of data-operand-independent-timing instructions. Else as is.
+    #[inline(always)]
+    fn opaque(self) -> Self {
+        self
+    }
+
+    /// ShiftRows on each 64-bit word, whose 16-bit quarters are the rows: row r rotated left by
+    /// 0, 12, 8 and 4 bits (AES, a column four bits) or by 0, 14, 10 and 8 (Rijndael-256,
+    /// `WIDE`, a column two bits), here by masks and shifts.
+    #[inline(always)]
+    fn shift_rows<const WIDE: bool>(self) -> Self {
+        let (v, m) = (self, Self::splat);
+        if WIDE {
+            (v & m(0x0000_0000_0000_ffff))
+                | (v & m(0x0000_0000_fffc_0000)).shr::<2>()
+                | (v & m(0x0000_0000_0003_0000)).shl::<14>()
+                | (v & m(0x0000_ffc0_0000_0000)).shr::<6>()
+                | (v & m(0x0000_003f_0000_0000)).shl::<10>()
+                | (v & m(0xff00_0000_0000_0000)).shr::<8>()
+                | (v & m(0x00ff_0000_0000_0000)).shl::<8>()
+        } else {
+            (v & m(0x0000_0000_0000_ffff))
+                | (v & m(0x0000_0000_fff0_0000)).shr::<4>()
+                | (v & m(0x0000_0000_000f_0000)).shl::<12>()
+                | (v & m(0x0000_ff00_0000_0000)).shr::<8>()
+                | (v & m(0x0000_00ff_0000_0000)).shl::<8>()
+                | (v & m(0xf000_0000_0000_0000)).shr::<12>()
+                | (v & m(0x0fff_0000_0000_0000)).shl::<4>()
+        }
+    }
 }
 
 impl Slice for u64 {
+    /// On x86-64 and x86 the mask hidden in a general register ([`crate::barrier::opaque`]), so
+    /// that `(x >> k) & mask` of the bitsliced words stays `SHR` and `AND` and never becomes
+    /// BMI's `BEXTR`, which Intel's list does not name (it did on x86 with BMI).
     #[inline(always)]
     fn splat(v: u64) -> Self {
-        v
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            crate::barrier::opaque(v)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            v
+        }
     }
 
     #[inline(always)]
     fn shl<const N: i32>(self) -> Self {
-        self << N
+        // on x86-64 and x86 in general registers, as `opaque` below
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            crate::barrier::opaque(self << N)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            self << N
+        }
     }
 
     #[inline(always)]
     fn shr<const N: i32>(self) -> Self {
-        self >> N
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            crate::barrier::opaque(self >> N)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        {
+            self >> N
+        }
     }
 
     #[inline(always)]
     fn rotr16(self) -> Self {
         self.rotate_right(16)
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[inline(always)]
+    fn opaque(self) -> Self {
+        crate::barrier::opaque(self)
     }
 
     #[inline(always)]
@@ -275,7 +338,10 @@ impl Cipher {
                         target_feature = "neon",
                         target_endian = "little"
                     ),
-                    all(target_arch = "x86_64", target_feature = "sse2")
+                    all(
+                        any(target_arch = "x86_64", target_arch = "x86"),
+                        target_feature = "sse2"
+                    )
                 )) {
                     2
                 } else {
@@ -375,7 +441,10 @@ fn encrypt_each_bitsliced(lambda: usize, keys: &[u8], data: &mut [u8]) {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))]
     let (mut ska, mut skb) = ([0u64; MAX_SKEY], [0u64; MAX_SKEY]);
     #[cfg(any(
@@ -384,7 +453,10 @@ fn encrypt_each_bitsliced(lambda: usize, keys: &[u8], data: &mut [u8]) {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))]
     for (k, d) in keys
         .chunks(2 * per_state * lambda)
@@ -408,7 +480,10 @@ fn encrypt_each_bitsliced(lambda: usize, keys: &[u8], data: &mut [u8]) {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     )))]
     for (k, d) in keys
         .chunks(per_state * lambda)
@@ -614,7 +689,10 @@ impl Bitsliced {
                 target_feature = "neon",
                 target_endian = "little"
             ),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         ))
     ))]
     fn with_keys(keys: &[u8], lambda: usize) -> Self {
@@ -637,7 +715,10 @@ impl Bitsliced {
                 target_feature = "neon",
                 target_endian = "little"
             ),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         ))]
         for pair in data.chunks_mut(2 * per_state * lambda) {
             let (a, b) = pair.split_at_mut(pair.len().min(per_state * lambda));
@@ -649,7 +730,10 @@ impl Bitsliced {
                 target_feature = "neon",
                 target_endian = "little"
             ),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         )))]
         for group in data.chunks_mut(per_state * lambda) {
             self.encrypt_group(lambda, group);
@@ -663,7 +747,10 @@ impl Bitsliced {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))]
     #[cfg(test)]
     fn encrypt_group(&self, lambda: usize, group: &mut [u8]) {
@@ -677,7 +764,10 @@ impl Bitsliced {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     )))]
     fn encrypt_group(&self, lambda: usize, group: &mut [u8]) {
         self.encrypt_words(lambda, group);
@@ -693,7 +783,10 @@ impl Bitsliced {
                 target_feature = "neon",
                 target_endian = "little"
             ),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         ))
     ))]
     fn encrypt_words(&self, lambda: usize, group: &mut [u8]) {
@@ -760,7 +853,10 @@ impl Bitsliced {
                 target_feature = "neon",
                 target_endian = "little"
             ),
-            all(target_arch = "x86_64", target_feature = "sse2")
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )
         ))
     ))]
     fn rounds(&self, q: &mut [u64; 8]) {
@@ -809,7 +905,10 @@ fn rounds_of_width<T: Slice, const WIDE: bool>(
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))
 ))]
 fn bytes_of_mut(q: &mut [u64; 8]) -> &mut [u8] {
@@ -837,7 +936,10 @@ fn rijndael_interleave_in(w: &[u32; 8]) -> [u32; 8] {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))
 ))]
 fn rijndael_interleave_out(w: &[u32; 8]) -> [u32; 8] {
@@ -846,6 +948,23 @@ fn rijndael_interleave_out(w: &[u32; 8]) -> [u32; 8] {
 
 /// Spreads four words of a block over two 64-bit words (`br_aes_ct64_interleave_in`).
 fn interleave_in(w: &[u32]) -> (u64, u64) {
+    // on x86-64 and x86 by 32-bit halves in general registers: on x86 LLVM vectorized the loop
+    // below with SSE2's `ANDPS`, `ORPS`, `SHUFPS` and `CVTTPS2DQ`, outside Intel's list
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        let spread = |w: u32| -> u64 {
+            let w = crate::barrier::opaque(u64::from(w)) as u32;
+            let (lo, hi) = (w & 0xffff, w >> 16);
+            let (lo, hi) = (
+                (lo | (lo << 8)) & 0x00ff_00ff,
+                (hi | (hi << 8)) & 0x00ff_00ff,
+            );
+            crate::barrier::opaque(u64::from(lo) | (u64::from(hi) << 32))
+        };
+        let x = [spread(w[0]), spread(w[1]), spread(w[2]), spread(w[3])];
+        return (x[0] | (x[2] << 8), x[1] | (x[3] << 8));
+    }
+    #[allow(unreachable_code)]
     let mut x = [
         u64::from(w[0]),
         u64::from(w[1]),
@@ -870,7 +989,10 @@ fn interleave_in(w: &[u32]) -> (u64, u64) {
             target_feature = "neon",
             target_endian = "little"
         ),
-        all(target_arch = "x86_64", target_feature = "sse2")
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        )
     ))
 ))]
 fn interleave_out(q0: u64, q1: u64) -> [u32; 4] {
@@ -898,6 +1020,9 @@ fn swap<T: Slice, const S: i32>(q: &mut [T; 8], i: usize, j: usize, lo: u64, hi:
 
 /// The transposition into and out of the bitsliced representation (`br_aes_ct64_ortho`).
 fn ortho<T: Slice>(q: &mut [T; 8]) {
+    for v in q.iter_mut() {
+        *v = v.opaque();
+    }
     const L2: u64 = 0x5555_5555_5555_5555;
     const H2: u64 = 0xaaaa_aaaa_aaaa_aaaa;
     const L4: u64 = 0x3333_3333_3333_3333;
@@ -1050,33 +1175,17 @@ fn sbox<T: Slice>(q: &mut [T; 8]) {
 #[inline(always)]
 fn add_round_key<T: Slice>(q: &mut [T; 8], key: &impl Fn(usize) -> T, round: usize) {
     for (i, x) in q.iter_mut().enumerate() {
-        *x = *x ^ key(8 * round + i);
+        // a chain of loads, XORs and stores: on x86 the words of `u64` stay in general registers
+        // (`Slice::opaque`), where the compiler took `VXORPS` for them with AVX
+        *x = (*x ^ key(8 * round + i)).opaque();
     }
 }
 
 /// ShiftRows: the rows rotate by 0, 1, 2, 3 columns for AES and by 0, 1, 3, 4 for Rijndael-256
 /// (`WIDE`).
 fn shift_rows<T: Slice, const WIDE: bool>(q: &mut [T; 8]) {
-    let m = T::splat;
     for x in q.iter_mut() {
-        let v = *x;
-        *x = if WIDE {
-            (v & m(0x0000_0000_0000_ffff))
-                | (v & m(0x0000_0000_fffc_0000)).shr::<2>()
-                | (v & m(0x0000_0000_0003_0000)).shl::<14>()
-                | (v & m(0x0000_ffc0_0000_0000)).shr::<6>()
-                | (v & m(0x0000_003f_0000_0000)).shl::<10>()
-                | (v & m(0xff00_0000_0000_0000)).shr::<8>()
-                | (v & m(0x00ff_0000_0000_0000)).shl::<8>()
-        } else {
-            (v & m(0x0000_0000_0000_ffff))
-                | (v & m(0x0000_0000_fff0_0000)).shr::<4>()
-                | (v & m(0x0000_0000_000f_0000)).shl::<12>()
-                | (v & m(0x0000_ff00_0000_0000)).shr::<8>()
-                | (v & m(0x0000_00ff_0000_0000)).shl::<8>()
-                | (v & m(0xf000_0000_0000_0000)).shr::<12>()
-                | (v & m(0x0fff_0000_0000_0000)).shl::<4>()
-        };
+        *x = x.shift_rows::<WIDE>();
     }
 }
 
@@ -1108,7 +1217,10 @@ fn mix_columns<T: Slice>(q: &mut [T; 8]) {
         target_feature = "neon",
         target_endian = "little"
     ),
-    all(target_arch = "x86_64", target_feature = "sse2")
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    )
 ))]
 #[inline(always)]
 fn encrypt_states(
@@ -1124,7 +1236,7 @@ fn encrypt_states(
     unsafe {
         neon::encrypt_states(ka, kb, rounds, lambda, a, b)
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     // SAFETY: the target enables SSE2 (the cfg).
     unsafe {
         sse2::encrypt_states(ka, kb, rounds, lambda, a, b)
@@ -1417,24 +1529,36 @@ mod neon {
     }
 }
 
-/// The bitsliced Enc on SSE2, which every x86-64 processor has: two bitsliced states at once,
-/// word `i` of each in one 128-bit register (the low half the first state's, the high half the
-/// second's), through the circuit of the scalar code ([`Slice`]), as on NEON. A rotation of the
-/// 64-bit words by 32 bits is a shuffle of their 32-bit halves (`PSHUFD`), by 16 bits a shuffle
-/// of their 16-bit quarters (`PSHUFLW`, `PSHUFHW`). The blocks are loaded into the registers and
-/// stored from them, the round keys (public) moved in as they are read. No instruction depends on
-/// the data for its time (bitwise operations, shifts and shuffles by constants, loads and stores
-/// at public addresses).
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// The bitsliced Enc on SSE2, which every x86-64 processor has, and x86 (32-bit) where the target
+/// enables it (`i686` does): two bitsliced states at once, word `i` of each in one 128-bit
+/// register (the low half the first state's, the high half the second's), through the circuit of
+/// the scalar code ([`Slice`]), as on NEON. A rotation of the 64-bit words by 32 bits is a shuffle
+/// of their 32-bit halves (`PSHUFD`), by 16 bits a shuffle of their 16-bit quarters (`PSHUFLW`,
+/// `PSHUFHW`), and ShiftRows rotates each 16-bit quarter by products (`PMULLW`, `PMULHUW`). The
+/// blocks are loaded into the registers and stored from them, the round keys (public) loaded as
+/// they are read. No instruction depends on the data for its time (bitwise operations, shifts,
+/// shuffles and products by constants, loads and stores at public addresses), and each is on
+/// Intel's list of data-operand-independent-timing instructions.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 mod sse2 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_set1_epi32, _mm_set1_epi64x,
+        _mm_setzero_si128, _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_slli_epi64,
+        _mm_srli_epi64, _mm_storeu_si128,
+    };
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi32,
-        _mm_set1_epi64x, _mm_setzero_si128, _mm_shuffle_epi32, _mm_shufflehi_epi16,
-        _mm_shufflelo_epi16, _mm_slli_epi64, _mm_srli_epi64, _mm_storeu_si128, _mm_unpackhi_epi32,
-        _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+        __m128i, _mm_loadl_epi64, _mm_loadu_si128, _mm_set1_epi32, _mm_set1_epi64x,
+        _mm_setzero_si128, _mm_shufflehi_epi16, _mm_shufflelo_epi16, _mm_slli_epi64,
+        _mm_srli_epi64, _mm_storeu_si128,
     };
 
     use super::{Slice, encrypt_rounds, ortho};
+    use crate::x86::v128;
 
     /// Word `i` of two bitsliced states.
     #[derive(Clone, Copy)]
@@ -1444,8 +1568,7 @@ mod sse2 {
         type Output = Self;
         #[inline(always)]
         fn bitxor(self, o: Self) -> Self {
-            // SAFETY: the target enables SSE2 (the module's cfg).
-            Self(unsafe { _mm_xor_si128(self.0, o.0) })
+            Self(v128::xor(self.0, o.0))
         }
     }
 
@@ -1453,8 +1576,7 @@ mod sse2 {
         type Output = Self;
         #[inline(always)]
         fn bitand(self, o: Self) -> Self {
-            // SAFETY: the target enables SSE2 (the module's cfg).
-            Self(unsafe { _mm_and_si128(self.0, o.0) })
+            Self(v128::and(self.0, o.0))
         }
     }
 
@@ -1462,8 +1584,7 @@ mod sse2 {
         type Output = Self;
         #[inline(always)]
         fn bitor(self, o: Self) -> Self {
-            // SAFETY: the target enables SSE2 (the module's cfg).
-            Self(unsafe { _mm_or_si128(self.0, o.0) })
+            Self(v128::or(self.0, o.0))
         }
     }
 
@@ -1472,7 +1593,7 @@ mod sse2 {
         #[inline(always)]
         fn not(self) -> Self {
             // SAFETY: the target enables SSE2 (the module's cfg).
-            Self(unsafe { _mm_xor_si128(self.0, _mm_set1_epi32(-1)) })
+            Self(v128::xor(self.0, unsafe { _mm_set1_epi32(-1) }))
         }
     }
 
@@ -1506,8 +1627,26 @@ mod sse2 {
         #[inline(always)]
         fn rotl32(self) -> Self {
             // the 32-bit halves of each word swapped
+            Self(v128::shuffle_epi32::<0xb1>(self.0))
+        }
+
+        /// Each 16-bit row rotated left by k bits as `x·2^k`, whose low 16 bits (`PMULLW`) are `x`
+        /// shifted left by k and whose high 16 bits (`PMULHUW`) are `x` shifted right by 16 − k:
+        /// their OR, four instructions with the copy for the nineteen of the masks and shifts.
+        #[inline(always)]
+        fn shift_rows<const WIDE: bool>(self) -> Self {
+            // the factors 2^k of the rows, k = 0, 14, 10, 8 or 0, 12, 8, 4 (the trait's rotations)
+            let k: u64 = if WIDE {
+                0x0100_0400_4000_0001
+            } else {
+                0x0010_0100_1000_0001
+            };
             // SAFETY: the target enables SSE2 (the module's cfg).
-            Self(unsafe { _mm_shuffle_epi32::<0xb1>(self.0) })
+            let k = unsafe { _mm_set1_epi64x(k as i64) };
+            Self(v128::or(
+                v128::mullo_epi16(self.0, k),
+                v128::mulhi_epu16(self.0, k),
+            ))
         }
     }
 
@@ -1516,12 +1655,12 @@ mod sse2 {
     #[target_feature(enable = "sse2")]
     #[inline]
     fn spread(x: __m128i) -> __m128i {
-        let x = _mm_and_si128(
-            _mm_or_si128(x, _mm_slli_epi64::<16>(x)),
+        let x = v128::and(
+            v128::or(x, _mm_slli_epi64::<16>(x)),
             _mm_set1_epi64x(0x0000_ffff_0000_ffff),
         );
-        _mm_and_si128(
-            _mm_or_si128(x, _mm_slli_epi64::<8>(x)),
+        v128::and(
+            v128::or(x, _mm_slli_epi64::<8>(x)),
             _mm_set1_epi64x(0x00ff_00ff_00ff_00ff),
         )
     }
@@ -1530,11 +1669,11 @@ mod sse2 {
     #[target_feature(enable = "sse2")]
     #[inline]
     fn squeeze(x: __m128i) -> __m128i {
-        let x = _mm_and_si128(
-            _mm_or_si128(x, _mm_srli_epi64::<8>(x)),
+        let x = v128::and(
+            v128::or(x, _mm_srli_epi64::<8>(x)),
             _mm_set1_epi64x(0x0000_ffff_0000_ffff),
         );
-        _mm_or_si128(x, _mm_srli_epi64::<16>(x))
+        v128::or(x, _mm_srli_epi64::<16>(x))
     }
 
     /// The words `(q[b], q[b + 4])` of one state from four words of a block, as `interleave_in`:
@@ -1544,10 +1683,10 @@ mod sse2 {
     fn interleave4(w: __m128i) -> __m128i {
         let zero = _mm_setzero_si128();
         let (lo, hi) = (
-            spread(_mm_unpacklo_epi32(w, zero)),
-            spread(_mm_unpackhi_epi32(w, zero)),
+            spread(v128::unpacklo_epi32(w, zero)),
+            spread(v128::unpackhi_epi32(w, zero)),
         );
-        _mm_or_si128(lo, _mm_slli_epi64::<8>(hi))
+        v128::or(lo, _mm_slli_epi64::<8>(hi))
     }
 
     /// The four words of a block from `(q[b], q[b + 4])` of one state, as `interleave_out`.
@@ -1556,14 +1695,22 @@ mod sse2 {
     fn deinterleave4(p: __m128i) -> __m128i {
         let m8 = _mm_set1_epi64x(0x00ff_00ff_00ff_00ff);
         let (lo, hi) = (
-            squeeze(_mm_and_si128(p, m8)),
-            squeeze(_mm_and_si128(_mm_srli_epi64::<8>(p), m8)),
+            squeeze(v128::and(p, m8)),
+            squeeze(v128::and(_mm_srli_epi64::<8>(p), m8)),
         );
         // the low 32 bits of each lane, those of `lo` then those of `hi`
-        _mm_unpacklo_epi64(
-            _mm_shuffle_epi32::<0b10_00_10_00>(lo),
-            _mm_shuffle_epi32::<0b10_00_10_00>(hi),
+        v128::unpacklo_epi64(
+            v128::shuffle_epi32::<0b10_00_10_00>(lo),
+            v128::shuffle_epi32::<0b10_00_10_00>(hi),
         )
+    }
+
+    /// A word into the low half of a register, the high half zero (`MOVQ`).
+    #[target_feature(enable = "sse2")]
+    #[inline]
+    fn load_word(w: &u64) -> __m128i {
+        // SAFETY: eight readable bytes (`w`), unaligned load.
+        unsafe { _mm_loadl_epi64(core::ptr::from_ref(w).cast()) }
     }
 
     /// Sixteen bytes as four little-endian words.
@@ -1602,12 +1749,12 @@ mod sse2 {
         };
         // the words (0, 2, 1, 3) of each half
         let (v0, v1) = (
-            _mm_shuffle_epi32::<0b11_01_10_00>(load(src)),
-            _mm_shuffle_epi32::<0b11_01_10_00>(load(&src[16..])),
+            v128::shuffle_epi32::<0b11_01_10_00>(load(src)),
+            v128::shuffle_epi32::<0b11_01_10_00>(load(&src[16..])),
         );
         (
-            interleave4(_mm_unpacklo_epi64(v0, v1)),
-            interleave4(_mm_unpackhi_epi64(v0, v1)),
+            interleave4(v128::unpacklo_epi64(v0, v1)),
+            interleave4(v128::unpackhi_epi64(v0, v1)),
         )
     }
 
@@ -1620,15 +1767,15 @@ mod sse2 {
             return;
         };
         let (e, o) = (deinterleave4(even), deinterleave4(odd));
-        let (lo, hi) = (_mm_unpacklo_epi32(e, o), _mm_unpackhi_epi32(e, o));
+        let (lo, hi) = (v128::unpacklo_epi32(e, o), v128::unpackhi_epi32(e, o));
+        store(block, lo);
         if lambda == 32 {
-            store(block, lo);
             store(&mut block[16..], hi);
         } else {
-            let mut pad = [0u8; 32];
-            store(&mut pad, lo);
-            store(&mut pad[16..], hi);
-            block.copy_from_slice(&pad[..24]);
+            // eight bytes by `MOVQ` in assembly: LLVM would store them by `MOVLPS`, which
+            // Intel's list does not name
+            let tail: &mut [u8; 8] = (&mut block[16..24]).try_into().expect("eight bytes");
+            v128::storel_epi64(tail, hi);
         }
     }
 
@@ -1653,12 +1800,12 @@ mod sse2 {
                 let (ea, oa) = load_wide(a, blk, lambda);
                 let (eb, ob) = load_wide(b, blk, lambda);
                 (q[blk], q[blk + 4]) = (
-                    Pair(_mm_unpacklo_epi64(ea, eb)),
-                    Pair(_mm_unpackhi_epi64(ea, eb)),
+                    Pair(v128::unpacklo_epi64(ea, eb)),
+                    Pair(v128::unpackhi_epi64(ea, eb)),
                 );
                 (q[blk + 2], q[blk + 6]) = (
-                    Pair(_mm_unpacklo_epi64(oa, ob)),
-                    Pair(_mm_unpackhi_epi64(oa, ob)),
+                    Pair(v128::unpacklo_epi64(oa, ob)),
+                    Pair(v128::unpackhi_epi64(oa, ob)),
                 );
             }
         } else {
@@ -1670,16 +1817,16 @@ mod sse2 {
                         .map_or(zero, |block| interleave4(load(block))),
                 );
                 (q[blk], q[blk + 4]) = (
-                    Pair(_mm_unpacklo_epi64(pa, pb)),
-                    Pair(_mm_unpackhi_epi64(pa, pb)),
+                    Pair(v128::unpacklo_epi64(pa, pb)),
+                    Pair(v128::unpackhi_epi64(pa, pb)),
                 );
             }
         }
         ortho(&mut q);
         let words = 8 * (rounds + 1);
         let (ka, kb) = (&ka[..words], &kb[..words]);
-        // the round keys (public), word `i` of each state into its lane
-        let key = |i: usize| Pair(_mm_set_epi64x(kb[i] as i64, ka[i] as i64));
+        // the round keys (public), word `i` of each state into its lane (`MOVQ`, `PUNPCKLQDQ`)
+        let key = |i: usize| Pair(v128::unpacklo_epi64(load_word(&ka[i]), load_word(&kb[i])));
         encrypt_rounds(&mut q, key, rounds, wide);
         ortho(&mut q);
         if wide {
@@ -1690,25 +1837,25 @@ mod sse2 {
                     a,
                     blk,
                     lambda,
-                    _mm_unpacklo_epi64(e, o),
-                    _mm_unpacklo_epi64(e2, o2),
+                    v128::unpacklo_epi64(e, o),
+                    v128::unpacklo_epi64(e2, o2),
                 );
                 store_wide(
                     b,
                     blk,
                     lambda,
-                    _mm_unpackhi_epi64(e, o),
-                    _mm_unpackhi_epi64(e2, o2),
+                    v128::unpackhi_epi64(e, o),
+                    v128::unpackhi_epi64(e2, o2),
                 );
             }
         } else {
             for blk in 0..4 {
                 let (lo, hi) = (q[blk].0, q[blk + 4].0);
                 if let Some(block) = a.get_mut(16 * blk..16 * blk + 16) {
-                    store(block, deinterleave4(_mm_unpacklo_epi64(lo, hi)));
+                    store(block, deinterleave4(v128::unpacklo_epi64(lo, hi)));
                 }
                 if let Some(block) = b.get_mut(16 * blk..16 * blk + 16) {
-                    store(block, deinterleave4(_mm_unpackhi_epi64(lo, hi)));
+                    store(block, deinterleave4(v128::unpackhi_epi64(lo, hi)));
                 }
             }
         }
@@ -2153,12 +2300,12 @@ mod armv8 {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod aesni {
     use core::arch::x86_64::{
-        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_and_si128, _mm_andnot_si128,
-        _mm_loadu_si128, _mm_or_si128, _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
-        _mm_slli_si128, _mm_storeu_si128, _mm_xor_si128,
+        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_cvtsi128_si64, _mm_loadu_si128,
+        _mm_set1_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_storeu_si128, _mm_xor_si128,
     };
 
     use super::{PI_BLEND, PI_SHUFFLE, RCON};
+    use crate::x86::v128;
 
     /// The round keys: eleven for AES-128, fifteen pairs of halves for Rijndael-256. `AESENC`
     /// adds the key last, so no key is permuted.
@@ -2200,14 +2347,15 @@ mod aesni {
     /// Stores the λ bytes of a Rijndael-256 block, as [`load_wide`].
     #[inline(always)]
     fn store_wide(block: &mut [u8], (l, r): (__m128i, __m128i)) {
+        store(block, l);
         if block.len() == 32 {
-            store(block, l);
             store(&mut block[16..], r);
         } else {
-            let mut p = [0u8; 32];
-            store(&mut p, l);
-            store(&mut p[16..], r);
-            block[..24].copy_from_slice(&p[..24]);
+            // eight bytes from a general register (`MOVQ`, `MOV`): LLVM would store them from
+            // the vector register by `VMOVLPS`, which Intel's list does not name
+            // SAFETY: the target enables SSE2 (the module's cfg).
+            let w = crate::barrier::opaque(unsafe { _mm_cvtsi128_si64(r) } as u64);
+            block[16..24].copy_from_slice(&w.to_le_bytes());
         }
     }
 
@@ -2215,10 +2363,9 @@ mod aesni {
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
     fn pi(l: __m128i, r: __m128i) -> (__m128i, __m128i) {
+        // the blend in assembly (`v128`): LLVM sees no blend to merge with the shuffle
         let (mask, shuffle) = (load(&PI_BLEND), load(&PI_SHUFFLE));
-        let pick = |a: __m128i, b: __m128i| {
-            _mm_or_si128(_mm_and_si128(mask, b), _mm_andnot_si128(mask, a))
-        };
+        let pick = |a: __m128i, b: __m128i| v128::or(v128::and(mask, b), v128::andnot(mask, a));
         (
             _mm_shuffle_epi8(pick(l, r), shuffle),
             _mm_shuffle_epi8(pick(r, l), shuffle),
@@ -2238,8 +2385,8 @@ mod aesni {
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
     fn prefix(v: __m128i) -> __m128i {
-        let v = _mm_xor_si128(v, _mm_slli_si128::<4>(v));
-        _mm_xor_si128(v, _mm_slli_si128::<8>(v))
+        let v = v128::xor(v, v128::slli_si128::<4>(v));
+        v128::xor(v, v128::slli_si128::<8>(v))
     }
 
     /// `Rcon[i]` in the first byte of every word.
@@ -2262,7 +2409,7 @@ mod aesni {
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
     fn next_words(k: __m128i, last: __m128i, rot: __m128i, rcon: __m128i) -> __m128i {
-        _mm_xor_si128(prefix(k), sub_word(last, rot, rcon))
+        v128::xor(prefix(k), sub_word(last, rot, rcon))
     }
 
     /// The next eight words of a Rijndael-256 key schedule of eight key words: [`next_words`] on
@@ -2278,7 +2425,7 @@ mod aesni {
         let a = next_words(a, b, rot, rcon);
         (
             a,
-            _mm_xor_si128(prefix(b), sub_word(a, word3, _mm_setzero_si128())),
+            v128::xor(prefix(b), sub_word(a, word3, _mm_setzero_si128())),
         )
     }
 
@@ -2296,7 +2443,7 @@ mod aesni {
                 rk: [_mm_setzero_si128(); 30],
                 wide,
             };
-            let rot = load(&ROT_WORD3);
+            let rot = v128::opaque(load(&ROT_WORD3));
             if !wide {
                 let mut k = load(key);
                 keys.rk[0] = k;
@@ -2306,7 +2453,7 @@ mod aesni {
                 }
                 return keys;
             }
-            let word3 = load(&WORD3);
+            let word3 = v128::opaque(load(&WORD3));
             let mut k = load_wide(key);
             (keys.rk[0], keys.rk[1]) = k;
             for round in 1..15 {
@@ -2361,9 +2508,9 @@ mod aesni {
     #[target_feature(enable = "aes,ssse3")]
     #[inline]
     fn aes128_each<const N: usize>(keys: &mut [__m128i; N], blocks: &mut [__m128i; N]) {
-        let rot = load(&ROT_WORD3);
+        let rot = v128::opaque(load(&ROT_WORD3));
         for (b, k) in blocks.iter_mut().zip(keys.iter()) {
-            *b = _mm_xor_si128(*b, *k);
+            *b = v128::xor(*b, *k);
         }
         for round in 1..10 {
             let rc = rcon(round);
@@ -2386,10 +2533,10 @@ mod aesni {
         keys: &mut [(__m128i, __m128i); N],
         blocks: &mut [(__m128i, __m128i); N],
     ) {
-        let (rot, word3) = (load(&ROT_WORD3), load(&WORD3));
+        let (rot, word3) = (v128::opaque(load(&ROT_WORD3)), v128::opaque(load(&WORD3)));
         for ((l, r), k) in blocks.iter_mut().zip(keys.iter()) {
-            *l = _mm_xor_si128(*l, k.0);
-            *r = _mm_xor_si128(*r, k.1);
+            *l = v128::xor(*l, k.0);
+            *r = v128::xor(*r, k.1);
         }
         for round in 1..14 {
             let rc = rcon(round);
@@ -2446,12 +2593,32 @@ mod aesni {
         }
     }
 
-    /// Block `i` of `data` under key `i` of `keys` ([`super::encrypt_each`]).
+    /// Block `i` of `data` under key `i` of `keys` ([`super::encrypt_each`]): on VAES with AVX2
+    /// where the processor has them ([`vaes::encrypt_each`]), else on AES-NI.
     ///
     /// # Safety
     /// The processor has AES-NI and SSSE3.
     #[target_feature(enable = "aes,ssse3")]
     pub(super) unsafe fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
+        if vaes::available() {
+            // SAFETY: the processor has VAES and AVX2.
+            return unsafe { vaes::encrypt_each(lambda, keys, data) };
+        }
+        // SAFETY: the processor has AES-NI and SSSE3 (the caller).
+        unsafe { encrypt_each_aesni(lambda, keys, data) }
+    }
+
+    /// [`encrypt_each`] on AES-NI, eight AES-128 or four Rijndael-256 blocks in flight. Never
+    /// inlined: [`vaes::encrypt_each`] calls it for its last blocks after 256-bit code, and the
+    /// legacy SSE of its assembly ([`v128`] without AVX in the target) must not run in the same
+    /// function as that code, where the upper halves of the registers are not zeroed (Intel's
+    /// penalty of the transitions between the two): before a call the compiler puts `VZEROUPPER`.
+    ///
+    /// # Safety
+    /// The processor has AES-NI and SSSE3.
+    #[target_feature(enable = "aes,ssse3")]
+    #[inline(never)]
+    pub(super) unsafe fn encrypt_each_aesni(lambda: usize, keys: &[u8], data: &mut [u8]) {
         let group = if lambda == 16 { LANES } else { LANES / 2 };
         let mut keys = keys.chunks_exact(group * lambda);
         let mut data_chunks = data.chunks_exact_mut(group * lambda);
@@ -2565,14 +2732,19 @@ mod aesni {
     /// registers in flight. The same rounds as [`rijndael256`] and [`aes128`].
     mod vaes {
         use core::arch::x86_64::{
-            __m128i, __m256i, _mm256_aesenc_epi128, _mm256_aesenclast_epi128, _mm256_blendv_epi8,
-            _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_maskload_epi64,
-            _mm256_maskstore_epi64, _mm256_permute2x128_si256, _mm256_set_epi64x, _mm256_set_m128i,
-            _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256,
+            __m128i, __m256i, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128,
+            _mm256_aesenc_epi128, _mm256_aesenclast_epi128, _mm256_blendv_epi8,
+            _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
+            _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
+            _mm256_permute2x128_si256, _mm256_set_m128i, _mm256_set1_epi32, _mm256_setzero_si256,
+            _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256, _mm512_aesenc_epi128,
+            _mm512_aesenclast_epi128, _mm512_broadcast_i32x4, _mm512_loadu_si512,
+            _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
         };
 
-        use super::super::{PI_BLEND, PI_SHUFFLE};
+        use super::super::{PI_BLEND, PI_SHUFFLE, RCON};
         use super::load;
+        use crate::x86::v256;
 
         /// Whether the processor has VAES and AVX2 (detected at run time with the feature `std`).
         #[inline]
@@ -2620,6 +2792,15 @@ mod aesni {
                 }
                 return;
             }
+            let mut start = 0;
+            if dst.len() >= 64 * LANES && crate::x86::vaes512() {
+                // SAFETY: the processor has VAES and AVX-512 F.
+                start = unsafe { quads_all(rk, src, dst) };
+                if start == dst.len() {
+                    return;
+                }
+            }
+            let (src, dst) = (src.map(|s| &s[start..]), &mut dst[start..]);
             let mut keys = [_mm256_setzero_si256(); 11];
             for (k, r) in keys.iter_mut().zip(rk) {
                 *k = _mm256_broadcastsi128_si256(*r);
@@ -2656,6 +2837,43 @@ mod aesni {
             }
         }
 
+        /// The AES-128 blocks of `src` (or of `dst` without it) into `dst` on 512-bit registers,
+        /// four blocks each, eight registers in flight, as far as whole groups of 32 blocks go:
+        /// returns the bytes done. On an AMD EPYC 9B14 (Zen 4) 0.76 ns a block against 0.79 on
+        /// 256-bit registers.
+        ///
+        /// # Safety
+        /// The processor has VAES and AVX-512 F.
+        #[target_feature(enable = "avx512f,avx2,vaes,aes")]
+        unsafe fn quads_all(rk: &[__m128i; 30], src: Option<&[u8]>, dst: &mut [u8]) -> usize {
+            const STEP: usize = 64 * LANES;
+            let mut keys = [_mm512_setzero_si512(); 11];
+            for (k, r) in keys.iter_mut().zip(rk) {
+                *k = _mm512_broadcast_i32x4(*r);
+            }
+            let full = dst.len() / STEP * STEP;
+            for at in (0..full).step_by(STEP) {
+                let mut x = [_mm512_setzero_si512(); LANES];
+                let from = src.map_or(&dst[at..at + STEP], |s| &s[at..at + STEP]);
+                for (v, s) in x.iter_mut().zip(from.as_chunks::<64>().0) {
+                    // SAFETY: 64 bytes, unaligned load.
+                    let b = unsafe { _mm512_loadu_si512(s.as_ptr().cast()) };
+                    *v = _mm512_xor_si512(b, keys[0]);
+                }
+                for &key in &keys[1..10] {
+                    for v in x.iter_mut() {
+                        *v = _mm512_aesenc_epi128(*v, key);
+                    }
+                }
+                for (v, d) in x.iter_mut().zip(dst[at..at + STEP].as_chunks_mut::<64>().0) {
+                    *v = _mm512_aesenclast_epi128(*v, keys[10]);
+                    // SAFETY: 64 bytes, unaligned store.
+                    unsafe { _mm512_storeu_si512(d.as_mut_ptr().cast(), *v) };
+                }
+            }
+            full
+        }
+
         /// `N` pairs of AES-128 blocks of `src` (or of `data` without it), 32 bytes each, in
         /// flight together, into `data`.
         #[target_feature(enable = "avx2,vaes,aes")]
@@ -2688,9 +2906,16 @@ mod aesni {
                 unsafe { _mm256_loadu_si256(block.as_ptr().cast()) }
             } else {
                 assert_eq!(block.len(), 24);
-                // SAFETY: the mask reads the first three words, 24 bytes.
+                // sixteen bytes and eight, joined by `VINSERTI128`: `VPMASKMOVQ`, which loaded
+                // them before, is not on Intel's list of data-operand-independent-timing
+                // instructions, and the blocks are secret seeds
+                // SAFETY: 24 readable bytes, loads of sixteen and of eight within them.
                 unsafe {
-                    _mm256_maskload_epi64(block.as_ptr().cast(), _mm256_set_epi64x(0, -1, -1, -1))
+                    let p = block.as_ptr();
+                    _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(_mm_loadu_si128(p.cast())),
+                        _mm_loadl_epi64(p.add(16).cast()),
+                    )
                 }
             }
         }
@@ -2704,13 +2929,12 @@ mod aesni {
                 unsafe { _mm256_storeu_si256(block.as_mut_ptr().cast(), v) }
             } else {
                 assert_eq!(block.len(), 24);
-                // SAFETY: the mask writes the first three words, 24 bytes.
+                // sixteen bytes and eight (`VPMASKMOVQ` before, as in `load_block`)
+                // SAFETY: 24 writable bytes, stores of sixteen and of eight within them.
                 unsafe {
-                    _mm256_maskstore_epi64(
-                        block.as_mut_ptr().cast(),
-                        _mm256_set_epi64x(0, -1, -1, -1),
-                        v,
-                    )
+                    let p = block.as_mut_ptr();
+                    _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(v));
+                    _mm_storel_epi64(p.add(16).cast(), _mm256_extracti128_si256::<1>(v));
                 }
             }
         }
@@ -2725,7 +2949,9 @@ mod aesni {
             src: Option<&[u8]>,
             data: &mut [u8],
         ) {
-            let mask = _mm256_broadcastsi128_si256(load(&PI_BLEND));
+            // the blend's mask out of LLVM's sight (`both`): with AVX-512 VBMI it merges the blend
+            // by a known mask and the shuffle into `VPERMB`, which Intel's list does not name
+            let mask = both(&PI_BLEND);
             let shuffle = _mm256_broadcastsi128_si256(load(&PI_SHUFFLE));
             let pi = |v: __m256i| {
                 let swapped = _mm256_permute2x128_si256::<0x01>(v, v);
@@ -2743,6 +2969,209 @@ mod aesni {
             }
             for (v, dst) in x.iter_mut().zip(data.chunks_mut(lambda)) {
                 store_block(dst, _mm256_aesenclast_epi128(pi(*v), keys[14]));
+            }
+        }
+
+        /// The XORs of the prefixes of the words of each 128-bit lane of `v`, as
+        /// [`super::prefix`].
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn prefix2(v: __m256i) -> __m256i {
+            let v = v256::xor(v, v256::slli_si256::<4>(v));
+            v256::xor(v, v256::slli_si256::<8>(v))
+        }
+
+        /// [`super::next_words`] of two keys at once, one a 128-bit lane.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn next_words2(k: __m256i, last: __m256i, rot: __m256i, rcon: __m256i) -> __m256i {
+            let sub = _mm256_aesenclast_epi128(_mm256_shuffle_epi8(last, rot), rcon);
+            v256::xor(prefix2(k), sub)
+        }
+
+        /// [`super::next_words256`] of two keys at once, one a 128-bit lane of each half.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn next_words256_2(
+            (a, b): (__m256i, __m256i),
+            rot: __m256i,
+            word3: __m256i,
+            rcon: __m256i,
+        ) -> (__m256i, __m256i) {
+            let a = next_words2(a, b, rot, rcon);
+            let sub =
+                _mm256_aesenclast_epi128(_mm256_shuffle_epi8(a, word3), _mm256_setzero_si256());
+            (a, v256::xor(prefix2(b), sub))
+        }
+
+        /// `Rcon[i]` in the first byte of every word.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn rcon2(i: usize) -> __m256i {
+            _mm256_set1_epi32(i32::from(RCON[i]))
+        }
+
+        /// A 16-byte constant in both lanes, hidden from LLVM (`v256::opaque`): a byte shuffle by
+        /// a known constant it may replace by `VSHUFPS`, and with AVX-512 VBMI it merges a blend
+        /// by a known mask with what comes before or after into `VPERMB` or `VPERMT2B`.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn both(c: &[u8; 16]) -> __m256i {
+            v256::opaque(_mm256_broadcastsi128_si256(load(c)))
+        }
+
+        /// Block `i` of `data` under key `i` of `keys` ([`super::encrypt_each`]) on VAES: two
+        /// keys and two blocks a register, one a 128-bit lane, each round key expanded by
+        /// `VAESENCLAST` just before its round, as [`super::aes128_each`] and
+        /// [`super::rijndael256_each`] do one key a register on AES-NI. Eight registers in flight
+        /// (sixteen AES-128 blocks), or four pairs of halves (eight Rijndael-256 blocks), and a
+        /// last odd block on AES-NI.
+        ///
+        /// # Safety
+        /// The processor has VAES, AVX2, AES-NI and SSSE3.
+        #[target_feature(enable = "avx2,vaes,aes,ssse3")]
+        pub(super) unsafe fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
+            let per = if lambda == 16 { 2 * 8 } else { 2 * 4 };
+            let mut keys_at = keys.chunks_exact(per * lambda);
+            let mut data_at = data.chunks_exact_mut(per * lambda);
+            for (k, d) in (&mut keys_at).zip(&mut data_at) {
+                if lambda == 16 {
+                    each128::<8>(k, d);
+                } else {
+                    each_wide::<4>(lambda, k, d);
+                }
+            }
+            let (k, d) = (keys_at.remainder(), data_at.into_remainder());
+            let pairs = k.len() / (2 * lambda);
+            let (kp, kr) = k.split_at(2 * lambda * pairs);
+            let (dp, dr) = d.split_at_mut(2 * lambda * pairs);
+            if lambda == 16 {
+                match pairs {
+                    0 => {}
+                    1 => each128::<1>(kp, dp),
+                    2 => each128::<2>(kp, dp),
+                    3 => each128::<3>(kp, dp),
+                    4 => each128::<4>(kp, dp),
+                    5 => each128::<5>(kp, dp),
+                    6 => each128::<6>(kp, dp),
+                    _ => each128::<7>(kp, dp),
+                }
+            } else {
+                match pairs {
+                    0 => {}
+                    1 => each_wide::<1>(lambda, kp, dp),
+                    2 => each_wide::<2>(lambda, kp, dp),
+                    _ => each_wide::<3>(lambda, kp, dp),
+                }
+            }
+            if !kr.is_empty() {
+                // SAFETY: the processor has AES-NI and SSSE3 (the caller). A call, never inlined
+                // (`VZEROUPPER` before it, see there).
+                unsafe { super::encrypt_each_aesni(lambda, kr, dr) };
+            }
+        }
+
+        /// `2N` AES-128 blocks under `2N` keys, two a register.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn each128<const N: usize>(keys: &[u8], data: &mut [u8]) {
+            let rot = both(&super::ROT_WORD3);
+            let mut ks = [_mm256_setzero_si256(); N];
+            let mut bs = [_mm256_setzero_si256(); N];
+            for ((k, b), (key, src)) in ks.iter_mut().zip(bs.iter_mut()).zip(
+                keys.as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(data.as_chunks::<32>().0),
+            ) {
+                // SAFETY: 32 bytes each, unaligned loads.
+                unsafe {
+                    *k = _mm256_loadu_si256(key.as_ptr().cast());
+                    *b = v256::xor(_mm256_loadu_si256(src.as_ptr().cast()), *k);
+                }
+            }
+            for round in 1..10 {
+                let rc = rcon2(round);
+                for (b, k) in bs.iter_mut().zip(ks.iter_mut()) {
+                    *k = next_words2(*k, *k, rot, rc);
+                    *b = _mm256_aesenc_epi128(*b, *k);
+                }
+            }
+            let rc = rcon2(10);
+            for ((b, k), dst) in bs
+                .iter_mut()
+                .zip(ks.iter())
+                .zip(data.as_chunks_mut::<32>().0)
+            {
+                *b = _mm256_aesenclast_epi128(*b, next_words2(*k, *k, rot, rc));
+                // SAFETY: 32 bytes, unaligned store.
+                unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), *b) };
+            }
+        }
+
+        /// `2N` Rijndael-256 blocks under `2N` keys of eight words (the λ = 24 key padded with
+        /// zeros): the halves of two blocks or keys in a pair of registers, one a lane.
+        #[target_feature(enable = "avx2,vaes,aes")]
+        #[inline]
+        fn each_wide<const N: usize>(lambda: usize, keys: &[u8], data: &mut [u8]) {
+            let (rot, word3) = (both(&super::ROT_WORD3), both(&super::WORD3));
+            // the blend's mask hidden (`both`), as in `wide_group` (`VPERMT2B` otherwise)
+            let mask = both(&PI_BLEND);
+            let shuffle = _mm256_broadcastsi128_si256(load(&PI_SHUFFLE));
+            let pi = |l: __m256i, r: __m256i| {
+                (
+                    _mm256_shuffle_epi8(_mm256_blendv_epi8(l, r, mask), shuffle),
+                    _mm256_shuffle_epi8(_mm256_blendv_epi8(r, l, mask), shuffle),
+                )
+            };
+            let join = |(l0, r0): (__m128i, __m128i), (l1, r1): (__m128i, __m128i)| {
+                (v256::set_m128i(l1, l0), v256::set_m128i(r1, r0))
+            };
+            let mut ks = [(_mm256_setzero_si256(), _mm256_setzero_si256()); N];
+            let mut bs = [(_mm256_setzero_si256(), _mm256_setzero_si256()); N];
+            for ((k, b), (key, src)) in ks.iter_mut().zip(bs.iter_mut()).zip(
+                keys.chunks_exact(2 * lambda)
+                    .zip(data.chunks_exact(2 * lambda)),
+            ) {
+                let (key0, key1) = key.split_at(lambda);
+                let (src0, src1) = src.split_at(lambda);
+                *k = join(super::load_wide(key0), super::load_wide(key1));
+                let (l, r) = join(super::load_wide(src0), super::load_wide(src1));
+                *b = (v256::xor(l, k.0), v256::xor(r, k.1));
+            }
+            for round in 1..14 {
+                let rc = rcon2(round);
+                for ((l, r), k) in bs.iter_mut().zip(ks.iter_mut()) {
+                    *k = next_words256_2(*k, rot, word3, rc);
+                    let (pl, pr) = pi(*l, *r);
+                    *l = _mm256_aesenc_epi128(pl, k.0);
+                    *r = _mm256_aesenc_epi128(pr, k.1);
+                }
+            }
+            let rc = rcon2(14);
+            for (((l, r), k), dst) in bs
+                .iter_mut()
+                .zip(ks.iter())
+                .zip(data.chunks_exact_mut(2 * lambda))
+            {
+                let (fl, fr) = next_words256_2(*k, rot, word3, rc);
+                let (pl, pr) = pi(*l, *r);
+                let (l, r) = (
+                    _mm256_aesenclast_epi128(pl, fl),
+                    _mm256_aesenclast_epi128(pr, fr),
+                );
+                let (first, second) = dst.split_at_mut(lambda);
+                super::store_wide(
+                    first,
+                    (_mm256_castsi256_si128(l), _mm256_castsi256_si128(r)),
+                );
+                super::store_wide(
+                    second,
+                    (
+                        _mm256_extracti128_si256::<1>(l),
+                        _mm256_extracti128_si256::<1>(r),
+                    ),
+                );
             }
         }
     }
@@ -2817,11 +3246,17 @@ mod tests {
         block
     }
 
+    /// One key a block against one cipher per key and against the bitsliced code, for block
+    /// counts that reach every group of the VAES loop of one key a block (one to seven pairs of
+    /// AES-128 blocks after the groups of sixteen, one to three pairs of Rijndael-256 blocks after
+    /// those of eight, and an odd last block).
     #[test]
     fn one_key_per_block_agrees_with_one_cipher_per_key() {
         let mut rng = StdRng::seed_from_u64(2);
         for lambda in [16usize, 24, 32] {
-            for blocks in [1usize, 2, 3, 4, 5, 7, 8, 9, 13, 17] {
+            for blocks in [
+                1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 17, 31, 33, 45,
+            ] {
                 let mut keys = vec![0u8; lambda * blocks];
                 rng.fill(&mut keys[..]);
                 let mut data = vec![0u8; lambda * blocks];
@@ -2834,6 +3269,15 @@ mod tests {
                 let mut out = data.clone();
                 encrypt_each(lambda, &keys, &mut out);
                 assert_eq!(out, expected, "λ = {lambda}, {blocks} blocks");
+                // and AES-NI's own loop, which processors with VAES do not run
+                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                if Backend::detect() == Backend::AesNi {
+                    let mut out = data.clone();
+                    // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI
+                    // and SSSE3.
+                    unsafe { aesni::encrypt_each_aesni(lambda, &keys, &mut out) };
+                    assert_eq!(out, expected, "AES-NI, λ = {lambda}, {blocks} blocks");
+                }
                 // and the bitsliced lanes with distinct keys
                 let per = if lambda == 16 { 4 } else { 2 };
                 let mut out = data.clone();
@@ -2872,11 +3316,14 @@ mod tests {
         assert_eq!(enc(&key, &ptx), expected);
     }
 
+    /// Every backend of the processor against the byte-wise reference, for 1 to 19 blocks and for
+    /// 31 to 97: with AVX-512 the 512-bit path takes groups of 32 AES-128 blocks, and the rest goes
+    /// to the 256-bit path, its pairs and its odd last block.
     #[test]
     fn bitsliced_agrees_with_the_reference() {
         let mut rng = StdRng::seed_from_u64(1);
         for lambda in [16usize, 24, 32] {
-            for blocks in 1..=19 {
+            for blocks in (1..=19).chain([31, 32, 33, 47, 63, 64, 65, 97]) {
                 let mut key = vec![0u8; lambda];
                 rng.fill(&mut key[..]);
                 let mut data = vec![0u8; lambda * blocks];

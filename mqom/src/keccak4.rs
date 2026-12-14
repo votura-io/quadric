@@ -2,46 +2,29 @@
 //! four states, each 256-bit register holding one lane of the four. It hashes the commitments
 //! `com1[e]` of four repetitions together (`Hash_7`, whose inputs have one length), as the
 //! package's `BLC_Hash_com1_batch` does. The low-memory mode also runs two states on 128-bit
-//! registers (SSE2), the same permutation. No branch and no address depends on the data.
+//! registers (SSE2), the same permutation. Where the processor has AVX-512 F and VL
+//! ([`crate::x86::avx512vl`]), the permutation takes θ's parities and χ by `VPTERNLOGQ` (three
+//! inputs an instruction) and the rotations by `VPROLQ`, on the same registers, about half the
+//! instructions of a round, and the state stays in the 32 vector registers. No branch and no
+//! address depends on the data.
 
 #[cfg(quadric_mqom_memory = "low")]
+use core::arch::x86_64::__m128i;
 use core::arch::x86_64::{
-    __m128i, _mm_andnot_si128, _mm_or_si128, _mm_set_epi64x, _mm_set1_epi64x, _mm_setzero_si128,
-    _mm_slli_epi64, _mm_srli_epi64, _mm_xor_si128,
-};
-use core::arch::x86_64::{
-    __m256i, _mm256_andnot_si256, _mm256_or_si256, _mm256_set_epi64x, _mm256_set1_epi64x,
+    __m256i, _mm256_andnot_si256, _mm256_or_si256, _mm256_rol_epi64, _mm256_set1_epi64x,
     _mm256_setzero_si256, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_si256,
-    _mm256_xor_si256,
+    _mm256_ternarylogic_epi64, _mm256_xor_si256,
+};
+#[cfg(quadric_mqom_memory = "low")]
+use core::arch::x86_64::{
+    _mm_andnot_si128, _mm_or_si128, _mm_rol_epi64, _mm_set1_epi64x, _mm_setzero_si128,
+    _mm_slli_epi64, _mm_srli_epi64, _mm_ternarylogic_epi64, _mm_xor_si128,
 };
 
-/// The round constants of ι (FIPS 202, section 3.2.5).
-const RC: [u64; 24] = [
-    0x0000_0000_0000_0001,
-    0x0000_0000_0000_8082,
-    0x8000_0000_0000_808a,
-    0x8000_0000_8000_8000,
-    0x0000_0000_0000_808b,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8009,
-    0x0000_0000_0000_008a,
-    0x0000_0000_0000_0088,
-    0x0000_0000_8000_8009,
-    0x0000_0000_8000_000a,
-    0x0000_0000_8000_808b,
-    0x8000_0000_0000_008b,
-    0x8000_0000_0000_8089,
-    0x8000_0000_0000_8003,
-    0x8000_0000_0000_8002,
-    0x8000_0000_0000_0080,
-    0x0000_0000_0000_800a,
-    0x8000_0000_8000_000a,
-    0x8000_0000_8000_8081,
-    0x8000_0000_0000_8080,
-    0x0000_0000_8000_0001,
-    0x8000_0000_8000_8008,
-];
+use crate::x86::v256;
+
+/// The round constants of ι (FIPS 202, section 3.2.5), the single sponge's.
+pub(crate) use crate::xof::sponge::RC;
 
 /// The largest rate, SHAKE-128's, in bytes.
 const RATE_MAX: usize = 168;
@@ -70,25 +53,46 @@ pub(crate) fn shake_x4(lambda: usize, msgs: [&[u8]; 4], outs: [&mut [u8]; 4]) {
         outs.iter().all(|o| o.len() == outs[0].len()),
         "outputs of one length"
     );
-    // SAFETY: the processor has AVX2, checked above.
-    unsafe { sponge(rate, msgs, outs) }
+    if crate::x86::avx512vl() {
+        // SAFETY: the processor has AVX2, AVX-512 F and VL, checked above.
+        unsafe { sponge::<true>(rate, msgs, outs) }
+    } else {
+        // SAFETY: the processor has AVX2, checked above.
+        unsafe { sponge::<false>(rate, msgs, outs) }
+    }
 }
 
-/// [`shake_x4`] once checked.
+/// The permutation of the four states: [`permute_vl`] with `VL`, else [`permute`].
 ///
 /// # Safety
-/// The processor has AVX2.
+/// The processor has AVX2, and with `VL` AVX-512 F and VL too.
 #[target_feature(enable = "avx2")]
-unsafe fn sponge(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
+#[inline]
+unsafe fn permute_x4<const VL: bool>(a: &mut [__m256i; 25]) {
+    if VL {
+        // SAFETY: the caller's processor has AVX-512 F and VL.
+        unsafe { permute_vl(a) }
+    } else {
+        permute(a)
+    }
+}
+
+/// [`shake_x4`] once checked, on [`permute_x4::<VL>`].
+///
+/// # Safety
+/// The processor has AVX2, and with `VL` AVX-512 F and VL too.
+#[target_feature(enable = "avx2")]
+unsafe fn sponge<const VL: bool>(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
     let lanes = rate / 8;
     let len = msgs[0].len();
     let mut a = [_mm256_setzero_si256(); 25];
     let mut off = 0;
     while off + rate <= len {
         for (i, lane) in a.iter_mut().enumerate().take(lanes) {
-            *lane = _mm256_xor_si256(*lane, gather(&msgs, off + 8 * i));
+            *lane = absorb_word(*lane, &msgs, off + 8 * i);
         }
-        permute(&mut a);
+        // SAFETY: the processor has the instructions (the caller).
+        unsafe { permute_x4::<VL>(&mut a) };
         off += rate;
     }
     // the last block: the rest of each message, SHAKE's domain bits 1111 and the padding 10*1
@@ -101,9 +105,10 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
     }
     let blocks = [&last[0][..], &last[1][..], &last[2][..], &last[3][..]];
     for (i, lane) in a.iter_mut().enumerate().take(lanes) {
-        *lane = _mm256_xor_si256(*lane, gather(&blocks, 8 * i));
+        *lane = absorb_word(*lane, &blocks, 8 * i);
     }
-    permute(&mut a);
+    // SAFETY: the processor has the instructions (the caller).
+    unsafe { permute_x4::<VL>(&mut a) };
     // the output, a block of the rate at a time
     let total = outs[0].len();
     let mut start = 0;
@@ -118,6 +123,9 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
             unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), *lane) };
             let n = (total - at).min(8);
             for (out, w) in outs.iter_mut().zip(words) {
+                // from a general register (`MOV`): left to it, LLVM stores the word straight
+                // from the vector register by `VMOVLPS`, which Intel's list does not name
+                let w = crate::barrier::opaque(w);
                 out[at..at + n].copy_from_slice(&w.to_le_bytes()[..n]);
             }
         }
@@ -125,19 +133,20 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut [u8]; 4]) {
         if start >= total {
             break;
         }
-        permute(&mut a);
+        // SAFETY: the processor has the instructions (the caller).
+        unsafe { permute_x4::<VL>(&mut a) };
     }
 }
 
 /// A sponge of `$calls` SHAKE calls absorbed and then squeezed in lockstep on registers of type
 /// `$v`, each holding one lane of every call, compiled for `$feature` (`$permute`, `$absorb`,
-/// `$zero` and `$gather` of the same registers).
+/// `$zero` and `$word` of the same registers).
 #[cfg(quadric_mqom_memory = "low")]
 macro_rules! lockstep_sponge {
     (
         $(#[$doc:meta])*
         $name:ident, $calls:literal, $v:ty, $feature:tt, $what:literal, $check:expr,
-        $permute:ident, $absorb:ident, $zero:ident, $setzero:ident, $xor:ident, $gather:ident
+        $permute:ident, $absorb:ident, $zero:ident, $setzero:ident, $word:ident
     ) => {
         $(#[$doc])*
         pub(crate) struct $name {
@@ -257,11 +266,46 @@ macro_rules! lockstep_sponge {
         #[target_feature(enable = $feature)]
         unsafe fn $absorb(a: &mut [$v; 25], rate: usize, src: &[&[u8]; $calls], at: usize) {
             for (i, lane) in a.iter_mut().enumerate().take(rate / 8) {
-                *lane = $xor(*lane, $gather(src, at + 8 * i));
+                *lane = $word(*lane, src, at + 8 * i);
             }
-            $permute(a);
+            // SAFETY: the processor has the instructions (the caller).
+            unsafe { $permute(a) };
         }
     };
+}
+
+/// [`permute_vl`] where the processor has AVX-512 F and VL ([`crate::x86::avx512vl`]), else
+/// [`permute`]: the permutation of [`Sponge4`].
+///
+/// # Safety
+/// The processor has AVX2.
+#[cfg(quadric_mqom_memory = "low")]
+#[inline]
+unsafe fn permute4_any(a: &mut [__m256i; 25]) {
+    if crate::x86::avx512vl() {
+        // SAFETY: the processor has AVX-512 F and VL.
+        unsafe { permute_vl(a) }
+    } else {
+        // SAFETY: the processor has AVX2 (the caller).
+        unsafe { permute(a) }
+    }
+}
+
+/// [`permute2_vl`] where the processor has AVX-512 F and VL, else [`permute2`]: the permutation
+/// of [`Sponge2`].
+///
+/// # Safety
+/// The processor has AVX2 (the condition of [`Sponge2::new`]).
+#[cfg(quadric_mqom_memory = "low")]
+#[inline]
+unsafe fn permute2_any(a: &mut [__m128i; 25]) {
+    if crate::x86::avx512vl() {
+        // SAFETY: the processor has AVX-512 F and VL.
+        unsafe { permute2_vl(a) }
+    } else {
+        // SAFETY: the target enables SSE2 (the cfg of this module).
+        unsafe { permute2(a) }
+    }
 }
 
 #[cfg(quadric_mqom_memory = "low")]
@@ -276,12 +320,11 @@ lockstep_sponge!(
     "avx2",
     "AVX2",
     available(),
-    permute,
+    permute4_any,
     absorb,
     zero_state,
     _mm256_setzero_si256,
-    _mm256_xor_si256,
-    gather
+    absorb_word
 );
 
 #[cfg(quadric_mqom_memory = "low")]
@@ -298,29 +341,94 @@ lockstep_sponge!(
     "sse2",
     "AVX2",
     available(),
-    permute2,
+    permute2_any,
     absorb2,
     zero_state2,
     _mm_setzero_si128,
-    _mm_xor_si128,
-    gather2
+    absorb_word2
 );
 
-/// The words at byte `at` of the four messages, the first message's in the low lane.
+/// `lane` XORed with the words at byte `at` of the four messages, the first message's in the low
+/// lane: `VMOVQ`, `VPUNPCKLQDQ`, `VINSERTI128` and `VPXOR` in assembly, where LLVM would take
+/// `VMOVHPS` or `VMOVLHPS` and `VXORPS`, which Intel's list of data-operand-independent-timing
+/// instructions does not name.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn gather(msgs: &[&[u8]; 4], at: usize) -> __m256i {
-    let word = |m: &[u8]| i64::from_le_bytes(m[at..at + 8].try_into().expect("8 bytes"));
-    _mm256_set_epi64x(word(msgs[3]), word(msgs[2]), word(msgs[1]), word(msgs[0]))
+fn absorb_word(lane: __m256i, msgs: &[&[u8]; 4], at: usize) -> __m256i {
+    let p = |m: &[u8]| m[at..at + 8].as_ptr();
+    let r: __m256i;
+    // SAFETY: four reads of eight bytes in bounds (above), instructions of AVX2 (this
+    // function's).
+    unsafe {
+        core::arch::asm!(
+            "vmovq {a}, qword ptr [{p0}]",
+            "vmovq {b}, qword ptr [{p1}]",
+            "vpunpcklqdq {a}, {a}, {b}",
+            "vmovq {b}, qword ptr [{p2}]",
+            "vmovq {c}, qword ptr [{p3}]",
+            "vpunpcklqdq {b}, {b}, {c}",
+            "vinserti128 {r}, {a:y}, {b}, 1",
+            "vpxor {r}, {r}, {lane}",
+            p0 = in(reg) p(msgs[0]),
+            p1 = in(reg) p(msgs[1]),
+            p2 = in(reg) p(msgs[2]),
+            p3 = in(reg) p(msgs[3]),
+            lane = in(ymm_reg) lane,
+            a = out(xmm_reg) _,
+            b = out(xmm_reg) _,
+            c = out(xmm_reg) _,
+            r = out(ymm_reg) r,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    r
 }
 
-/// The words at byte `at` of the two messages, the first message's in the low lane.
+/// `lane` XORed with the words at byte `at` of the two messages, the first message's in the low
+/// lane: `MOVQ` and `PUNPCKLQDQ` (VEX where the target has AVX) in assembly, and `PXOR`, as
+/// [`absorb_word`].
+#[cfg(quadric_mqom_memory = "low")]
+#[target_feature(enable = "sse2")]
+#[inline]
+fn absorb_word2(lane: __m128i, msgs: &[&[u8]; 2], at: usize) -> __m128i {
+    crate::x86::v128::xor(lane, gather2(msgs, at))
+}
+
+/// The words at byte `at` of the two messages, the first message's in the low lane: `MOVQ` and
+/// `PUNPCKLQDQ` (VEX where the target has AVX) in assembly.
 #[cfg(quadric_mqom_memory = "low")]
 #[target_feature(enable = "sse2")]
 #[inline]
 fn gather2(msgs: &[&[u8]; 2], at: usize) -> __m128i {
-    let word = |m: &[u8]| i64::from_le_bytes(m[at..at + 8].try_into().expect("8 bytes"));
-    _mm_set_epi64x(word(msgs[1]), word(msgs[0]))
+    let p = |m: &[u8]| m[at..at + 8].as_ptr();
+    let r: __m128i;
+    // SAFETY: two reads of eight bytes in bounds (above), instructions of SSE2 (or their VEX
+    // forms where the target has AVX).
+    unsafe {
+        #[cfg(target_feature = "avx")]
+        core::arch::asm!(
+            "vmovq {r}, qword ptr [{p0}]",
+            "vmovq {t}, qword ptr [{p1}]",
+            "vpunpcklqdq {r}, {r}, {t}",
+            p0 = in(reg) p(msgs[0]),
+            p1 = in(reg) p(msgs[1]),
+            r = out(xmm_reg) r,
+            t = out(xmm_reg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        #[cfg(not(target_feature = "avx"))]
+        core::arch::asm!(
+            "movq {r}, qword ptr [{p0}]",
+            "movq {t}, qword ptr [{p1}]",
+            "punpcklqdq {r}, {t}",
+            p0 = in(reg) p(msgs[0]),
+            p1 = in(reg) p(msgs[1]),
+            r = out(xmm_reg) r,
+            t = out(xmm_reg) _,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    r
 }
 
 /// Keccak-f\[1600\] on as many states as a register of `$v` has 64-bit lanes, lane `x + 5y` of
@@ -328,8 +436,8 @@ fn gather2(msgs: &[&[u8]; 2], at: usize) -> __m128i {
 /// `$feature` on its intrinsics.
 macro_rules! keccak_f1600 {
     (
-        $feature:tt, $v:ty, $permute:ident, $rol:ident, $xor:ident, $or:ident, $andnot:ident,
-        $slli:ident, $srli:ident, $setzero:ident, $set1:ident
+        $feature:tt, $v:ty, $permute:ident, $rol:ident, $xor:ident, $pxor:path, $or:ident,
+        $andnot:ident, $slli:ident, $srli:ident, $setzero:ident, $set1:ident
     ) => {
         /// Rotation of every lane left by `L` bits, `R = 64 − L`.
         #[target_feature(enable = $feature)]
@@ -342,12 +450,14 @@ macro_rules! keccak_f1600 {
         #[target_feature(enable = $feature)]
         fn $permute(a: &mut [$v; 25]) {
             for rc in RC {
-                // θ
+                // θ, the parities by `$pxor` in assembly: LLVM took `VXORPS` for them, which
+                // Intel's list does not name (the other XORs meet the shifts of the rotations,
+                // integer instructions, and stay `VPXOR`)
                 let mut c = [$setzero(); 5];
                 for (x, cx) in c.iter_mut().enumerate() {
-                    *cx = $xor(
-                        $xor($xor(a[x], a[x + 5]), a[x + 10]),
-                        $xor(a[x + 15], a[x + 20]),
+                    *cx = $pxor(
+                        $pxor($pxor(a[x], a[x + 5]), a[x + 10]),
+                        $pxor(a[x + 15], a[x + 20]),
                     );
                 }
                 for x in 0..5 {
@@ -406,6 +516,7 @@ keccak_f1600!(
     permute,
     rol,
     _mm256_xor_si256,
+    v256::xor,
     _mm256_or_si256,
     _mm256_andnot_si256,
     _mm256_slli_epi64,
@@ -421,6 +532,7 @@ keccak_f1600!(
     permute2,
     rol2,
     _mm_xor_si128,
+    crate::x86::v128::xor,
     _mm_or_si128,
     _mm_andnot_si128,
     _mm_slli_epi64,
@@ -429,13 +541,201 @@ keccak_f1600!(
     _mm_set1_epi64x
 );
 
+/// Keccak-f\[1600\] as [`keccak_f1600`] (`$permute`), with AVX-512 F and VL on registers of `$v`:
+/// each parity of θ is two `VPTERNLOGQ` of three inputs (`0x96`, `a ⊕ b ⊕ c`), χ one `VPTERNLOGQ`
+/// a lane (`0xd2`, `a ⊕ (¬b ∧ c)`), every rotation one `VPROLQ`. Every lane is a local of its
+/// own, indexed by no variable, so that the 25 lanes of the states stay in registers (32 with
+/// AVX-512) from the first round to the last.
+macro_rules! keccak_f1600_vl {
+    ($v:ty, $permute:ident, $tern:ident, $rol:ident, $xor:ident, $set1:ident) => {
+        /// Keccak-f\[1600\] on the states, lane `x + 5y` of every state in `a[x + 5y]`.
+        #[target_feature(enable = "avx512f,avx512vl")]
+        fn $permute(a: &mut [$v; 25]) {
+            let [
+                mut a00,
+                mut a01,
+                mut a02,
+                mut a03,
+                mut a04,
+                mut a05,
+                mut a06,
+                mut a07,
+                mut a08,
+                mut a09,
+                mut a10,
+                mut a11,
+                mut a12,
+                mut a13,
+                mut a14,
+                mut a15,
+                mut a16,
+                mut a17,
+                mut a18,
+                mut a19,
+                mut a20,
+                mut a21,
+                mut a22,
+                mut a23,
+                mut a24,
+            ] = *a;
+            for rc in RC {
+                // θ: the parities of the columns, each lane plus the parities beside it
+                let c0 = $tern::<0x96>($tern::<0x96>(a00, a05, a10), a15, a20);
+                let c1 = $tern::<0x96>($tern::<0x96>(a01, a06, a11), a16, a21);
+                let c2 = $tern::<0x96>($tern::<0x96>(a02, a07, a12), a17, a22);
+                let c3 = $tern::<0x96>($tern::<0x96>(a03, a08, a13), a18, a23);
+                let c4 = $tern::<0x96>($tern::<0x96>(a04, a09, a14), a19, a24);
+                let d0 = $xor(c4, $rol::<1>(c1));
+                let d1 = $xor(c0, $rol::<1>(c2));
+                let d2 = $xor(c1, $rol::<1>(c3));
+                let d3 = $xor(c2, $rol::<1>(c4));
+                let d4 = $xor(c3, $rol::<1>(c0));
+                // ρ and π: lane (x, y) rotated by its offset into lane (y, 2x + 3y)
+                let b00 = $xor(a00, d0);
+                let b01 = $rol::<44>($xor(a06, d1));
+                let b02 = $rol::<43>($xor(a12, d2));
+                let b03 = $rol::<21>($xor(a18, d3));
+                let b04 = $rol::<14>($xor(a24, d4));
+                let b05 = $rol::<28>($xor(a03, d3));
+                let b06 = $rol::<20>($xor(a09, d4));
+                let b07 = $rol::<3>($xor(a10, d0));
+                let b08 = $rol::<45>($xor(a16, d1));
+                let b09 = $rol::<61>($xor(a22, d2));
+                let b10 = $rol::<1>($xor(a01, d1));
+                let b11 = $rol::<6>($xor(a07, d2));
+                let b12 = $rol::<25>($xor(a13, d3));
+                let b13 = $rol::<8>($xor(a19, d4));
+                let b14 = $rol::<18>($xor(a20, d0));
+                let b15 = $rol::<27>($xor(a04, d4));
+                let b16 = $rol::<36>($xor(a05, d0));
+                let b17 = $rol::<10>($xor(a11, d1));
+                let b18 = $rol::<15>($xor(a17, d2));
+                let b19 = $rol::<56>($xor(a23, d3));
+                let b20 = $rol::<62>($xor(a02, d2));
+                let b21 = $rol::<55>($xor(a08, d3));
+                let b22 = $rol::<39>($xor(a14, d4));
+                let b23 = $rol::<41>($xor(a15, d0));
+                let b24 = $rol::<2>($xor(a21, d1));
+                // χ
+                a00 = $tern::<0xd2>(b00, b01, b02);
+                a01 = $tern::<0xd2>(b01, b02, b03);
+                a02 = $tern::<0xd2>(b02, b03, b04);
+                a03 = $tern::<0xd2>(b03, b04, b00);
+                a04 = $tern::<0xd2>(b04, b00, b01);
+                a05 = $tern::<0xd2>(b05, b06, b07);
+                a06 = $tern::<0xd2>(b06, b07, b08);
+                a07 = $tern::<0xd2>(b07, b08, b09);
+                a08 = $tern::<0xd2>(b08, b09, b05);
+                a09 = $tern::<0xd2>(b09, b05, b06);
+                a10 = $tern::<0xd2>(b10, b11, b12);
+                a11 = $tern::<0xd2>(b11, b12, b13);
+                a12 = $tern::<0xd2>(b12, b13, b14);
+                a13 = $tern::<0xd2>(b13, b14, b10);
+                a14 = $tern::<0xd2>(b14, b10, b11);
+                a15 = $tern::<0xd2>(b15, b16, b17);
+                a16 = $tern::<0xd2>(b16, b17, b18);
+                a17 = $tern::<0xd2>(b17, b18, b19);
+                a18 = $tern::<0xd2>(b18, b19, b15);
+                a19 = $tern::<0xd2>(b19, b15, b16);
+                a20 = $tern::<0xd2>(b20, b21, b22);
+                a21 = $tern::<0xd2>(b21, b22, b23);
+                a22 = $tern::<0xd2>(b22, b23, b24);
+                a23 = $tern::<0xd2>(b23, b24, b20);
+                a24 = $tern::<0xd2>(b24, b20, b21);
+                // ι
+                a00 = $xor(a00, $set1(rc as i64));
+            }
+            *a = [
+                a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11, a12, a13, a14, a15,
+                a16, a17, a18, a19, a20, a21, a22, a23, a24,
+            ];
+        }
+    };
+}
+
+keccak_f1600_vl!(
+    __m256i,
+    permute_vl,
+    _mm256_ternarylogic_epi64,
+    _mm256_rol_epi64,
+    _mm256_xor_si256,
+    _mm256_set1_epi64x
+);
+
+#[cfg(quadric_mqom_memory = "low")]
+keccak_f1600_vl!(
+    __m128i,
+    permute2_vl,
+    _mm_ternarylogic_epi64,
+    _mm_rol_epi64,
+    _mm_xor_si128,
+    _mm_set1_epi64x
+);
+
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+    #[cfg(quadric_mqom_memory = "low")]
+    use core::arch::x86_64::_mm_set_epi64x;
+    use core::arch::x86_64::_mm256_set_epi64x;
 
     use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 
     use super::*;
+
+    /// The AVX-512 permutations against the AVX2 and SSE2 ones, on states of random words, where
+    /// the processor has AVX-512 F and VL ([`shake_x4`] then runs only the first).
+    #[test]
+    fn avx512_permutations_match() {
+        if !available() || !crate::x86::avx512vl() {
+            return;
+        }
+        let mut state = 0x7065_726d_7574u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as i64
+        };
+        for _ in 0..50 {
+            let mut a: [__m256i; 25] = core::array::from_fn(|_| unsafe {
+                _mm256_set_epi64x(next(), next(), next(), next())
+            });
+            let mut b = a;
+            // SAFETY: the processor has AVX2, AVX-512 F and VL, checked above.
+            unsafe {
+                permute(&mut a);
+                permute_vl(&mut b);
+            }
+            // SAFETY: plain data of the same size.
+            let (wa, wb) = unsafe {
+                (
+                    core::mem::transmute::<[__m256i; 25], [[u64; 4]; 25]>(a),
+                    core::mem::transmute::<[__m256i; 25], [[u64; 4]; 25]>(b),
+                )
+            };
+            assert_eq!(wa, wb);
+            #[cfg(quadric_mqom_memory = "low")]
+            {
+                let mut a: [__m128i; 25] =
+                    core::array::from_fn(|_| unsafe { _mm_set_epi64x(next(), next()) });
+                let mut b = a;
+                // SAFETY: SSE2, and the processor has AVX-512 F and VL, checked above.
+                unsafe {
+                    permute2(&mut a);
+                    permute2_vl(&mut b);
+                }
+                // SAFETY: plain data of the same size.
+                let (wa, wb) = unsafe {
+                    (
+                        core::mem::transmute::<[__m128i; 25], [[u64; 2]; 25]>(a),
+                        core::mem::transmute::<[__m128i; 25], [[u64; 2]; 25]>(b),
+                    )
+                };
+                assert_eq!(wa, wb);
+            }
+        }
+    }
 
     /// The four-way sponge against the `shake` crate's, for both rates, messages around the block
     /// boundaries and outputs of 2λ bytes, then outputs around the rates.

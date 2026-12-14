@@ -1,0 +1,1246 @@
+{
+  "about": "The policy of doit.py: the builds it audits, which functions, and what besides Intel's list (intel-doit.txt) an instruction of them may be. See README.md.",
+  "builds": {
+    "about": "Every build: each target with each of its target CPUs, each feature set, each memory mode (36 builds, and with the variants below 44). i686 with its default CPU (pentium4, SSE2, named so that the tool's RUSTFLAGS are never empty) and two tuned ones (haswell and znver3, AVX2 and BMI on the portable code of x86).",
+    "targets": [
+      {
+        "target": "x86_64-unknown-linux-gnu",
+        "cpus": [
+          "x86-64",
+          "x86-64-v3",
+          "x86-64-v4",
+          "znver3",
+          "znver4",
+          "sapphirerapids"
+        ]
+      },
+      {
+        "target": "i686-unknown-linux-gnu",
+        "cpus": [
+          "pentium4",
+          "haswell",
+          "znver3"
+        ]
+      }
+    ],
+    "features": [
+      [],
+      [
+        "constant-time"
+      ]
+    ],
+    "modes": [
+      "default",
+      "low"
+    ],
+    "variants": [
+      {
+        "name": "fat-lto",
+        "about": "The release profile with codegen-units = 1 and lto = \"fat\", which many users set: each target's default CPU, both feature sets and memory modes (8 builds, 44 in all).",
+        "settings": {
+          "codegen-units": 1,
+          "lto": "fat"
+        },
+        "cpus": {
+          "x86_64-unknown-linux-gnu": [
+            "x86-64"
+          ],
+          "i686-unknown-linux-gnu": [
+            "pentium4"
+          ]
+        }
+      }
+    ]
+  },
+  "select": {
+    "source": "/mqom/src/",
+    "about": "Every function of the program that holds code of a file of the crate's sources, by the line tables: the crate's functions and every caller that its code is inlined into.",
+    "transparent": [
+      "/mqom/src/x86.rs:",
+      "/mqom/src/xor.rs:"
+    ],
+    "about_transparent": "The crate's wrappers of single instructions (asm!) and of XORs in general registers: a finding is put on the code that calls them."
+  },
+  "callees": {
+    "about": "Calls out of the audited functions: where the walk of the call graph stops, and the calls that leave the program (to the C library). Every pattern matches a whole name (Python's re.fullmatch), so each alternative is anchored at both ends. Each call that leaves the program is pinned in doit.lock.json by its callee, its caller and the number of its sites (`CALL callee caller`), so that a new one, such as a comparison of secrets by bcmp, is a finding until a reviewer accepts it with --bless.",
+    "public": [
+      {
+        "reason": "Panics and their messages: lengths, indexes and parameters, never secrets.",
+        "functions": [
+          "core::panicking::[A-Za-z0-9_]+(?:::<.+>)?",
+          "std::panicking::.+",
+          "core::result::unwrap_failed",
+          "core::option::(?:expect|unwrap)_failed",
+          "core::slice::index::[A-Za-z0-9_]+",
+          "<?core::fmt::.+",
+          "<?alloc::fmt::.+",
+          "core::cell::panic_[A-Za-z0-9_]+",
+          "core::str::slice_error_fail",
+          "alloc::raw_vec::capacity_overflow",
+          "alloc::raw_vec::handle_error",
+          "alloc::alloc::handle_alloc_error",
+          "_Unwind_Resume",
+          "__rustc::__rust_start_panic",
+          "__rustc::rust_panic",
+          "core::slice::copy_from_slice_impl::len_mismatch_fail"
+        ]
+      },
+      {
+        "reason": "Allocation: sizes are public, and growing a vector copies its bytes with memcpy (below).",
+        "functions": [
+          "<alloc::raw_vec::RawVecInner(?:<_>)?>::.+",
+          "alloc::raw_vec::.+",
+          "__rustc::__rust_(?:alloc|alloc_zeroed|dealloc|realloc)",
+          "__rustc::__rdl_(?:alloc|alloc_zeroed|dealloc|realloc)",
+          "__rustc::__rust_no_alloc_shim_is_unstable_v2",
+          "alloc::alloc::.+"
+        ]
+      },
+      {
+        "reason": "The detection of the processor's features (CPUID, XGETBV), cached by the standard library: no secret.",
+        "functions": [
+          "std_detect::detect::.+",
+          "core::core_arch::x86::xsave::_xgetbv"
+        ]
+      },
+      {
+        "reason": "The sort of the hidden leaves' indexes (public: the challenge), the only sort of the crate.",
+        "functions": [
+          "core::slice::sort::[a-z_:]+::<usize, <usize as core::cmp::PartialOrd>::lt>"
+        ]
+      },
+      {
+        "reason": "The PLT's header (the dynamic linker's resolver): each call to the C library is checked against the external calls below.",
+        "functions": [
+          "[A-Za-z0-9_]+@plt-0x10"
+        ]
+      }
+    ],
+    "external": [
+      {
+        "reason": "Copies and fills of the C library: moves and stores of the bytes, no operation on them (a judgment, as for the moves above).",
+        "functions": [
+          "memcpy",
+          "memmove",
+          "memset"
+        ]
+      },
+      {
+        "reason": "The allocator of the C library: sizes and addresses are public.",
+        "functions": [
+          "malloc",
+          "free",
+          "realloc",
+          "calloc",
+          "posix_memalign",
+          "aligned_alloc"
+        ]
+      },
+      {
+        "reason": "bcmp, by the comparison of the public keys in the equality of secret keys (`==` and `!=`): x is compared without an early exit (xor::equal or subtle), and the number of bcmp's sites in each caller is pinned, so that bcmp of x would show.",
+        "functions": [
+          "bcmp"
+        ],
+        "callers": [
+          "<quadric_mqom::SecretKey as core::cmp::PartialEq>::eq",
+          "<quadric_mqom::SecretKey as core::cmp::PartialEq>::ne"
+        ]
+      },
+      {
+        "reason": "Unwinding after a panic (public: no secret decides a panic).",
+        "functions": [
+          "_Unwind_Resume"
+        ]
+      },
+      {
+        "reason": "The derived Debug of the crate's public error enum: its Formatter writes through a `dyn Write` vtable (calls and a tail call the audit cannot follow, inlined there with fat LTO). No secret is formatted, and their number pinned.",
+        "functions": [
+          "<an unresolved call>",
+          "<an unresolved jump>"
+        ],
+        "callers": [
+          "<quadric_mqom::Error as core::fmt::Debug>::fmt"
+        ]
+      }
+    ]
+  },
+  "allowed": {
+    "spellings": {
+      "about": "Other names objdump prints for listed instructions (the same opcodes).",
+      "CMOVE": "CMOVZ",
+      "CMOVNE": "CMOVNZ",
+      "CMOVAE": "CMOVNB",
+      "CMOVA": "CMOVNBE",
+      "CMOVGE": "CMOVNL",
+      "CMOVG": "CMOVNLE",
+      "CMOVC": "CMOVB",
+      "CMOVNC": "CMOVNB",
+      "CMOVNA": "CMOVBE",
+      "CMOVNAE": "CMOVB",
+      "SETE": "SETZ",
+      "SETNE": "SETNZ",
+      "SETAE": "SETNB",
+      "SETA": "SETNBE",
+      "SETGE": "SETNL",
+      "SETG": "SETNLE",
+      "SETC": "SETB",
+      "SETNC": "SETNB",
+      "SETNA": "SETBE",
+      "SETNAE": "SETB",
+      "MOVABS": "MOV",
+      "SHL": "SHL",
+      "SAL": "SHL",
+      "VPCMPEQUB": "VPCMPUB",
+      "VPCMPLTUB": "VPCMPUB",
+      "VPCMPLEUB": "VPCMPUB",
+      "VPCMPNEQUB": "VPCMPUB",
+      "VPCMPNLTUB": "VPCMPUB",
+      "VPCMPNLEUB": "VPCMPUB",
+      "VPCMPEQUQ": "VPCMPUQ",
+      "VPCMPLTUQ": "VPCMPUQ",
+      "VPCMPLEUQ": "VPCMPUQ",
+      "VPCMPNEQUQ": "VPCMPUQ",
+      "VPCMPNLTUQ": "VPCMPUQ",
+      "VPCMPNLEUQ": "VPCMPUQ",
+      "VPCMPEQUD": "VPCMPUD",
+      "VPCMPLTUD": "VPCMPUD",
+      "VPCMPLEUD": "VPCMPUD",
+      "VPCMPNEQUD": "VPCMPUD",
+      "VPCMPNLTUD": "VPCMPUD",
+      "VPCMPNLEUD": "VPCMPUD",
+      "VPCMPEQUW": "VPCMPUW",
+      "VPCMPLTUW": "VPCMPUW",
+      "VPCMPLEUW": "VPCMPUW",
+      "VPCMPNEQUW": "VPCMPUW",
+      "VPCMPNLTUW": "VPCMPUW",
+      "VPCMPNLEUW": "VPCMPUW",
+      "VPCMPLTB": "VPCMPB",
+      "VPCMPLEB": "VPCMPB",
+      "VPCMPNEQB": "VPCMPB",
+      "VPCMPNLTB": "VPCMPB",
+      "VPCMPNLEB": "VPCMPB",
+      "VPCMPLTQ": "VPCMPQ",
+      "VPCMPLEQ": "VPCMPQ",
+      "VPCMPNEQQ": "VPCMPQ",
+      "VPCMPNLTQ": "VPCMPQ",
+      "VPCMPNLEQ": "VPCMPQ",
+      "VPCMPLTW": "VPCMPW",
+      "VPCMPLEW": "VPCMPW",
+      "VPCMPNEQW": "VPCMPW",
+      "VPCMPNLTW": "VPCMPW",
+      "VPCMPNLEW": "VPCMPW",
+      "VPCMPLTD": "VPCMPD",
+      "VPCMPLED": "VPCMPD",
+      "VPCMPNEQD": "VPCMPD",
+      "VPCMPNLTD": "VPCMPD",
+      "VPCMPNLED": "VPCMPD"
+    },
+    "control_flow": {
+      "reason": "Branches, calls and returns: their conditions and targets are public (the constant-time check under Valgrind, and the sources). LEAVE restores the frame pointer.",
+      "mnemonics": [
+        "JMP",
+        "JE",
+        "JNE",
+        "JB",
+        "JAE",
+        "JBE",
+        "JA",
+        "JL",
+        "JGE",
+        "JLE",
+        "JG",
+        "JS",
+        "JNS",
+        "JO",
+        "JNO",
+        "JP",
+        "JNP",
+        "JRCXZ",
+        "JECXZ",
+        "CALL",
+        "RET",
+        "LEAVE"
+      ]
+    },
+    "no_ops": {
+      "reason": "No-ops and traps: NOP of any length (also XCHG ax,ax), ENDBR64, INT3 and UD2 after panics.",
+      "mnemonics": [
+        "NOP",
+        "ENDBR64",
+        "INT3",
+        "UD2"
+      ]
+    },
+    "moves": {
+      "reason": "The VEX and EVEX forms of moves on the list, unmasked: MOVUPS, MOVAPS and MOVSS are on it, and VMOVUPS, VMOVAPS and VMOVSS, which x86 with AVX takes for them (VMOVSS for 32-bit halves), copy the same bits between registers and memory without looking at them. A judgment, not Intel's word: the list names other moves in both encodings (MOVDQU and VMOVDQU, MOVD and VMOVD) but not these. A merge-masked or zero-masked form ({k1}, {z}) is a blend, not a plain move: a finding unless an exception admits it at its place, with its reason and its pinned count. The PD forms (MOVUPD, MOVAPD and their VEX forms) are not allowed: no audited build has them.",
+      "mnemonics": [
+        "VMOVUPS",
+        "VMOVAPS",
+        "VMOVSS"
+      ]
+    },
+    "zeroing_idioms": {
+      "reason": "XOR of a register with itself, unmasked, which only zeroes it (no data operand): VXORPS and VXORPD x,x,x, XORPD x,x.",
+      "mnemonics": [
+        "VXORPS",
+        "VXORPD",
+        "XORPD"
+      ]
+    }
+  },
+  "exceptions": [
+    {
+      "reason": "The memory forms of SSE2's move of a scalar double (MOVSD_XMM in Intel's naming): `movsd xmm, QWORD PTR [m]` and `movsd QWORD PTR [m], xmm`, LLVM's moves of eight bytes on x86 (32-bit) with SSE2 (pieces of copies of memory, which no barrier or listed instruction replaces there) and of a few loads on x86-64. The legacy encoding of VMOVSD, which Intel lists: admitted under the judgment of the plain moves (allowed.moves), provisionally, until the user confirms it before a release, and counted per build. The register form `movsd xmm, xmm` merges into its destination (a blend) and stays a finding, as does CMPSD_XMM: no audited build has either.",
+      "mnemonics": [
+        "MOVSD_XMM"
+      ],
+      "forms": "memory",
+      "everywhere": true
+    },
+    {
+      "reason": "Divisions of lengths, counts and indexes by public sizes: λ, τ, n, the widths of groups, passes and windows, the bytes of ∆x and of α1. No division of the scheme takes a secret.",
+      "mnemonics": [
+        "DIV"
+      ],
+      "sites": [
+        "blc.rs:add",
+        "blc.rs:from_ckey",
+        "blc.rs:new",
+        "blc.rs:partial",
+        "blc.rs:push",
+        "blc.rs:walk_leaves",
+        "ggm.rs:derive_level",
+        "lib.rs:finalize_inner",
+        "mq.rs:encrypt_counters",
+        "mq.rs:expand_as",
+        "mq.rs:keygen_masks",
+        "mq.rs:public_values",
+        "mq.rs:public_values_masked",
+        "mq.rs:read",
+        "mq.rs:row_planes",
+        "piop.rs:compute_alpha",
+        "piop.rs:equations_per_pass",
+        "rijndael.rs:each_group",
+        "rijndael.rs:each_wide",
+        "rijndael.rs:encrypt",
+        "rijndael.rs:encrypt_blocks",
+        "rijndael.rs:encrypt_blocks_into",
+        "rijndael.rs:encrypt_each",
+        "rijndael.rs:encrypt_each_aesni",
+        "rijndael.rs:encrypt_each_bitsliced",
+        "rijndael.rs:group_wide",
+        "rijndael.rs:keys_into",
+        "rijndael.rs:wide_group"
+      ],
+      "unattributed": [
+        "<alloc::vec::Vec<alloc::vec::Vec<u8>> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::vec::Vec<u8>, core::iter::adapters::map::Map<core::slice::iter::ChunksExact<u8>, <[u8]>::to_vec>>>::from_iter",
+        "<alloc::vec::Vec<usize> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<usize, core::iter::adapters::map::Map<core::slice::iter::Chunks<u8>, quadric_mqom::challenge_of::{closure#0}>>>::from_iter",
+        "quadric_mqom::piop::gammas_streamed::<core::slice::iter::Iter<alloc::vec::Vec<u8>>>"
+      ]
+    },
+    {
+      "reason": "The trailing zeros of public indexes (TZCNT, BSF on x86 without BMI1): the Gray code of the leaves (blc::gray_bucket, inlined in the groups of leaves) and of the 256 multiples (mq::multiples). With fat LTO, gray_bucket's lines inlined into the groups' `add`.",
+      "mnemonics": [
+        "TZCNT",
+        "BSF"
+      ],
+      "sites": [
+        "blc.rs:add",
+        "blc.rs:gray_bucket",
+        "blc.rs:process_leaves",
+        "mq.rs:multiples"
+      ]
+    },
+    {
+      "reason": "The bit lengths of public indexes and parameters: the height of the big tree (params::big_tree_height), the nodes and walks of the trees (ggm::changed_bit, ggm::BigTree::walk_known and derive_piece), the window of the commitments (blc::Window::new). With fat LTO, the grinding's sizes in sample_challenge (public). On x86 with fat LTO, the challenge's sampling inlined into finish (public).",
+      "mnemonics": [
+        "LZCNT",
+        "BSR",
+        "BLSMSK"
+      ],
+      "sites": [
+        "blc.rs:new",
+        "ggm.rs:changed_bit",
+        "ggm.rs:walk_known",
+        "params.rs:big_tree_height",
+        "ggm.rs:derive_piece",
+        "lib.rs:sample_challenge",
+        "lib.rs:finish"
+      ],
+      "unattributed": [
+        "<quadric_mqom::ggm::BigTree>::derive_piece::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "<quadric_mqom::ggm::BigTree>::walk_known::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>"
+      ]
+    },
+    {
+      "reason": "Masks of public lengths, bounds and indexes: of slices, chunks and steps, of the sort of the hidden leaves (the challenge), of the challenge's and the grinding's bits (public), and the program's own sizes.",
+      "mnemonics": [
+        "BZHI",
+        "BEXTR"
+      ],
+      "sites": [
+        "blc.rs:ckey",
+        "blc.rs:place_half",
+        "blc.rs:process_leaves",
+        "ggm.rs:sensitive_nodes",
+        "lib.rs:challenge_of",
+        "mq.rs:expand_as",
+        "mq.rs:packed",
+        "mq.rs:rows_in",
+        "mq.rs:transposed"
+      ],
+      "unattributed": [
+        "mqom_doit_driver::main",
+        "quadric_mqom::mq::gfni_low::transposed::<1>",
+        "quadric_mqom::mq::gfni_low::transposed::<2>"
+      ]
+    },
+    {
+      "reason": "The processor's features (CPUID), in the detection of has_x86_feature!.",
+      "mnemonics": [
+        "BEXTR"
+      ],
+      "sites": [
+        "lib.rs:?"
+      ],
+      "text": "is_x86_feature_detected"
+    },
+    {
+      "reason": "Slices collected into vectors: the blends and gathers move their pointers and lengths (public), not their bytes.",
+      "mnemonics": [
+        "VBLENDPS",
+        "VPGATHERQQ"
+      ],
+      "sites": [
+        "lib.rs:presignature_id",
+        "mq.rs:equation_seeds",
+        "mq.rs:equation_seeds_from",
+        "piop.rs:gammas",
+        "piop.rs:gammas_streamed"
+      ],
+      "text": "map(Vec::as_slice)",
+      "unattributed": [
+        "<alloc::vec::Vec<&[u8]> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<&[u8], core::iter::adapters::flatten::FlatMap<core::iter::adapters::zip::Zip<core::slice::iter::Iter<alloc::vec::Vec<u8>>, core::slice::iter::Iter<alloc::vec::Vec<u8>>>, [&[u8]; 2], quadric_mqom::com2::{closure#0}>>>::from_iter"
+      ]
+    },
+    {
+      "reason": "The counter blocks of the PRG (public counters).",
+      "mnemonics": [
+        "VPEXPANDQ"
+      ],
+      "sites": [
+        "mq.rs:counters",
+        "mq.rs:counters_from"
+      ],
+      "text": "copy_from_slice(&("
+    },
+    {
+      "reason": "Stores of the constant None into the options of the opened seeds.",
+      "mnemonics": [
+        "VPSCATTERQQ"
+      ],
+      "sites": [
+        "ggm.rs:open_without_tree"
+      ],
+      "text": "map(|_| None)"
+    },
+    {
+      "reason": "The grinding's values, encryptions of public nonces under a public key.",
+      "mnemonics": [
+        "VMOVW"
+      ],
+      "sites": [
+        "lib.rs:sample_challenge"
+      ],
+      "text": "a[2] ^ b[2]"
+    },
+    {
+      "reason": "The coefficients of the equations, public (from the public seed mseed_eq).",
+      "mnemonics": [
+        "VPERMT2B",
+        "VTESTPS"
+      ],
+      "sites": [
+        "mq.rs:expand_as"
+      ],
+      "text": "entries.zip(pairs)"
+    },
+    {
+      "reason": "The coefficients of the equations, public (from the public seed mseed_eq).",
+      "mnemonics": [
+        "VPERMT2B"
+      ],
+      "sites": [
+        "mq.rs:transposed"
+      ],
+      "text": "hi5.iter_mut().zip(pairs)"
+    },
+    {
+      "reason": "The concatenation of slices by the standard library: the shuffles move their pointers and lengths (public), not their bytes.",
+      "mnemonics": [
+        "SHUFPS",
+        "VSHUFPS"
+      ],
+      "unattributed": [
+        "<[&[u8]] as alloc::slice::Concat<u8>>::concat"
+      ]
+    },
+    {
+      "reason": "On x86 (32-bit) the environment of the walk's closure (references, public) copied eight bytes at a time.",
+      "mnemonics": [
+        "MOVLPS",
+        "VMOVLPS"
+      ],
+      "sites": [
+        "blc.rs:walk_leaves"
+      ],
+      "text": "window.push(first, seeds"
+    },
+    {
+      "reason": "The compressed round keys of public keys (CompactKey::new: their words under the masks of the lanes of nibbles and pairs, every key of Enc being public).",
+      "mnemonics": [
+        "VANDPS",
+        "VORPS",
+        "VUNPCKLPD",
+        "VUNPCKHPD",
+        "VMOVLHPS"
+      ],
+      "sites": [
+        "rijndael.rs:new"
+      ]
+    },
+    {
+      "reason": "The bytes of a public key's words selecting entries of the S-box in the key schedule (sub_word, every key of Enc being public).",
+      "mnemonics": [
+        "BEXTR"
+      ],
+      "sites": [
+        "rijndael.rs:sub_word"
+      ]
+    },
+    {
+      "reason": "On x86 with AVX, the fields of a decoded secret key's result (the public key's vector, its capacity, pointer and length, or the error) stored from a vector register: no byte of x, which memcpy copies.",
+      "mnemonics": [
+        "VEXTRACTPS"
+      ],
+      "sites": [
+        "lib.rs:from_bytes"
+      ],
+      "text": "PublicKey::from_bytes(params, pk)?"
+    },
+    {
+      "reason": "On x86 with AVX, the indexes of the batches of repetitions (a StepBy over 0..τ, public).",
+      "mnemonics": [
+        "VBLENDPS"
+      ],
+      "sites": [
+        "blc.rs:walk_leaves"
+      ],
+      "text": "(0..tau).step_by(width)"
+    },
+    {
+      "reason": "On x86 with fat LTO, the vectors of the challenge (`sample_challenge`, inlined into `finish`): the shuffles move their pointers and lengths (public), not their bytes.",
+      "mnemonics": [
+        "SHUFPS"
+      ],
+      "sites": [
+        "lib.rs:finish"
+      ],
+      "text": "sample_challenge(params, &sig_id)"
+    }
+  ],
+  "required": {
+    "about": "Functions that every build of a target and memory mode must audit (exact names): the operations and the kernels that take secrets, every instance of a generic one that the builds have. A missing one, or no function audited, stops the audit (exit status 2). Others are inlined into these in some builds.",
+    "x86_64-unknown-linux-gnu": {
+      "default": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::public_values",
+        "quadric_mqom::rijndael::aesni::encrypt",
+        "quadric_mqom::rijndael::aesni::encrypt_each_aesni",
+        "quadric_mqom::rijndael::aesni::vaes::encrypt",
+        "quadric_mqom::rijndael::aesni::vaes::encrypt_each",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::xof::sponge::keccak_f1600",
+        "quadric_mqom::blc::process_leaves",
+        "quadric_mqom::ggm::derive_level",
+        "quadric_mqom::ggm::derive_big",
+        "quadric_mqom::mq::gfni::rows::<1>",
+        "quadric_mqom::mq::gfni::public_values",
+        "<quadric_mqom::SecretKey>::pre_sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::sign::<mqom_doit_driver::Counter>",
+        "quadric_mqom::keygen::<mqom_doit_driver::Counter>",
+        "quadric_mqom::mq::gfni::rows::<2>",
+        "quadric_mqom::mq::gfni::rows::<3>",
+        "quadric_mqom::mq::gfni::rows::<4>",
+        "quadric_mqom::mq::gfni::rows::<5>",
+        "quadric_mqom::mq::gfni::rows::<6>",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::piop::gfni::lane_batch::<1>",
+        "quadric_mqom::piop::gfni::lane_batch::<2>",
+        "quadric_mqom::piop::gfni::lane_batch::<3>",
+        "quadric_mqom::piop::gfni::lane_batch::<4>",
+        "quadric_mqom::piop::gfni::lane_batch::<5>",
+        "quadric_mqom::piop::gfni::lane_batch::<6>",
+        "quadric_mqom::piop::gfni::lane_z::<1>",
+        "quadric_mqom::piop::gfni::lane_z::<2>",
+        "quadric_mqom::piop::gfni::lane_z::<3>",
+        "quadric_mqom::piop::gfni::lane_z::<4>",
+        "quadric_mqom::piop::gfni::lane_z::<5>",
+        "quadric_mqom::piop::gfni::lane_z::<6>",
+        "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::sse2::Pair, quadric_mqom::rijndael::sse2::encrypt_states::{closure#2}>"
+      ],
+      "low": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::public_values",
+        "quadric_mqom::rijndael::aesni::encrypt",
+        "quadric_mqom::rijndael::aesni::encrypt_each_aesni",
+        "quadric_mqom::rijndael::aesni::vaes::encrypt",
+        "quadric_mqom::rijndael::aesni::vaes::encrypt_each",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::xof::sponge::keccak_f1600",
+        "<quadric_mqom::blc::Groups>::add",
+        "quadric_mqom::keccak4::permute_vl",
+        "quadric_mqom::mq::gfni_low::transposed::<1>",
+        "<quadric_mqom::SecretKey>::pre_sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}::{closure#0}>",
+        "<quadric_mqom::ggm::BigTree>::derive_piece::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "<quadric_mqom::ggm::BigTree>::walk::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "<quadric_mqom::ggm::BigTree>::walk_known::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "quadric_mqom::keygen::<mqom_doit_driver::Counter>",
+        "quadric_mqom::mq::gfni_low::transposed::<2>",
+        "quadric_mqom::mq::gfni_low::transposed::<3>",
+        "quadric_mqom::mq::gfni_low::transposed::<4>",
+        "quadric_mqom::mq::gfni_low::transposed::<5>",
+        "quadric_mqom::mq::gfni_low::transposed::<6>",
+        "quadric_mqom::piop::gammas_streamed::<core::slice::iter::Iter<alloc::vec::Vec<u8>>>",
+        "quadric_mqom::piop::gfni::lane_row::<1>",
+        "quadric_mqom::piop::gfni::lane_row::<2>",
+        "quadric_mqom::piop::gfni::lane_row::<3>",
+        "quadric_mqom::piop::gfni::lane_row::<4>",
+        "quadric_mqom::piop::gfni::lane_row::<5>",
+        "quadric_mqom::piop::gfni::lane_row::<6>",
+        "quadric_mqom::piop::gfni::lane_z_row::<1>",
+        "quadric_mqom::piop::gfni::lane_z_row::<2>",
+        "quadric_mqom::piop::gfni::lane_z_row::<3>",
+        "quadric_mqom::piop::gfni::lane_z_row::<4>",
+        "quadric_mqom::piop::gfni::lane_z_row::<5>",
+        "quadric_mqom::piop::gfni::lane_z_row::<6>",
+        "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::sse2::Pair, quadric_mqom::rijndael::sse2::encrypt_states::{closure#2}>"
+      ],
+      "default fat-lto": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::finalize_inner",
+        "<quadric_mqom::SecretKey>::finish",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::blc::process_leaves",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::gfni::rows::<1>",
+        "quadric_mqom::mq::gfni::rows::<2>",
+        "quadric_mqom::mq::gfni::rows::<3>",
+        "quadric_mqom::mq::gfni::rows::<4>",
+        "quadric_mqom::mq::gfni::rows::<5>",
+        "quadric_mqom::mq::gfni::rows::<6>",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::piop::avx2::lane_batch::<1>",
+        "quadric_mqom::piop::avx2::lane_batch::<2>",
+        "quadric_mqom::piop::avx2::lane_batch::<3>",
+        "quadric_mqom::piop::avx2::lane_batch::<4>",
+        "quadric_mqom::piop::avx2::lane_batch::<5>",
+        "quadric_mqom::piop::avx2::lane_batch::<6>",
+        "quadric_mqom::piop::avx2::lane_z::<1>",
+        "quadric_mqom::piop::avx2::lane_z::<2>",
+        "quadric_mqom::piop::avx2::lane_z::<3>",
+        "quadric_mqom::piop::avx2::lane_z::<4>",
+        "quadric_mqom::piop::avx2::lane_z::<5>",
+        "quadric_mqom::piop::avx2::lane_z::<6>",
+        "quadric_mqom::piop::gfni::lane_batch::<1>",
+        "quadric_mqom::piop::gfni::lane_batch::<2>",
+        "quadric_mqom::piop::gfni::lane_batch::<3>",
+        "quadric_mqom::piop::gfni::lane_batch::<4>",
+        "quadric_mqom::piop::gfni::lane_batch::<5>",
+        "quadric_mqom::piop::gfni::lane_batch::<6>",
+        "quadric_mqom::piop::gfni::lane_z::<1>",
+        "quadric_mqom::piop::gfni::lane_z::<2>",
+        "quadric_mqom::piop::gfni::lane_z::<3>",
+        "quadric_mqom::piop::gfni::lane_z::<4>",
+        "quadric_mqom::piop::gfni::lane_z::<5>",
+        "quadric_mqom::piop::gfni::lane_z::<6>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::xof::sponge::keccak_f1600"
+      ],
+      "low fat-lto": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::finalize_inner",
+        "<quadric_mqom::SecretKey>::finish",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::gfni_low::transposed::<1>",
+        "quadric_mqom::mq::gfni_low::transposed::<2>",
+        "quadric_mqom::mq::gfni_low::transposed::<3>",
+        "quadric_mqom::mq::gfni_low::transposed::<4>",
+        "quadric_mqom::mq::gfni_low::transposed::<5>",
+        "quadric_mqom::mq::gfni_low::transposed::<6>",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::piop::avx2::lane_row::<1>",
+        "quadric_mqom::piop::avx2::lane_row::<2>",
+        "quadric_mqom::piop::avx2::lane_row::<3>",
+        "quadric_mqom::piop::avx2::lane_row::<4>",
+        "quadric_mqom::piop::avx2::lane_row::<5>",
+        "quadric_mqom::piop::avx2::lane_row::<6>",
+        "quadric_mqom::piop::avx2::lane_z_row::<1>",
+        "quadric_mqom::piop::avx2::lane_z_row::<2>",
+        "quadric_mqom::piop::avx2::lane_z_row::<3>",
+        "quadric_mqom::piop::avx2::lane_z_row::<4>",
+        "quadric_mqom::piop::avx2::lane_z_row::<5>",
+        "quadric_mqom::piop::avx2::lane_z_row::<6>",
+        "quadric_mqom::piop::gfni::lane_row::<1>",
+        "quadric_mqom::piop::gfni::lane_row::<2>",
+        "quadric_mqom::piop::gfni::lane_row::<3>",
+        "quadric_mqom::piop::gfni::lane_row::<4>",
+        "quadric_mqom::piop::gfni::lane_row::<5>",
+        "quadric_mqom::piop::gfni::lane_row::<6>",
+        "quadric_mqom::piop::gfni::lane_z_row::<1>",
+        "quadric_mqom::piop::gfni::lane_z_row::<2>",
+        "quadric_mqom::piop::gfni::lane_z_row::<3>",
+        "quadric_mqom::piop::gfni::lane_z_row::<4>",
+        "quadric_mqom::piop::gfni::lane_z_row::<5>",
+        "quadric_mqom::piop::gfni::lane_z_row::<6>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::xof::sponge::keccak_f1600"
+      ]
+    },
+    "i686-unknown-linux-gnu": {
+      "default": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::pre_sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::blc::process_leaves",
+        "quadric_mqom::ggm::derive_big",
+        "quadric_mqom::ggm::derive_level",
+        "quadric_mqom::ggm::spread::<12>",
+        "quadric_mqom::ggm::spread::<16>",
+        "quadric_mqom::keygen::<mqom_doit_driver::Counter>",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::mq::public_values",
+        "quadric_mqom::piop::portable::lane_batch::<1>",
+        "quadric_mqom::piop::portable::lane_batch::<2>",
+        "quadric_mqom::piop::portable::lane_batch::<3>",
+        "quadric_mqom::piop::portable::lane_batch::<4>",
+        "quadric_mqom::piop::portable::lane_batch::<5>",
+        "quadric_mqom::piop::portable::lane_batch::<6>",
+        "quadric_mqom::piop::portable::lane_z::<1>",
+        "quadric_mqom::piop::portable::lane_z::<2>",
+        "quadric_mqom::piop::portable::lane_z::<3>",
+        "quadric_mqom::piop::portable::lane_z::<4>",
+        "quadric_mqom::piop::portable::lane_z::<5>",
+        "quadric_mqom::piop::portable::lane_z::<6>",
+        "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::sse2::Pair, quadric_mqom::rijndael::sse2::encrypt_states::{closure#2}>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sse2::encrypt_states"
+      ],
+      "low": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::pre_sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign::<mqom_doit_driver::Counter>",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "<quadric_mqom::blc::Groups>::add",
+        "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}::{closure#0}>",
+        "<quadric_mqom::ggm::BigTree>::derive_piece::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "<quadric_mqom::ggm::BigTree>::walk::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "<quadric_mqom::ggm::BigTree>::walk_known::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
+        "quadric_mqom::ggm::spread::<12>",
+        "quadric_mqom::ggm::spread::<16>",
+        "quadric_mqom::keygen::<mqom_doit_driver::Counter>",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::mq::public_values",
+        "quadric_mqom::piop::gammas_streamed::<core::slice::iter::Iter<alloc::vec::Vec<u8>>>",
+        "quadric_mqom::piop::portable::lane_dot::<1, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<1>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_dot::<2, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<2>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_dot::<3, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<3>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_dot::<4, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<4>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_dot::<5, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<5>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_dot::<6, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<6>::{closure#0}>>",
+        "quadric_mqom::piop::portable::lane_z_row::<1>",
+        "quadric_mqom::piop::portable::lane_z_row::<2>",
+        "quadric_mqom::piop::portable::lane_z_row::<3>",
+        "quadric_mqom::piop::portable::lane_z_row::<4>",
+        "quadric_mqom::piop::portable::lane_z_row::<5>",
+        "quadric_mqom::piop::portable::lane_z_row::<6>",
+        "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::sse2::Pair, quadric_mqom::rijndael::sse2::encrypt_states::{closure#2}>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sse2::encrypt_states"
+      ],
+      "default fat-lto": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::finalize_inner",
+        "<quadric_mqom::SecretKey>::finish",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sse2::encrypt_states",
+        "quadric_mqom::xof::sponge::keccak_f1600"
+      ],
+      "low fat-lto": [
+        "<quadric_mqom::SecretKey>::commit_and_prove",
+        "<quadric_mqom::SecretKey>::finalize_inner",
+        "<quadric_mqom::SecretKey>::finish",
+        "<quadric_mqom::SecretKey>::pre_sign_inner",
+        "<quadric_mqom::SecretKey>::sign_inner",
+        "quadric_mqom::keygen_inner",
+        "quadric_mqom::mq::multiples::<1>",
+        "quadric_mqom::mq::multiples::<2>",
+        "quadric_mqom::mq::multiples::<3>",
+        "quadric_mqom::mq::multiples::<4>",
+        "quadric_mqom::mq::multiples::<5>",
+        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::rijndael::ortho::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::ortho::<u64>",
+        "quadric_mqom::rijndael::sbox::<quadric_mqom::rijndael::sse2::Pair>",
+        "quadric_mqom::rijndael::sse2::encrypt_states",
+        "quadric_mqom::xof::sponge::keccak_f1600"
+      ]
+    }
+  },
+  "aarch64": {
+    "about": "The AArch64 builds of --aarch64, compiled only (no linker, the assembly read): aarch64-apple-darwin and aarch64-unknown-linux-gnu with their default CPUs, with `constant-time` (the feature that sets Arm's DIT around the operations on secrets), in both memory modes: the library's release build, a file of assembly for each of its 16 codegen units (`--emit=asm` with the number of units pinned: without it rustc writes the assembly of one unit, another code), with the processor's paths and with `--cfg quadric_mqom_backend=\"portable\"` (the fallbacks: the bitsliced cipher and the permutation on 64-bit words), every function of the crate checked, and the driver as a static library with `codegen-units = 1` and `lto = \"fat\"`, every function that its exported entry reaches checked (12 builds). Each instruction must be in arm-dit.txt (those whose description in DDI 0487 M.d says that they are data-independent-time instructions), a branch, a system instruction, one without data (an address, an immediate, a constant of the code), or an exception below, its count pinned in doit.lock.json.",
+    "targets": [
+      "aarch64-apple-darwin",
+      "aarch64-unknown-linux-gnu"
+    ],
+    "modes": [
+      "default",
+      "low"
+    ],
+    "backends": [
+      null,
+      "portable"
+    ],
+    "variants": [
+      {
+        "name": "fat-lto",
+        "about": "codegen-units = 1 and lto = \"fat\", which many users set",
+        "settings": {
+          "codegen-units": 1,
+          "lto": "fat"
+        }
+      }
+    ],
+    "roots": [
+      "mqom_doit"
+    ],
+    "min_functions": {
+      "release": 200,
+      "fat-lto": 20
+    },
+    "external": [
+      {
+        "reason": "Fills and the probe of a large frame on Darwin: zeroing by bzero, ___chkstk_darwin touching the stack's pages, no operation on the data.",
+        "functions": [
+          "bzero",
+          "__chkstk_darwin"
+        ]
+      },
+      {
+        "reason": "memcmp of Darwin, by the comparison of the public keys in the equality of secret keys (`==` and `!=`, x is compared without an early exit), as bcmp on Linux, the number of its sites pinned.",
+        "functions": [
+          "memcmp"
+        ],
+        "callers": [
+          "<quadric_mqom::SecretKey as core::cmp::PartialEq>::eq",
+          "<quadric_mqom::SecretKey as core::cmp::PartialEq>::ne"
+        ]
+      }
+    ],
+    "exceptions": [
+      {
+        "reason": "Divisions (UDIV, C6.2.490, outside DIT) of lengths, counts and indexes by public sizes: λ, τ, n, the widths of groups, passes, windows and batches, the bytes of a block, also inlined from the standard library (the chunks and zips of slices, vectors collected from them) where no line of the crate holds them. No division of the scheme takes a secret.",
+        "mnemonics": [
+          "UDIV"
+        ],
+        "sites": [
+          "blc.rs:new",
+          "blc.rs:push",
+          "blc.rs:walk_leaves",
+          "mq.rs:encrypt_counters",
+          "mq.rs:read",
+          "mq.rs:row_planes",
+          "piop.rs:compute_alpha",
+          "piop.rs:equations_per_pass",
+          "piop.rs:recompute_alpha0",
+          "rijndael.rs:encrypt",
+          "rijndael.rs:encrypt_blocks",
+          "rijndael.rs:encrypt_blocks_into",
+          "rijndael.rs:encrypt_each",
+          "rijndael.rs:keys_into"
+        ],
+        "unattributed": [
+          "<alloc::vec::Vec<alloc::vec::Vec<u8>> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<alloc::vec::Vec<u8>, core::iter::adapters::map::Map<core::slice::iter::ChunksExact<u8>, <[u8]>::to_vec>>>::from_iter",
+          "<alloc::vec::Vec<usize> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<usize, core::iter::adapters::map::Map<core::slice::iter::Chunks<u8>, quadric_mqom::challenge_of::{closure#0}>>>::from_iter",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::Chunks<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Chunks<u8>, core::slice::iter::Chunks<u8>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::Chunks<u8>, core::slice::iter::ChunksMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Chunks<u8>, core::slice::iter::ChunksMut<u8>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 16: usize]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 16: usize]>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 24: usize]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 24: usize]>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 32: usize]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::Iter<[u8; 32: usize]>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<(core::core_arch::arm_shared::neon::uint8x16_t, core::core_arch::arm_shared::neon::uint8x16_t)>, core::slice::iter::ChunksMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<(core::core_arch::arm_shared::neon::uint8x16_t, core::core_arch::arm_shared::neon::uint8x16_t)>, core::slice::iter::ChunksMut<u8>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<core::core_arch::arm_shared::neon::uint8x16_t>, core::slice::iter::ChunksMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<core::core_arch::arm_shared::neon::uint8x16_t>, core::slice::iter::ChunksMut<u8>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<(core::core_arch::arm_shared::neon::uint8x16_t, core::core_arch::arm_shared::neon::uint8x16_t)>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<(core::core_arch::arm_shared::neon::uint8x16_t, core::core_arch::arm_shared::neon::uint8x16_t)>, core::slice::iter::Chunks<u8>>>::new",
+          "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<core::core_arch::arm_shared::neon::uint8x16_t>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<core::core_arch::arm_shared::neon::uint8x16_t>, core::slice::iter::Chunks<u8>>>::new",
+          "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size",
+          "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size",
+          "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size",
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::blc::Com1Sponges>::new",
+          "<quadric_mqom::blc::Groups>::add",
+          "<quadric_mqom::blc::Key>::from_ckey",
+          "<quadric_mqom::blc::LeafCiphers>::new",
+          "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}::{closure#0}>",
+          "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::eval::{closure#1}, quadric_mqom::blc::eval::{closure#2}, quadric_mqom::blc::eval::{closure#3}, quadric_mqom::blc::eval::{closure#4}>::{closure#6}::{closure#0}>",
+          "<quadric_mqom::ggm::CtWalk>::next_piece",
+          "<quadric_mqom::mq::Equations>::expand",
+          "<quadric_mqom::mq::Prg>::read",
+          "quadric_mqom::blc::commit",
+          "quadric_mqom::blc::eval",
+          "quadric_mqom::blc::process_leaves",
+          "quadric_mqom::blc::walk_leaves::<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}",
+          "quadric_mqom::ggm::derive_level",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::mq::public_values",
+          "quadric_mqom::piop::compute_alpha",
+          "quadric_mqom::piop::gammas_streamed::<core::slice::iter::Iter<alloc::vec::Vec<u8>>>",
+          "quadric_mqom::piop::recompute_alpha0",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::armv8::encrypt_each",
+          "quadric_mqom::rijndael::encrypt_each"
+        ]
+      },
+      {
+        "reason": "FMOV (general) (C7.2.157, outside DIT) of public values that the compiler moves into vector registers to vectorize a loop over them: the indexes of the hidden leaves (the challenge), the loop bound of the bitsliced cipher on NEON (its round-key words), the lengths of the slices of a concatenation, the pointers and lengths of vectors built or summed (the groups of leaves, the commitments' sponges, vectors of vectors in the low-memory mode), and the round keys of the compressed key schedule (public keys).",
+        "mnemonics": [
+          "FMOV (general)"
+        ],
+        "sites": [
+          "ggm.rs:hidden_leaf_indexes",
+          "rijndael.rs:encrypt_states"
+        ],
+        "unattributed": [
+          "<[&[u8]] as alloc::slice::Concat<u8>>::concat",
+          "<alloc::vec::Vec<alloc::vec::Vec<u8>>>::extend_trusted::<core::iter::adapters::take::Take<core::array::iter::IntoIter<alloc::vec::Vec<u8>, 2: usize>>>",
+          "<alloc::vec::Vec<usize> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<usize, core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}>>>::from_iter",
+          "<core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<usize, <alloc::vec::Vec<usize>>::extend_trusted<core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}>>::{closure#0}>::{closure#0}>",
+          "<quadric_mqom::blc::Com1Sponges>::finish",
+          "<quadric_mqom::blc::Groups>::new",
+          "<quadric_mqom::rijndael::CompactKey>::new"
+        ]
+      },
+      {
+        "reason": "The formatting of an error (public): a tail call through the formatter's function pointer (BR), in the release build of the library, where no driver resolves it.",
+        "mnemonics": [
+          "BR"
+        ],
+        "unattributed": [
+          "<quadric_mqom::Error as core::fmt::Display>::fmt"
+        ]
+      }
+    ],
+    "required": {
+      "about": "Functions that every build of a target, memory mode and kind must audit (exact names), so that none can pass by losing them: the operations, the sponge of SHAKE of one call (where 0.1.5's fat-LTO build on macOS had its 50 FMOV), its permutation on the SHA-3 instructions (permute1) or in general registers (keccak_f1600), the two-way Keccak, the bitsliced cipher on NEON and the one on the AES instructions, each where the build keeps it a function of its own.",
+      "aarch64-apple-darwin": {
+        "default fat-lto": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update"
+        ],
+        "default release": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::finalize",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ],
+        "default release portable": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::shake_x2",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::finalize",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ],
+        "low fat-lto": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::keccak2::permute1",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "<quadric_mqom::keccak2::Sponge2>::finalize",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update"
+        ],
+        "low release": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "<quadric_mqom::keccak2::Sponge2>::finalize",
+          "<quadric_mqom::keccak2::Sponge2>::read",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ],
+        "low release portable": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "<quadric_mqom::keccak2::Sponge2>::finalize",
+          "<quadric_mqom::keccak2::Sponge2>::read",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ]
+      },
+      "aarch64-unknown-linux-gnu": {
+        "default fat-lto": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "quadric_mqom::keccak2::sponge",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update"
+        ],
+        "default release": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "quadric_mqom::keccak2::sponge",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::Xof>::finalize"
+        ],
+        "default release portable": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::shake_x2",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::finalize",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ],
+        "low fat-lto": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::sponge",
+          "quadric_mqom::keccak2::absorb",
+          "quadric_mqom::keccak2::permute",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof"
+        ],
+        "low release": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::permute1",
+          "quadric_mqom::keccak2::shake_x2",
+          "quadric_mqom::keccak2::sponge",
+          "quadric_mqom::keccak2::absorb",
+          "quadric_mqom::keccak2::permute",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "<quadric_mqom::keccak2::Sponge2>::finalize",
+          "<quadric_mqom::keccak2::Sponge2>::read",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ],
+        "low release portable": [
+          "<quadric_mqom::SecretKey>::commit_and_prove",
+          "<quadric_mqom::SecretKey>::finalize_inner",
+          "<quadric_mqom::SecretKey>::pre_sign_inner",
+          "<quadric_mqom::SecretKey>::sign_inner",
+          "quadric_mqom::keygen_inner",
+          "quadric_mqom::rijndael::armv8::encrypt",
+          "quadric_mqom::rijndael::neon::encrypt_states",
+          "quadric_mqom::rijndael::encrypt_rounds::<quadric_mqom::rijndael::neon::Pair, quadric_mqom::rijndael::neon::encrypt_states::{closure#2}>",
+          "quadric_mqom::keccak2::absorb",
+          "quadric_mqom::keccak2::permute",
+          "<quadric_mqom::keccak2::Sponge2>::update",
+          "<quadric_mqom::keccak2::Sponge2>::finalize",
+          "<quadric_mqom::keccak2::Sponge2>::read",
+          "quadric_mqom::xof::sponge::keccak_f1600",
+          "<quadric_mqom::xof::Xof>::finalize_into",
+          "<quadric_mqom::xof::Xof>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<136: usize>>::read",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::update",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::finalize_xof",
+          "<quadric_mqom::xof::sponge::Shake<168: usize>>::read"
+        ]
+      }
+    }
+  }
+}

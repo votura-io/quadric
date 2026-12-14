@@ -3,6 +3,173 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [0.1.6] - 2026-12-14
+
+### Added
+
+- `--cfg quadric_mqom_backend="avx2"`, which keeps the AVX2 paths of x86-64 (with VAES on 256-bit
+  registers) on processors that also have AVX-512 or GFNI: for the tests and comparisons of those
+  paths there. The outputs are the same.
+- `tools/doit`, the instruction audit of x86 (Python, standard library only, compile only, for the
+  repository's CI and not in the package): it builds a program that runs every operation on secrets
+  for `x86_64-unknown-linux-gnu` with the target CPUs `x86-64`, `x86-64-v3`, `x86-64-v4`, `znver3`,
+  `znver4` and `sapphirerapids` and for `i686-unknown-linux-gnu` with `pentium4`, `haswell` and
+  `znver3`, with and without `constant-time`, in both memory modes, and each target's default CPU
+  again with codegen-units 1 and fat LTO (44 builds), and checks every instruction of the functions
+  with the crate's code and of those they call against Intel's list of
+  data-operand-independent-timing instructions, with the allowed moves and the exceptions on public
+  values of its `policy.json`, their counts pinned in `doit.lock.json`, and every call out of the
+  program pinned by callee, caller and number of sites. It fails closed (a clean environment without
+  the caller's toolchain, `RUSTC_BOOTSTRAP` or Cargo's overrides of the release channel, rustc and
+  cargo the stable 1.100.1, the release profile pinned for every package against a configuration
+  file, the versions of `Cargo.lock` checked and every package built from Cargo's cache of
+  crates.io, the functions and generic instances that must be audited named for every build, jump
+  tables followed only with a bound of their index or reported, a call or jump through a register or
+  a stack slot resolved only where a conservative data flow over its function's blocks, landing pads
+  included, finds the same function's address from the GOT or read-only memory in it on every way
+  there, any other call or jump operand reported, undecodable bytes and lines it cannot read
+  reported, exceptions that allow nothing reported, every inline chain asked of `addr2line` three
+  times and the last two answers compared, x86-64 Linux hosts only) and exits with 1 on a finding,
+  with 2 when it cannot audit. It reads names as Intel's XED gives them (a locked instruction is
+  `ADD_LOCK` and so on, a string instruction takes its whole size word and its prefix, `REP_STOSQ`
+  or `REPE_CMPSB`, and a compare into a mask register that objdump prints as `vpcmpeq` or `vpcmpgt`
+  is named by its bytes, binutils printing `VPCMPD` of predicate 0 as `vpcmpeqd`). Masked moves are
+  blends, findings, and the memory forms of SSE2's `movsd` (Intel's `MOVSD_XMM`, the legacy encoding
+  of the listed `VMOVSD`, LLVM's eight-byte pieces of copies on i686) are admitted provisionally,
+  counted per build. `--i686-link-arg` passes arguments to the link of i686 for a host whose 32-bit
+  C library is elsewhere (the code is the same), `--toolchain` another toolchain than 1.100.1.
+- `tools/doit --aarch64`, the audit of AArch64 against Arm's data-independent-time instructions
+  (`arm-dit.txt`, from DDI 0487 M.d), compile only, with `constant-time`: `aarch64-apple-darwin` and
+  `aarch64-unknown-linux-gnu`, both memory modes, the library's release build read in its 16 codegen
+  units with the processor's paths and with the portable cfg, every function of the crate checked,
+  and a static library of the operations on secrets with one codegen unit and fat LTO, every
+  function it reaches checked (12 builds), the functions that each build must audit named (the
+  operations, the sponge of SHAKE, its permutation, the ciphers), the lines of inline assembly read
+  and any line it cannot read reported, as are bytes put into code by a directive (`.inst`, `.word`)
+  within a function, instructions outside every function and registers of SVE or SME, `MRS` and
+  `MSR` of DIT only, `BR` allowed only as the jump of a table (an entry loaded from its address and
+  summed into the register it jumps by), the calls out of the fat-LTO program pinned, and exceptions
+  (`UDIV` and `FMOV (general)` of public values, `FMOV (general)` and `FMOV (register)` told apart)
+  pinned like the x86 ones.
+
+### Changed
+
+- The `shake` crate is a dependency only off x86-64, x86 and little-endian AArch64 (and a
+  dev-dependency, for the tests): every x86 build, `i686` and `x86_64-unknown-none` among them, and
+  every little-endian AArch64 build hash with the crate's own SHAKE, so that no secret reaches the
+  `shake` and `keccak` crates there. On AArch64 with the SHA-3 instructions its permutation of one
+  state is the two-way permutation of the commitments' sponge, each lane loaded into both halves of
+  a register by `LD1R` and the low halves stored by `ST1`, both in assembly, and without them the
+  permutation on 64-bit words.
+- On x86 (32-bit) with SSE2, which `i686` targets have, the bitsliced cipher runs two states a
+  128-bit register as on x86-64 (it ran 64-bit words in general registers there, kept by barriers),
+  and on both its ShiftRows rotates the 16-bit rows of each word by products: `PMULLW` and `PMULHUW`
+  of `x·2^k` give `x` shifted left by k and right by 16 − k, four instructions with their OR for the
+  nineteen of masks and shifts, all on Intel's list.
+- The XORs of byte strings take a last part word by the word that ends the string, under a mask, in
+  a general register (they took it byte by byte), and on x86 (32-bit) with SSE2 sixteen bytes a step
+  by `PXOR` as on x86-64.
+- Key generation's folding of the equations against the planes of masks takes 32 bytes a step on
+  x86-64 with AVX2, `VPAND` of the plane in memory and `VPXOR` in assembly, and the low-memory
+  mode's sums of rows on AVX2 take the planes from memory into `VPAND` the same way.
+- On x86-64 with AVX-512 F and VL, detected at run time with the feature `std`, the four-way
+  Keccak-f\[1600\] that hashes the commitments of four repetitions and four calls of the XOF at
+  once, and the two-way one of the low-memory mode, take each parity of θ by two `VPTERNLOGQ` of
+  three inputs, χ by one `VPTERNLOGQ` a lane and every rotation by one `VPROLQ`, on the same 256-bit
+  (128-bit) registers, about half the instructions of a round of AVX2, each of the 25 lanes a local
+  so that the states stay in the 32 registers (a first version with loops over the lanes kept them
+  in memory and was slower than AVX2).
+- With GFNI (and AVX2) the products of GF(256) run on `VGF2P8MULB`, whose polynomial is the
+  field's: the products of the equations by the lanes of the PIOP keep the triangles row by row as
+  the PRG gives them (no transposition, no tables of 256 multiples), each row's sum in registers and
+  three products a term over GF(2¹⁶) (Karatsuba, ξ⁵ once a row), the lane products of the PIOP,
+  key generation over GF(16), whose products `lift(x_j)·lift(x_k)` laid out once in the order of
+  the PRG's stream make each equation one `VGF2P8MULB` and one `VPXOR` per 32 bytes of its stream,
+  and in the low-memory mode the products entry by entry into the sums of the columns.
+- On VAES the derivations of the big tree, one key a block, take two keys and two blocks a 256-bit
+  register, the round keys by `VAESENCLAST` just before each round, sixteen AES-128 or eight
+  Rijndael-256 blocks in flight, and with AVX-512 the encryption of 32 AES-128 blocks and more under
+  one key takes four blocks a 512-bit register (0.76 ns a block against 0.79 on 256-bit registers
+  on an AMD EPYC 9B14).
+- On x86-64 with SSE2 (every target but the soft-float ones, such as `x86_64-unknown-none`, which
+  keep the portable code) the folding of the shares keeps its running sum in a register, and folds
+  each aligned group of 32 leaves unrolled, the sums into its buckets 0 to 4 in SSE2 registers: the
+  sum in the buffer had made a chain of stores and loads from leaf to leaf, and the bucket of every
+  leaf its address and checks, most of the time of the folding. The grinding tests the value of each
+  nonce in its loop and derives the challenge only for those that pass (the call for every nonce had
+  taken a tenth of signing where w is 18). AArch64 keeps the code audited for DIT.
+- Against 0.1.5 from crates.io, in one program, calls alternated, the medians (the README gives
+  the method and the tables, 2026-12-13): on an AMD EPYC 9B14 (Zen 4, AVX-512, GFNI and VAES)
+  signing takes 0.56 to 0.70 times the time, verification 0.57 to 0.72 and key generation 0.47 to
+  0.97, with `constant-time` 0.56 to 0.70, 0.55 to 0.73 and 0.47 to 0.98, in the low-memory mode
+  0.55 to 0.74, 0.53 to 0.74 and 0.91 to 1.03, and against the package's build with AVX-512, VAES
+  and GFNI (`-O3 -march=native -mtune=native`, its Table 12) this crate takes 0.72 to 1.06 times its
+  time for signing, 0.66 to 0.97 for verification and 0.48 to 0.90 for key generation. On an AMD
+  EPYC of the Milan generation (Zen 3, AVX2 and 256-bit VAES) signing takes 0.76 to 0.97 times
+  0.1.5's time, verification 0.83 to 0.96 and key generation 0.89 to 1.00, in the low-memory mode
+  0.90 to 1.00, 0.89 to 1.00 and 0.93 to 1.05 (key generation above 1 in 12 of 36 cells, up to 1.05
+  at level 1). Without AVX2 (`--cfg quadric_mqom_backend="portable"`, 0.1.5 with keccak's soft
+  permutation as such a processor runs it) 0.84 to 0.96, 0.84 to 0.95 and 0.82 to 0.90, on i686
+  0.46 to 0.78, 0.48 to 0.77 and 0.34 to 0.54, and on the Apple M4 0.92 to 1.03, 0.91 to 1.04 and
+  0.96 to 1.02. No call takes more heap than with 0.1.5, in either mode.
+
+### Fixed
+
+- On x86-64 secrets went into instructions outside Intel's list of data-operand-independent-timing
+  instructions in most builds, 0.1.5's code included: where the target has AVX the compiler took the
+  floating-point twins of integer XORs, blends and unpacks (`VXORPS`, `VXORPD`, `VORPS`, `VSHUFPS`,
+  `VUNPCKLPS`, `VMOVLHPS`, `VBLENDPS` and others) in the ciphers, the trees, the Keccak sponges, the
+  `shake` crate's absorption and the XORs of byte strings, and in the default build `SHUFPS`,
+  `UNPCKLPS`, `MOVLPS` and `XORPD` in the SSE2 cipher, ψ of the trees and key generation, and
+  `VXORPS` in θ of the AVX2 Keccak. With AVX-512 VBMI blends and byte shuffles became `VPERMB` and
+  `VPERMT2B`, with AVX-512 stores `VPSCATTERQQ`, for Zen 3 products of GF(256) `INSERTQ` and
+  `VMOVMSKPS`, and for Sapphire Rapids moves `VMOVW`. The crate now gives those operations as single
+  instructions in assembly (`PXOR`, `PAND`, `POR`, `PANDN`, the unpacks, `PSLLDQ`, `PSHUFD`,
+  `VINSERTI128`, `MOVD`, in their VEX forms where the target has AVX), keeps values in general
+  registers or out of the optimizer's sight where vectorization chose them (the ends of byte strings
+  and on x86 their XORs by 64-bit words, the products of GF(256) at run time, the masks of key
+  generation, the unpacking of x, a blend's mask), and on x86-64 and x86 runs SHAKE of one call on
+  its own Keccak-f\[1600\] and absorption (the `keccak` crate from version 0.2.3 on picks AVX2,
+  AVX-512 and BMI permutations at run time, outside the audit, and x86 builds no longer depend on
+  it). On 32-bit x86 (i686), whose portable code LLVM vectorized with SSE2 for its 64-bit words
+  (`ANDPS`, `ANDPD`, `ORPS`, `SHUFPS`, `UNPCKLPS`, `MOVLHPS`, `MOVLPS`, `CVTTPS2DQ` in the products
+  of the PIOP, the trees, the folding, key generation and the bitsliced cipher, with AVX `VXORPS` in
+  the bitsliced rounds and with BMI `BEXTR` of its words), those words go through general registers,
+  the same on x86-64, and the folding takes x86-64's SSE2 code. The masks of the bits and nibbles of
+  secrets are hidden from the optimizer, so that a shift and an `AND` cannot become `BEXTR`, and the
+  folding's XORs and eight-byte moves, the sums of key generation's equations and of the products by
+  tables of multiples, the XORs of byte strings and the AVX2 sums of the low-memory mode are single
+  instructions in assembly (`PAND`, `PXOR`, `MOVQ`): once some XORs were in assembly, the chains of
+  loads, XORs and stores beside them came out as `XORPS` and `MOVLPS`. Secret keys compare without
+  an early exit on x86-64 and x86 in every build, not only with `constant-time`, on targets without
+  SSE (`x86_64-unknown-none`) too. The audit above finds nothing in its 44 builds, which are the
+  builds it shows (its README lists what it does not cover). 0.1.5's own default build had such
+  instructions on secrets: `VPMASKMOVQ` in the AVX2 products of three words of lanes and in the VAES
+  loads and stores of the λ = 192 blocks, `XORPD`, `MOVLPD`, `SHUFPS` and `MOVLHPS` in ψ and the
+  children of the trees for λ = 192 (every x86-64 processor), `VMOVLPS` in the outputs of the
+  four-way sponge, `SHUFPS` in key generation's fold, and `SHUFPS`, `UNPCKLPS`, `UNPCKHPS` and
+  `MOVLPS` in the SSE2 cipher of processors without AES-NI (the audit run on 0.1.5's code finds 98
+  instructions outside the list in that build, of which two `DIV` of lengths and a `MOVLHPS` of
+  public round keys). The cost on the default build, against this version's code before these
+  changes: on an AMD EPYC 9B14 (AVX-512, GFNI and VAES paths) key generation, signing and
+  verification take 0.99 to 1.01, 0.96 to 1.06 and 0.97 to 1.07 times the time (geometric means
+  1.001, 0.998 and 1.007, the most at level 1 over GF(2)), and on an AMD EPYC of the Milan
+  generation (Zen 3, AVX2 and VAES paths) key generation 0.99 to 1.02 (signing and verification too
+  noisy there to state, the README). Before the two-state cipher on i686, the products in ShiftRows
+  and the AVX2 folding of key generation (Changed), the barriers had made the portable path
+  (`--cfg quadric_mqom_backend="portable"`) take 1.01 to 1.15 times the time of 0.1.5's at level 1
+  on the latter, i686 1.63 to 1.89, and key generation over GF(2) with AVX2 1.03 to 1.07: the final
+  figures are in Changed and in the README.
+- With `codegen-units = 1` and `lto = "fat"` on macOS, the `keccak` crate's SHA-3 permutation of
+  one state, inlined into the crate's SHAKE, cleared the upper halves of the Keccak state's
+  registers by 50 `FMOV` (register), which DIT does not cover: secrets in it, in 0.1.5 too. The
+  crate's own SHAKE on AArch64 (Changed) has no `FMOV` on the state, and the AArch64 audit finds
+  `UDIV` and `FMOV` (general) only, on public values at 0.1.5's places.
+- On x86-64 the products of three words of lanes (AVX2) loaded them by `VPMASKMOVQ`, and the VAES
+  encryption loaded and stored the 24-byte blocks of λ = 192 by it, both secret: `VPMASKMOVQ` is not
+  on Intel's list of data-operand-independent-timing instructions. Loads and stores of sixteen and
+  eight bytes, joined by `VINSERTI128` and split by `VEXTRACTI128`, replace it.
+
 ## [0.1.5] - 2026-12-12
 
 ### Changed

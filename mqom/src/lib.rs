@@ -78,51 +78,71 @@
 //!
 //! # Side channels
 //!
-//! The block cipher encrypts secret seeds. It runs on the AES instructions where the processor
-//! has them (`AESE` and `AESMC` on AArch64, data-independent-time instructions under DIT, and
-//! AES-NI on x86-64, with VAES and AVX2 two AES blocks or one Rijndael-256 block a register,
+//! The block cipher encrypts secret seeds. It runs on the AES instructions where the processor has
+//! them (`AESE` and `AESMC` on AArch64, data-independent-time instructions under DIT, and AES-NI on
+//! x86-64, with VAES and AVX2 two AES blocks or one Rijndael-256 block a register, with AVX-512
+//! four AES blocks, and two keys and two blocks a register where each block has its own key,
 //! detected at run time with the feature `std`), Rijndael-256 as two halves with a fixed byte
-//! permutation per round. Elsewhere, and with
-//! `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced (the "ct64"
-//! representation of BearSSL, after the package's `rijndael_ct64`), on AArch64 on NEON and on
-//! x86-64 on SSE2, two states at once, the blocks loaded into and stored from the vector
-//! registers, so that on AArch64 no secret moves between general and vector registers by `FMOV`
-//! (general), which DIT does not cover.
-//! Neither reads a table or branches on the data. Its keys are public (the salt with a tweak, and the seeds of the
-//! equations), so the bitsliced key schedule reads the S-box, and on the AES instructions the
-//! key schedules run on them (`AESE` or `AESENCLAST` of a state of four equal columns). The
-//! products of the public matrices by secret vectors form, for each secret vector, its 256
-//! multiples, from which each public entry selects one: the addresses depend on the public
-//! matrices only. Signing multiplies x, lifted into K, as one more lane of the τ repetitions.
-//! Key generation reads each equation once against planes of masks of x (the bits of the
-//! products `x_j·x_k`), by ANDs and XORs, the sums leaving the vector registers by `UMOV`. The
-//! products of the PIOP run lane by lane over the τ repetitions, on NEON by `PMULL` with the
-//! sums reduced once, with AVX2 32 lanes a register by shift and add, elsewhere by shift and add
-//! on eight lanes in a word. SHAKE hashes the leaf commitments of four repetitions at once where
-//! the processor has AVX2 (Keccak-f\[1600\] on four states), and of two with the SHA-3
-//! instructions of AArch64. The folding of the shares takes no product of secrets (bits, masked
-//! constants, and Horner's rule by ξ and ν). The portable configuration above turns the SHA-3
-//! instructions, AVX2 and VAES off too. Every other product of secrets is branch-free, on AArch64 a
-//! carry-less product in assembly whose instructions are all data-independent-time ones (the
-//! compiler's form of shift and add moved operands with `FMOV` (general), which DIT does not
-//! cover). In the low-memory mode the products of the PIOP by factors that are the same in every
-//! lane broadcast them from memory (`LD1R`) and load and multiply the words of the lanes in
-//! assembly, only 128-bit registers passing in and out, and key generation doubles the masks of
-//! GF(2¹⁶) by `ST2` of a 128-bit register: the compiler had copied 64-bit vector registers holding
-//! secrets by `FMOV` (register), which DIT does not cover either, where its copy of a 128-bit one
-//! is `ORR` (vector). In the assembly of this version for AArch64 (macOS and Linux, both memory
-//! modes, the portable backend, with `constant-time`, rustc 1.100) no instruction outside Arm's
-//! list of data-independent-time instructions touches a secret (the README gives the audit).
-//! With the feature `constant-time`, key generation, signing and pre-signatures run with
-//! Arm's DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys
-//! compare without an early exit. The grinding works on public values: its number of trials,
-//! which the signature shows, depends on nothing secret (spec, section 4.5).
+//! permutation per round. Elsewhere, and with `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`,
+//! it is bitsliced (the "ct64" representation of BearSSL, after the package's `rijndael_ct64`), on
+//! AArch64 on NEON and on x86-64 and x86 on SSE2, two states at once, the blocks loaded into and
+//! stored from the vector registers, so that on AArch64 no secret moves between general and vector
+//! registers by `FMOV` (general), which DIT does not cover. Neither reads a table or branches on
+//! the data. Its keys are public (the salt with a tweak, and the seeds of the equations), so the
+//! bitsliced key schedule reads the S-box, and on the AES instructions the key schedules run on
+//! them (`AESE` or `AESENCLAST` of a state of four equal columns). The products of the public
+//! matrices by secret vectors form, for each secret vector, its 256 multiples, from which each
+//! public entry selects one: the addresses depend on the public matrices only. With GFNI on x86-64
+//! each public entry, broadcast to every lane, multiplies the secret lanes by `VGF2P8MULB` instead,
+//! the matrices kept row by row. Signing multiplies x, lifted into K, as one more lane of the τ
+//! repetitions. Key generation reads each equation once against planes of masks of x (the bits of
+//! the products `x_j·x_k`), by ANDs and XORs, the sums leaving the vector registers by `UMOV`, and
+//! with GFNI over GF(16) multiplies it by the lifted products `lift(x_j)·lift(x_k)` by
+//! `VGF2P8MULB`. The products of the PIOP run lane by lane over the τ repetitions, on NEON by
+//! `PMULL` with the sums reduced once, with AVX2 32 lanes a register by shift and add, with GFNI by
+//! `VGF2P8MULB`, elsewhere by shift and add on eight lanes in a word. SHAKE hashes the leaf
+//! commitments of four repetitions at once where the processor has AVX2 (Keccak-f\[1600\] on four
+//! states, with AVX-512 by `VPTERNLOGQ` and `VPROLQ`), and of two with the SHA-3 instructions of
+//! AArch64, and SHAKE of one call is the crate's own on x86-64, x86 and little-endian AArch64 (with
+//! the SHA-3 instructions by the two-way permutation, each lane in both halves of its register).
+//! The folding of the shares takes no product of secrets (bits, masked constants, and
+//! Horner's rule by ξ and ν). The portable configuration above turns the SHA-3 instructions, AVX2
+//! and VAES off too. Every other product of secrets is branch-free, on AArch64 a carry-less product
+//! in assembly whose instructions are all data-independent-time ones (the compiler's form of shift
+//! and add moved operands with `FMOV` (general), which DIT does not cover). In the low-memory mode
+//! the products of the PIOP by factors that are the same in every lane broadcast them from memory
+//! (`LD1R`) and load and multiply the words of the lanes in assembly, only 128-bit registers
+//! passing in and out, and key generation doubles the masks of GF(2¹⁶) by `ST2` of a 128-bit
+//! register: the compiler had copied 64-bit vector registers holding secrets by `FMOV` (register),
+//! which DIT does not cover either, where its copy of a 128-bit one is `ORR` (vector). In the 12
+//! builds of the crate's AArch64 audit (`tools/doit --aarch64`: macOS and Linux with
+//! `constant-time`, both memory modes, the release build with the processor's paths and with the
+//! portable backend, and one codegen unit with fat LTO, rustc 1.100.1) no instruction outside Arm's
+//! list of data-independent-time instructions touches a secret (the README gives the audit). With
+//! the feature `constant-time`, key generation, signing and pre-signatures run with Arm's DIT set
+//! where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys compare without
+//! an early exit (on x86-64 and x86 in every build). The grinding works on public values: its
+//! number of trials, which the signature shows, depends on nothing secret (spec, section 4.5).
+//!
+//! On x86-64 and 32-bit x86 no instruction outside Intel's list of data-operand-independent-timing
+//! instructions takes a secret in the 44 builds of the crate's audit (`tools/doit`: six target CPUs
+//! of x86-64 and three of i686, with and without `constant-time`, both memory modes, the default
+//! CPUs with fat LTO too, Cargo.lock's dependencies): where the compiler took the floating-point
+//! twins of integer operations
+//! (`VXORPS`, `VSHUFPS` and others), merged shuffles into `VPERMB`, vectorized stores into
+//! `VPSCATTERQQ` or fused a shift and a mask into `BEXTR`, the crate gives it single instructions
+//! in assembly, keeps the values or the masks in general registers, and on x86-64 and x86 hashes
+//! with a SHAKE of its own. The README gives the builds, what the audit does not cover, the allowed
+//! moves and the exceptions on public values, and the conditions of Intel's list.
 //!
 //! The secrets (x, the trees, the shares, the lines) are wiped on drop, and key generation and
 //! signing overwrite the stack below their frames, with the feature `zeroize`, on by default
 //! ([`wipe`]). The test `tests/ctgrind.rs` runs key generation and signing under Valgrind's
 //! Memcheck with every secret marked undefined ([`ctgrind`], the feature `ctgrind`), which then
-//! reports each branch and each memory address that depends on a secret.
+//! reports each branch and each memory address that depends on a secret. Valgrind runs none of
+//! the AVX-512, GFNI and VAES instructions of x86-64 and hides them from the program, so there it
+//! checks the AVX2 paths, and the others by their sources and by the audit of their instructions
+//! above.
 //!
 //! # The `signature` crate
 //!
@@ -157,7 +177,8 @@
 //! with AVX2, there on 128-bit registers), the openings derived again from the master seed
 //! (Algorithms 40 and 42), and the verifier's big tree expanded along the opening (Algorithm 43).
 //! The PIOP reads each equation row by row from its PRG and applies it to every repetition at once,
-//! the sums of its columns standing in for the products of its rows, and reads the batching
+//! the sums of its columns standing in for the products of its rows (with GFNI each entry
+//! multiplies the lanes by `VGF2P8MULB`, without the tables of multiples), and reads the batching
 //! matrices Γ a row at a time, those of four repetitions at once on AVX2. Key generation reads each
 //! equation row by row as well, as the package's memory-efficient key generation does, each row
 //! against planes of masks of the bits of x that serve every row (the lift of GF(16) into the
@@ -219,6 +240,7 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
+mod barrier;
 mod blc;
 mod field;
 mod ggm;
@@ -236,7 +258,13 @@ mod piop;
 mod rijndael;
 #[cfg(feature = "signature")]
 mod traits;
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+mod x86;
 mod xof;
+mod xor;
 
 pub use crate::params::Params;
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
@@ -579,13 +607,29 @@ fn sample_challenge(params: &Params, sig_id: &[u8]) -> Result<(Vec<usize>, u32),
     let per = grinding.c0.batch();
     let (mut c0, mut c1) = (vec![0u8; per * lambda], vec![0u8; per * lambda]);
     let mut first = 0u32;
+    // On x86-64 the grinding value of each nonce is tested here, and `challenge_of` called only
+    // for those that pass (one in 2^(w − 1)): the call for every nonce took a tenth of signing
+    // where w is 18, on an AMD EPYC 9B14. The values are public.
+    #[cfg(target_arch = "x86_64")]
+    let zero_bits = (1u32 << (params.grinding_bits() - 1)) - 1;
     loop {
         grinding.encrypt(first, &mut c0, &mut c1);
         for t in 0..per {
             let nonce = first.wrapping_add(t as u32);
             let block = t * lambda..(t + 1) * lambda;
-            if let Some(i_star) =
-                challenge_of(params, sig_id, nonce, &c0[block.clone()], &c1[block])
+            #[cfg(target_arch = "x86_64")]
+            let candidate = {
+                let (a, b) = (&c0[block.start..], &c1[block.start..]);
+                let val = u32::from(a[0] ^ b[0])
+                    | (u32::from(a[1] ^ b[1]) << 8)
+                    | (u32::from(a[2] ^ b[2]) << 16);
+                val & zero_bits == 0
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let candidate = true;
+            if candidate
+                && let Some(i_star) =
+                    challenge_of(params, sig_id, nonce, &c0[block.clone()], &c1[block])
             {
                 return Ok((i_star, nonce));
             }
@@ -623,7 +667,8 @@ impl Drop for SecretKey {
 impl ZeroizeOnDrop for SecretKey {}
 
 impl PartialEq for SecretKey {
-    /// Compares the public keys, then `x` without an early exit with the feature `constant-time`.
+    /// Compares the public keys, then `x` without an early exit with the feature `constant-time`,
+    /// and on x86-64 and x86 in every build.
     fn eq(&self, other: &Self) -> bool {
         if self.public != other.public {
             return false;
@@ -632,7 +677,14 @@ impl PartialEq for SecretKey {
         {
             bool::from(self.x.ct_eq(&other.x))
         }
-        #[cfg(not(feature = "constant-time"))]
+        #[cfg(all(
+            not(feature = "constant-time"),
+            any(target_arch = "x86_64", target_arch = "x86")
+        ))]
+        {
+            xor::equal(&self.x, &other.x)
+        }
+        #[cfg(not(any(feature = "constant-time", target_arch = "x86_64", target_arch = "x86")))]
         {
             self.x == other.x
         }
@@ -853,9 +905,7 @@ impl SecretKey {
         bytes.extend_from_slice(&ckey);
         debug_assert_eq!(bytes.len(), params.presignature_bytes());
         let mask = self.presignature_mask(rnd, bytes.len() - PRESIGNATURE_RND_BYTES);
-        for (b, m) in bytes[PRESIGNATURE_RND_BYTES..].iter_mut().zip(mask.iter()) {
-            *b ^= m;
-        }
+        crate::xor::xor_in(&mut bytes[PRESIGNATURE_RND_BYTES..], &mask);
         // masked, the pre-signature may be stored where others read (`ctgrind`)
         ctgrind::public(&mut bytes[..]);
         PreSignature {
@@ -898,9 +948,7 @@ impl SecretKey {
         let (rnd, masked) = presig.split_at(PRESIGNATURE_RND_BYTES);
         let mask = self.presignature_mask(rnd, masked.len());
         let mut data = wipe::Scratch::zeroed(masked.len());
-        for ((d, m), k) in data.iter_mut().zip(masked).zip(mask.iter()) {
-            *d = m ^ k;
-        }
+        crate::xor::xor_to(&mut data, masked, &mask);
         let (presig_id, rest) = data.split_at_mut(2 * lambda);
         let (salt, rest) = rest.split_at_mut(lambda);
         let (alpha1, ckey) = rest.split_at_mut(tau * u_bytes);

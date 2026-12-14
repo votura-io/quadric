@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mqom"
-version = "0.1.5"
+version = "0.1.6"
 description = "The MQOM signature scheme of the NIST round-3 specification (version 3.0, the 18 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mqom"
 readme = "README.md"
@@ -15,7 +15,7 @@ include = [
     "/src",
     "/tests",
     "/benches",
-    "/tools",
+    "/tools/kat",
     "/docs/katex-header.html",
     "/README.md",
     "/CHANGELOG.md",
@@ -24,9 +24,6 @@ include = [
 ]
 
 [dependencies]
-# SHAKE128 and SHAKE256: the hashes and the XOF of the scheme. With the feature `zeroize`
-# (below), its own feature `zeroize` wipes the sponge on drop.
-shake = { version = "0.1", default-features = false }
 # Equality without an early exit, for secret keys (`ConstantTimeEq`), with the feature
 # `constant-time`.
 subtle = { version = "2.6", default-features = false, optional = true }
@@ -39,6 +36,13 @@ side-channel-toolkit = { version = "0.1.8", default-features = false, features =
 # The traits of the `signature` crate 3.0 (`RandomizedSigner`, `Verifier`, `Keypair`,
 # `SignatureEncoding`), with the feature `signature`.
 signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
+
+# SHAKE128 and SHAKE256: the hashes and the XOF of the scheme, except on x86-64, x86 and
+# little-endian AArch64, where the crate has a SHAKE of its own (which the tests check against this
+# one, below). With the feature `zeroize` (below), its own feature `zeroize` wipes the sponge on
+# drop.
+[target.'cfg(not(any(target_arch = "x86_64", target_arch = "x86", all(target_arch = "aarch64", target_endian = "little"))))'.dependencies]
+shake = { version = "0.1", default-features = false }
 
 [features]
 default = ["std", "zeroize"]
@@ -63,6 +67,9 @@ signature = ["dep:signature"]
 [dev-dependencies]
 # AES-256 for the NIST DRBG of the known-answer tests.
 aes = "0.9"
+# The reference of the crate's own SHAKE (x86-64, x86 and little-endian AArch64) and of its
+# multi-way Keccak.
+shake = { version = "0.1", default-features = false }
 rand = { version = "0.10", features = ["std", "std_rng"] }
 sha2 = "0.10"
 criterion = "0.8"
@@ -83,13 +90,15 @@ required-features = ["signature"]
 
 # `--cfg quadric_mqom_backend="portable"` (in RUSTFLAGS) forces the bitsliced block cipher on
 # every target: for the tests and the constant-time check of that path on processors that have
-# the AES instructions. `--cfg quadric_mqom_memory="low"` selects the low-memory mode of signing
+# the AES instructions. `--cfg quadric_mqom_backend="avx2"` keeps the AVX2 paths of x86-64 where
+# the processor has AVX-512 or GFNI as well, for their tests and comparisons on such processors.
+# `--cfg quadric_mqom_memory="low"` selects the low-memory mode of signing
 # and verification (the trees walked depth first, the equations streamed), the same outputs in a
 # few dozen kilobytes, more slowly: a configuration of the final build, for small devices.
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = [
-    'cfg(quadric_mqom_backend, values("portable"))',
+    'cfg(quadric_mqom_backend, values("portable", "avx2"))',
     'cfg(quadric_mqom_memory, values("low"))',
 ]
 

@@ -316,7 +316,15 @@ mod avx2 {
     lane_kernels!(Dot, #[target_feature(enable = "avx2")]);
 }
 
-/// [`portable::lane_z`] or, where the processor has AVX2, its AVX2 copy.
+/// The kernels with GFNI ([`crate::field::avx2::DotGfni`]), after [`crate::x86::gfni`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod gfni {
+    use super::*;
+    use crate::field::avx2::DotGfni as Dot;
+    lane_kernels!(Dot, #[target_feature(enable = "avx2,gfni")]);
+}
+
+/// [`portable::lane_z`], or its copy for AVX2 or for GFNI where the processor has them.
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(quadric_mqom_memory = "low"))]
 fn lane_z<const W: usize>(
@@ -330,6 +338,11 @@ fn lane_z<const W: usize>(
     tau: usize,
 ) -> (Lanes, Lanes) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.
         return unsafe { avx2::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau) };
@@ -337,7 +350,7 @@ fn lane_z<const W: usize>(
     portable::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau)
 }
 
-/// [`portable::lane_batch`] or, where the processor has AVX2, its AVX2 copy.
+/// [`portable::lane_batch`], or its copy for AVX2 or for GFNI where the processor has them.
 #[cfg(not(quadric_mqom_memory = "low"))]
 fn lane_batch<const W: usize>(
     ext: Ext,
@@ -347,6 +360,11 @@ fn lane_batch<const W: usize>(
     m_hat: usize,
     tau: usize,
 ) -> Lanes {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_batch::<W>(ext, g, z, eta, m_hat, tau) };
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.
@@ -390,7 +408,7 @@ fn batched<'a>(params: &Params, sums: &Lanes, u: impl Iterator<Item = &'a [u16]>
         .collect()
 }
 
-/// [`portable::lane_vz`] or, where the processor has AVX2, its AVX2 copy.
+/// [`portable::lane_vz`], or its copy for AVX2 or for GFNI where the processor has them.
 #[allow(clippy::too_many_arguments)]
 #[cfg(not(quadric_mqom_memory = "low"))]
 fn lane_vz<const W: usize>(
@@ -405,6 +423,11 @@ fn lane_vz<const W: usize>(
     m_hat: usize,
     tau: usize,
 ) -> Lanes {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_vz::<W>(ext, t, vx, b, y, r, r2, n, m_hat, tau) };
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.
@@ -529,7 +552,7 @@ pub(crate) fn recompute_alpha0(
 // row at a time, so that neither the expanded triangles nor the products of every equation nor
 // the Γ of every repetition are ever stored.
 
-/// [`portable::lane_z_row`] or, where the processor has AVX2, its AVX2 copy.
+/// [`portable::lane_z_row`], or its copy for AVX2 or for GFNI where the processor has them.
 #[cfg(quadric_mqom_memory = "low")]
 #[allow(clippy::too_many_arguments)]
 fn lane_z_row<const W: usize>(
@@ -543,6 +566,11 @@ fn lane_z_row<const W: usize>(
     v: usize,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.
         return unsafe { avx2::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v) };
@@ -550,7 +578,7 @@ fn lane_z_row<const W: usize>(
     portable::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v)
 }
 
-/// [`portable::lane_vz_row`] or, where the processor has AVX2, its AVX2 copy.
+/// [`portable::lane_vz_row`], or its copy for AVX2 or for GFNI where the processor has them.
 #[cfg(quadric_mqom_memory = "low")]
 #[allow(clippy::too_many_arguments)]
 fn lane_vz_row<const W: usize>(
@@ -565,6 +593,11 @@ fn lane_vz_row<const W: usize>(
     v: usize,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v) };
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.
         return unsafe { avx2::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v) };
@@ -572,7 +605,7 @@ fn lane_vz_row<const W: usize>(
     portable::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v)
 }
 
-/// [`portable::lane_row`] or, where the processor has AVX2, its AVX2 copy.
+/// [`portable::lane_row`], or its copy for AVX2 or for GFNI where the processor has them.
 #[cfg(quadric_mqom_memory = "low")]
 fn lane_row<const W: usize>(
     ext: Ext,
@@ -582,6 +615,11 @@ fn lane_row<const W: usize>(
     out: &mut Lanes,
     v: usize,
 ) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        // SAFETY: the processor has AVX2 and GFNI.
+        return unsafe { gfni::lane_row::<W>(ext, g, z, m_hat, out, v) };
+    }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::field::avx2::available() {
         // SAFETY: the processor has AVX2.

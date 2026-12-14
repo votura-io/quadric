@@ -82,23 +82,34 @@ crate's are the same bytes.
   random inputs of the wrong length, the round trips of the encodings, deterministic signing.
 * **The block cipher** (unit tests): AES-128, Rijndael-256-256 and its truncation to 192 bits on
   every backend of the processor (the AES instructions and the bitsliced code) against a byte-wise
-  implementation of the Rijndael reference for 1 to 19 blocks, the FIPS 197 block, and one key per
-  block (the derivations of the big tree) against one cipher per key, with distinct keys in the
-  lanes of the bitsliced state too, in the two states that the NEON code (AArch64) and the SSE2
-  code (x86-64) encrypt at once, and in the 64-bit words of the bitsliced code of the other
-  targets, which these tests run on every target. The compressed round keys of the bitsliced code
-  expand to its full schedule word for word (200 random keys of each length). On a processor with
-  VAES the same comparison checks the VAES path, which takes four blocks and more. The AES-NI and
-  SSE2 paths also run as x86-64 code under Rosetta 2. CI runs the tests, the known answers and the
-  constant-time check also with the bitsliced code forced (`--cfg
-  quadric_mqom_backend="portable"`) on x86-64 and arm64 Linux.
+  implementation of the Rijndael reference for 1 to 19 blocks and for 31, 32, 33, 47, 63, 64, 65 and
+  97 blocks, the FIPS 197 block, and one key per block (the derivations of the big tree) against one
+  cipher per key and against the bitsliced code, for 1 to 17, 31, 33 and 45 blocks, with distinct
+  keys in the lanes of the bitsliced state too, in the two states that the NEON code (AArch64) and
+  the SSE2 code (x86-64, and x86 with SSE2) encrypt at once, and in the 64-bit words of the
+  bitsliced code of the other targets, which these tests run on every target. The compressed round
+  keys of the bitsliced code expand to its full schedule word for word (200 random keys of each
+  length). On a processor with VAES these comparisons check the VAES paths, which take four blocks
+  and more: with AVX-512 the 512-bit path of the groups of 32 AES-128 blocks and the 256-bit path of
+  the rest, its pairs and an odd last block, and the encryption of one key a block on VAES (two keys
+  a register), every group of its loop (one to eight pairs of AES-128 blocks, one to four pairs of
+  Rijndael-256 blocks, an odd last block), and AES-NI's own loop of one key a block, which such a
+  processor does not run otherwise. The AES-NI and SSE2 paths also run as x86-64 code under
+  Rosetta 2. CI runs the tests, the known answers and the constant-time check also with the
+  bitsliced code forced (`--cfg quadric_mqom_backend="portable"`) on x86-64 and arm64 Linux.
 * **SHAKE two and four at a time** (unit tests, where the processor has the SHA-3 instructions of
   AArch64 or AVX2): the two-way and four-way sponges against the `shake` crate for SHAKE-128 and
   SHAKE-256, inputs around the block boundaries, and outputs of 2λ bytes and of 0 to 2,048 bytes
   around both rates. In the low-memory mode the sponges whose calls absorb and read in lockstep,
   those of the matrices Γ and those of the commitments of the walks, with one call and with the
   processor's two or four, against one `shake` call each, the inputs and outputs in pieces of
-  lengths around the rates.
+  lengths around the rates. Where the processor has AVX-512 F and VL, its permutations of four and
+  two states against those of AVX2 and SSE2 on 50 random states (the sponges then run only the
+  first). On x86-64, x86 and little-endian AArch64 the crate's own SHAKE of one call (its
+  Keccak-f\[1600\], with the SHA-3 instructions that of the two-way sponge, and its absorption by
+  64-bit words) against the `shake` crate for both rates, inputs in pieces around the rates and the
+  words (empty ones too), outputs read in pieces across the blocks, and its permutation of one state
+  by the SHA-3 instructions against the one on 64-bit words (64 states of a walk).
 * **Pre-signatures** (`tests/presign.rs`): on every instance the signature finished from a
   pre-signature is byte for byte that of `sign_with_randomness` with the same master seed and salt,
   also after the pre-signature is encoded and decoded, random pre-signatures verify, other instances
@@ -107,15 +118,20 @@ crate's are the same bytes.
   inputs, gives the pre-signatures and signatures whose digests the test checks against this
   crate's. The pre-signature sizes are Table 19 of the specification.
 * **Pieces of the speed** (unit tests): encryption into another buffer against encryption in place
-  on every backend for 1 to 40 blocks, and the transpose of a triangle by blocks of 8 × 8 bytes
-  against the entry by entry one.
+  on every backend for 1 to 40 blocks, the transpose of a triangle by blocks of 8 × 8 bytes
+  against the entry by entry one, and where the processor has GFNI the products of the equations
+  kept row by row against those of the same equations kept column by column (one to 48 lanes, over
+  GF(256) and GF(2¹⁶)) and the public values of key generation against those of the planes of
+  masks (every GF(16) instance, random keys).
 * **Fields**: every product of GF(256) against schoolbook multiplication, the lift of GF(16) into
   GF(256) against the reference's table and as a morphism, and GF(2¹⁶) checked for the field
   axioms and inverses on samples. The products of the processor (the assembly product of AArch64
   for every pair of GF(256) and 100,000 pairs of GF(2¹⁶), the eight products of a word for every
   pair of bytes in every lane) against these, and the sums of lane products (NEON or portable,
-  and AVX2 where the processor has it) against sums of single products, over both fields, for one
-  to six words and up to 130 terms. The portable products also run as x86-64 code under Rosetta 2.
+  and AVX2 and GFNI where the processor has them) against sums of single products, over both
+  fields, for one to six words and up to 130 terms. The products at run time of x86-64 (in general
+  registers) against the constant ones for every pair of GF(256) and 20,000 pairs of GF(2¹⁶). The
+  portable products also run as x86-64 code under Rosetta 2.
 * **The traits of the `signature` crate** (`tests/signature.rs`, with the feature `signature`):
   the same signatures as the inherent API, verification through the trait, the encoding with and
   without an instance, a generator that fails, and the traits in generic code.
@@ -123,6 +139,31 @@ crate's are the same bytes.
   known answers first, whose keys and signatures it must give byte for byte, also with the bitsliced
   code forced, and it builds without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
   `x86_64-unknown-none`.
+* **The products of the low-memory mode with GFNI** (unit test, in the mode, where the processor has
+  AVX2 and GFNI): the streamed products of the equations by the lanes against those of the tables of
+  multiples, from the same equations, over GF(256) and GF(2¹⁶), for one to 48 lanes.
+* **The AVX2 paths on a processor with more** (`--cfg quadric_mqom_backend="avx2"`): the same tests
+  and known answers pass with the paths of AVX-512, GFNI and 512-bit VAES off, in both memory modes
+  (on the AMD EPYC 9B14 of the performance section).
+* **The instructions in assembly of x86-64** (unit tests): the XORs, ANDs, ORs, unpacks, byte
+  shifts, `PSHUFD`, `VINSERTI128` and `MOVD` of `src/x86.rs` against the intrinsics they replace
+  on 200 random vectors, and the XORs of byte strings by 64-bit words and the comparison without an
+  early exit (`src/xor.rs`) against byte loops, for every length up to 41 at every offset in a word.
+* **The instruction audits** (`tools/doit`, compile only): no instruction outside Intel's list of
+  data-operand-independent-timing instructions takes a secret in 44 builds of the crate for x86-64
+  and i686, and none outside Arm's data-independent-time instructions in 12 builds for AArch64
+  (`--aarch64`, with `constant-time`) (side channels, below).
+* **Under Intel SDE** (the Software Development Emulator 10.13.1): the tests and known answers run
+  on the paths of AVX-512, GFNI and 512-bit VAES (`sde64 -spr --`) and of GFNI and VAES on 256-bit
+  registers (`sde64 -adl --`), in both memory modes, on a processor without them:
+  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sde64 -spr --" cargo test --release -p
+  quadric-mqom --features constant-time`, and the same with `-adl` and with
+  `RUSTFLAGS='--cfg quadric_mqom_memory="low"'` (the whole run on the code before this version's
+  last fixes, and on its final code the unit tests, the negative tests, the constant-time test's
+  operations of two instances and the known answers of the L1 GF(16)-fast instances). With the
+  processor that `sde64 -wsm --` reports (AES-NI and SSSE3, no AVX) and `sde64 -mrm --` (SSSE3, no
+  AES-NI) the default build runs its AES-NI path without AVX2 and its bitsliced cipher on SSE2, and
+  passes the unit tests and those known answers.
 * **Sizes**: the key and signature sizes of every instance (Table 9 of the specification).
 * **The stack wipe** (`stack_wipe_covers_the_operations`, in an optimized build without
   `zeroize`): the deepest byte that key generation, signing, a pre-signature and its completion
@@ -134,9 +175,14 @@ crate's are the same bytes.
 * **Constant time** (`tests/ctgrind.rs`): key generation, signing, a pre-signature and the signature
   from it, and the comparison of secret keys for the 18 instances under Valgrind's Memcheck with
   every secret marked undefined. CI runs it with the feature `constant-time` on x86-64, arm64 and
-  32-bit x86 Linux, and Memcheck must report nothing. CI also builds the crate without `std` for
+  32-bit x86 Linux, also with the bitsliced code forced there, in the low-memory mode on x86-64 and
+  arm64, and with AVX2 forced (`--cfg quadric_mqom_backend="avx2"`) in both modes on x86-64, and
+  without the feature for one instance on x86-64 and 32-bit x86 Linux, where keys compare in
+  `xor::equal`, and Memcheck must report nothing. CI also builds the crate without `std` for
   `aarch64-unknown-none`, `thumbv7em-none-eabihf` and `x86_64-unknown-none`, and runs the tests on
-  32-bit x86.
+  32-bit x86, also built for Haswell. It runs the tests under Intel SDE above, their subset on every
+  push and all of them every week, and both audits on every push with rustc 1.100.1, pinned, and
+  every week, without blocking, with the latest stable rustc after `cargo update`.
 
 ## Provenance of the known answers
 
@@ -166,59 +212,84 @@ opened ones, the shares that the leaves expand into, and the lines they define. 
   `rijndael_arm_aes.c` and `rijndael_aes_ni.c` do. On x86-64 with VAES and AVX2, for four blocks and
   more, AES-128 takes two blocks a 256-bit register and Rijndael-256 one block, its halves in the
   two lanes, the permutation by `VPERM2I128`, `VPBLENDVB` and `VPSHUFB` on public indexes (the
-  package's `rijndael_vaes.c` does the same). Valgrind reports no VAES to the program, so the
-  constant-time check covers AES-NI there. Elsewhere, and with `RUSTFLAGS='--cfg
-  quadric_mqom_backend="portable"'`, it is bitsliced: the "ct64" representation of BearSSL (Thomas
-  Pornin), as the package's `rijndael_ct64_enc.h` extends it to Rijndael-256, with the S-box
-  computed by the circuit of Boyar and Peralta. On AArch64 its rounds run on NEON, two bitsliced
-  states at once (word i of each in one register), the blocks loaded into the vector registers and
-  stored from them, so that no secret moves between general and vector registers: every instruction
-  on the blocks is a data-independent-time one (rustc 1.100 on Linux: `EOR`, `AND`, `ORR`, `BIC`,
-  `MVN`, `BSL`, `BIT`, `BIF`, `SHL`, `USHR`, `USRA`, `REV64`, `USHLL`, `USHLL2`, `UZP1`, `ZIP1`,
-  `ZIP2`, `LDR`, `LDP`, `STR`, `STP`, and on macOS also `EOR3` and `XAR` of the SHA-3 extension,
-  the masks set by `MOVI` and `DUP` of constants). On x86-64 they run
-  on SSE2 the same way, two states a 128-bit register, the rotations of 64-bit words by 32 and 16
-  bits shuffles of their halves and quarters (`PSHUFD`, `PSHUFLW`, `PSHUFHW`). Its keys are the
-  salt with a tweak, the seeds of the equations and the grinding keys, all public (specification,
-  section 3.4.3), so the bitsliced key schedule reads the S-box table. A cipher keeps its bitsliced
-  round keys compressed, as BearSSL's `comp_skey` does (a key copied into every block of a state
-  repeats each bit over four or two lanes): two 64-bit words a round for AES-128 and four for
-  Rijndael-256, expanded into the 960 bytes of round keys on the stack for each call, so that a
-  cipher takes 512 bytes with either backend (992 in 0.1.4). On the AES instructions the
-  key schedules run on them too: `AESE` (AArch64) or `AESENCLAST` (x86-64) of a state whose four
-  columns hold the last word of the key, so that the row shifts move no byte, its `SubWord` in every
-  word.
+  package's `rijndael_vaes.c` does the same). With AVX-512, 32 AES-128 blocks and more under one key
+  take four blocks a 512-bit register, and the derivations of the big tree, a key a block, take two
+  keys and two blocks a 256-bit register on VAES, each round key by `VAESENCLAST` just before its
+  round. Valgrind reports no VAES to the program, so the constant-time check covers AES-NI there.
+  Elsewhere, and with `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'`, it is bitsliced: the
+  "ct64" representation of BearSSL (Thomas Pornin), as the package's `rijndael_ct64_enc.h` extends
+  it to Rijndael-256, with the S-box computed by the circuit of Boyar and Peralta. On AArch64 its
+  rounds run on NEON, two bitsliced states at once (word i of each in one register), the blocks
+  loaded into the vector registers and stored from them, so that no secret moves between general and
+  vector registers: every instruction on the blocks is a data-independent-time one (rustc 1.100 on
+  Linux: `EOR`, `AND`, `ORR`, `BIC`, `MVN`, `BSL`, `BIT`, `BIF`, `SHL`, `USHR`, `USRA`, `REV64`,
+  `USHLL`, `USHLL2`, `UZP1`, `ZIP1`, `ZIP2`, `LDR`, `LDP`, `STR`, `STP`, and on macOS also `EOR3`
+  and `XAR` of the SHA-3 extension, the masks set by `MOVI` and `DUP` of constants). On x86-64, and
+  on x86 (32-bit) where the target enables SSE2 (`i686` does), they run on SSE2 the same way, two
+  states a 128-bit register, the rotations of 64-bit words by 32 and 16 bits shuffles of their
+  halves and quarters (`PSHUFD`, `PSHUFLW`, `PSHUFHW`), and ShiftRows rotates each 16-bit row of a
+  word by products: `x·2^k` gives `x` shifted left by k in its low 16 bits (`PMULLW`) and shifted
+  right by 16 − k in its high ones (`PMULHUW`), whose OR is the rotation, four instructions for the
+  nineteen of masks and shifts, all of them on Intel's list. In 0.1.5 x86 (32-bit) ran the 64-bit
+  words of the other targets. Its keys are the salt with a tweak, the seeds of the equations and the
+  grinding keys, all public (specification, section 3.4.3), so the bitsliced key schedule reads the
+  S-box table. A cipher keeps its bitsliced round keys compressed, as BearSSL's `comp_skey` does (a
+  key copied into every block of a state repeats each bit over four or two lanes): two 64-bit words
+  a round for AES-128 and four for Rijndael-256, expanded into the 960 bytes of round keys on the
+  stack for each call, so that a cipher takes 512 bytes with either backend (992 in 0.1.4). On the
+  AES instructions the key schedules run on them too: `AESE` (AArch64) or `AESENCLAST` (x86-64) of a
+  state whose four columns hold the last word of the key, so that the row shifts move no byte, its
+  `SubWord` in every word.
 * **The products of the public equations by secret vectors** (the coefficients of the lines over the
   τ repetitions, and x lifted into K as one more lane) form, for each secret vector, its 256
   multiples by shifts and XORs, and each public entry of a matrix selects one: the addresses depend
-  on the public matrices only.
+  on the public matrices only. With GFNI on x86-64 (detected at run time with `std`) each public
+  entry, broadcast to every lane, multiplies the secret lanes by `VGF2P8MULB` (the product of
+  GF(256) with the field's polynomial `0x11b`, three of them for GF(2¹⁶)), the matrices kept row by
+  row as the PRG gives them, each row's sum in registers, and the low-memory mode adds each entry's
+  product into the sum of its column: no table, and no address depends on the lanes.
 * **Key generation** reads the output of each equation's PRG once against planes of masks of x: the
   masks of the bits of `x_j·x_k` (GF(16), by masks of the bits of `x_j` and the multiples of `x_k`
   by the powers of ρ) or of `x_j·x_k` (GF(2)), then ANDs and XORs of the equations with them, the
   sums multiplied by the public `lift(ρᵇ)`. On NEON the masks broadcast by `LD1R` from memory, their
   bits by `CMTST`, the products by `TBL` on nibbles of public tables, the masks of GF(2¹⁶) doubled
   by `ST2` of a 128-bit register, and the sum leaves the vector registers by `UMOV` in assembly, so
-  that no secret moves by `FMOV` (general) or is copied by `FMOV` (register).
-* **The products of the PIOP** (the lines' coefficients times their opening points, and the
-  batching by Γ, over the τ repetitions) run lane by lane: on NEON by `PMULL` of eight lanes, the
-  sums kept unreduced (16-bit polynomials, the reduction being linear) and reduced once a sum by
-  `SHRN`, `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory. With AVX2 on
-  x86-64 (detected at run time) 32 lanes a register by shift and add, `VPBLENDVB` selecting the
-  multiples by the bits of one factor. Elsewhere by shift and add on eight lanes in a word. A
-  product of GF(2¹⁶) is three of GF(256) (Karatsuba). In the low-memory mode the factors that are
-  the same in every lane (`lift(x_k)` and the coefficients of `t1`) are broadcast from memory by
-  `LD1R` on NEON, and the words of the lanes are loaded and multiplied by them in assembly (`LD1`,
-  `PMULL`, `EOR`), only 128-bit registers passing in and out.
+  that no secret moves by `FMOV` (general) or is copied by `FMOV` (register). With GFNI over GF(16)
+  (x86-64) the products `lift(x_j)·lift(x_k)` (`VGF2P8MULB` of the lifted x by each lifted `x_j`
+  broadcast, lift being a field embedding) are laid out once in the order of the PRG's stream,
+  each equation's stream multiplies them by `VGF2P8MULB`, and the sum's bytes fold by
+  `VEXTRACTI128`, `VPSRLDQ` and `VPXOR` into a general register by `VMOVD`. Otherwise on x86-64 the
+  ANDs and XORs take 32 bytes a step with AVX2 (`VPAND` of the plane in memory, `VPXOR`, in
+  assembly) and 16 bytes with SSE2: the SSE2 loop alone had made key generation over GF(2) slower
+  than 0.1.5's, whose loop the compiler had vectorized.
+* **The products of the PIOP** (the lines' coefficients times their opening points, and the batching
+  by Γ, over the τ repetitions) run lane by lane: on NEON by `PMULL` of eight lanes, the sums kept
+  unreduced (16-bit polynomials, the reduction being linear) and reduced once a sum by `SHRN`,
+  `XTN`, `PMULL` and `PMUL`, the lanes loaded from and stored to memory. With AVX2 on x86-64
+  (detected at run time) 32 lanes a register by shift and add, `VPBLENDVB` selecting the multiples
+  by the bits of one factor, and with GFNI by `VGF2P8MULB`. Elsewhere by shift and add on eight
+  lanes in a word. A product of GF(2¹⁶) is three of GF(256) (Karatsuba). In the low-memory mode the
+  factors that are the same in every lane (`lift(x_k)` and the coefficients of `t1`) are broadcast
+  from memory by `LD1R` on NEON, and the words of the lanes are loaded and multiplied by them in
+  assembly (`LD1`, `PMULL`, `EOR`), only 128-bit registers passing in and out.
 * **SHAKE** over the leaf commitments hashes four repetitions at once where the processor has AVX2
   (Keccak-f\[1600\] on four states, one 64-bit lane each, as the package's `BLC_Hash_com1_batch`
   does), and two at once with the SHA-3 instructions of AArch64 (two states, `EOR3`, `RAX1`, `XAR`
   and `BCAX`, data-independent-time instructions, DDI 0487 M.d C7.2.42, C7.2.260, C7.2.460 and
   C7.2.12, the messages loaded by `LD1`). The low-memory mode hashes two repetitions at once on
-  x86-64 with AVX2 by a sponge of two lanes on 128-bit registers, the same permutation. No branch
-  and no address depends on the data.
+  x86-64 with AVX2 by a sponge of two lanes on 128-bit registers, the same permutation. With AVX-512
+  F and VL the permutation takes θ's parities and χ by `VPTERNLOGQ` and the rotations by `VPROLQ`,
+  on the same registers. SHAKE of one call is the crate's own on x86-64, x86 and AArch64 (little
+  endian): the input added to the state by 64-bit words and Keccak-f\[1600\] on 64-bit words, or
+  with the SHA-3 instructions of AArch64 by the two-way permutation, each lane loaded into both
+  halves of its register (`LD1R`) and the low halves stored back (`ST1`), so that no half is a known
+  zero, which the compiler may clear by `FMOV` (register), outside DIT. On these targets the crate
+  does not depend on the `shake` and `keccak` crates (elsewhere SHAKE of one call is theirs). No
+  branch and no address depends on the data.
 * **The folding of the shares** along the Gray code takes no product of secrets: x̄ from the bits of
   the buckets (GF(2)) or public constants under the masks of their bits (GF(16)), ū by Horner's
-  rule, products by ξ (`xtime`) and by ν only.
+  rule, products by ξ (`xtime`) and by ν only. On x86-64 its running sums stay in SSE2 registers
+  (`MOVDQU`, `PXOR`, `MOVQ`), and which bucket a leaf adds to depends on its index only.
 * **Every other product of secrets** (the lift of GF(16) into GF(256), the products of key
   generation over GF(2¹⁶)) is branch-free: on AArch64 a carry-less product in assembly whose
   instructions are all data-independent-time ones (`INS`, `PMULL`, `PMUL`, `UMOV`, among others),
@@ -228,27 +299,151 @@ opened ones, the shares that the leaves expand into, and the lines they define. 
   grinding trials varies, but depends only on `sig_id`, which the signature shows (specification,
   section 4.5).
 
-On AArch64, the assembly of the crate built with `constant-time` by rustc 1.100 (`cargo rustc
---release --features constant-time --target <t> -- --emit asm`, for `aarch64-apple-darwin` and
-`aarch64-unknown-linux-gnu`, the default build, the low-memory mode and the portable backend) has no
-instruction outside Arm's list of data-independent-time instructions on a secret, by an audit of
-every mnemonic of the crate's functions against the descriptions of DDI 0487 M.d, each of which says
-whether the instruction is a data-independent-time one (B1.5.6). Outside the list are the branches,
+On AArch64, no instruction outside Arm's list of data-independent-time instructions takes a secret
+in the 12 builds of the crate's AArch64 audit (`tools/doit --aarch64`, compile only, its README
+gives the method): `aarch64-apple-darwin` and `aarch64-unknown-linux-gnu` with `constant-time`, in
+both memory modes, rustc 1.100.1, the library's release build read in its 16 codegen units
+(`--emit=asm` with the number of units pinned: without it rustc compiles one unit, which is not the
+release build's code, and the reading of this paragraph before version 0.1.6 had been of that one
+unit) with the processor's paths and with the portable backend, every function of the crate checked,
+and a static library that runs every operation on secrets built with `codegen-units = 1` and
+`lto = "fat"`, every function that it reaches checked. Each instruction is checked against the
+descriptions of DDI 0487 M.d, each of which says whether the instruction is a data-independent-time
+one (B1.5.6), aliases taken for the instructions they stand for. Outside the list are the branches,
 none of which depends on a secret (the constant-time check under Valgrind, below), the barriers and
-`MRS`/`MSR` of the DIT guard, `MOVI`, `MOVZ` and `MOVN` of constants, `ADRP` and `PRFM` on public
-addresses, `UDIV` of public lengths, and `FMOV` (general) on public values only (the bitsliced key
-schedule, on public keys, and in the low-memory mode the sizes of buffers and the indices of
-repetitions). The compiler had also copied 64-bit vector registers that held secrets with `FMOV`
-(register) (C7.2.156), outside the list too, on Linux only: once in key generation and twice in the
-low-memory products by broadcast factors, which the doubling by `ST2` and the products in assembly
-above remove (a copy of a 128-bit register is `ORR` (vector), which DIT covers). Another compiler
-may allocate registers otherwise, so the audit holds for this build.
+`MRS`/`MSR` of the DIT guard (no other system register passes), `MOVI`, `MOVZ` and `MOVN` of
+constants, `ADR` and `ADRP` of public addresses, and the exceptions of the audit's policy, each with
+its reason and its count pinned: `UDIV` of public lengths, counts and indexes, and `FMOV` (general)
+on public values only (the indexes of the hidden leaves, the loop bound of the bitsliced cipher on
+NEON, the lengths of the slices of a concatenation, pointers and lengths of vectors, the round keys
+of public keys), the places of 0.1.5. `FMOV` (general) and `FMOV` (register) are two keys of the
+policy, so that an exception of the one does not admit the other, a jump through a register passes
+only as the jump of a table (an entry loaded from the table's address and summed into the register
+it jumps by, none of which these builds have), any line that the audit cannot read is a finding
+(inline assembly's lines are read), and so are a directive that puts bytes into code within a
+function (`.inst`, `.word`), an instruction outside every function and one on a register of SVE or
+SME, the calls out of the fat-LTO program are pinned by callee, caller and number of sites, and each
+build must audit its operations, the sponge, its permutation and the ciphers as functions of their
+own (a build that lacks one, or that `policy.json` names none for, stops the audit). In 0.1.5, built
+with fat LTO for macOS, the `keccak` crate's SHA-3 permutation, inlined into the crate's SHAKE,
+cleared the upper halves of the Keccak state's registers by 50 `FMOV` (register) (C7.2.156, outside
+the list): secrets in an instruction that DIT does not cover. SHAKE of one call is now the crate's
+own on AArch64 (above), whose loads and stores of the state in assembly leave the compiler no lane
+to move to a general register, and the `keccak` and `shake` crates are no longer dependencies there.
+The compiler had also copied 64-bit vector registers that held secrets with `FMOV` (register), on
+Linux only, once in key generation and twice in the low-memory products by broadcast factors, which
+the doubling by `ST2` and the products in assembly above remove (a copy of a 128-bit register is
+`ORR` (vector), which DIT covers). Another compiler may allocate registers otherwise, so the audit
+holds for these builds.
+
+On x86-64 and 32-bit x86, no instruction outside Intel's list of data-operand-independent-timing
+instructions (ID 768547, updated 2026-02-23) takes a secret in the 44 builds that the crate's audit
+covers (`tools/doit`, its README gives the method): `x86_64-unknown-linux-gnu` with the target CPUs
+`x86-64` (the default), `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4` and `sapphirerapids`, and
+`i686-unknown-linux-gnu` with its default (`pentium4`), `haswell` and `znver3`, each with the
+default features and with `constant-time`, in both memory modes, the release profile, and the two
+default CPUs again with `codegen-units = 1` and `lto = "fat"`, as many users build, rustc 1.100.1
+and the versions of the dependencies in the workspace's `Cargo.lock` (a build that resolves another
+version or source stops the audit). The audit compiles a program that runs every operation on
+secrets (key generation, signing, pre-signing and its end, a secret key's encoding, decoding, clone,
+`==`, `!=` and wiping, a key pair's clone) and checks every instruction of every function that holds
+the crate's code or that those reach by calls, the C library's copies, fills and allocator aside,
+each call out of the program pinned by callee, caller and number of sites (so that a comparison of
+secrets by `bcmp` would show). Besides the list it allows the branches, whose conditions and targets
+the constant-time check below verifies on the AVX2 paths (jump tables only where the index has a
+bound and every entry up to it lands in the same function), no-ops, and plain moves and zeroing
+idioms in encodings that the list does not name: `VMOVUPS`, `VMOVAPS` and `VMOVSS` unmasked, the VEX
+and EVEX forms of listed moves (a move under a mask is a blend, a finding), move vectors, secret
+ones among them, and `VXORPS`, `VXORPD` or `XORPD` of a register with itself zero one. Intel lists
+`MOVUPS`, `MOVAPS`, `MOVSS` and `XORPS` and the VEX forms of other moves (`VMOVDQU`, `VMOVD`,
+`VMOVSD`), and these copy the same bits without looking at them: a judgment of this crate, not
+Intel's word (the PD moves, `MOVUPD`, `MOVAPD` and their VEX forms, are not allowed: no audited
+build has them). By the same judgment, provisionally until the user confirms it before a release,
+the memory forms of SSE2's `movsd` (`MOVSD_XMM` in Intel's naming, where `MOVSD` is the string
+move), the legacy encoding of the listed `VMOVSD`, are admitted and counted per build: LLVM moves
+eight-byte pieces of copies on i686 with SSE2 by them, which no barrier or listed instruction
+replaces there, and loads a few on x86-64. Its register form, which merges into its destination (a
+blend), and `CMPSD_XMM` stay findings, and no audited build has them. The audit reads the other
+names as XED gives them too: a locked instruction is `ADD_LOCK` and so on, which the list does not
+name (the programs' locked instructions are all outside the audited functions), and a compare into a
+mask register printed as `vpcmpeq` or `vpcmpgt` is named by its bytes, since binutils 2.42 prints
+EVEX's `VPCMPD` of predicate 0, which the list does not name, as `vpcmpeqd`. Every other instruction
+outside the list is an exception of the audit's policy, each with its reason and its count in each
+build pinned, all on public values: `DIV` of lengths, `TZCNT` and `BSF`, `LZCNT`, `BSR` and `BLSMSK`
+of indexes and parameters, `BZHI` and `BEXTR` of lengths, bounds and the processor's features,
+blends, gathers and shuffles that collect slices (their pointers and lengths), `VPEXPANDQ` of the
+PRG's counters, a scatter of the constant `None`, `VMOVW` of the grinding's values, `VPERMT2B` and
+`VTESTPS` of the equations' coefficients, logic, unpacks and `BEXTR` of the round keys of public
+keys, and on x86 moves and blends of references, of the fields of a decoded key and of the indexes
+of batches of repetitions.
+
+The audit shows these builds, not every build. It does not cover other feature sets (`signature`,
+`ctgrind`, without default features or without `std`), the builds without `std` with target features
+(`x86-64-v4` without the feature `std`, for one), the backend cfgs (`portable`, `avx2`), other
+profiles (debug, `opt-level` `s` or `z`, thin LTO, fat LTO or one codegen unit on other target CPUs
+than the two defaults), other target CPUs (`-C target-cpu=native`, for one) and other x86 targets,
+other versions of rustc and other compilers, other versions of the dependencies than Cargo.lock's (a
+`cargo update` among them), the code of generic and of `#[inline]` functions as a caller's crate
+instantiates and compiles them (the program uses a generator of its own), and any operation on
+secrets that the program does not run: any of them may choose other instructions, which a run of
+`tools/doit` on the build shows.
+
+Left to itself, LLVM put secrets into instructions outside the list in most of these builds, 0.1.5
+included (its default build too: the changelog lists them). Where the target has AVX, integer XORs,
+ORs, blends and unpacks of vector registers came out as their floating-point twins (`VXORPS`,
+`VXORPD`, `VORPS`, `VBLENDPS`, `VSHUFPS`, `VUNPCKLPS`, `VMOVLHPS` and others) wherever no integer
+instruction stood next to them, and in the default build `SHUFPS`, `UNPCKLPS`, `MOVLPS` and `XORPD`
+did so in the SSE2 cipher, the trees and key generation. With AVX-512 VBMI blends and byte shuffles
+merged into `VPERMB` and `VPERMT2B` (Rijndael-256's permutation, the masks of key generation), with
+AVX-512 stores became `VPSCATTERQQ` (the trees, the packing of x), for Zen 3 an `INSERTQ` (SSE4a)
+and `VMOVMSKPS` appeared in products of GF(256), for Sapphire Rapids `VMOVW` of AVX-512 FP16, and on
+32-bit x86, whose portable code LLVM vectorizes with SSE2 for its 64-bit words, `ANDPS`, `ANDPD`,
+`ORPS`, `SHUFPS`, `UNPCKLPS`, `MOVLHPS`, `MOVLPS` and `CVTTPS2DQ` in the products of the PIOP, the
+trees, the folding, key generation and the bitsliced cipher, with AVX `VXORPS` in the bitsliced
+rounds, and with BMI `BEXTR` of a shift and a mask of the bitsliced words. Once some XORs were in
+assembly, the chains of loads, XORs and stores next to them, which no longer had an integer
+instruction beside them, came out as `XORPS` and `MOVLPS` (the folding). The crate keeps those
+operations to listed instructions: single instructions in `asm!` where the compiler's choice of
+encoding is the problem (`PXOR`, `PAND`, `POR`, `PANDN`, the unpacks, `PSLLDQ`, `PSHUFD`,
+`VINSERTI128`, `MOVD`, `MOVQ`, in their VEX forms where the target has AVX: the folding's blocks,
+the XORs of byte strings, key generation's fold and the running sums of the products on x86-64, the
+low-memory mode's sums on AVX2), values held in general registers or hidden from the optimizer where
+vectorization is (one register of 64 bits on x86-64, two of 32 on x86: the ends of byte strings and
+on x86 their whole XORs by 64-bit words, products of GF(256) at run time, the masks of key
+generation, a blend's mask, the words of the portable products, on x86 of their running sums, of the
+bitsliced cipher and of the interleaving of blocks, the same in every x86 build), the masks of the
+bits and nibbles of secrets hidden, so that a shift and an `AND` cannot become `BEXTR`, the
+folding's SSE2 code of x86-64 on x86 too, and a SHAKE of one call of its own on x86-64 and x86 (its
+Keccak-f\[1600\] on 64-bit words, the input added by 64-bit words), since the `shake` crate's
+absorption became `VXORPS` and the `keccak` crate from version 0.2.3 on picks AVX2, AVX-512 and BMI
+permutations of its own at run time, which the audit would not see: on x86 the crate does not depend
+on those two crates. Secret keys compare without an early exit on x86-64 and x86 in every build. On
+x86-64 these changes cost the default build 1.6 % of the time of an operation or less in the
+geometric mean on the AMD EPYC 9B14 of the measurements and at most 7 % (signing and verification at
+level 1 over GF(2)), some operations faster, key generation on an AMD EPYC of the Milan generation
+at most 2 % (the performance section). Intel describes the listed timing on Ice Lake and later Core
+processors (and Gracemont and later Atom ones) for when DOIT mode is enabled
+(`IA32_UARCH_MISC_CTL[DOITM]`, MSR 1B01H, set by privileged software, which this crate does not do),
+and says that software on earlier processors "may assume" it. The paths that need GFNI or VAES
+besides AVX2 (the products by `VGF2P8MULB`, the encryption on VAES) run only on processors of the
+first kind (Intel's processors with AVX2 and GFNI or VAES begin with Ice Lake and Gracemont), while
+the Keccak of AVX-512 F and VL (the four-way permutation, and the two-way one of the low-memory
+mode) also runs on Skylake-SP and -X, Cannon Lake (the Core i3-8121U of 2018: AVX-512 F, CD, DQ, BW,
+VL, IFMA and VBMI, no GFNI or VAES), Cascade Lake and Cooper Lake, which have AVX-512 and predate
+Ice Lake, and the AVX2 and SSE2 paths also run on processors before them. The list says nothing of
+AMD processors.
+
+On x86-64, Valgrind 3.26 stops at the first instruction of AVX-512, GFNI or VAES (`SIGILL`) and
+reports none of them to the program, so the constant-time check runs the AVX2 paths there, and the
+paths with them were checked another way: their sources for the branches and the addresses (all on
+public lengths and indexes), and the audit above for their instructions. Intel SDE runs their tests
+and known answers on processors without them (above).
 
 Key generation, signing, pre-signatures and their finalization run with Arm's DIT set where the
 processor has it ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time
 of every data-independent-time instruction not to depend on its data, and secret keys compare
-without an early exit. Without the feature, no guard sets DIT and keys compare with an early exit.
-The rest is constant time in every build.
+without an early exit. Without the feature, no guard sets DIT, and keys compare with an early exit
+except on x86-64 and x86, where they never do. The rest is constant time in every build.
 
 The secrets are wiped on drop, eight bytes at a time (side-channel-toolkit's `wipe::SecretVec` for
 the vectors of field elements and of multiples, `wipe::Scratch` for the bytes: the byte by byte
@@ -263,16 +458,17 @@ frames, with the feature `zeroize`, on by default, which a test holds to the sta
 is off since it adds a dependency:
 
 * `std`: the standard library, which detects at run time the AES instructions (AArch64, AES-NI),
-  AVX2 and VAES on x86-64, and DIT (side-channel-toolkit's `std`). Without it the crate is
-  `no_std` and needs only `alloc`, and it uses what the target enables at compile time, for
-  example with `-C target-feature=+aes,+avx2`. CI builds it for `aarch64-unknown-none`,
+  AVX2, VAES, AVX-512 F and VL, and GFNI on x86-64, and DIT (side-channel-toolkit's `std`). Without
+  it the crate is `no_std` and needs only `alloc`, and it uses what the target enables at compile
+  time, for example with `-C target-feature=+aes,+avx2`. CI builds it for `aarch64-unknown-none`,
   `thumbv7em-none-eabihf` and `x86_64-unknown-none`.
 * `constant-time`: Arm's DIT around key generation, signing, pre-signatures and their finalization,
-  and the comparison of secret keys without an early exit (`subtle`).
+  and the comparison of secret keys without an early exit (`subtle`). On x86-64 and x86 secret keys
+  compare without an early exit without the feature too.
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
-  temporaries, the overwriting of the stack after key generation and signing, and the SHAKE
-  sponge (`shake/zeroize`). Explicit calls (`Zeroize::zeroize`) and the `Zeroizing` encodings that
-  the API returns wipe either way.
+  temporaries, the overwriting of the stack after key generation and signing, and the SHAKE sponge
+  (`shake/zeroize`, and on x86-64, x86 and little-endian AArch64 the crate's own). Explicit calls
+  (`Zeroize::zeroize`) and the `Zeroizing` encodings that the API returns wipe either way.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
 * `signature`: the traits of the `signature` crate 3.0, re-exported as `quadric_mqom::signature`.
@@ -291,8 +487,12 @@ is off since it adds a dependency:
 `RUSTFLAGS='--cfg quadric_mqom_backend="portable"'` forces the bitsliced block cipher, the portable
 lane products and the one-at-a-time SHAKE (no SHA-3 instructions, no AVX2) on every target: a
 configuration of the final build, not a feature, so that no dependency can slow down every user of
-the crate. The outputs are the same, and CI runs the known answers and the constant-time check with
-it.
+the crate. On x86-64 it leaves the code of a processor with SSE2 alone, the baseline (the bitsliced
+cipher two states a register, the folding and the XORs on SSE2), without AES-NI. The outputs are the
+same, and CI runs the known answers and the constant-time check with it.
+`RUSTFLAGS='--cfg quadric_mqom_backend="avx2"'` keeps the AVX2 paths of x86-64 (with VAES on 256-bit
+registers) on processors that also have AVX-512 or GFNI, for their tests and for comparisons there,
+with the same outputs.
 
 The minimum Rust version is 1.95. A new minimum comes only in a minor release and only to a
 compiler stable for at least six months.
@@ -310,8 +510,9 @@ sponge of two lanes on 128-bit registers): the walks of the correlated trees of 
 advance a piece at a time together, and the window of the big tree hands on the groups of two
 repetitions at once. The opening derives again from the master seed (Algorithms 40 and 42), and the
 verifier expands the big tree along the opening (Algorithm 43). The PIOP reads each equation row by
-row from its PRG and applies it to every repetition at once: row j meets the 256 multiples of `x_j`,
-each public entry adding one of them into the sum of its column, and the sums of the columns give
+row from its PRG and applies it to every repetition at once: row j meets the 256 multiples of `x_j`
+(with GFNI, `x_j` itself and `VGF2P8MULB`), each public entry adding one of them into the sum of its
+column, and the sums of the columns give
 the same field elements as the sums of the rows, each a sum over the entries of the triangle taken
 in another order. A pass takes the equations whose sums fit in 16 KiB and derives their seeds as it
 begins, and the batching matrices Γ come a row at a time, from sponges in lockstep as well, four at
@@ -391,6 +592,100 @@ more where the equations are large.
 
 ## Performance
 
+Version 0.1.6 adds paths of AVX-512, GFNI and 512-bit VAES on x86-64 (the changelog lists them). On
+an AMD EPYC 9B14 (Zen 4, a Google Cloud c3d-standard-8 instance with nothing else running, Ubuntu
+26.04, rustc 1.100.1, gcc 15.2.0), per instance and operation the package's build, then 0.1.5 (from
+crates.io) and this version alternating call by call in one program, twice, then the package's build
+again, the medians of 60, 48 and 48 calls of each at levels 1, 3 and 5, pinned to one core whose
+sibling thread stayed idle, glibc's thresholds for `mmap` and for trimming the heap raised for all
+(2026-12-13, the program's lock with side-channel-toolkit 0.1.11 and keccak 0.2.3, which 0.1.5 takes
+for its SHAKE). In milliseconds, the means of this version's two medians and of the package's two,
+and the speed-ups from those of 0.1.5. The package's build is its fastest there:
+`-O3 -march=native -mtune=native` as the specification's Table 12, which picks its AVX-512 fields,
+its VAES on 512-bit registers with GFNI in the key schedules, and its AVX-512 Keccak. The code
+measured is this version's final one.
+
+| instance | keygen | sign | verify | speed-up over 0.1.5: keygen, sign, verify | the package's build: keygen, sign, verify | this crate's time over the package's |
+|---|---|---|---|---|---|---|
+| L1-gf2-shorter-ct | 0.0300 | 2.16 | 1.72 | 1.09, 1.55, 1.54 | 0.0376, 2.87, 2.29 | 0.80, 0.75, 0.75 |
+| L1-gf2-shorter-ot | 0.0299 | 3.89 | 3.95 | 1.09, 1.50, 1.48 | 0.0374, 4.56, 4.56 | 0.80, 0.85, 0.87 |
+| L1-gf16-short-ct | 0.0095 | 0.759 | 0.763 | 2.10, 1.79, 1.71 | 0.0132, 0.819, 1.16 | 0.72, 0.93, 0.66 |
+| L1-gf16-short-ot | 0.0095 | 0.956 | 1.02 | 2.11, 1.70, 1.63 | 0.0133, 1.05, 1.06 | 0.71, 0.91, 0.97 |
+| L1-gf16-fast-ct | 0.0127 | 0.287 | 0.249 | 1.87, 1.70, 1.74 | 0.0264, 0.271, 0.324 | 0.48, 1.06, 0.77 |
+| L1-gf16-fast-ot | 0.0127 | 0.303 | 0.289 | 1.89, 1.66, 1.72 | 0.0266, 0.352, 0.322 | 0.48, 0.86, 0.90 |
+| L3-gf2-shorter-ct | 0.368 | 8.28 | 7.68 | 1.14, 1.44, 1.38 | 0.449, 10.6, 9.61 | 0.82, 0.78, 0.80 |
+| L3-gf2-shorter-ot | 0.364 | 10.5 | 9.57 | 1.14, 1.45, 1.52 | 0.448, 12.0, 11.5 | 0.81, 0.88, 0.84 |
+| L3-gf16-short-ct | 0.0977 | 3.82 | 3.77 | 1.39, 1.49, 1.51 | 0.120, 5.33, 5.49 | 0.82, 0.72, 0.69 |
+| L3-gf16-short-ot | 0.0973 | 4.74 | 4.57 | 1.40, 1.54, 1.57 | 0.120, 6.61, 6.32 | 0.81, 0.72, 0.72 |
+| L3-gf16-fast-ct | 0.103 | 1.07 | 1.00 | 1.43, 1.59, 1.63 | 0.136, 1.41, 1.44 | 0.76, 0.76, 0.70 |
+| L3-gf16-fast-ot | 0.103 | 1.12 | 1.10 | 1.33, 1.65, 1.74 | 0.136, 1.52, 1.49 | 0.76, 0.74, 0.74 |
+| L5-gf2-shorter-ct | 0.628 | 12.2 | 12.1 | 1.03, 1.50, 1.49 | 0.736, 13.8, 15.2 | 0.85, 0.89, 0.80 |
+| L5-gf2-shorter-ot | 0.631 | 14.0 | 13.7 | 1.03, 1.56, 1.54 | 0.737, 16.2, 15.2 | 0.86, 0.86, 0.90 |
+| L5-gf16-short-ct | 0.165 | 5.79 | 5.78 | 1.33, 1.53, 1.52 | 0.193, 6.42, 7.48 | 0.85, 0.90, 0.77 |
+| L5-gf16-short-ot | 0.173 | 6.55 | 6.65 | 1.33, 1.59, 1.57 | 0.193, 7.92, 7.65 | 0.90, 0.83, 0.87 |
+| L5-gf16-fast-ct | 0.171 | 1.85 | 1.75 | 1.38, 1.70, 1.72 | 0.213, 2.18, 2.31 | 0.80, 0.85, 0.76 |
+| L5-gf16-fast-ot | 0.180 | 2.14 | 1.90 | 1.31, 1.68, 1.74 | 0.212, 2.74, 2.29 | 0.85, 0.78, 0.83 |
+
+Against 0.1.5, signing takes 0.56 to 0.70 times the time, verification 0.57 to 0.72 and key
+generation 0.47 to 0.97, with `constant-time` 0.56 to 0.70, 0.55 to 0.73 and 0.47 to 0.98, and in
+the low-memory mode (both built in it) 0.55 to 0.74, 0.56 to 0.74 and 0.91 to 1.01, with
+`constant-time` 0.55 to 0.71, 0.53 to 0.72 and 0.91 to 1.03 (key generation in that mode is mostly
+the AES of the equations' PRG, 0.1.5's code). This crate takes 0.72 to 1.06 times the time of the
+package's build for signing, 0.66 to 0.97 for verification and 0.48 to 0.90 for key generation, less
+in every cell but the signing of L1-gf16-fast-ct (1.06). The other paths, against 0.1.5 the same way
+(calls alternated in one program, the medians, every instance, the default features and
+`constant-time`, both modes), on an AMD EPYC of the Milan generation (Zen 3, a shared machine under
+heavy load, rustc 1.100.1, one pass) and on the Apple M4: with the EPYC's own paths (AVX2 and
+256-bit VAES) signing takes 0.76 to 0.97 times the time, verification 0.83 to 0.96 and key
+generation 0.89 to 1.00, in the low-memory mode 0.90 to 1.00, 0.89 to 1.00 and 0.93 to 1.05, key
+generation there above 1 in 12 of the 36 cells, up to 1.05 at level 1 and 1.01 at level 5. Measured
+again on the final code, key generation only, at load 133 to 150 (three passes of 1,000, 160 and 96
+calls), key generation in that mode takes 1.00 to 1.05 times 0.1.5's time at level 1, 0.93 to 0.97
+at level 3 and 0.92 to 1.01 at level 5. At level 1 the build with `constant-time`, whose code of key
+generation is the same, and builds with every function and loop aligned to 64 bytes take 1.00 to
+1.03 (geometric means 1.012 to 1.020, against 1.033 without `constant-time`), so up to 3 % there is
+code placement, and the key schedule of the public keys is not the cause (0.1.5's form of it moves
+these cells by -1.8 to +1.1 %). The 1 to 2 % left at level 1 is consistent with what a profile of
+round 4 on the AMD EPYC 9B14 (Zen 4, the AVX2 paths) showed, more time in the AES of the equations'
+PRG, whose code this version leaves as it was, but not shown to be that: its cause was not isolated.
+Without AVX2 (both built with `--cfg quadric_mqom_backend="portable"`, which leaves 0.1.5 the code
+of an x86-64 processor without AVX2, and with `--cfg keccak_backend="soft"`, the permutation that
+keccak 0.2.3 picks without AVX2) signing takes 0.84 to 0.96 times the time, verification 0.84 to
+0.95 and key generation 0.82 to 0.90. On 32-bit x86 (`i686-unknown-linux-gnu`, the same machine)
+they take 0.46 to 0.78, 0.48 to 0.77 and 0.34 to 0.54. On the Apple M4 (macOS 27.2.1, two passes of
+120, 48 and 32 calls and of 60, 24 and 16, the load average 2.2 to 3.8) they take 0.92 to 1.03, 0.91
+to 1.04 and 0.96 to 1.02: the GF(16)-fast instances sign and verify in 0.91 to 0.97 times the time
+at levels 3 and 5 and in 0.95 to 0.99 at level 1, the others in 0.96 to 1.04, the two passes of a
+cell 0.005 apart at the median and at most 0.076. The code of AArch64 differs from 0.1.5's in SHAKE
+of one call (side channels) and in code shared with x86 that this version restructured there: the
+XORs of byte strings and the sums of words in functions of their own (plain loops on AArch64), and
+the expansion of the equations with its layout by rows for GFNI (unused on AArch64). Of the 408
+functions of the release library for Linux (`constant-time`, the default mode) 325 have the
+instructions of 0.1.5's, 52 the same ones in another order or with other operands, 25 others (8 of
+them SHAKE's own functions), and 6 are new (SHAKE's two permutations among them). What each change
+costs on the M4 was not measured. In either mode no call of any instance takes more heap than with
+0.1.5 (0.44 to 1.00 times its peak by default, 0.73 to 1.00 in the low-memory mode, a counting
+allocator, measured before the AVX2 folding of key generation and the XORs' last words, which
+allocate nothing), and on the AMD EPYC 9B14 signing used at most 6,880 bytes of stack (0.1.5:
+6,936), a pre-signature 6,944 (7,032), its completion 5,176 (4,752), verification 6,720 (6,776) and
+key generation 4,752 (4,960), in the low-memory mode 8,672 (8,600), 8,736 (8,664), 4,936 (4,752),
+8,800 (8,696) and 5,472 (6,304) (side-channel-toolkit's `stack_depth`, without `zeroize`, the most
+of three fresh threads, measured before those changes too).
+
+The instruction audit's changes (side channels), against the code before them, alternating call by
+call in one program as above (all 18 instances, 60, 24 and 16 calls at levels 1, 3 and 5, two
+passes, the minima): on the AMD EPYC 9B14 (AVX-512, GFNI and VAES paths) key generation took 0.99 to
+1.01 times the time (the geometric mean 1.001), signing 0.96 to 1.06 (0.998) and verification 0.97
+to 1.07 (1.007), and in the low-memory mode 1.00 to 1.05 (1.016), 0.98 to 1.05 (1.005) and 0.98 to
+1.05 (1.007), above 1.03 only at level 1: signing and verification over GF(2) (1.04 to 1.07, the
+last bytes of the folding XORed a byte at a time, now a word) and in the low-memory mode key
+generation over GF(16) (1.04 to 1.05). On the AMD EPYC of the Milan generation key generation took
+0.99 to 1.02 times the time (1.002). The portable path, slower than 0.1.5's after those changes (at
+level 1 1.01 to 1.15 times its time on x86-64, 1.63 to 1.89 on i686: the barriers kept the 64-bit
+words of i686's bitsliced cipher in pairs of 32-bit registers, and the cipher is 80 to 90 % of the
+instructions of that path), runs the cipher on SSE2 two states a register on i686 too and its
+ShiftRows by `PMULLW` and `PMULHUW`, and is faster than 0.1.5's on both (above).
+
 Version 0.1.5 leaves the time of the default build as it was: on the Apple M4 it signs in 0.99 to
 1.01 times the time of 0.1.4 and verifies in 0.99 to 1.02 times (the means of eight runs' medians of
 21 calls, the builds alternated, 1-minute load average 2.5 to 3.3, 2026-12-12) and generates keys in
@@ -423,6 +718,7 @@ the mean of their calls over 2 s (at most 5,000 calls). Two runs of each, altern
 (C, 0.1.3, 0.1.4, 0.1.4, 0.1.3, C, all from one directory), measured on 2026-12-10.
 
 | instance | keygen | sign | verify | speed-up over 0.1.3: keygen, sign, verify | the package's build: keygen, sign, verify | this crate's time over the package's |
+|---|---|---|---|---|---|---|
 | L1-gf2-shorter-ct | 0.026 | 2.02 | 1.49 | 3.26, 1.66, 1.91 | 0.038, 2.61, 2.02 | 0.68, 0.77, 0.74 |
 | L1-gf2-shorter-ot | 0.026 | 3.30 | 3.30 | 3.25, 2.12, 2.14 | 0.037, 4.90, 4.38 | 0.69, 0.67, 0.76 |
 | L1-gf16-short-ct | 0.011 | 0.82 | 0.79 | 3.97, 1.94, 1.94 | 0.015, 0.84, 0.79 | 0.73, 0.97, 1.00 |

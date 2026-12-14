@@ -72,15 +72,80 @@ fn xor_psi(out: &mut [u8], seeds: &[u8], lambda: usize) {
     }
 }
 
-/// [`xor_psi`] with halves of `H` bytes, unrolled.
+/// [`xor_psi`] with halves of `H` bytes, unrolled. On x86-64 a register a half of 16 bytes
+/// (`PXOR` in assembly), other halves by words in general registers ([`word`]).
 fn xor_psi_halves<const H: usize>(out: &mut [u8], seeds: &[u8]) {
     let out = out.as_chunks_mut::<H>().0.as_chunks_mut::<2>().0;
     let seeds = seeds.as_chunks::<H>().0.as_chunks::<2>().0;
     for (o, [l, r]) in out.iter_mut().zip(seeds) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if H == 16 {
+            // a register a half (`PXOR` in assembly, `crate::x86::v128`)
+            use crate::x86::v128;
+            use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+            // SAFETY: sixteen bytes each (H), unaligned loads and stores, SSE2 in the target.
+            unsafe {
+                let l0 = _mm_loadu_si128(l.as_ptr().cast());
+                let r0 = _mm_loadu_si128(r.as_ptr().cast());
+                let o0 = _mm_loadu_si128(o[0].as_ptr().cast());
+                let o1 = _mm_loadu_si128(o[1].as_ptr().cast());
+                _mm_storeu_si128(o[0].as_mut_ptr().cast(), v128::xor(o0, v128::xor(l0, r0)));
+                _mm_storeu_si128(o[1].as_mut_ptr().cast(), v128::xor(o1, l0));
+            }
+            continue;
+        }
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        ))]
+        for w in (0..H).step_by(8) {
+            let (l, r) = (word(l, w), word(r, w));
+            let (o0, o1) = (word(&o[0], w), word(&o[1], w));
+            put(&mut o[0], w, o0 ^ l ^ r);
+            put(&mut o[1], w, o1 ^ l);
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        )))]
         for i in 0..H {
             o[0][i] ^= l[i] ^ r[i];
             o[1][i] ^= l[i];
         }
+    }
+}
+
+/// The word of the half `a` at byte `w`: eight bytes, or the last four of a 12-byte half, in a
+/// general register (`crate::barrier::opaque`). Left to it, LLVM vectorizes the XORs of the halves,
+/// with `VXORPS` where the target has AVX, `SHUFPS` and `XORPD` for 12-byte halves and
+/// `VPSCATTERQQ` with AVX-512, none of them on Intel's list of data-operand-independent-timing
+/// instructions.
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    target_arch = "x86"
+))]
+#[inline(always)]
+fn word<const H: usize>(a: &[u8; H], w: usize) -> u64 {
+    if H - w >= 8 {
+        crate::barrier::opaque(u64::from_ne_bytes(a[w..w + 8].try_into().expect("8")))
+    } else {
+        crate::barrier::opaque(u64::from(u32::from_ne_bytes(
+            a[w..w + 4].try_into().expect("4"),
+        )))
+    }
+}
+
+/// Stores the word `v` of the half `a` at byte `w`, as [`word`].
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    target_arch = "x86"
+))]
+#[inline(always)]
+fn put<const H: usize>(a: &mut [u8; H], w: usize, v: u64) {
+    if H - w >= 8 {
+        a[w..w + 8].copy_from_slice(&v.to_ne_bytes());
+    } else {
+        a[w..w + 4].copy_from_slice(&(v as u32).to_ne_bytes());
     }
 }
 
@@ -113,9 +178,8 @@ pub(crate) fn ct_expand(
     let lambda = params.lambda();
     let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, 0));
     encrypt_ff(&cipher, mseed, &mut tree[2 * lambda..3 * lambda]);
-    for b in 0..lambda {
-        tree[3 * lambda + b] = tree[2 * lambda + b] ^ delta[b];
-    }
+    let (left, right) = tree.split_at_mut(3 * lambda);
+    crate::xor::xor_to(&mut right[..lambda], &left[2 * lambda..], &delta[..lambda]);
     for j in 1..params.log2_n() as usize {
         let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
         derive_level(&cipher, tree, 1 << j, 1 << (j + 1), lambda, scratch);
@@ -165,12 +229,49 @@ fn derive_level(
 /// The children pairs `l ‖ l ⊕ parent` into `children`, with `l = Enc(parent) ⊕ ψ(parent)` from
 /// the encryptions `enc` and `ψ(a ‖ b) = (a ⊕ b) ‖ a`, over halves of `H` bytes (λ/2) as
 /// [`xor_psi_halves`], which LLVM vectorizes for halves of 8 and 12 bytes. Halves of 16 bytes
-/// (λ = 32) it kept byte by byte, so those go a 64-bit word at a time.
+/// (λ = 32) it kept byte by byte, so those go a 64-bit word at a time. On x86-64 halves of 16
+/// bytes go a register each (`PXOR` in assembly), the others by words in general registers
+/// ([`word`]).
 fn spread<const H: usize>(children: &mut [u8], enc: &[u8], parents: &[u8]) {
     let es = enc.as_chunks::<H>().0.as_chunks::<2>().0;
     let ps = parents.as_chunks::<H>().0.as_chunks::<2>().0;
     let cs = children.as_chunks_mut::<H>().0.as_chunks_mut::<4>().0;
     for ((c, [el, eh]), [pl, ph]) in cs.iter_mut().zip(es).zip(ps) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if H == 16 {
+            // a register a half (`PXOR` in assembly, `crate::x86::v128`)
+            use crate::x86::v128;
+            use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128};
+            // SAFETY: sixteen bytes each (H), unaligned loads and stores, SSE2 in the target.
+            unsafe {
+                let el = _mm_loadu_si128(el.as_ptr().cast());
+                let eh = _mm_loadu_si128(eh.as_ptr().cast());
+                let pl = _mm_loadu_si128(pl.as_ptr().cast());
+                let ph = _mm_loadu_si128(ph.as_ptr().cast());
+                let x = v128::xor(pl, ph);
+                _mm_storeu_si128(c[0].as_mut_ptr().cast(), v128::xor(el, x));
+                _mm_storeu_si128(c[1].as_mut_ptr().cast(), v128::xor(eh, pl));
+                _mm_storeu_si128(c[2].as_mut_ptr().cast(), v128::xor(el, ph));
+                _mm_storeu_si128(c[3].as_mut_ptr().cast(), v128::xor(eh, x));
+            }
+            continue;
+        }
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            target_arch = "x86"
+        ))]
+        {
+            for w in (0..H).step_by(8) {
+                let (el, eh, pl, ph) = (word(el, w), word(eh, w), word(pl, w), word(ph, w));
+                let x = pl ^ ph;
+                put(&mut c[0], w, el ^ x);
+                put(&mut c[1], w, eh ^ pl);
+                put(&mut c[2], w, el ^ ph);
+                put(&mut c[3], w, eh ^ x);
+            }
+            continue;
+        }
+        #[allow(unreachable_code)]
         if H == 16 {
             for w in (0..H).step_by(8) {
                 let word = |a: &[u8; H]| u64::from_ne_bytes(a[w..w + 8].try_into().expect("8"));
@@ -216,7 +317,8 @@ pub(crate) fn ct_open(
         let cipher = tweaked_cipher(params, salt, sel::DERIVE, index_identifier(e, j));
         encrypt_ff(&cipher, &parent, &mut left);
         // right = left ⊕ hidden, where hidden is δ at the root and the parent below it
-        let right: Vec<u8> = left.iter().zip(&hidden).map(|(l, h)| l ^ h).collect();
+        let mut right = left.clone();
+        crate::xor::xor_in(&mut right, &hidden);
         let slot = &mut path[(log2_n - 1 - j) * lambda..(log2_n - j) * lambda];
         if (lidx >> (log2_n - 1 - j)) & 1 == 1 {
             slot.copy_from_slice(&left);
@@ -557,9 +659,7 @@ impl BigTree {
                 let mut left = wipe::Scratch::zeroed(lambda);
                 encrypt_ff(&cipher, &node, &mut left);
                 let mut right = wipe::Scratch::zeroed(lambda);
-                for ((r, l), p) in right.iter_mut().zip(left.iter()).zip(node.iter()) {
-                    *r = l ^ p;
-                }
+                crate::xor::xor_to(&mut right, &left, &node);
                 stack.push((2 * k + 1, right));
                 stack.push((2 * k, left));
             }
@@ -827,9 +927,7 @@ impl<'a> CtWalk<'a> {
                     (1, Some(delta)) => delta,
                     _ => parent,
                 };
-                for ((o, l), p) in out.iter_mut().zip(left.iter()).zip(other) {
-                    *o = l ^ p;
-                }
+                crate::xor::xor_to(out, left, &other[..lambda]);
             }
         }
         // the piece below path[d], level by level, as ct_expand and ct_partially_expand do
@@ -994,9 +1092,7 @@ impl BigTree {
                     encrypt_ff(&cipher, parent, left);
                     out.copy_from_slice(left);
                 } else {
-                    for ((o, l), p) in out.iter_mut().zip(left.iter()).zip(parent) {
-                        *o = l ^ p;
-                    }
+                    crate::xor::xor_to(out, left, &parent[..lambda]);
                 }
             }
             // the piece's root out of the path buffer, which the piece's derivation borrows

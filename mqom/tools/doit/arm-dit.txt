@@ -1,0 +1,137 @@
+# The A64 instructions that the audit's --aarch64 mode admits on secrets: every mnemonic of the
+# crate's AArch64 builds (rustc 1.100.1, both targets, both memory modes, the release build and fat
+# LTO, read on 2026-12-13) whose every form there is one that the Arm Architecture Reference Manual
+# (DDI 0487 M.d) calls "a data-independent-time instruction" (B1.5.6, About PSTATE.DIT, and the
+# Operational information of each instruction), as LLVM spells it, an alias for the instruction it
+# stands for (the pages of the aliases describe the instruction itself). The sections are the
+# manual's. Not on it, and decided by the tool: the branches and calls, the system instructions
+# (MRS, MSR, DMB, DSB, ISB, SB, BRK and the hints), ADR, ADRP, MOVZ, MOVN, MOVI, MVNI and the
+# immediates of MOV and FMOV (no data), the loads of literals (constants of the code), and FMOV in
+# every other form (C7.2.155 to C7.2.158, outside DIT). Every other mnemonic is a finding unless
+# policy.json's exceptions name it at its place: UDIV (C6.2.490), CAS and SWP (C6.2.51, C6.2.467,
+# C6.2.468) are outside DIT. A mnemonic that the compiler starts to use fails until someone reads
+# its description and adds it here.
+ADD        # C6.2.4, C6.2.5, C6.2.6, C7.2.2
+ADDP       # C7.2.4, C7.2.5
+ADDS       # C6.2.9, C6.2.10, C6.2.11
+AESE       # C7.2.8
+AESMC      # C7.2.10
+AND        # C6.2.14, C6.2.15, C7.2.11
+ANDS       # C6.2.16, C6.2.17
+ASR        # C6.2.21, C6.2.355
+BCAX       # C7.2.12
+BFI        # C6.2.39
+BFXIL      # C6.2.39
+BIC        # C6.2.41, C7.2.21, C7.2.22
+BICS       # C6.2.42
+BIF        # C7.2.23
+BIT        # C7.2.24
+BSL        # C7.2.25
+CCMN       # C6.2.79, C6.2.80
+CCMP       # C6.2.81, C6.2.82
+CINC       # C6.2.141
+CLZ        # C6.2.91, C7.2.27
+CMEQ       # C7.2.28, C7.2.29
+CMGT       # C7.2.32, C7.2.33
+CMHI       # C7.2.34
+CMLT       # C7.2.37
+CMN        # C6.2.9, C6.2.10, C6.2.11
+CMP        # C6.2.463, C6.2.464, C6.2.465
+CMTST      # C7.2.38
+CNEG       # C6.2.143
+CSEL       # C6.2.138
+CSET       # C6.2.141
+CSETM      # C6.2.142
+CSINC      # C6.2.141
+CSINV      # C6.2.142
+DUP        # C7.2.40, C7.2.41
+EOR        # C6.2.155, C6.2.156, C7.2.43
+EOR3       # C7.2.42
+EXT        # C7.2.44
+EXTR       # C6.2.160
+LD1        # C7.2.204, C7.2.205
+LD1R       # C7.2.206
+LD2        # C7.2.207, C7.2.208
+LD4        # C7.2.213, C7.2.214
+LDADD      # C6.2.180
+LDADDAB    # C6.2.181
+LDADDAL    # C6.2.180
+LDADDL     # C6.2.180
+LDAPR      # C6.2.183
+LDAPUR     # C6.2.186, C7.2.217
+LDAPURB    # C6.2.187
+LDP        # C6.2.214, C7.2.229
+LDR        # C6.2.216, C6.2.218, C7.2.230, C7.2.232
+LDRB       # C6.2.220, C6.2.221
+LDRH       # C6.2.222, C6.2.223
+LDRSB      # C6.2.224, C6.2.225
+LDRSH      # C6.2.226, C6.2.227
+LDRSW      # C6.2.228, C6.2.230
+LDUR       # C6.2.259, C7.2.235
+LDURB      # C6.2.260
+LDURH      # C6.2.261
+LDURSB     # C6.2.262
+LSL        # C6.2.271, C6.2.487
+LSR        # C6.2.274, C6.2.487
+MADD       # C6.2.275
+MLS        # C7.2.240, C7.2.241
+MNEG       # C6.2.291
+MOV        # C6.2.4, C6.2.5, C6.2.6, C6.2.301, C6.2.302, C7.2.2, C7.2.40, C7.2.41, C7.2.202,
+           # C7.2.203, C7.2.255, C7.2.256, C7.2.430
+MOVK       # C6.2.283
+MSUB       # C6.2.291
+MUL        # C6.2.275, C7.2.248, C7.2.249
+MVN        # C6.2.300, C7.2.253, C7.2.254
+NEG        # C6.2.456, C6.2.457, C6.2.458, C7.2.252, C7.2.392
+ORN        # C6.2.300, C7.2.254
+ORR        # C6.2.301, C6.2.302, C7.2.255, C7.2.256
+PMUL       # C7.2.257
+PMULL      # C7.2.258
+RAX1       # C7.2.260
+RBIT       # C6.2.321, C7.2.261
+REV        # C6.2.342
+REV64      # C6.2.342, C7.2.264
+ROR        # C6.2.160, C6.2.349
+SBFX       # C6.2.355
+SHL        # C7.2.298
+SHRN       # C7.2.300
+SMADDL     # C6.2.369
+ST1        # C7.2.365, C7.2.366
+ST2        # C7.2.367, C7.2.368
+ST4        # C7.2.371, C7.2.372
+STLRB      # C6.2.403
+STLURB     # C6.2.407
+STP        # C6.2.414, C7.2.386
+STR        # C6.2.415, C6.2.416, C7.2.387, C7.2.388
+STRB       # C6.2.417, C6.2.418
+STRH       # C6.2.419, C6.2.420
+STUR       # C6.2.446, C7.2.391
+STURB      # C6.2.447
+STURH      # C6.2.448
+SUB        # C6.2.456, C6.2.457, C6.2.458, C7.2.392
+SUBS       # C6.2.463, C6.2.464, C6.2.465
+SXTB       # C6.2.355
+SXTW       # C6.2.355
+TBL        # C7.2.397
+TST        # C6.2.16, C6.2.17
+UADDW      # C7.2.409
+UBFIZ      # C6.2.487
+UBFX       # C6.2.487
+UMADDL     # C6.2.491
+UMAXP      # C7.2.420
+UMOV       # C7.2.430
+UMULH      # C6.2.498
+UMULL      # C6.2.491, C7.2.431, C7.2.432
+UMULL2     # C7.2.431, C7.2.432
+USHL       # C7.2.449
+USHLL      # C7.2.450
+USHLL2     # C7.2.450
+USHR       # C7.2.451
+USRA       # C7.2.454
+USUBW2     # C7.2.456
+UZP1       # C7.2.458
+UZP2       # C7.2.459
+XAR        # C7.2.460
+XTN        # C7.2.461
+ZIP1       # C7.2.462
+ZIP2       # C7.2.463
