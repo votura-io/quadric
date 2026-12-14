@@ -236,7 +236,7 @@ pub(crate) fn deinterleave(ell: usize, elems: &[u8], count: usize, out: &mut [u8
 /// elements from three loads), 16 by `LD3` on NEON, none elsewhere.
 fn deinterleave3(elems: &[u8], count: usize, out: &mut [u8], stride: usize) -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if has_x86_feature!("avx2") {
+    if crate::simd::avx2_allowed() {
         // SAFETY: AVX2 is present
         return unsafe { deinterleave3_avx2(elems, count, out, stride) };
     }

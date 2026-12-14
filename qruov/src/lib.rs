@@ -78,12 +78,49 @@
 //! has them (`AESE` on AArch64, AES-NI on x86-64, detected at run time with the feature `std`), and
 //! with the `aes` crate elsewhere. With the feature `constant-time`, key generation and signing run
 //! with Arm's DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret
-//! keys compare without an early exit. Every instruction that the AArch64 release build applies to
+//! keys compare without an early exit. Every instruction that the AArch64 release builds apply to
 //! secrets is one that DIT covers (DDI 0487 M.d): the dot products are NEON code whose sums leave
 //! the vector registers by `UMOV` (assembly) and the multipliers of the row operations enter them
 //! from memory, rather than by `FMOV`, the masks of the echelon form pass through optimization
-//! barriers, and two scalar reductions end with [`ct::Mask`](side_channel_toolkit::ct::Mask), both
-//! of which keep the compiler from turning them into branches.
+//! barriers, two scalar reductions end with [`ct::Mask`](side_channel_toolkit::ct::Mask), both of
+//! which keep the compiler from turning them into branches, and the products of the ring on
+//! secrets pass optimization barriers too, which keep them in general-purpose registers (with fat
+//! LTO the compiler had vectorized them, moving secret products into vector registers by `FMOV`).
+//! The `FMOV` left in the functions on secrets move public values (the field's constant ⌊2^16/q⌋,
+//! the key schedule of the public seed, the outcome of decoding's check), and every `UDIV` divides
+//! public values. The repository's audit checks this too (`tools/doit/audit.py --aarch64`, below).
+//!
+//! On x86-64 the feature `constant-time` plays the part of DIT: with it, every instruction that
+//! the code applies to secrets is on Intel's list of data-operand-independent-timing instructions,
+//! or a move or zeroing idiom that the audit admits as the listed ones (`VMOVUPS`, `VMOVAPS`, the
+//! zeroing `VXORPS`, and `MOVSD` to and from memory on i686 without AVX, see the README), in the
+//! AVX2 paths and in those of AVX-512 (detected at run time with the feature `std`). Intel
+//! describes that timing on the processors that enumerate its DOIT mode (Ice Lake and later) only
+//! with that mode enabled, which privileged software sets and this crate does not check, and lets
+//! software assume it on the processors before. The AVX2 code runs on both kinds, and so does the
+//! AVX-512 code (F, BW and VL: Skylake-SP, Cascade Lake and Cooper Lake have them). The list says
+//! nothing of AMD's processors. Without the feature the code on secrets has no branch and no
+//! address that depends on them either, but takes `VPDPBUSD` (AVX-512 VNNI) for its products of
+//! bytes where the processor has it (key generation's products by S' and signing's by the vinegar
+//! variables), an instruction not on that list, whose timing Intel does not describe. The
+//! instructions not on the list in the other code serve public values only: `VPDPBUSD` in the dot
+//! products of verification, `VPCOMPRESSB` and `VPEXPANDB` (VBMI2) in the rejection sampling of P1,
+//! P2 and verification's hash. The repository's audit (`tools/doit/audit.py`) checks this in
+//! twenty release builds, x86-64 for six target processors (`-C target-cpu=x86-64`,
+//! `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4`, `sapphirerapids`), i686 for three (the
+//! default, `znver3`, `haswell`) and x86-64 for the default processor with one codegen unit and
+//! fat LTO, each with and without `constant-time`, and against Arm's list in eight (Linux and
+//! macOS, with Cargo's release profile and with fat LTO, each with and without `constant-time`), of
+//! a driver that calls every operation on secrets from a crate of its own, at the versions of the
+//! repository's `Cargo.lock`: where target features let the compiler choose other instructions on
+//! secrets, optimization barriers keep it from those not on the list (`VPDPWSSD` fused from
+//! `VPMADDWD` and an addition, `VPERMT2B`, `VPCMPD`, `VPMINSD`, `BEXTR` and more, seen in builds of
+//! rustc 1.100.1), and SHAKE256, which the secret seeds go through, is a sponge of this crate's own
+//! with its own permutation. Those builds are clean. Other feature sets, builds without `std` with
+//! target features, the backends of `--cfg quadric_qruov_backend`, other profiles (thin LTO, fat
+//! LTO with other target processors), processors, compilers or versions of the dependencies, and
+//! operations the driver does not call are not audited. Valgrind cannot run AVX-512 code and hides
+//! it from the program, so `tests/ctgrind.rs` (below) checks the AVX2 paths there.
 //!
 //! The secrets (the seed, S', the system, the solution) are wiped on drop, and key generation and
 //! signing overwrite the stack below their frames, with the feature `zeroize`, on by default
@@ -129,10 +166,12 @@
 //!
 //! # `no_std`
 //!
-//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library,
-//! which detects the AES instructions and DIT at run time. Without `std` the crate is `no_std`
-//! and uses only what the target enables at compile time, for example with
-//! `-C target-feature=+aes` or `-C target-cpu=native`.
+//! The crate needs `alloc` and, with the feature `std` (on by default), the standard library, which
+//! detects the AES instructions, AVX2, AVX-512, BMI1 and BMI2 and DIT at run time. Without `std`
+//! the crate is `no_std` and uses only what the target enables at compile time, for example AES-NI
+//! with `-C target-feature=+aes`, or the vector code with `-C target-cpu=x86-64-v3` (AVX2) and up.
+//! The instruction audit (see Side channels) builds with `std`, so it has not seen what the
+//! compiler makes of such a build.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -180,7 +219,6 @@ macro_rules! has_aarch64_feature {
 }
 
 use rand_core::CryptoRng;
-use shake::XofReader;
 use side_channel_toolkit::{ctgrind, wipe};
 #[cfg(feature = "constant-time")]
 use subtle::ConstantTimeEq;
@@ -188,6 +226,7 @@ use subtle::ConstantTimeEq;
 use zeroize::ZeroizeOnDrop;
 use zeroize::{Zeroize, Zeroizing};
 
+mod barrier;
 mod emi;
 mod field;
 mod keccak;
@@ -324,7 +363,7 @@ impl PublicKey {
         };
         let seed_pk = self.seed_pk();
         let mu = message_representative(&seed_pk, msg);
-        let t = salted_hash(params, &mu, salt, sample::public);
+        let t = salted_hash(params, &mu, salt, public_sampler);
         qr::evaluate(params, &seed_pk, &p3, &s) == t[..]
     }
 
@@ -348,7 +387,7 @@ impl PublicKey {
         let mut bytes = Vec::with_capacity(params.expanded_pk_bytes());
         bytes.extend_from_slice(&self.bytes[..SEED_PK_BYTES]);
         bytes.extend_from_slice(&p3);
-        let mut expander = qr::Expander::new(params, &self.seed_pk());
+        let mut expander = qr::Expander::new(params, &self.seed_pk(), simd::Simd::detect());
         for eq in 0..params.m() {
             bytes.extend_from_slice(expander.p1_coeffs(eq));
         }
@@ -458,7 +497,7 @@ impl ExpandedPublicKey {
         let (p1, p2) = rest.split_at(m * n1);
         let seed_pk: [u8; SEED_PK_BYTES] = seed_pk.try_into().expect("16 bytes");
         let mu = message_representative(&seed_pk, msg);
-        let t = salted_hash(params, &mu, salt, sample::public);
+        let t = salted_hash(params, &mu, salt, public_sampler);
         let mut stored = qr::Stored { p1, p2, n1, n2 };
         qr::evaluate_with(params, &mut stored, p3, &s) == t[..]
     }
@@ -535,18 +574,24 @@ fn message_representative(seed_pk: &[u8; SEED_PK_BYTES], msg: &[u8]) -> [u8; 64]
 }
 
 /// `Hash(µ, ρ)` (Algorithm 9): m elements from τ_m bytes of `SHAKE256(µ ‖ ρ)`, with the sampler
-/// given.
+/// given ([`public_sampler`] in verification, `sample::secret` in signing).
 fn salted_hash(
     params: &Params,
     mu: &[u8; 64],
     salt: &[u8],
-    sampler: fn(&mut [u8], usize, u8),
+    sampler: impl FnOnce(&mut [u8], usize, u8),
 ) -> wipe::SecretVec<u8> {
     let mut t = wipe::SecretVec::from_vec(vec![0u8; params.tau_m()]);
     prg::shake256(&[&mu[..], salt], &mut t);
     sampler(&mut t, params.m(), params.q() as u8);
     t.truncate(params.m());
     t
+}
+
+/// The sampler of public bytes with its code for this processor, for [`salted_hash`] in
+/// verification.
+fn public_sampler(buf: &mut [u8], n: usize, q: u8) {
+    sample::public(buf, n, q, sample::PublicCode::of(simd::Simd::detect()));
 }
 
 /// `m` elements from τ bytes of `SHAKE256(seed)` (the package's expansion of a random seed of
@@ -1001,8 +1046,8 @@ pub fn keygen_from_randomness(params: &Params, seed_sk: &[u8]) -> Result<KeyPair
 /// The bytes of stack that key generation and signing overwrite below their frames once they
 /// return, with the feature `zeroize` ([`wipe::wipe_stack`]): 2.4 times the deepest that
 /// side-channel-toolkit's `stack_depth` measures (the test `stack_wipe_covers_the_frames`, which
-/// fails within 8 KiB of it), 13,672 bytes for key generation of qruov1q127l10v540m60aes on x86-64
-/// with AVX2 (whose transform holds a table of 8.8 KB) and 5,056 on AArch64.
+/// fails within 8 KiB of it), 13,536 bytes for key generation of qruov1q127l10v540m60aes on x86-64
+/// (whose transform holds a table of 8.8 KB) and 5,056 on AArch64 (0.1.4).
 const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]

@@ -1,0 +1,930 @@
+{
+ "aarch64-linux/default": {
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division udiv": 3
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division udiv": 2,
+   "fmov to general": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division udiv": 5
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 3
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 2
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::neon::combine": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::emi::public_p3": {
+   "division udiv": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::field::mul_rows_of::with_dotprod": {
+   "division udiv": 3
+  },
+  "quadric_qruov::keccak::streams": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division udiv": 8
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  }
+ },
+ "aarch64-linux/constant-time": {
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division udiv": 3
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division udiv": 2,
+   "fmov to general": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division udiv": 5
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 3
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 2
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::neon::combine": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::emi::public_p3": {
+   "division udiv": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::field::mul_rows_of::with_dotprod": {
+   "division udiv": 3
+  },
+  "quadric_qruov::keccak::streams": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division udiv": 8
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  },
+  "side_channel_toolkit::dit::aarch64::read": {
+   "system mrs": 1
+  },
+  "side_channel_toolkit::dit::aarch64::set": {
+   "system msr": 1
+  },
+  "side_channel_toolkit::dit::aarch64::write": {
+   "system msr": 1
+  }
+ },
+ "aarch64-darwin/default": {
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u8>, core::slice::iter::Iter<u8>>, quadric_qruov::sign_with<<quadric_qruov::ExpandedSecretKey>::sign_inner::{closure#0}>::{closure#0}::{closure#0}>>>::from_iter": {
+   "fmov to vector": 2
+  },
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division udiv": 3
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division udiv": 2,
+   "fmov to general": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division udiv": 5
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 6
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 2
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::neon::combine": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::emi::public_p3": {
+   "division udiv": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keccak::streams": {
+   "division udiv": 1
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division udiv": 9
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  }
+ },
+ "aarch64-darwin/constant-time": {
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u8>, core::slice::iter::Iter<u8>>, quadric_qruov::sign_with<<quadric_qruov::ExpandedSecretKey>::sign_inner::{closure#0}>::{closure#0}::{closure#0}>>>::from_iter": {
+   "fmov to vector": 2
+  },
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division udiv": 3
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division udiv": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division udiv": 2,
+   "fmov to general": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division udiv": 5
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "fmov to vector": 4,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 6
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 2
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::neon::combine": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::emi::public_p3": {
+   "division udiv": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keccak::streams": {
+   "division udiv": 1
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division udiv": 9
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division udiv": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  }
+ },
+ "aarch64-linux-lto/default": {
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "division udiv": 8,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 3
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::field::mul_rows_of::with_dotprod": {
+   "division udiv": 3
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "division udiv": 2,
+   "fmov to general": 2
+  }
+ },
+ "aarch64-linux-lto/constant-time": {
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "division udiv": 8,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 3
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::field::mul_rows_of::with_dotprod": {
+   "division udiv": 3
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "division udiv": 2,
+   "fmov to general": 2
+  },
+  "side_channel_toolkit::dit::aarch64::read": {
+   "system mrs": 1
+  },
+  "side_channel_toolkit::dit::aarch64::set": {
+   "system msr": 1
+  },
+  "side_channel_toolkit::dit::aarch64::write": {
+   "system msr": 1
+  }
+ },
+ "aarch64-darwin-lto/default": {
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "division udiv": 8,
+   "fmov to general": 1,
+   "fmov to vector": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 6
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7,
+   "fmov to general": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "division udiv": 2,
+   "fmov to general": 2
+  }
+ },
+ "aarch64-darwin-lto/constant-time": {
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division udiv": 2,
+   "fmov to vector": 4,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division udiv": 2,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "division udiv": 8,
+   "fmov to general": 1,
+   "fmov to vector": 4,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division udiv": 6
+  },
+  "<quadric_qruov::field::Field>::new": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division udiv": 2
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division udiv": 1
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division udiv": 1
+  },
+  "quadric_qruov::canonicalize": {
+   "fmov to vector": 1
+  },
+  "quadric_qruov::emi::interleave_planes": {
+   "division udiv": 1
+  },
+  "quadric_qruov::emi::products_of_keygen": {
+   "division udiv": 7,
+   "fmov to general": 1
+  },
+  "quadric_qruov::expand_sk": {
+   "division udiv": 2
+  },
+  "quadric_qruov::keygen_inner": {
+   "division udiv": 1,
+   "system mrs": 1,
+   "system msr": 3
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division udiv": 1,
+   "fmov to vector": 2
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division udiv": 1
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "division udiv": 2,
+   "fmov to general": 2
+  }
+ }
+}

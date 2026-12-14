@@ -583,7 +583,20 @@ impl Emi {
             }
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             _ => neon::combine_pair(self, w, batch, input, in_stride, plus, minus),
-            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2",
+                not(quadric_qruov_backend = "portable")
+            ))]
+            _ => sse2::combine_pair(self, w, batch, input, in_stride, plus, minus),
+            #[cfg(not(any(
+                all(target_arch = "aarch64", target_feature = "neon"),
+                all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2",
+                    not(quadric_qruov_backend = "portable")
+                )
+            )))]
             _ => portable::combine_pair(self, w, batch, input, in_stride, plus, minus),
         }
     }
@@ -1019,6 +1032,14 @@ mod portable {
     }
 
     /// [`super::Emi::combine_pair`] in portable code, the even and the odd sums on 16 lanes each.
+    /// Not on x86 and x86-64, where the vectorizer chose instructions not on Intel's list for it
+    /// (`INSERTQ`, `SHUFPS`, `VMOVW`): [`super::sse2::combine_pair`] there, but with
+    /// `--cfg quadric_qruov_backend="portable"`, which the audit does not cover.
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_qruov_backend = "portable")
+    )))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine_pair(
         emi: &Emi,
@@ -1074,6 +1095,96 @@ mod portable {
             {
                 *p = below_q(e + o) as u8;
                 *m = below_q(e + q - o) as u8;
+            }
+        }
+    }
+}
+
+/// [`Emi::combine_pair`] on x86-64 without AVX2 and on 32-bit x86 with SSE2 (but with
+/// `--cfg quadric_qruov_backend="portable"`): the sums and the folds of the portable code on two
+/// registers of eight 16-bit lanes, by the SSE2 instructions named (`PUNPCKLBW`, `PUNPCKHBW`,
+/// `PMULLW`, `PADDW`, `PAND`, `PSRLW`, `PSUBW`, `PCMPGTW`, `PACKUSWB`), all on Intel's list.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_qruov_backend = "portable")
+))]
+mod sse2 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        __m128i, _mm_add_epi16, _mm_and_si128, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_loadu_si128,
+        _mm_mullo_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_srl_epi16,
+        _mm_storeu_si128, _mm_sub_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi16, _mm_and_si128, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_loadu_si128,
+        _mm_mullo_epi16, _mm_packus_epi16, _mm_set1_epi16, _mm_setzero_si128, _mm_srl_epi16,
+        _mm_storeu_si128, _mm_sub_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    };
+
+    use super::Emi;
+
+    /// [`super::Emi::combine_pair`] (its assertions made): the even and the odd sums in two
+    /// registers each.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn combine_pair(
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        plus: &mut [u8],
+        minus: &mut [u8],
+    ) {
+        let n = plus.len();
+        // SAFETY: SSE2, which the target has. Each load reads 16 bytes at c·in_stride + 16k with
+        // c below w.len() and 16k + 16 ≤ n, within `input` (the caller asserts its length), each
+        // store 16 bytes at 16k of `plus` and `minus` (n bytes each, a multiple of 16).
+        unsafe {
+            let q = _mm_set1_epi16(emi.q as i16);
+            let shift = _mm_cvtsi32_si128(emi.bits as i32);
+            let zero = _mm_setzero_si128();
+            let fold = |a: __m128i| _mm_add_epi16(_mm_and_si128(a, q), _mm_srl_epi16(a, shift));
+            // q added back where the difference is negative (its top bit)
+            let below_q = |a: __m128i| {
+                let d = _mm_sub_epi16(a, q);
+                _mm_add_epi16(d, _mm_and_si128(q, _mm_cmpgt_epi16(zero, d)))
+            };
+            for k in 0..n / 16 {
+                let mut acc = [[zero; 2]; 2];
+                for (parity, part) in acc.iter_mut().enumerate() {
+                    let mut count = 0;
+                    for c in (parity..w.len()).step_by(2) {
+                        if count == batch {
+                            part[0] = fold(part[0]);
+                            part[1] = fold(part[1]);
+                            count = 0;
+                        }
+                        let x = _mm_loadu_si128(input.as_ptr().add(c * in_stride + 16 * k).cast());
+                        let wc = _mm_set1_epi16(i16::from(w[c]));
+                        let lo = _mm_mullo_epi16(_mm_unpacklo_epi8(x, zero), wc);
+                        let hi = _mm_mullo_epi16(_mm_unpackhi_epi8(x, zero), wc);
+                        part[0] = _mm_add_epi16(part[0], lo);
+                        part[1] = _mm_add_epi16(part[1], hi);
+                        count += 1;
+                    }
+                    for h in part.iter_mut() {
+                        *h = below_q(fold(fold(fold(*h))));
+                    }
+                }
+                let [e, o] = acc;
+                let p: [__m128i; 2] = core::array::from_fn(|h| below_q(_mm_add_epi16(e[h], o[h])));
+                let m: [__m128i; 2] =
+                    core::array::from_fn(|h| below_q(_mm_sub_epi16(_mm_add_epi16(e[h], q), o[h])));
+                _mm_storeu_si128(
+                    plus.as_mut_ptr().add(16 * k).cast(),
+                    _mm_packus_epi16(p[0], p[1]),
+                );
+                _mm_storeu_si128(
+                    minus.as_mut_ptr().add(16 * k).cast(),
+                    _mm_packus_epi16(m[0], m[1]),
+                );
             }
         }
     }
@@ -1982,7 +2093,7 @@ fn products_of_keygen(
     emi.evaluate(&groups, &coeffs, m * vp, &mut sdt, m * vp, m * vp);
     drop(coeffs);
 
-    let mut expander = Expander::new(params, seed_pk);
+    let mut expander = Expander::new(params, seed_pk, field.simd());
     let k4 = v.next_multiple_of(4);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let avx2 = matches!(field.simd(), Simd::Avx2(_));
@@ -2104,22 +2215,39 @@ fn products_of_keygen(
                         }
                         (&p1sym[..], vp)
                     };
-                    // SAFETY: the token proves AVX2. The rows of S'ᵀ and of A are vp ≥ k4 bytes,
-                    // and the layout k4/4 groups of `cols` columns, at least V rounded up to 8.
+                    // SAFETY: the token proves AVX2 (and AVX-512 F, BW and VL where its own token
+                    // is given). The rows of S'ᵀ and of A are vp ≥ k4 bytes, and the layout k4/4
+                    // groups of `cols` columns, at least V rounded up to 8.
                     unsafe {
                         // the columns of A to V rounded up to 8: the rest stays zero
-                        crate::vnni::gemm(
-                            folds,
-                            sp.as_ptr(),
-                            vp,
-                            m,
-                            layout.as_ptr(),
-                            k4 / 4,
-                            cols,
-                            v.next_multiple_of(8),
-                            ap.as_mut_ptr(),
-                            vp,
-                        );
+                        if let Some(avx512) = token.avx512() {
+                            crate::vnni::avx512::gemm(
+                                avx512,
+                                folds,
+                                sp.as_ptr(),
+                                vp,
+                                m,
+                                layout.as_ptr(),
+                                k4 / 4,
+                                cols,
+                                v.next_multiple_of(8),
+                                ap.as_mut_ptr(),
+                                vp,
+                            );
+                        } else {
+                            crate::vnni::gemm(
+                                folds,
+                                sp.as_ptr(),
+                                vp,
+                                m,
+                                layout.as_ptr(),
+                                k4 / 4,
+                                cols,
+                                v.next_multiple_of(8),
+                                ap.as_mut_ptr(),
+                                vp,
+                            );
+                        }
                     }
                 }
                 // P1 is symmetric: its rows are its columns
@@ -2239,7 +2367,9 @@ fn sub_mod_row(q: u8, a: &[u8], b: &[u8], out: &mut [u8]) {
 
 /// `out[u·ℓ + t] = planes[t·stride + u]` for the `count` elements u of the ℓ planes: the
 /// coefficients of P3 (public) in the order of the public key, for ℓ = 3 from the three planes
-/// side by side, with no index to check.
+/// side by side, with no index to check. A function of its own (never inlined), public values only,
+/// so that the instruction audit (`tools/doit`) can tell it from the code on secrets around it.
+#[inline(never)]
 fn interleave_planes(ell: usize, planes: &[u8], stride: usize, count: usize, out: &mut [u8]) {
     assert!(out.len() == count * ell && planes.len() >= (ell - 1) * stride + count);
     if ell == 3 {

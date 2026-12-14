@@ -13,7 +13,6 @@ use alloc::vec;
 
 use side_channel_toolkit::wipe;
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::simd::Simd;
 
 /// Rejection sampling on public bytes: the first `n` bytes of `buf` become the elements, and the
@@ -29,15 +28,27 @@ use crate::simd::Simd;
 /// qruov1q31l3v165m60aes, 1.64 times less for qruov1q7l10v740m100aes, 1.19 times less for
 /// qruov3q127l3v228m78aes, and 0.94 times for qruov1q127l3v156m54aes, whose short streams of
 /// q = 127, mostly without a byte to reject, the scan's branches serve well (EPYC Milan).
-pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
+///
+/// `code` is the code for this processor, chosen once by the caller ([`PublicCode::of`]), so that
+/// the sampling of each stream detects nothing.
+pub(crate) fn public(buf: &mut [u8], n: usize, q: u8, code: PublicCode) {
     debug_assert!(q < 128, "the word test of `mask_word` needs q below 128");
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let Simd::Avx2(token) = Simd::detect()
-        && has_x86_feature!("popcnt")
-    {
-        // SAFETY: the token proves AVX2, and POPCNT was just detected
-        unsafe { packed::avx2(token, buf, n, q) };
-        return;
+    match code.0 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Code::Vbmi2(avx512) => {
+            // SAFETY: the token proves AVX-512 F, BW and VL, and `PublicCode::of`, the only maker
+            // of this variant, detected VBMI2 and POPCNT
+            unsafe { packed::vbmi2(avx512, buf, n, q) };
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Code::Avx2(token) => {
+            // SAFETY: the token proves AVX2, and `PublicCode::of`, the only maker of this variant,
+            // detected POPCNT
+            unsafe { packed::avx2(token, buf, n, q) };
+            return;
+        }
+        Code::Scan => {}
     }
     let (head, aux) = buf.split_at_mut(n);
     let mut tail = Accepted {
@@ -58,6 +69,43 @@ pub(crate) fn public(buf: &mut [u8], n: usize, q: u8) {
     for x in rest {
         let v = *x & q;
         *x = if v == q { tail.next() } else { v };
+    }
+}
+
+/// The code of [`public`] on this processor, chosen once per expansion by [`PublicCode::of`] for
+/// the backend that the caller holds. Its variants are private, so that no other code can claim
+/// the instructions that they need.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PublicCode(Code);
+
+#[derive(Clone, Copy, Debug)]
+enum Code {
+    /// The scan of blocks of 64 bytes.
+    Scan,
+    /// [`packed::avx2`]: AVX2 (the token) and `POPCNT`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Avx2(crate::simd::Avx2Token),
+    /// [`packed::vbmi2`]: AVX-512 F, BW and VL (the token), VBMI2 and `POPCNT`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Vbmi2(crate::simd::Avx512Token),
+}
+
+impl PublicCode {
+    /// The best code of [`public`] for the backend `simd` on this processor.
+    pub(crate) fn of(simd: Simd) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = simd
+            && has_x86_feature!("popcnt")
+        {
+            if let Some(avx512) = token.avx512()
+                && avx512.vbmi2()
+            {
+                return Self(Code::Vbmi2(avx512));
+            }
+            return Self(Code::Avx2(token));
+        }
+        let _ = simd;
+        Self(Code::Scan)
     }
 }
 
@@ -372,6 +420,85 @@ mod packed {
             }
         }
     }
+
+    /// [`avx2`] with AVX-512 VBMI2, by blocks of 64 bytes: the tail packed by `VPCOMPRESSB` of
+    /// each block under the mask of its accepted bytes (`VPCMPB` into a mask register), then each
+    /// block of the head takes its replacements by one `VPEXPANDB` of the next 64 packed bytes into
+    /// the places of its rejected bytes, the counts by `POPCNT` of the masks. A block whose
+    /// replacements would pass the packed bytes, or whose read would pass the tail, takes them one
+    /// by one, zeros once the tail runs out. `VPCOMPRESSB` and `VPEXPANDB` are not on Intel's
+    /// list of data-independent-timing instructions, which this sampler of public bytes needs
+    /// not.
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vbmi2,popcnt")]
+    pub(super) fn vbmi2(_token: crate::simd::Avx512Token, buf: &mut [u8], n: usize, q: u8) {
+        use core::arch::x86_64::{
+            _mm512_and_si512, _mm512_cmpeq_epi8_mask, _mm512_cmpneq_epi8_mask, _mm512_loadu_si512,
+            _mm512_mask_expand_epi8, _mm512_maskz_compress_epi8, _mm512_set1_epi8,
+            _mm512_storeu_si512,
+        };
+        let (head, aux) = buf.split_at_mut(n);
+        let len = aux.len();
+        let mut tail = Tail { read: 0, filled: 0 };
+        // SAFETY: AVX-512 F, BW and VBMI2 (this function's features). A block of 64 bytes is read
+        // below the length of the tail, and its accepted bytes written from `filled`, which is at
+        // most `read`, so within the block's end. The head's loads and stores are of its blocks,
+        // and the replacements are read from k, 64 bytes, below k + 64 ≤ the length of the tail.
+        unsafe {
+            let qv = _mm512_set1_epi8(q as i8);
+            while tail.read + 64 <= len {
+                let v =
+                    _mm512_and_si512(_mm512_loadu_si512(aux.as_ptr().add(tail.read).cast()), qv);
+                let accepted = _mm512_cmpneq_epi8_mask(v, qv);
+                _mm512_storeu_si512(
+                    aux.as_mut_ptr().add(tail.filled).cast(),
+                    _mm512_maskz_compress_epi8(accepted, v),
+                );
+                tail.filled += accepted.count_ones() as usize;
+                tail.read += 64;
+            }
+            while tail.read < len {
+                let v = aux[tail.read] & q;
+                if v != q {
+                    aux[tail.filled] = v;
+                    tail.filled += 1;
+                }
+                tail.read += 1;
+            }
+            let mut k = 0;
+            let (blocks, rest) = head.as_chunks_mut::<64>();
+            for b in blocks {
+                let v = _mm512_and_si512(_mm512_loadu_si512(b.as_ptr().cast()), qv);
+                let reject = _mm512_cmpeq_epi8_mask(v, qv);
+                let count = reject.count_ones() as usize;
+                if k + count <= tail.filled && k + 64 <= len {
+                    let next = _mm512_loadu_si512(aux.as_ptr().add(k).cast());
+                    _mm512_storeu_si512(
+                        b.as_mut_ptr().cast(),
+                        _mm512_mask_expand_epi8(v, reject, next),
+                    );
+                    k += count;
+                } else {
+                    _mm512_storeu_si512(b.as_mut_ptr().cast(), v);
+                    for x in b.iter_mut() {
+                        if *x == q {
+                            *x = replacement(aux, &tail, k);
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            for x in rest {
+                let v = *x & q;
+                *x = if v == q {
+                    let r = replacement(aux, &tail, k);
+                    k += 1;
+                    r
+                } else {
+                    v
+                };
+            }
+        }
+    }
 }
 
 /// Each byte of `block` equal to q after the masking (bit i of `rejected` for byte i) replaced, in
@@ -503,15 +630,82 @@ const SHIFT: u32 = 8;
 /// The value carried, in the low byte.
 const VALUE: u32 = 0xff;
 
-/// All ones if the element `e` moves in the round of `bit`: valid, with that bit of its shift set.
+/// Whether the target's features go beyond the baseline of x86-64 and of i686 (SSE2), which gives
+/// the compiler instructions not on Intel's list for the loops on secret bytes below: SSE4.1's
+/// `PMINSD` (and AVX2's `VPMINSD`), AVX-512's compares into mask registers (`VPCMPD`), BMI1's
+/// `BEXTR`, SSE4a's `INSERTQ`, TBM's `BEXTRI`, and whatever a later extension brings. There the
+/// scalars of those loops pass optimization barriers ([`crate::barrier`]), which keep them out of
+/// vector registers. Only the baseline builds leave the loops to the vectorizer, whose instructions
+/// there the audit finds all on the list, as 0.1.4's were. The features below are those that
+/// rustc reports to `cfg`, SSE3 and the extensions after it, so a feature that it does not report
+/// (an unstable one, given alone by `-C target-feature`) is not seen.
+const TUNED: bool = cfg!(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    any(
+        target_feature = "sse3",
+        target_feature = "ssse3",
+        target_feature = "sse4.1",
+        target_feature = "sse4.2",
+        target_feature = "sse4a",
+        target_feature = "popcnt",
+        target_feature = "lzcnt",
+        target_feature = "bmi1",
+        target_feature = "bmi2",
+        target_feature = "tbm",
+        target_feature = "movbe",
+        target_feature = "fma",
+        target_feature = "f16c",
+        target_feature = "avx",
+        target_feature = "avx2",
+        target_feature = "avx512f",
+        target_feature = "aes",
+        target_feature = "pclmulqdq",
+        target_feature = "sha",
+        target_feature = "gfni",
+        target_feature = "adx",
+        target_feature = "cmpxchg16b"
+    )
+));
+
+/// `x`, unknown to the compiler where the target is [`TUNED`].
 #[inline(always)]
-fn moves(e: u32, bit: u32) -> u32 {
-    0u32.wrapping_sub((e >> 31) & (e >> (SHIFT + bit)) & 1)
+fn tuned_u32(x: u32) -> u32 {
+    if TUNED {
+        crate::barrier::opaque_u32(x)
+    } else {
+        x
+    }
 }
 
-/// All ones if `x == q`.
+/// All ones if the element `e` moves in the round of `bit`: valid, with that bit of its shift set.
+/// The element and the bit of its shift unknown to the compiler in the builds that need it
+/// ([`TUNED`]): otherwise it vectorizes the loops on secrets with compares of its own choosing
+/// (`VPCMPD`, `VPMINSD`), and `(e >> k) & 1` becomes `BEXTR`, none on Intel's list.
+#[inline(always)]
+fn moves(e: u32, bit: u32) -> u32 {
+    let e = tuned_u32(e);
+    let b = tuned_u32(e >> (SHIFT + bit));
+    0u32.wrapping_sub((e >> 31) & b & 1)
+}
+
+/// [`moves`] with the barriers in every build, for the tails of the AVX2 kernels, which are
+/// compiled with AVX2 whatever the target's features.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn moves_opaque(e: u32, bit: u32) -> u32 {
+    let e = crate::barrier::opaque_u32(e);
+    let b = crate::barrier::opaque_u32(e >> (SHIFT + bit));
+    0u32.wrapping_sub((e >> 31) & b & 1)
+}
+
+/// All ones if `x == q`, `x` unknown to the compiler as in [`moves`].
 #[inline(always)]
 fn is_q(x: u8, q: u8) -> u32 {
+    let x = if TUNED {
+        crate::barrier::opaque_u8(x)
+    } else {
+        x
+    };
     (u32::from(x ^ q).wrapping_sub(1)) >> 31
 }
 
@@ -520,13 +714,13 @@ fn is_q(x: u8, q: u8) -> u32 {
 /// before it, so that no two elements meet (the bits of the shifts from the lowest, Goodrich's
 /// argument). Each round is data-parallel: an element either receives the one `2^bit` above it,
 /// or is left empty by its own move, or stays.
-fn compact(a: &mut [u32], tmp: &mut [u32], rounds: u32) {
+fn compact(simd: Simd, a: &mut [u32], tmp: &mut [u32], rounds: u32) {
     // the rounds from one buffer into the other, then back into `a` if they end in `tmp`
     for bit in 0..rounds {
         if bit % 2 == 0 {
-            compact_round(a, tmp, bit);
+            compact_round(simd, a, tmp, bit);
         } else {
-            compact_round(tmp, a, bit);
+            compact_round(simd, tmp, a, bit);
         }
     }
     if rounds % 2 == 1 {
@@ -535,12 +729,14 @@ fn compact(a: &mut [u32], tmp: &mut [u32], rounds: u32) {
 }
 
 /// One round of [`compact`], from `src` into `dst`.
-fn compact_round(src: &[u32], dst: &mut [u32], bit: u32) {
+fn compact_round(simd: Simd, src: &[u32], dst: &mut [u32], bit: u32) {
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let _ = simd;
     let d = 1usize << bit;
     let len = src.len();
     let split = len.saturating_sub(d);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let Simd::Avx2(token) = Simd::detect() {
+    if let Simd::Avx2(token) = simd {
         // SAFETY: the token proves AVX2
         unsafe {
             avx2::round(
@@ -565,12 +761,12 @@ fn compact_round(src: &[u32], dst: &mut [u32], bit: u32) {
 
 /// The inverse of [`compact`]: each valid element moves up by its shift, the bits of the shifts
 /// from the highest.
-fn expand(a: &mut [u32], tmp: &mut [u32], rounds: u32) {
+fn expand(simd: Simd, a: &mut [u32], tmp: &mut [u32], rounds: u32) {
     for (k, bit) in (0..rounds).rev().enumerate() {
         if k % 2 == 0 {
-            expand_round(a, tmp, bit);
+            expand_round(simd, a, tmp, bit);
         } else {
-            expand_round(tmp, a, bit);
+            expand_round(simd, tmp, a, bit);
         }
     }
     if rounds % 2 == 1 {
@@ -579,12 +775,14 @@ fn expand(a: &mut [u32], tmp: &mut [u32], rounds: u32) {
 }
 
 /// One round of [`expand`], from `src` into `dst`.
-fn expand_round(src: &[u32], dst: &mut [u32], bit: u32) {
+fn expand_round(simd: Simd, src: &[u32], dst: &mut [u32], bit: u32) {
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let _ = simd;
     let d = 1usize << bit;
     let len = src.len();
     let split = d.min(len);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let Simd::Avx2(token) = Simd::detect() {
+    if let Simd::Avx2(token) = simd {
         // SAFETY: the token proves AVX2
         unsafe {
             avx2::stay(token, &src[..split], &mut dst[..split], bit);
@@ -622,17 +820,22 @@ mod avx2 {
         _mm256_or_si256, _mm256_set1_epi32, _mm256_storeu_si256,
     };
 
-    use super::{SHIFT, VALID, moves};
+    use super::{SHIFT, VALID, moves_opaque};
     use crate::simd::Avx2Token;
 
-    /// All ones in the lanes of `x` where both bits of `m` are set.
-    ///
-    /// # Safety
-    /// AVX2.
-    #[inline(always)]
-    unsafe fn both(x: __m256i, m: __m256i) -> __m256i {
-        // SAFETY: the caller's.
-        unsafe { _mm256_cmpeq_epi32(_mm256_and_si256(x, m), m) }
+    /// All ones in the lanes of `x` where both bits of `m` are set, unknown to the compiler
+    /// ([`crate::barrier::opaque256`]) where AVX-512 VL is among the target features: there it
+    /// would compare into a mask register with the predicate turned around (`VPCMPNEQD`, a
+    /// `VPCMPD`, not on Intel's list).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn both(x: __m256i, m: __m256i) -> __m256i {
+        let v = _mm256_cmpeq_epi32(_mm256_and_si256(x, m), m);
+        if cfg!(target_feature = "avx512vl") {
+            crate::barrier::opaque256(v)
+        } else {
+            v
+        }
     }
 
     /// The places of a round that may receive an element: `dst[i]` becomes `from[i]` if that one
@@ -659,8 +862,8 @@ mod avx2 {
             }
         }
         for ((t, &h), &f) in dst[i..].iter_mut().zip(&here[i..]).zip(&from[i..]) {
-            let mf = moves(f, bit);
-            *t = (f & mf) | (h & !moves(h, bit) & !mf);
+            let mf = moves_opaque(f, bit);
+            *t = (f & mf) | (h & !moves_opaque(h, bit) & !mf);
         }
     }
 
@@ -683,12 +886,14 @@ mod avx2 {
             }
         }
         for (t, &h) in dst[i..].iter_mut().zip(&here[i..]) {
-            *t = h & !moves(h, bit);
+            *t = h & !moves_opaque(h, bit);
         }
     }
 }
 
-/// The rounds for shifts below `len`.
+/// The rounds for shifts below `len`. Never inlined: its bit scan (`BSR`, `LZCNT` on a length)
+/// stays out of [`secret`], for the instruction audit (`tools/doit`).
+#[inline(never)]
 fn rounds_for(len: usize) -> u32 {
     usize::BITS - len.leading_zeros()
 }
@@ -718,12 +923,14 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
         rejected += r;
     }
     let tail = aux.len();
-    compact(&mut a[..tail], &mut tmp[..tail], rounds_for(tail));
+    let simd = Simd::detect();
+    compact(simd, &mut a[..tail], &mut tmp[..tail], rounds_for(tail));
     // the replacements, zero past the accepted bytes of the tail, in a buffer of its final size:
     // a vector collected short and then grown would leave its first allocation, replacements
     // included, unwiped to the allocator
     let mut replacements = wipe::SecretVec::from_vec(vec![0u32; n]);
     for (r, &e) in replacements.iter_mut().zip(&a[..tail.min(n)]) {
+        let e = tuned_u32(e);
         *r = e & VALUE & 0u32.wrapping_sub(e >> 31);
     }
 
@@ -734,12 +941,12 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
         *e = (VALID & 0u32.wrapping_sub(r)) | (accepted << SHIFT);
         accepted += 1 - r;
     }
-    compact(&mut a[..n], &mut tmp[..n], rounds_for(n));
+    compact(simd, &mut a[..n], &mut tmp[..n], rounds_for(n));
     // the r-th replacement, to move up to the r-th rejected place
     for (e, &v) in a[..n].iter_mut().zip(replacements.iter()) {
         *e = (*e & !VALUE) | v;
     }
-    expand(&mut a[..n], &mut tmp[..n], rounds_for(n));
+    expand(simd, &mut a[..n], &mut tmp[..n], rounds_for(n));
     for (x, &e) in head.iter_mut().zip(a.iter()) {
         let r = 0u8.wrapping_sub(is_q(*x, q) as u8);
         *x = (*x & !r) | ((e & VALUE) as u8 & r);
@@ -761,9 +968,28 @@ mod tests {
             .collect()
     }
 
-    /// The public sampler against the rule, for the three q, on streams with few and with many
-    /// values to reject, tails that run out, and heads and tails around the words of eight bytes
-    /// and the blocks of 64.
+    /// Every code of [`public`] that this processor can run: the scan, and the vector ones where
+    /// their instructions are detected.
+    fn codes() -> Vec<PublicCode> {
+        #[allow(unused_mut)]
+        let mut codes = vec![PublicCode(Code::Scan)];
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = Simd::detect()
+            && has_x86_feature!("popcnt")
+        {
+            codes.push(PublicCode(Code::Avx2(token.without_avx512())));
+            if let Some(avx512) = token.avx512()
+                && avx512.vbmi2()
+            {
+                codes.push(PublicCode(Code::Vbmi2(avx512)));
+            }
+        }
+        codes
+    }
+
+    /// Every code of the public sampler on this processor against the rule, for the three q, on
+    /// streams with few and with many values to reject, tails that run out, and heads and tails
+    /// around the words of eight bytes and the blocks of 64.
     #[test]
     fn public_sampling_follows_the_rule() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -805,9 +1031,76 @@ mod tests {
                         })
                         .collect();
                     let want = reference(&buf, n, q);
+                    for code in codes() {
+                        let mut got = buf.clone();
+                        public(&mut got, n, q, code);
+                        assert_eq!(
+                            &got[..n],
+                            &want[..],
+                            "q {q}, n {n}, extra {extra}, {code:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The samplers of public bytes on AVX2 and on AVX-512 VBMI2 against the rule, where the
+    /// processor has both, at more densities of rejected values than the test above.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn vector_samplers_follow_the_rule() {
+        let Simd::Avx2(token) = Simd::detect() else {
+            return;
+        };
+        let Some(avx512) = token.avx512() else {
+            return;
+        };
+        if !(avx512.vbmi2() && has_x86_feature!("popcnt")) {
+            return;
+        }
+        let mut state = 0x7662_6d69_3273_6d70u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for q in [7u8, 31, 127] {
+            for (n, extra) in [
+                (0, 0),
+                (0, 130),
+                (1, 0),
+                (63, 64),
+                (64, 63),
+                (64, 64),
+                (65, 200),
+                (128, 1),
+                (191, 300),
+                (300, 30),
+                (4134, 133),
+                (27_750, 4_879),
+            ] {
+                for density in [0u64, 1, 8, 32, 64] {
+                    let buf: Vec<u8> = (0..n + extra)
+                        .map(|_| {
+                            let r = next();
+                            if r % 64 < density {
+                                q | (r >> 8) as u8 & !q
+                            } else {
+                                (r >> 8) as u8
+                            }
+                        })
+                        .collect();
+                    let want = reference(&buf, n, q);
                     let mut got = buf.clone();
-                    public(&mut got, n, q);
-                    assert_eq!(&got[..n], &want[..], "q {q}, n {n}, extra {extra}");
+                    // SAFETY: AVX2 (the token) and POPCNT, detected above
+                    unsafe { packed::avx2(token, &mut got, n, q) };
+                    assert_eq!(&got[..n], &want[..], "avx2, q {q}, n {n}, extra {extra}");
+                    let mut got = buf.clone();
+                    // SAFETY: AVX-512 F, BW and VL (the token), VBMI2 and POPCNT, detected above
+                    unsafe { packed::vbmi2(avx512, &mut got, n, q) };
+                    assert_eq!(&got[..n], &want[..], "vbmi2, q {q}, n {n}, extra {extra}");
                 }
             }
         }
@@ -850,7 +1143,7 @@ mod tests {
                             })
                             .collect();
                         let mut expected = buf.clone();
-                        public(&mut expected, n, q);
+                        public(&mut expected, n, q, PublicCode::of(Simd::detect()));
                         secret(&mut buf, n, q);
                         assert_eq!(
                             buf[..n],

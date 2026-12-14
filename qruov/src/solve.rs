@@ -221,6 +221,54 @@ mod avx2 {
             }
         }
     }
+
+    /// The row operations of the AVX-512 backend: those of AVX2, compiled into its entry points.
+    impl RowOps for crate::simd::Avx512 {
+        #[inline(always)]
+        fn or_masked(self, p: &mut [u8], x: &[u8], take: u8) {
+            Avx2(self.0.avx2()).or_masked(p, x, take);
+        }
+
+        #[inline(always)]
+        fn add_masked(self, field: &Field, p: &mut [u8], x: &[u8], take: u8) {
+            Avx2(self.0.avx2()).add_masked(field, p, x, take);
+        }
+
+        #[inline(always)]
+        fn scale(self, field: &Field, p: &mut [u8], inv: u8) {
+            Avx2(self.0.avx2()).scale(field, p, inv);
+        }
+
+        #[inline(always)]
+        fn eliminate(self, field: &Field, x: &mut [u8], p: &[u8], f: u16, here: u8) {
+            Avx2(self.0.avx2()).eliminate(field, x, p, f, here);
+        }
+    }
+
+    /// The row operations of the AVX-512 backend with VNNI: those of AVX2 again (no dot product
+    /// in them).
+    #[cfg(not(feature = "constant-time"))]
+    impl RowOps for crate::simd::Avx512Vnni {
+        #[inline(always)]
+        fn or_masked(self, p: &mut [u8], x: &[u8], take: u8) {
+            Avx2(self.0.avx2()).or_masked(p, x, take);
+        }
+
+        #[inline(always)]
+        fn add_masked(self, field: &Field, p: &mut [u8], x: &[u8], take: u8) {
+            Avx2(self.0.avx2()).add_masked(field, p, x, take);
+        }
+
+        #[inline(always)]
+        fn scale(self, field: &Field, p: &mut [u8], inv: u8) {
+            Avx2(self.0.avx2()).scale(field, p, inv);
+        }
+
+        #[inline(always)]
+        fn eliminate(self, field: &Field, x: &mut [u8], p: &[u8], f: u16, here: u8) {
+            Avx2(self.0.avx2()).eliminate(field, x, p, f, here);
+        }
+    }
 }
 
 /// The elimination of the m rows of `rows` (`stride` bytes apart, a multiple of 32, the first m

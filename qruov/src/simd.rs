@@ -7,12 +7,37 @@
 //! * [`Neon`]: AArch64 without them, `UMULL` and `UADALP`.
 //! * [`Avx2`]: x86-64 with AVX2 (`VPMADDUBSW` and `VPMADDWD`), detected at run time with the
 //!   feature `std`.
-//! * [`Portable`]: the rest, left to the compiler's vectorizer.
+//! * [`Avx512`]: x86-64 with AVX-512 F, BW and VL besides AVX2 (the same instructions on 512-bit
+//!   registers, the tails by masked loads), detected at run time with the feature `std`. Its
+//!   entry points compile the hot loops once more with those features, besides the AVX2 and the
+//!   portable instances, and it is the AVX2 variant's token that holds its proof
+//!   (`Avx2Token::avx512`).
+//! * `Avx512Vnni`: [`Avx512`] with `VPDPBUSD` (AVX-512 VNNI) for `VPMADDUBSW` and `VPMADDWD`, where
+//!   the processor has VNNI, in the builds without the feature `constant-time` only. Its entry
+//!   points compile the hot loops once more, with VNNI.
+//! * [`Portable`]: the rest. On x86 and x86-64 its products are SSE2 code (`PMADDWD`, the baseline
+//!   of both targets), elsewhere they are left to the compiler's vectorizer.
 //!
 //! `--cfg quadric_qruov_backend="portable"` keeps [`Neon`] on AArch64 and [`Portable`] elsewhere,
-//! for the tests of those paths on processors that have more. On AArch64 the portable code is never
+//! with the products of the vectorizer on x86 too, `--cfg quadric_qruov_backend="sse2"` keeps
+//! [`Portable`] with the SSE2 products on x86-64 processors with AVX2, and
+//! `--cfg quadric_qruov_backend="avx2"` keeps [`Avx2`] on x86-64 processors with AVX-512, for the
+//! tests of those paths on processors that have more. On AArch64 the portable code is never
 //! used on secrets: LLVM ends its vectorized sums with `FMOV` (general), which Arm's DIT does not
 //! cover (DDI 0487 M.d, C7.2.157).
+//!
+//! On x86-64, with the feature `constant-time`, every instruction that the products apply to
+//! secrets is on Intel's list of data-operand-independent-timing instructions (`VPMADDUBSW`,
+//! `VPMADDWD`, `VPADDD`, `VPHADDD`, `VPMINUD`, `VPMOVDB`, `VMOVDQU8` with a mask of the length,
+//! ...) or a move or zeroing idiom that the audit admits as the listed ones (`VMOVUPS`, `VMOVAPS`,
+//! the zeroing `VXORPS`). Intel describes that timing on Ice Lake and later only with DOIT mode
+//! enabled (on the processors before, Skylake-SP and Cascade Lake with AVX-512 among them, software
+//! may assume it), and the list says nothing of AMD's. With the feature, where VNNI is a target
+//! feature, the sums of `VPMADDWD` and the products of the last bytes pass through optimization
+//! barriers ([`crate::barrier`]), so that LLVM cannot fuse them with an addition into `VPDPWSSD`.
+//! Without the feature the products on secrets take `VPDPBUSD` (AVX-512 VNNI, not on the list)
+//! where the processor has it, and that fusion is allowed. `dot_vnni` takes `VPDPBUSD` for the
+//! public dot products of verification in every build.
 //!
 //! The inputs are bytes below 128 (elements of F_q, q ≤ 127), which every kernel relies on: the
 //! sums of two products then fit the signed 16-bit lanes of `VPMADDUBSW`. No branch and no address
@@ -43,6 +68,7 @@ pub(crate) enum Simd {
 
 impl Simd {
     /// The best backend of this build on this processor (see the module).
+    #[inline(never)]
     pub(crate) fn detect() -> Self {
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {
@@ -55,12 +81,48 @@ impl Simd {
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            if !cfg!(quadric_qruov_backend = "portable") && has_x86_feature!("avx2") {
-                return Self::Avx2(Avx2Token(()));
+            {
+                use core::sync::atomic::{AtomicU8, Ordering};
+                /// The detection's result, kept for the next calls (the hot loops of the
+                /// samplers ask for it per call): 0 before the first, then bit 0 set, with bit 1
+                /// for AVX2, bit 2 for AVX-512 and bit 3 for VNNI. A race only detects twice.
+                static FOUND: AtomicU8 = AtomicU8::new(0);
+                let mut found = FOUND.load(Ordering::Relaxed);
+                if found == 0 {
+                    found = 1;
+                    if avx2_allowed() {
+                        found |= 2;
+                        if let Some(avx512) = Avx512Token::detect() {
+                            found |= if avx512.vnni { 12 } else { 4 };
+                        }
+                    }
+                    FOUND.store(found, Ordering::Relaxed);
+                }
+                if found & 2 != 0 {
+                    let avx512 = if found & 4 != 0 {
+                        Some(Avx512Token {
+                            vnni: found & 8 != 0,
+                        })
+                    } else {
+                        None
+                    };
+                    return Self::Avx2(Avx2Token { avx512 });
+                }
             }
             Self::Portable
         }
     }
+}
+
+/// Whether the processor has AVX2 and the build allows its code: not with
+/// `--cfg quadric_qruov_backend="portable"` or `"sse2"`, which keep the code of processors without
+/// it.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn avx2_allowed() -> bool {
+    !cfg!(quadric_qruov_backend = "portable")
+        && !cfg!(quadric_qruov_backend = "sse2")
+        && has_x86_feature!("avx2")
 }
 
 /// Proof that the processor has `UDOT`, made only by [`Simd::detect`].
@@ -68,10 +130,116 @@ impl Simd {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DotToken(());
 
-/// Proof that the processor has AVX2, made only by [`Simd::detect`].
+/// Proof that the processor has AVX2, made only by [`Simd::detect`], with the proof of AVX-512
+/// where the processor has that too.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Avx2Token(());
+pub(crate) struct Avx2Token {
+    avx512: Option<Avx512Token>,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl Avx2Token {
+    /// The proof of AVX-512 F, BW and VL, where the processor has them and the build allows them.
+    #[inline(always)]
+    pub(crate) fn avx512(self) -> Option<Avx512Token> {
+        self.avx512
+    }
+
+    /// The same proof of AVX2 without that of AVX-512, for the tests of the AVX2 code on
+    /// processors with AVX-512.
+    #[cfg(test)]
+    pub(crate) fn without_avx512(self) -> Self {
+        Self { avx512: None }
+    }
+
+    /// The same proofs without that of VNNI ([`Avx512Token::without_vnni`]).
+    #[cfg(test)]
+    pub(crate) fn without_vnni(self) -> Self {
+        Self {
+            avx512: self.avx512.map(Avx512Token::without_vnni),
+        }
+    }
+}
+
+/// Proof that the processor has AVX-512 F, BW and VL besides AVX2, made only by
+/// [`Avx512Token::detect`]. `--cfg quadric_qruov_backend="avx2"` never makes it, which keeps the
+/// AVX2 code on such processors, for the tests and comparisons of that code (nor do `"sse2"` and
+/// `"portable"`, which keep the code of processors without AVX2).
+///
+/// With the feature `constant-time` the paths it opens use only instructions of Intel's list of
+/// data-operand-independent-timing instructions on secrets (`VPMADDUBSW`, `VPMADDWD`, `VPTERNLOG`,
+/// `VPSHUFB`, the masks, ...). Without it they use `VPDPBUSD` (VNNI) on secrets too where the
+/// processor has it ([`Avx512Token::vnni_on_secrets`]), which is not on that list. `VPCOMPRESSB`
+/// and `VPEXPANDB` (VBMI2), not on it either, serve public values only, behind their own detection
+/// ([`Avx512Token::vbmi2`]).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Avx512Token {
+    /// Whether the processor has AVX-512 VNNI too, detected with the rest.
+    vnni: bool,
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl Avx512Token {
+    /// The token, where the processor has AVX-512 F, BW and VL and the build allows them.
+    #[inline(never)]
+    pub(crate) fn detect() -> Option<Self> {
+        if !cfg!(quadric_qruov_backend = "avx2")
+            && avx2_allowed()
+            && has_x86_feature!("avx512f")
+            && has_x86_feature!("avx512bw")
+            && has_x86_feature!("avx512vl")
+        {
+            Some(Self {
+                vnni: has_x86_feature!("avx512vnni"),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The proof of AVX2 that this one implies.
+    #[inline(always)]
+    pub(crate) fn avx2(self) -> Avx2Token {
+        Avx2Token { avx512: Some(self) }
+    }
+
+    /// Whether the processor has AVX-512 VBMI2 too (`VPCOMPRESSB`, `VPEXPANDB`), and `POPCNT`.
+    /// Never inlined, as the other checks: their code (`BEXTR` on the bits of the detected
+    /// features) stays out of the functions on secrets, for the instruction audit (`tools/doit`).
+    #[inline(never)]
+    pub(crate) fn vbmi2(self) -> bool {
+        has_x86_feature!("avx512vbmi2") && has_x86_feature!("popcnt")
+    }
+
+    /// Whether the processor has AVX-512 VNNI too (`VPDPBUSD`), as detected with the token.
+    #[inline(always)]
+    pub(crate) fn vnni(self) -> bool {
+        self.vnni
+    }
+
+    /// Whether the code on secrets uses VNNI too (`VPDPBUSD`, which is not on Intel's list): where
+    /// the processor has it, in the builds without the feature `constant-time` (see the crate's
+    /// side channels). The kernels with it exist only in those builds.
+    #[cfg_attr(feature = "constant-time", allow(dead_code))]
+    #[inline(always)]
+    pub(crate) fn vnni_on_secrets(self) -> bool {
+        !cfg!(feature = "constant-time") && self.vnni
+    }
+
+    /// The same proof without VNNI, for the tests of the code without it on processors with it.
+    #[cfg(test)]
+    pub(crate) fn without_vnni(self) -> Self {
+        Self { vnni: false }
+    }
+
+    /// Whether the processor has VAES and AES-NI too (`VAESENC` on 512-bit registers).
+    #[inline(never)]
+    pub(crate) fn vaes(self) -> bool {
+        has_x86_feature!("vaes") && has_x86_feature!("aes")
+    }
+}
 
 /// The dot products of a backend. The hot loops are generic over it and run through
 /// [`dispatched`] entry points, which compile each instance with its target features.
@@ -144,8 +312,14 @@ impl Folds {
 
 /// Defines `$name(simd: Simd, args…)`, which runs the generic `$generic(dots, args…)` with the
 /// backend `simd`, each instance compiled with the target features of its backend (`dotprod`,
-/// `avx2`). `$generic` must be `#[inline(always)]`, so that its loops, and the dot products in
-/// them, are compiled inside the entry point with those features.
+/// `avx2`, or `avx2` with AVX-512 F, BW and VL where the AVX2 token holds the proof of those, and
+/// VNNI with them where the token says so in the builds without the feature `constant-time`).
+/// `$generic` must be `#[inline(always)]`, so that its loops, and the dot products in them, are
+/// compiled inside the entry point with those features. With `constant-time`, where VNNI is a
+/// target feature of the whole crate, the sums of `VPMADDWD` pass through an optimization barrier
+/// ([`crate::barrier`]), so that the compiler cannot fuse it with an addition into `VPDPWSSD` (not
+/// on Intel's list). Elsewhere no function on secrets of such a build has VNNI (`dot_vnni`, which
+/// enables it in every build, takes the public bytes of verification only).
 macro_rules! dispatched {
     ($(#[$meta:meta])* $vis:vis fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $generic:path) => {
         $(#[$meta])*
@@ -165,6 +339,33 @@ macro_rules! dispatched {
                 $crate::simd::Simd::Neon => $generic($crate::simd::Neon, $($arg),*),
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 $crate::simd::Simd::Avx2(token) => {
+                    if let Some(avx512) = token.avx512() {
+                        #[cfg(not(feature = "constant-time"))]
+                        if avx512.vnni_on_secrets() {
+                            #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+                            #[allow(clippy::too_many_arguments)]
+                            fn with_avx512_vnni(
+                                token: $crate::simd::Avx512Token,
+                                $($arg: $ty),*
+                            ) $(-> $ret)? {
+                                $generic($crate::simd::Avx512Vnni(token), $($arg),*)
+                            }
+                            // SAFETY: the token proves that the processor has AVX2 and AVX-512
+                            // F, BW, VL and VNNI
+                            return unsafe { with_avx512_vnni(avx512, $($arg),*) };
+                        }
+                        #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl")]
+                        #[allow(clippy::too_many_arguments)]
+                        fn with_avx512(
+                            token: $crate::simd::Avx512Token,
+                            $($arg: $ty),*
+                        ) $(-> $ret)? {
+                            $generic($crate::simd::Avx512(token), $($arg),*)
+                        }
+                        // SAFETY: the token proves that the processor has AVX2 and AVX-512 F,
+                        // BW and VL
+                        return unsafe { with_avx512(avx512, $($arg),*) };
+                    }
                     #[target_feature(enable = "avx2")]
                     #[allow(clippy::too_many_arguments)]
                     fn with_avx2(token: $crate::simd::Avx2Token, $($arg: $ty),*) $(-> $ret)? {
@@ -197,6 +398,68 @@ impl Dots for Portable {
     }
 }
 
+/// [`portable_dot`] on x86 and x86-64 with SSE2 (the baseline of x86-64 and of the i686 target),
+/// but with `--cfg quadric_qruov_backend="portable"`:
+/// the even and the odd bytes in 16-bit lanes (`PAND` with 0x00ff, `PSRLW` by 8), multiplied and
+/// summed in pairs into 32-bit lanes (`PMADDWD`), whose sums pass an optimization barrier with the
+/// feature `constant-time` where VNNI is a target feature ([`crate::barrier::madd128`]): the
+/// compiler cannot fuse them with the addition into `VPDPWSSD` there, and the products stay in
+/// vector registers (a barrier on each product kept them scalar, at 1.9 to 2.8 times the time of
+/// 0.1.4's key generation on the portable path). Two shifts and two ANDs per 16 bytes where the
+/// bytes unpacked with zeros (`PUNPCKLBW`, `PUNPCKHBW`) took four shuffles: on i686 (EPYC Milan)
+/// key generation then took 0.81 of 0.1.4's time on average instead of 1.00. The last bytes one by
+/// one.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_qruov_backend = "portable")
+))]
+#[inline(always)]
+fn portable_dot(a: &[u8], b: &[u8]) -> u32 {
+    use crate::barrier::madd128;
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{
+        _mm_add_epi32, _mm_and_si128, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_set1_epi16,
+        _mm_setzero_si128, _mm_shuffle_epi32, _mm_srli_epi16,
+    };
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{
+        _mm_add_epi32, _mm_and_si128, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_set1_epi16,
+        _mm_setzero_si128, _mm_shuffle_epi32, _mm_srli_epi16,
+    };
+    assert_eq!(a.len(), b.len());
+    let (ca, ra) = a.as_chunks::<16>();
+    let (cb, rb) = b.as_chunks::<16>();
+    // SAFETY: SSE2, which the target has, and loads of whole chunks of 16 bytes.
+    let mut sum = unsafe {
+        let low = _mm_set1_epi16(0x00ff);
+        let mut acc = _mm_setzero_si128();
+        for (x, y) in ca.iter().zip(cb) {
+            let x = _mm_loadu_si128(x.as_ptr().cast());
+            let y = _mm_loadu_si128(y.as_ptr().cast());
+            let even = madd128(_mm_and_si128(x, low), _mm_and_si128(y, low));
+            let odd = madd128(_mm_srli_epi16::<8>(x), _mm_srli_epi16::<8>(y));
+            acc = _mm_add_epi32(acc, _mm_add_epi32(even, odd));
+        }
+        let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b01_00_11_10>(acc));
+        let acc = _mm_add_epi32(acc, _mm_shuffle_epi32::<0b10_11_00_01>(acc));
+        _mm_cvtsi128_si32(acc) as u32
+    };
+    for (&x, &y) in ra.iter().zip(rb) {
+        sum += nofuse(u32::from(x) * u32::from(y));
+    }
+    sum
+}
+
+/// The products in portable code, 16 at a time, then 8, then one by one, left to the compiler's
+/// vectorizer: not on x86 and x86-64 with SSE2 (above) but with
+/// `--cfg quadric_qruov_backend="portable"`, where a barrier on each product keeps them scalar with
+/// the feature `constant-time` where VNNI is a target feature ([`nofuse`]).
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_qruov_backend = "portable")
+)))]
 #[cfg_attr(
     all(target_arch = "aarch64", target_feature = "neon", not(test)),
     allow(dead_code)
@@ -209,21 +472,34 @@ fn portable_dot(a: &[u8], b: &[u8]) -> u32 {
     let (cb, rb) = b.as_chunks::<16>();
     for (x, y) in ca.iter().zip(cb) {
         for k in 0..16 {
-            acc[k % 8] += u32::from(u16::from(x[k]) * u16::from(y[k]));
+            acc[k % 8] += nofuse(u32::from(u16::from(x[k]) * u16::from(y[k])));
         }
     }
     let (ca, ra) = ra.as_chunks::<8>();
     let (cb, rb) = rb.as_chunks::<8>();
     for (x, y) in ca.iter().zip(cb) {
         for k in 0..8 {
-            acc[k] += u32::from(u16::from(x[k]) * u16::from(y[k]));
+            acc[k] += nofuse(u32::from(u16::from(x[k]) * u16::from(y[k])));
         }
     }
     let mut sum: u32 = acc.iter().sum();
     for (&x, &y) in ra.iter().zip(rb) {
-        sum += u32::from(x) * u32::from(y);
+        sum += nofuse(u32::from(x) * u32::from(y));
     }
     sum
+}
+
+/// A product of the last bytes of [`portable_dot`] and of the SSE2 and AVX2 dot products, unknown
+/// to the compiler where LLVM could fuse the products and their sums into `VPDPWSSD` (not on
+/// Intel's list): with the feature `constant-time` where VNNI is a target feature
+/// ([`crate::barrier::FUSES`]), by [`crate::barrier::opaque_u32`], the identity off x86.
+#[inline(always)]
+fn nofuse(x: u32) -> u32 {
+    if crate::barrier::FUSES {
+        crate::barrier::opaque_u32(x)
+    } else {
+        x
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -451,21 +727,30 @@ mod neon {
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "sse2",
+    not(feature = "constant-time")
+))]
+pub(crate) use x86::Avx512Vnni;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) use x86::Avx2;
+pub(crate) use x86::{Avx2, Avx512, dot_vnni};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_add_epi32, _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtsi128_si32,
-        _mm_loadl_epi64, _mm_loadu_si128, _mm_madd_epi16, _mm_maddubs_epi16, _mm_min_epu32,
+        __m128i, __m256i, __m512i, __mmask64, _mm_add_epi32, _mm_and_si128, _mm_cvtsi32_si128,
+        _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_loadu_si128, _mm_maddubs_epi16, _mm_min_epu32,
         _mm_packus_epi16, _mm_packus_epi32, _mm_set1_epi16, _mm_set1_epi32, _mm_shuffle_epi32,
         _mm_srl_epi32, _mm_sub_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
         _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_inserti128_si256, _mm256_loadu_si256,
-        _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setzero_si256,
+        _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setzero_si256, _mm512_add_epi32,
+        _mm512_castsi512_si256, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
+        _mm512_maddubs_epi16, _mm512_maskz_loadu_epi8, _mm512_set1_epi16, _mm512_setzero_si512,
     };
 
-    use super::{Avx2Token, Dots, Folds};
+    use super::{Avx2Token, Avx512Token, Dots, Folds, nofuse};
+    use crate::barrier::{madd128, madd256, madd512};
     use crate::field::Field;
 
     /// 32 bytes of `row` from `at`, or the 16 there with zeros above when `half`.
@@ -491,7 +776,11 @@ mod x86 {
     /// for bytes below 128, so never saturated) and `VPMADDWD` by ones (pairs of those into 32-bit
     /// lanes), 32 bytes at a time, then 16 and 8 with the SSSE3 forms, then one by one.
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct Avx2(pub(crate) Avx2Token);
+    pub(crate) struct Avx2(
+        /// The proof of AVX2 that makes this backend, held for its type only.
+        #[allow(dead_code)]
+        pub(crate) Avx2Token,
+    );
 
     impl Dots for Avx2 {
         #[inline(always)]
@@ -511,7 +800,7 @@ mod x86 {
                     for (s, b_i) in acc.iter_mut().zip(&b) {
                         let y = _mm256_loadu_si256(b_i.as_ptr().add(at).cast());
                         let p = _mm256_maddubs_epi16(x, y);
-                        *s = _mm256_add_epi32(*s, _mm256_madd_epi16(p, ones));
+                        *s = _mm256_add_epi32(*s, madd256(p, ones));
                     }
                     at += 32;
                 }
@@ -526,7 +815,7 @@ mod x86 {
                     let x = _mm_loadu_si128(a.as_ptr().add(at).cast());
                     for (s, b_i) in half.iter_mut().zip(&b) {
                         let y = _mm_loadu_si128(b_i.as_ptr().add(at).cast());
-                        *s = _mm_add_epi32(*s, _mm_madd_epi16(_mm_maddubs_epi16(x, y), ones));
+                        *s = _mm_add_epi32(*s, madd128(_mm_maddubs_epi16(x, y), ones));
                     }
                     at += 16;
                 }
@@ -534,7 +823,7 @@ mod x86 {
                     let x = _mm_loadl_epi64(a.as_ptr().add(at).cast());
                     for (s, b_i) in half.iter_mut().zip(&b) {
                         let y = _mm_loadl_epi64(b_i.as_ptr().add(at).cast());
-                        *s = _mm_add_epi32(*s, _mm_madd_epi16(_mm_maddubs_epi16(x, y), ones));
+                        *s = _mm_add_epi32(*s, madd128(_mm_maddubs_epi16(x, y), ones));
                     }
                     at += 8;
                 }
@@ -543,8 +832,9 @@ mod x86 {
                     let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
                     let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
                     let mut sum = _mm_cvtsi128_si32(v) as u32;
+                    // the last bytes, below 8, as the SSE2 kernel's
                     for (&x, &y) in a[at..].iter().zip(&b[i][at..]) {
-                        sum += u32::from(x) * u32::from(y);
+                        sum += nofuse(u32::from(x) * u32::from(y));
                     }
                     sum
                 })
@@ -580,7 +870,7 @@ mod x86 {
                         for (j, &bj) in b.iter().enumerate() {
                             let y = load(bj, at, half);
                             for (acc_r, &xr) in acc.iter_mut().zip(&x) {
-                                let p = _mm256_madd_epi16(_mm256_maddubs_epi16(xr, y), ones);
+                                let p = madd256(_mm256_maddubs_epi16(xr, y), ones);
                                 acc_r[j] = _mm256_add_epi32(acc_r[j], p);
                             }
                         }
@@ -606,11 +896,367 @@ mod x86 {
             }
         }
     }
+
+    /// Four sums of eight 32-bit lanes each, `[Σ x0, Σ x1, Σ x2, Σ x3]` (`VPHADDD` twice, then
+    /// the two halves added).
+    ///
+    /// # Safety
+    /// AVX2.
+    #[inline(always)]
+    unsafe fn sums4(x: [__m256i; 4]) -> __m128i {
+        // SAFETY: the caller's.
+        unsafe {
+            let h = _mm256_hadd_epi32(_mm256_hadd_epi32(x[0], x[1]), _mm256_hadd_epi32(x[2], x[3]));
+            _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h))
+        }
+    }
+
+    /// The sixteen 32-bit lanes of `x` added into eight.
+    ///
+    /// # Safety
+    /// AVX-512 F.
+    #[inline(always)]
+    unsafe fn half(x: __m512i) -> __m256i {
+        // SAFETY: the caller's.
+        unsafe { _mm256_add_epi32(_mm512_castsi512_si256(x), _mm512_extracti64x4_epi64::<1>(x)) }
+    }
+
+    /// `Σ a_i·b_i` over the integers (modulo 2^32, as [`Dots::dot`]) with AVX-512 VNNI, for
+    /// public bytes below 128: `VPDPBUSD` (four products of bytes summed into each 32-bit lane,
+    /// unsigned by signed, which bytes below 128 are both) on four accumulators of 512 bits, 256
+    /// bytes at a time, then 64, the last ones by a masked load. `VPDPBUSD` is not on Intel's list
+    /// of data-independent-timing instructions: public values only, whatever the build.
+    #[target_feature(enable = "avx2,avx512f,avx512bw,avx512vl,avx512vnni")]
+    pub(crate) fn dot_vnni(_token: Avx512Token, a: &[u8], b: &[u8]) -> u32 {
+        assert_eq!(a.len(), b.len());
+        let len = a.len();
+        // SAFETY: AVX-512 F, BW and VNNI (this function's features), every load reads 64 bytes
+        // below `len` of slices of length `len`, and the masked loads only the bytes left.
+        unsafe {
+            let mut acc = [_mm512_setzero_si512(); 4];
+            let mut at = 0;
+            while at + 256 <= len {
+                for (k, s) in acc.iter_mut().enumerate() {
+                    let x = _mm512_loadu_si512(a.as_ptr().add(at + 64 * k).cast());
+                    let y = _mm512_loadu_si512(b.as_ptr().add(at + 64 * k).cast());
+                    *s = _mm512_dpbusd_epi32(*s, x, y);
+                }
+                at += 256;
+            }
+            while at + 64 <= len {
+                let x = _mm512_loadu_si512(a.as_ptr().add(at).cast());
+                let y = _mm512_loadu_si512(b.as_ptr().add(at).cast());
+                acc[0] = _mm512_dpbusd_epi32(acc[0], x, y);
+                at += 64;
+            }
+            if at < len {
+                let mask: __mmask64 = (1u64 << (len - at)) - 1;
+                let x = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(at).cast());
+                let y = _mm512_maskz_loadu_epi8(mask, b.as_ptr().add(at).cast());
+                acc[1] = _mm512_dpbusd_epi32(acc[1], x, y);
+            }
+            let v = half(_mm512_add_epi32(
+                _mm512_add_epi32(acc[0], acc[1]),
+                _mm512_add_epi32(acc[2], acc[3]),
+            ));
+            let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+            _mm_cvtsi128_si32(v) as u32
+        }
+    }
+
+    /// AVX-512 BW: `VPMADDUBSW` and `VPMADDWD` by ones on 512-bit registers, 64 bytes at a time,
+    /// the last ones by a masked load (`VMOVDQU8` with zeros past the end, which add nothing), no
+    /// tail one by one. Both instructions are on Intel's list of data-independent-timing
+    /// instructions, and the masks depend on the lengths only. On processors that split a 512-bit
+    /// operation in two (AMD Zen 4) this does the products at the speed of AVX2 with half the
+    /// instructions, and `tile4` keeps its sixteen accumulators in registers (32 of them).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Avx512(
+        /// The proof of AVX-512 F, BW and VL that makes this backend, held for its type only.
+        #[allow(dead_code)]
+        pub(crate) Avx512Token,
+    );
+
+    /// [`Avx512`] with `VPDPBUSD` (AVX-512 VNNI) for `VPMADDUBSW` and `VPMADDWD`, on secrets too:
+    /// only in the builds without the feature `constant-time`, where the processor has VNNI
+    /// ([`Avx512Token::vnni_on_secrets`]).
+    #[cfg(not(feature = "constant-time"))]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Avx512Vnni(
+        /// The proof of AVX-512 F, BW, VL and VNNI that makes this backend, held for its type
+        /// only.
+        #[allow(dead_code)]
+        pub(crate) Avx512Token,
+    );
+
+    impl Dots for Avx512 {
+        #[inline(always)]
+        fn dot_n<const N: usize>(self, a: &[u8], b: [&[u8]; N]) -> [u32; N] {
+            // SAFETY: the token proves AVX-512 F and BW
+            unsafe { dot_n512::<N, false>(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn tile4(
+            self,
+            _field: &Field,
+            a: [*const u8; 4],
+            b: [*const u8; 4],
+            len: usize,
+            folds: Folds,
+        ) -> [[u8; 4]; 4] {
+            // SAFETY: the token proves AVX-512 F, BW and VL, the rows are the caller's
+            unsafe { tile4_512::<false>(a, b, len, folds) }
+        }
+    }
+
+    #[cfg(not(feature = "constant-time"))]
+    impl Dots for Avx512Vnni {
+        #[inline(always)]
+        fn dot_n<const N: usize>(self, a: &[u8], b: [&[u8]; N]) -> [u32; N] {
+            // SAFETY: the token proves AVX-512 F, BW and VNNI
+            unsafe { dot_n512::<N, true>(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn tile4(
+            self,
+            _field: &Field,
+            a: [*const u8; 4],
+            b: [*const u8; 4],
+            len: usize,
+            folds: Folds,
+        ) -> [[u8; 4]; 4] {
+            // SAFETY: the token proves AVX-512 F, BW, VL and VNNI, the rows are the caller's
+            unsafe { tile4_512::<true>(a, b, len, folds) }
+        }
+    }
+
+    /// `acc` plus, in each 32-bit lane, the sum of the four products of the bytes of `x` and `y`
+    /// there: `VPDPBUSD` with `VNNI`, else `VPMADDUBSW`, `VPMADDWD` by `ones` and `VPADDD`. The
+    /// same sums for bytes below 128, the sums of two products below 2·127² < 2^15 never
+    /// saturating.
+    ///
+    /// # Safety
+    /// AVX-512 BW, and VNNI with `VNNI`.
+    #[inline(always)]
+    unsafe fn mac512<const VNNI: bool>(
+        acc: __m512i,
+        x: __m512i,
+        y: __m512i,
+        ones: __m512i,
+    ) -> __m512i {
+        // SAFETY: the caller's.
+        unsafe {
+            if VNNI {
+                _mm512_dpbusd_epi32(acc, x, y)
+            } else {
+                _mm512_add_epi32(acc, madd512(_mm512_maddubs_epi16(x, y), ones))
+            }
+        }
+    }
+
+    /// [`Dots::dot_n`] of the AVX-512 backends: 64 bytes at a time, the rest by masked loads.
+    ///
+    /// # Safety
+    /// AVX-512 F and BW, and VNNI with `VNNI`.
+    #[inline(always)]
+    unsafe fn dot_n512<const N: usize, const VNNI: bool>(a: &[u8], b: [&[u8]; N]) -> [u32; N] {
+        let len = a.len();
+        for bi in &b {
+            assert_eq!(bi.len(), len);
+        }
+        // SAFETY: the caller's features, every load reads 64 bytes below `len` of slices of
+        // length `len`, and the masked loads only the `len − at` bytes left.
+        unsafe {
+            let ones = _mm512_set1_epi16(1);
+            let mut acc = [_mm512_setzero_si512(); N];
+            let mut at = 0;
+            while at + 64 <= len {
+                let x = _mm512_loadu_si512(a.as_ptr().add(at).cast());
+                for (s, b_i) in acc.iter_mut().zip(&b) {
+                    let y = _mm512_loadu_si512(b_i.as_ptr().add(at).cast());
+                    *s = mac512::<VNNI>(*s, x, y, ones);
+                }
+                at += 64;
+            }
+            if at < len {
+                let mask: __mmask64 = (1u64 << (len - at)) - 1;
+                let x = _mm512_maskz_loadu_epi8(mask, a.as_ptr().add(at).cast());
+                for (s, b_i) in acc.iter_mut().zip(&b) {
+                    let y = _mm512_maskz_loadu_epi8(mask, b_i.as_ptr().add(at).cast());
+                    *s = mac512::<VNNI>(*s, x, y, ones);
+                }
+            }
+            // no closure holds an AVX-512 intrinsic: a closure has no target features of its
+            // own, so the intrinsic would not be inlined into it
+            let mut sums = [0u32; N];
+            for (sum, &x) in sums.iter_mut().zip(&acc) {
+                let v = half(x);
+                let v = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+                let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+                *sum = _mm_cvtsi128_si32(v) as u32;
+            }
+            sums
+        }
+    }
+
+    /// [`Dots::tile4`] of the AVX-512 backends: the four rows of `a` against the four of `b` at
+    /// once, sixteen accumulators of 512 bits, 64 bytes at a time and the last 16, 32 or 48 by
+    /// masked loads, the sums of a row gathered by `VPHADDD`, folded and reduced in 32-bit lanes,
+    /// packed to bytes.
+    ///
+    /// # Safety
+    /// AVX-512 F, BW and VL (and AVX2), VNNI with `VNNI`, and rows valid for `len` bytes, a
+    /// multiple of 16.
+    #[inline(always)]
+    unsafe fn tile4_512<const VNNI: bool>(
+        a: [*const u8; 4],
+        b: [*const u8; 4],
+        len: usize,
+        folds: Folds,
+    ) -> [[u8; 4]; 4] {
+        debug_assert_eq!(len % 16, 0);
+        // SAFETY: the caller's features, every load reads 64 bytes below `len`, or by a mask the
+        // bytes left below it, of rows valid for `len` bytes (the caller's).
+        unsafe {
+            let ones = _mm512_set1_epi16(1);
+            let mut acc = [[_mm512_setzero_si512(); 4]; 4];
+            let mut at = 0;
+            while at < len {
+                let mask: __mmask64 = if len - at >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << (len - at)) - 1
+                };
+                let mut x = [_mm512_setzero_si512(); 4];
+                let mut y = [_mm512_setzero_si512(); 4];
+                for k in 0..4 {
+                    x[k] = _mm512_maskz_loadu_epi8(mask, a[k].add(at).cast());
+                    y[k] = _mm512_maskz_loadu_epi8(mask, b[k].add(at).cast());
+                }
+                for (acc_i, &xi) in acc.iter_mut().zip(&x) {
+                    for (s, &yj) in acc_i.iter_mut().zip(&y) {
+                        *s = mac512::<VNNI>(*s, xi, yj, ones);
+                    }
+                }
+                at += 64;
+            }
+            let q = _mm_set1_epi32(folds.q as i32);
+            let shift = _mm_cvtsi32_si128(folds.bits as i32);
+            let mut out = [[0u8; 4]; 4];
+            for (acc_i, o) in acc.iter().zip(out.iter_mut()) {
+                let mut s = sums4([
+                    half(acc_i[0]),
+                    half(acc_i[1]),
+                    half(acc_i[2]),
+                    half(acc_i[3]),
+                ]);
+                for _ in 0..folds.count {
+                    s = _mm_add_epi32(_mm_and_si128(s, q), _mm_srl_epi32(s, shift));
+                }
+                s = _mm_min_epu32(s, _mm_sub_epi32(s, q));
+                let s = _mm_packus_epi16(_mm_packus_epi32(s, s), _mm_packus_epi32(s, s));
+                *o = (_mm_cvtsi128_si32(s) as u32).to_le_bytes();
+            }
+            out
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::Params;
+
+    /// The tiles of four rows by four of every backend of this processor against the portable
+    /// ones, and the portable ones against the definition (dot products reduced modulo q), for each
+    /// q, at lengths around the blocks of 16, 32 and 64 bytes, on pseudorandom elements and on
+    /// q − 1 everywhere.
+    #[test]
+    fn tiles_of_every_backend() {
+        let mut state = 0x7469_6c65_7334_7834u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for params in [
+            Params::QRUOV1_Q127_L3_AES,
+            Params::QRUOV1_Q31_L3_AES,
+            Params::QRUOV1_Q7_L10_AES,
+        ] {
+            let field = Field::new(&params);
+            let q = u64::from(field.q());
+            for (len, extreme) in [16usize, 32, 48, 64, 80, 112, 128, 176, 1040, 1504]
+                .into_iter()
+                .flat_map(|len| [(len, false), (len, true)])
+            {
+                // pseudorandom elements, or every one q − 1, the largest sums
+                let rows: Vec<Vec<u8>> = (0..8)
+                    .map(|_| {
+                        (0..len)
+                            .map(|_| {
+                                if extreme {
+                                    (q - 1) as u8
+                                } else {
+                                    (next() % q) as u8
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let a: [*const u8; 4] = core::array::from_fn(|i| rows[i].as_ptr());
+                let b: [*const u8; 4] = core::array::from_fn(|j| rows[4 + j].as_ptr());
+                let folds = Folds::new(&field, len);
+                // SAFETY: every row is valid for reads of `len` bytes.
+                let want = unsafe { Portable.tile4(&field, a, b, len, folds) };
+                // the portable tile against the definition, on every target
+                for (i, out) in want.iter().enumerate() {
+                    for (j, &got) in out.iter().enumerate() {
+                        let sum: u64 = rows[i]
+                            .iter()
+                            .zip(&rows[4 + j])
+                            .map(|(&x, &y)| u64::from(x) * u64::from(y))
+                            .sum();
+                        assert_eq!(u64::from(got), sum % q, "portable, len {len}");
+                    }
+                }
+                match Simd::detect() {
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    // SAFETY: as above
+                    Simd::NeonDot(t) => unsafe {
+                        assert_eq!(NeonDot(t).tile4(&field, a, b, len, folds), want);
+                    },
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+                    // SAFETY: as above
+                    Simd::Avx2(t) => unsafe {
+                        assert_eq!(Avx2(t).tile4(&field, a, b, len, folds), want, "len {len}");
+                        if let Some(t512) = t.avx512() {
+                            assert_eq!(
+                                Avx512(t512).tile4(&field, a, b, len, folds),
+                                want,
+                                "AVX-512, len {len}"
+                            );
+                            #[cfg(not(feature = "constant-time"))]
+                            if t512.vnni() {
+                                assert_eq!(
+                                    Avx512Vnni(t512).tile4(&field, a, b, len, folds),
+                                    want,
+                                    "AVX-512 VNNI, len {len}"
+                                );
+                            }
+                        }
+                    },
+                    _ => {}
+                }
+            }
+        }
+    }
 
     /// Every backend of this processor against the integers, at every length class of the
     /// kernels, with the largest elements (126) and pseudorandom ones.
@@ -657,6 +1303,24 @@ mod tests {
                 Simd::Avx2(t) => {
                     check(Avx2(t).dot_n::<3>(x, [y, z, x]));
                     assert_eq!(Avx2(t).dot(z, z), want[2]);
+                    if let Some(t512) = t.avx512() {
+                        check(Avx512(t512).dot_n::<3>(x, [y, z, x]));
+                        assert_eq!(Avx512(t512).dot(z, z), want[2]);
+                        #[cfg(not(feature = "constant-time"))]
+                        if t512.vnni() {
+                            check(Avx512Vnni(t512).dot_n::<3>(x, [y, z, x]));
+                            assert_eq!(Avx512Vnni(t512).dot(z, z), want[2]);
+                        }
+                        if t512.vnni() {
+                            // SAFETY: the token proves AVX-512 F, BW and VL, VNNI detected
+                            let dot = |p: &[u8], r: &[u8]| unsafe { dot_vnni(t512, p, r) };
+                            assert_eq!(
+                                [dot(x, y), dot(x, z), dot(x, x), dot(z, z)],
+                                [want[0], expected(x, z), want[3], want[2]],
+                                "VNNI, length {len}"
+                            );
+                        }
+                    }
                 }
                 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
                 Simd::Portable => {}

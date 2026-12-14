@@ -22,11 +22,19 @@ pub(crate) struct Field {
     ell: usize,
     fc: u32,
     fe: usize,
+    /// [`Field::perm`] of each coefficient, a table, so that no compare or selection of it is
+    /// left to the compiler in the code on secrets (it vectorized them with `VBLENDVPS` and
+    /// `VMOVMSKPS`, not on Intel's list, on public values but in functions on secrets).
+    perm: [u8; MAX_ELL],
     /// The vector code of the processor, for the dot products.
     simd: Simd,
 }
 
 impl Field {
+    /// The constants of the field of `params`. Never inlined: its divisions and bit scans (`DIV`,
+    /// `BSR`, `LZCNT` on q, public) stay out of the functions on secrets, for the instruction
+    /// audit (`tools/doit`).
+    #[inline(never)]
     pub(crate) fn new(params: &Params) -> Self {
         let q = params.q();
         Self {
@@ -37,6 +45,16 @@ impl Field {
             ell: params.ell(),
             fc: params.fc(),
             fe: params.fe(),
+            perm: core::array::from_fn(|t| {
+                let (ell, fe) = (params.ell(), params.fe());
+                (if t >= ell {
+                    0
+                } else if t < fe {
+                    fe - 1 - t
+                } else {
+                    ell + fe - 1 - t
+                }) as u8
+            }),
             simd: Simd::detect(),
         }
     }
@@ -49,6 +67,21 @@ impl Field {
     /// `Σ a_i·b_i` over the integers, for bytes below 128 and at most 2^18 terms.
     pub(crate) fn dot(&self, a: &[u8], b: &[u8]) -> u32 {
         dot_of(self.simd, a, b)
+    }
+
+    /// [`Field::dot`] of public bytes, for verification: with AVX-512 VNNI where the processor has
+    /// it ([`crate::simd::dot_vnni`], `VPDPBUSD`, which is not on Intel's list of
+    /// data-independent-timing instructions), whatever the build.
+    pub(crate) fn dot_public(&self, a: &[u8], b: &[u8]) -> u32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = self.simd
+            && let Some(avx512) = token.avx512()
+            && avx512.vnni()
+        {
+            // SAFETY: the token proves AVX2 and AVX-512 F, BW and VL, and VNNI, detected with it
+            return unsafe { crate::simd::dot_vnni(avx512, a, b) };
+        }
+        self.dot(a, b)
     }
 
     pub(crate) const fn q(&self) -> u32 {
@@ -91,12 +124,17 @@ impl Field {
     }
 
     /// [`Field::reduce`] with its last step as side-channel-toolkit's constant-time comparison and
-    /// selection, for scalar code on secrets (see [`Field::reduce16_opaque`]).
+    /// selection, for scalar code on secrets (see [`Field::reduce16_opaque`]). Its input and its
+    /// output pass optimization barriers ([`crate::barrier`], nothing off x86): on i686, where
+    /// side-channel-toolkit's selection is portable code, the compiler vectorized four of these
+    /// with `SHUFPS`, not on Intel's list.
     #[inline(always)]
     pub(crate) fn reduce_opaque(&self, x: u32) -> u8 {
+        let x = crate::barrier::opaque_u32(x);
         let t = ((u64::from(x) * self.m32) >> 32) as u32;
         let r = x - t * self.q;
-        side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q)) as u8
+        let s = side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q));
+        crate::barrier::opaque_u8(s as u8)
     }
 
     /// `x mod q` for `x < 2^16`, in 32-bit arithmetic (vectorizable).
@@ -116,9 +154,12 @@ impl Field {
     #[inline(always)]
     pub(crate) fn reduce16_opaque(&self, x: u32) -> u8 {
         debug_assert!(x < 1 << 16);
+        // the barriers of [`Field::reduce_opaque`]
+        let x = crate::barrier::opaque_u32(x);
         let t = (x * self.m16) >> 16;
         let r = x - t * self.q;
-        side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q)) as u8
+        let s = side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q));
+        crate::barrier::opaque_u8(s as u8)
     }
 
     /// `x mod q` for `x < q²`, in 16-bit arithmetic that vectorizes eight lanes wide: q is the
@@ -180,11 +221,7 @@ impl Field {
     /// coefficient `fe − 1` of `a·b` is `Σ_t a_t·b_perm(t)`.
     #[inline]
     pub(crate) const fn perm(&self, t: usize) -> usize {
-        if t < self.fe {
-            self.fe - 1 - t
-        } else {
-            self.ell + self.fe - 1 - t
-        }
+        self.perm[t] as usize
     }
 
     /// `elems` with the coefficients of each element permuted by [`Field::perm`]: `out[perm(t)] =
@@ -236,14 +273,22 @@ impl Field {
     }
 
     /// [`Field::mul_ring`] with the reductions of [`Field::reduce_opaque`], for scalar code on
-    /// secrets.
+    /// secrets. Each coefficient loaded alone and each product unknown to the compiler on x86, each
+    /// product and each sum on AArch64 ([`crate::barrier`]), which would otherwise vectorize them
+    /// or take the coefficients out of wider loads with instructions of its own choosing
+    /// (`VPDPWSSD` where VNNI is a target feature, `BEXTR`, not on Intel's list, and on AArch64
+    /// with fat LTO `FMOV` from a general register, not covered by DIT).
     #[inline]
     pub(crate) fn mul_ring_opaque<const L: usize>(&self, a: &[u8; L], b: &[u8; L]) -> [u8; L] {
         debug_assert_eq!(L, self.ell);
         let mut acc = [0u32; 2 * MAX_ELL - 1];
-        for (i, &x) in a.iter().enumerate() {
-            for (j, &y) in b.iter().enumerate() {
-                acc[i + j] += u32::from(x) * u32::from(y);
+        for (i, x) in a.iter().enumerate() {
+            let x = crate::barrier::load_u8(x);
+            for (j, y) in b.iter().enumerate() {
+                let y = crate::barrier::load_u8(y);
+                let p = crate::barrier::opaque_u32(u32::from(x) * u32::from(y));
+                let p = crate::barrier::opaque_u32_a64(p);
+                acc[i + j] = crate::barrier::opaque_u32_a64(acc[i + j] + p);
             }
         }
         for t in (L..2 * L - 1).rev() {

@@ -1,0 +1,560 @@
+{
+ "about": "The policy of audit.py: the builds, the release profile they must have, the crates whose code it reads, what is allowed on secrets besides Intel's list and what is counted (exceptions.json holds the counts), the functions that only see public values, and the functions that each build must audit. Names are objdump's demangling of v0 symbols, matched whole: exactly (names) or by a regular expression that must match the whole name (patterns).",
+ "builds": [
+  {
+   "name": "x86-64",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "x86-64"
+  },
+  {
+   "name": "x86-64-v3",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "x86-64-v3"
+  },
+  {
+   "name": "x86-64-v4",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "x86-64-v4"
+  },
+  {
+   "name": "znver3",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "znver3"
+  },
+  {
+   "name": "znver4",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "znver4"
+  },
+  {
+   "name": "sapphirerapids",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "sapphirerapids"
+  },
+  {
+   "name": "i686",
+   "target": "i686-unknown-linux-gnu",
+   "cpu": null
+  },
+  {
+   "name": "i686-znver3",
+   "target": "i686-unknown-linux-gnu",
+   "cpu": "znver3"
+  },
+  {
+   "name": "i686-haswell",
+   "target": "i686-unknown-linux-gnu",
+   "cpu": "haswell"
+  },
+  {
+   "name": "x86-64-lto",
+   "target": "x86_64-unknown-linux-gnu",
+   "lto": true,
+   "profile": {
+    "lto": "fat",
+    "codegen-units": 1
+   },
+   "package_profile": {
+    "codegen-units": 1
+   }
+  }
+ ],
+ "features": [
+  "",
+  "constant-time"
+ ],
+ "config": {
+  "build.rustc": "rustc",
+  "build.rustc-wrapper": "",
+  "build.rustc-workspace-wrapper": ""
+ },
+ "profile": {
+  "opt-level": 3,
+  "debug": false,
+  "debug-assertions": false,
+  "overflow-checks": false,
+  "lto": false,
+  "panic": "unwind",
+  "incremental": false,
+  "codegen-units": 16,
+  "strip": "none",
+  "rpath": false
+ },
+ "package_profile": {
+  "opt-level": 3,
+  "codegen-units": 16,
+  "debug-assertions": false,
+  "overflow-checks": false,
+  "debug": false
+ },
+ "profile_reported": {
+  "opt_level": "3",
+  "debug_assertions": false,
+  "overflow_checks": false,
+  "test": false
+ },
+ "crates": [
+  "quadric_qruov_doit_driver",
+  "quadric_qruov",
+  "keccak",
+  "shake",
+  "side_channel_toolkit",
+  "subtle",
+  "zeroize"
+ ],
+ "packages": [
+  "quadric-qruov",
+  "quadric-qruov-doit-driver",
+  "keccak",
+  "shake",
+  "side-channel-toolkit",
+  "subtle",
+  "zeroize"
+ ],
+ "allowed": {
+  "control_flow": {
+   "mnemonics": [
+    "jmp",
+    "call",
+    "ret",
+    "ud2",
+    "int3"
+   ],
+   "reason": "Branches and calls, every Jcc too: they must test public conditions only, which tests/ctgrind.rs checks under Valgrind for the builds it runs, and code review elsewhere. The audit does not read their conditions."
+  },
+  "no_ops": {
+   "mnemonics": [
+    "nop",
+    "endbr64"
+   ],
+   "reason": "No-ops of alignment (NOP of any length, XCHG AX, AX) and the landing pads of indirect branches (ENDBR64): no data."
+  }
+ },
+ "counted": {
+  "moves": {
+   "mnemonics": [
+    "vmovups",
+    "vmovaps"
+   ],
+   "reason": "VMOVUPS and VMOVAPS, the VEX and EVEX forms of MOVUPS and MOVAPS, which are on the list (it names the legacy forms of these moves, and both forms of the integer moves MOVDQU and MOVDQA): LLVM's spills, reloads and copies of 256-bit and 512-bit registers, thousands in the records, too many to replace. A judgment of this crate beyond Intel's list, for the unmasked forms only: a form with a mask of AVX-512 ({k1} to {k7}, merging or with {z}) is a blend of the destination and the source, not a plain move, and a finding unless masked admits it for a function by name with its reason (none is admitted). The moves of double precision (MOVUPD, MOVAPD, VMOVUPD, VMOVAPD) and VMOVSS are not on the list either and never occurred on secrets in these builds: findings. SSE2's MOVSD has a class of its own (movsd).",
+   "masked": []
+  },
+  "movsd": {
+   "mnemonics": [
+    "movsd_xmm"
+   ],
+   "reason": "SSE2's MOVSD (XED's MOVSD_XMM, objdump's movsd: the list's MOVSD is the string move, which objdump prints as movs) in its memory forms only, movsd xmm, QWORD PTR [m] and movsd QWORD PTR [m], xmm, counted as move movsd: under the judgment of the plain moves above, as the legacy encoding of VMOVSD, which is on the list (as MOVUPS, listed, is the legacy encoding of VMOVUPS). LLVM's 8-byte pieces of memory copies and zero fills on 32-bit x86 with SSE2, in this crate's functions and in the standard library's code compiled into them, which no barrier or listed instruction can replace: the two builds of i686 for its default processor, 564 in 50 functions of each (the builds with AVX use VMOVSD). The coordinator's decision of 2026-12-14, provisional until the user confirms it before a release. The register-to-register form (movsd xmm, xmm, a merge of the low 64 bits, a blend) and CMPSD_XMM (objdump's cmpsd and its predicates) are findings."
+  },
+  "zeroing": {
+   "mnemonics": [
+    "vxorps"
+   ],
+   "reason": "VXORPS only with the same register three times, the zeroing idiom, which reads no data: XORPS is on the list, VXORPS is not, a judgment of this crate beyond the list. VXORPD never occurred on secrets in these builds: a finding."
+  },
+  "division": {
+   "mnemonics": [
+    "div",
+    "idiv"
+   ],
+   "reason": "Divisions by a divisor that is not a constant, and the calls and tail calls of compiler_builtins' integer divisions (__udivdi3, __umoddi3, __divti3 and their kin, which i686 calls for 64-bit divisions, counted as division call or division jmp with the symbol). Each one in the functions on secrets divides public lengths (slices by their chunk sizes, V = v/ℓ and M = m/ℓ, the sizes of the EMI tables), read at its source line (the notes of round 3 of the AVX-512 work). A division of a secret must never be recorded."
+  },
+  "vnni": {
+   "mnemonics": [
+    "vpdpbusd",
+    "vpdpbusds",
+    "vpdpwssd",
+    "vpdpwssds"
+   ],
+   "reason": "VNNI is not on the list. Builds without the feature constant-time use it on secrets by design (the user's decision of 2026-12-13): run-time selected kernels, and LLVM's fusion of VPMADDWD and an addition. With constant-time it is a finding anywhere."
+  }
+ },
+ "jump_tables": {
+  "names": [
+   "quadric_qruov::emi::avx2::transform"
+  ],
+  "reason": "A jump table on public values: the number of planes and the parity of the instance's EMI tables choose the instance of the kernel (`match (np, parity)`). Counted with the other exceptions. Any other indirect jump or call is a finding: one through memory with an index register (a table) or without the GOT's entry of a symbol, and one through a register that holds no address by the relocation that put it there (a `mov` from the GOT or a `lea` of the symbol, not a load of its contents)."
+ },
+ "transitions": {
+  "about": "The transitions of the vector state (audit.py's vector_state): the callees outside the build that a function may call with the upper halves of the vector registers dirty, after an instruction on a 256-bit or 512-bit register and before VZEROUPPER. On Intel's processors legacy SSE in that state costs a transition (Haswell) or a merge into each instruction (Skylake and later), which the timing on AMD's does not show. Any other callee in that state is a finding.",
+  "noreturn": {
+   "patterns": [
+    "core::panicking::.*",
+    "std::panicking::.*",
+    "core::option::(?:unwrap|expect)_failed",
+    "core::result::unwrap_failed",
+    "core::slice::index::.*_fail",
+    "core::cell::panic_already_(?:mutably_)?borrowed",
+    "alloc::raw_vec::handle_error",
+    "alloc::raw_vec::capacity_overflow",
+    "alloc::alloc::handle_alloc_error",
+    "std::alloc::rust_oom",
+    "core::panic::.*",
+    "std::rt::.*",
+    "std::process::abort"
+   ],
+   "reason": "The panics of the standard library, as in the LTO boundary: run only when a public condition fails, and the panics themselves never return. LLVM put no VZEROUPPER before them in these builds. Let be, not counted. The patterns name modules, so they also match the few helpers there that return (the count of panics under std::panicking, for one): a transition into one of those would not be seen."
+  },
+  "libc": {
+   "names": [
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "bcmp"
+   ],
+   "reason": "The C library's functions, which the audit does not read: glibc chooses their code at run time by the processor's features (it has versions for AVX2 and for EVEX), so whether a transition happens in them depends on that choice and is not checked here. Counted per build and function."
+  }
+ },
+ "lto": {
+  "about": "LTO builds: the functions audited are those that the roots (the driver's functions) reach through the symbols that relocations name, not through the public functions or the boundary.",
+  "roots": [
+   "quadric_qruov_doit_driver::keygen_rng",
+   "quadric_qruov_doit_driver::keygen_seed",
+   "quadric_qruov_doit_driver::sign_rng",
+   "quadric_qruov_doit_driver::sign_randomness",
+   "quadric_qruov_doit_driver::expand",
+   "quadric_qruov_doit_driver::sign_expanded_rng",
+   "quadric_qruov_doit_driver::sign_expanded_randomness",
+   "quadric_qruov_doit_driver::secret_key_of",
+   "quadric_qruov_doit_driver::encode",
+   "quadric_qruov_doit_driver::decode",
+   "quadric_qruov_doit_driver::encode_expanded",
+   "quadric_qruov_doit_driver::decode_expanded",
+   "quadric_qruov_doit_driver::clone_secret",
+   "quadric_qruov_doit_driver::clone_expanded",
+   "quadric_qruov_doit_driver::clone_pair",
+   "quadric_qruov_doit_driver::eq_secret",
+   "quadric_qruov_doit_driver::eq_expanded",
+   "quadric_qruov_doit_driver::zeroize_secret",
+   "quadric_qruov_doit_driver::zeroize_expanded",
+   "quadric_qruov_doit_driver::drop_secret",
+   "quadric_qruov_doit_driver::drop_expanded",
+   "quadric_qruov_doit_driver::drop_pair"
+  ],
+  "boundary": [
+   {
+    "patterns": [
+     "core::panicking::.*",
+     "std::panicking::.*",
+     "core::option::(?:unwrap|expect)_failed",
+     "core::result::unwrap_failed",
+     "core::slice::index::.*_fail",
+     "core::cell::panic_already_(?:mutably_)?borrowed",
+     "alloc::raw_vec::handle_error",
+     "alloc::raw_vec::capacity_overflow",
+     "alloc::alloc::handle_alloc_error",
+     "std::alloc::rust_oom",
+     "core::panic::.*",
+     "std::rt::.*",
+     "std::process::abort"
+    ],
+    "reason": "The panics of the standard library (a bounds check, an unwrap, an overflow of a capacity, a failed allocation): reached only when a public condition fails, with public values (indices, lengths, locations), and their formatting runs in the standard library. The builds without LTO do not read the standard library's code either."
+   },
+   {
+    "patterns": [
+     "<?(?:core|alloc|std)::fmt::.*",
+     "<(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool|char|str|&str) as core::fmt::[A-Za-z]+>::fmt"
+    ],
+    "reason": "Formatting, of the messages of panics and of the public errors: the standard library's code, which the builds without LTO do not read either. No secret is formatted: the Debug output of secret keys names their parameters only."
+   },
+   {
+    "patterns": [
+     "std_detect::.*",
+     "core::core_arch::x86::xsave::_xgetbv",
+     "aes::features_vaes(?:256|512)::init_get::init_inner",
+     "cpufeatures::.*"
+    ],
+    "reason": "The detection of the processor's features (std's and the aes crate's), CPUID and XGETBV on x86: no secret."
+   }
+  ]
+ },
+ "public_functions": [
+  {
+   "names": [
+    "<[u8; 10]>::map::<quadric_qruov::qr::features_x86::features<10, false, alloc::vec::Vec<u8>>::{closure#1}, u8>",
+    "<[u8; 10]>::try_map::<core::ops::try_trait::NeverShortCircuit<u8>, <core::ops::try_trait::NeverShortCircuit<u8>>::wrap_mut_1<u8, quadric_qruov::qr::features_by<10, false, alloc::vec::Vec<u8>>::{closure#1}>::{closure#0}>",
+    "<quadric_qruov::field::Field>::dot_public",
+    "quadric_qruov::qr::features",
+    "quadric_qruov::qr::features_x86::features::<10, false, alloc::vec::Vec<u8>>",
+    "quadric_qruov::qr::features_x86::features::<3, false, alloc::vec::Vec<u8>>"
+   ],
+   "reason": "Verification and the public key: the signature, the public key (P3 unpacked, P1 and P2 expanded), the message's hash and the products of the public map at the signature (features without OPAQUE) are public."
+  },
+  {
+   "names": [
+    "quadric_qruov::simd::x86::dot_vnni"
+   ],
+   "only_with": "constant-time",
+   "reason": "VPDPBUSD dot products: on public values only (Field::dot_public) in the builds with constant-time. Without it they go on secrets too, where VNNI is allowed, so those builds audit it."
+  },
+  {
+   "names": [
+    "quadric_qruov::emi::interleave_planes",
+    "quadric_qruov::layout::deinterleave",
+    "quadric_qruov::layout::symmetrize_at",
+    "quadric_qruov::vnni::symmetric_vnni"
+   ],
+   "reason": "P1 and P2 as the public seed expands them, laid out, and P3 (the public key) put in its order."
+  },
+  {
+   "names": [
+    "<&mut core::array::drain::Drain<u16, <core::ops::try_trait::NeverShortCircuit<[u64; 3]>>::wrap_mut_1<u16, quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut",
+    "<&mut core::array::drain::Drain<u16, <core::ops::try_trait::NeverShortCircuit<[u64; 3]>>::wrap_mut_1<u16, quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_evex::{closure#0}>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut",
+    "<quadric_qruov::prg::Backend>::blocks",
+    "<shake::Shake<168> as digest::Update>::update::{closure#0}",
+    "aes::backends::soft::fixslice::aes128::encrypt::<u16>",
+    "aes::backends::soft::fixslice::aes128::encrypt::<u64>",
+    "aes::backends::soft::fixslice::aes128::key_schedule::<u16>",
+    "aes::backends::x86_aes::encdec::batch_xor::<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>",
+    "quadric_qruov::keccak::one",
+    "quadric_qruov::keccak::x4::streams",
+    "quadric_qruov::keccak::x4::streams_avx2",
+    "quadric_qruov::keccak::x4::streams_evex",
+    "quadric_qruov::prg::aesni::blocks",
+    "quadric_qruov::prg::aesni::blocks_vaes",
+    "quadric_qruov::prg::aesni::expand_key",
+    "<aes::backends::x86_vaes256::Aes<11>>::encrypt::<cipher::block::ctx::BlocksCtx<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>",
+    "<quadric_qruov::prg::PublicPrg>::fill",
+    "aes::backends::soft::fixslice::aes128::encrypt::<u32>",
+    "<quadric_qruov::qr::Expander>::new"
+   ],
+   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere) and SHAKE128 (this crate's four-way Keccak, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
+  },
+  {
+   "names": [
+    "<quadric_qruov::sample::Accepted>::scan",
+    "quadric_qruov::sample::packed::avx2",
+    "quadric_qruov::sample::packed::vbmi2",
+    "quadric_qruov::sample::public"
+   ],
+   "reason": "The sampler of public bytes (the hash of verification, P1 and P2), which uses POPCNT, VPCOMPRESSB and VPEXPANDB on them. The secret bytes go through sample::secret, audited."
+  },
+  {
+   "names": [
+    "quadric_qruov::pack::groups_pdep::<3>",
+    "quadric_qruov::pack::groups_pdep::<5>",
+    "quadric_qruov::pack::groups_pdep::<7>",
+    "quadric_qruov::pack::pack",
+    "quadric_qruov::pack::unpack_checked"
+   ],
+   "reason": "Packing and unpacking of the public key and of the signature, which signing declassifies before it packs it."
+  },
+  {
+   "names": [
+    "<quadric_qruov::field::Field>::new",
+    "<quadric_qruov::params::Params>::q_bits",
+    "<quadric_qruov::simd::Avx512Token>::vbmi2",
+    "quadric_qruov::sample::rounds_for"
+   ],
+   "reason": "The processor's features (BEXTR on the bits that std detected), the constants of the field and of the parameters (DIV, BSR, LZCNT on q and the dimensions), the rounds of the sampler's compaction (BSR, LZCNT on a length), the groups of the public EMI tables. Each is a function of its own, never inlined, so that this code stays out of the functions on secrets."
+  },
+  {
+   "names": [
+    "<quadric_qruov::Error as core::fmt::Display>::fmt"
+   ],
+   "reason": "The text of an error (a public enum): its jump table and the formatter it writes through."
+  },
+  {
+   "patterns": [
+    "<quadric_qruov_doit_driver::Rng as rand_core::TryRng>::try_(?:next_u32|next_u64|fill_bytes)"
+   ],
+   "reason": "The driver's stand-in for the caller's generator: a generator is the caller's code, out of the audit's reach, so its functions are never inlined into the generic functions that call them."
+  }
+ ],
+ "required": [
+  {
+   "what": "the driver: every operation on secrets, from a crate of its own",
+   "names": [
+    "quadric_qruov_doit_driver::keygen_rng",
+    "quadric_qruov_doit_driver::keygen_seed",
+    "quadric_qruov_doit_driver::sign_rng",
+    "quadric_qruov_doit_driver::sign_randomness",
+    "quadric_qruov_doit_driver::expand",
+    "quadric_qruov_doit_driver::sign_expanded_rng",
+    "quadric_qruov_doit_driver::sign_expanded_randomness",
+    "quadric_qruov_doit_driver::secret_key_of",
+    "quadric_qruov_doit_driver::encode",
+    "quadric_qruov_doit_driver::decode",
+    "quadric_qruov_doit_driver::encode_expanded",
+    "quadric_qruov_doit_driver::decode_expanded",
+    "quadric_qruov_doit_driver::clone_secret",
+    "quadric_qruov_doit_driver::clone_expanded",
+    "quadric_qruov_doit_driver::clone_pair",
+    "quadric_qruov_doit_driver::eq_secret",
+    "quadric_qruov_doit_driver::eq_expanded",
+    "quadric_qruov_doit_driver::zeroize_secret",
+    "quadric_qruov_doit_driver::zeroize_expanded",
+    "quadric_qruov_doit_driver::drop_secret",
+    "quadric_qruov_doit_driver::drop_expanded",
+    "quadric_qruov_doit_driver::drop_pair"
+   ],
+   "builds": [
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "znver3",
+    "znver4",
+    "sapphirerapids",
+    "i686",
+    "i686-znver3",
+    "i686-haswell",
+    "x86-64-lto"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the code on secrets of every target",
+   "names": [
+    "quadric_qruov::sample::secret",
+    "quadric_qruov::keygen_inner",
+    "<quadric_qruov::SecretKey>::sign_inner",
+    "<quadric_qruov::ExpandedSecretKey>::sign_inner",
+    "quadric_qruov::prg::shake256",
+    "quadric_qruov::prg::shake256_reader",
+    "<quadric_qruov::prg::Shake256>::read",
+    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::qr::sign_system",
+    "quadric_qruov::qr::sign_system_expanded",
+    "quadric_qruov::qr::vinegar_part",
+    "<quadric_qruov::field::Field>::mul_rows",
+    "quadric_qruov::solve::echelon_of",
+    "quadric_qruov::solve::solve_full_rank",
+    "<quadric_qruov::solve::Echelon>::new",
+    "quadric_qruov::canonicalize",
+    "quadric_qruov::expand_sk",
+    "quadric_qruov::secret_elements"
+   ],
+   "builds": [
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "znver3",
+    "znver4",
+    "sapphirerapids",
+    "i686",
+    "i686-znver3",
+    "i686-haswell"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the vector code on secrets of x86-64",
+   "names": [
+    "quadric_qruov::emi::sse2::combine_pair",
+    "quadric_qruov::emi::avx2::transform",
+    "quadric_qruov::vnni::avx512::gemm",
+    "quadric_qruov::vnni::avx512::ring_row_mat::<false>",
+    "quadric_qruov::vnni::avx512::ring_row_mat::<true>",
+    "quadric_qruov::vnni::sign_system",
+    "quadric_qruov::vnni::sign_system_avx2::{closure#0}"
+   ],
+   "builds": [
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "znver3",
+    "znver4",
+    "sapphirerapids"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the VNNI kernels, where VNNI is not a target feature of the build",
+   "names": [
+    "quadric_qruov::field::mul_rows_of::with_avx512_vnni",
+    "quadric_qruov::vnni::avx512::gemm::with_vnni",
+    "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<false>",
+    "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<true>"
+   ],
+   "builds": [
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "znver3"
+   ],
+   "features": "default"
+  },
+  {
+   "what": "the transform of key generation in SSE2 on i686",
+   "names": [
+    "quadric_qruov::emi::sse2::combine_pair"
+   ],
+   "builds": [
+    "i686",
+    "i686-znver3",
+    "i686-haswell"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the secret instances of the generic features of signing with an expanded key (x86-64)",
+   "names": [
+    "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>",
+    "quadric_qruov::qr::features_x86::features::<10, true, side_channel_toolkit::wipe::SecretVec<u8>>"
+   ],
+   "builds": [
+    "x86-64",
+    "x86-64-v3",
+    "x86-64-v4",
+    "znver3",
+    "znver4",
+    "sapphirerapids"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the code on secrets of the LTO build, which reads what the driver reaches: the functions that stay functions of their own there",
+   "names": [
+    "quadric_qruov::sample::secret",
+    "quadric_qruov::keygen_inner",
+    "<quadric_qruov::SecretKey>::sign_inner",
+    "<quadric_qruov::ExpandedSecretKey>::sign_inner",
+    "<quadric_qruov::SecretKey>::expand_inner",
+    "quadric_qruov::expand_sk",
+    "quadric_qruov::secret_elements",
+    "quadric_qruov::canonicalize",
+    "quadric_qruov::prg::shake256",
+    "<quadric_qruov::prg::Shake256>::absorb",
+    "<quadric_qruov::prg::Shake256>::read",
+    "quadric_qruov::keccak::f1600_bmi",
+    "quadric_qruov::keccak::f1600_plain",
+    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::emi::products_of::with_avx2",
+    "quadric_qruov::emi::products_of::with_avx512",
+    "quadric_qruov::layout::transposed_planes_at",
+    "quadric_qruov::qr::vinegar_part",
+    "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>",
+    "quadric_qruov::qr::features_x86::features::<10, true, side_channel_toolkit::wipe::SecretVec<u8>>",
+    "<quadric_qruov::field::Field>::mul_rows",
+    "quadric_qruov::field::mul_rows_of::with_avx2",
+    "quadric_qruov::field::mul_rows_of::with_avx512",
+    "quadric_qruov::solve::echelon_of",
+    "quadric_qruov::solve::echelon_of::with_avx2",
+    "quadric_qruov::solve::echelon_of::with_avx512",
+    "<quadric_qruov::solve::Echelon>::new",
+    "quadric_qruov::solve::solve_full_rank",
+    "quadric_qruov::vnni::sign_system_avx2"
+   ],
+   "builds": [
+    "x86-64-lto"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the VNNI kernels of the LTO build without constant-time",
+   "names": [
+    "quadric_qruov::emi::products_of::with_avx512_vnni",
+    "quadric_qruov::field::dot_of::with_avx512_vnni",
+    "quadric_qruov::field::mul_rows_of::with_avx512_vnni",
+    "quadric_qruov::solve::echelon_of::with_avx512_vnni",
+    "quadric_qruov::vnni::avx512::gemm::with_vnni",
+    "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<false>",
+    "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<true>"
+   ],
+   "builds": [
+    "x86-64-lto"
+   ],
+   "features": "default"
+  }
+ ]
+}

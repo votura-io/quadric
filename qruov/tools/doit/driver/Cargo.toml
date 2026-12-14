@@ -1,0 +1,20 @@
+# The driver of the instruction audit (`../audit.py`): a crate of its own, as a user's crate is,
+# whose functions call every operation of quadric-qruov on secrets with concrete types, so that
+# the generic and `#[inline]` code that compiles into the caller's crate is audited too. Never
+# run, only compiled. Its own workspace, so its own lock, whose versions the audit checks against
+# the repository's Cargo.lock.
+[package]
+name = "quadric-qruov-doit-driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+quadric-qruov = { path = "../../..", default-features = false, features = ["std", "zeroize"] }
+zeroize = { version = "1", default-features = false }
+
+[features]
+# the build of quadric-qruov with `constant-time`
+constant-time = ["quadric-qruov/constant-time"]

@@ -3,6 +3,201 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [0.1.5] - 2026-12-14
+
+### Changed
+
+- On x86-64 processors with AVX-512 F, BW and VL (detected at run time with the feature `std`), the
+  hot loops of the products are compiled once more with those features, besides the AVX2 and the
+  portable instances, and their dot products and tiles of four rows by four take 64 bytes a step on
+  512-bit registers (`VPMADDUBSW` and `VPMADDWD` by ones, the last bytes by one masked load, the
+  sixteen accumulators of a tile in registers): the products of signing with ℓ = 10, of the last
+  product of key generation and of the echelon form. Key generation's product of S'ᵀ by P1 takes
+  tiles of four rows and 32 columns, and signing's products with ℓ = 3 sixteen columns a register,
+  the sums stored by `VPMOVDB`.
+- Without the feature `constant-time`, those products take `VPDPBUSD` (AVX-512 VNNI) on secrets
+  too where the processor has it, detected at run time with the rest: the dot products and tiles of
+  the hot loops, key generation's product of S'ᵀ by P1 and signing's products with ℓ = 3, each
+  step one instruction for `VPMADDUBSW`, `VPMADDWD` and `VPADDD`. `VPDPBUSD` is not on Intel's list
+  of data-operand-independent-timing instructions (whose timing Intel describes on Ice Lake and
+  later only with DOIT mode enabled, lets software assume on the processors before, Skylake-SP and
+  Cascade Lake with AVX-512 among them, and which says nothing of AMD's), and Intel does not
+  describe its timing. The feature `constant-time` now plays the part of Arm's DIT on x86-64: those
+  kernels do not exist with it, and where VNNI is a target feature of the build the sums of
+  `VPMADDWD` pass through an optimization barrier, so that LLVM cannot fuse them with an addition
+  into `VPDPWSSD` (elsewhere no function on secrets of a build with `constant-time` has VNNI).
+- The repository's `tools/doit/audit.py` (Python's standard library and `objdump`, compile only, not
+  in the package) checks the instructions on secrets against Intel's list in twenty release builds:
+  x86-64 for six target processors (`-C target-cpu=x86-64`, `x86-64-v3`, `x86-64-v4`, `znver3`,
+  `znver4`, `sapphirerapids`), i686 for three (the default, `znver3`, `haswell`) and x86-64 for the
+  default processor with one codegen unit and fat LTO, each with the default features and with
+  `constant-time`, of a driver (`tools/doit/driver`) that calls every operation on secrets from a
+  crate of its own, at the versions of the repository's `Cargo.lock`. It reads the objects that
+  cargo builds (every codegen unit of each rlib, which must come from one compilation, or with LTO
+  what the driver's functions reach in the one object of a static library), never `--emit asm`,
+  which compiles one codegen unit. The functions on public values are named in
+  `tools/doit/policy.json`, each group with its reason (a function that the compiler merged with
+  others is public only if all its names are), and the exceptions (divisions of public lengths,
+  calls and tail calls of compiler_builtins' divisions included, the unmasked `VMOVUPS` and
+  `VMOVAPS`, the zeroing idiom of `VXORPS`, one jump table on public values, VNNI without
+  `constant-time`, and the memory forms of SSE2's `MOVSD`, below) are counted per build and function
+  against `tools/doit/exceptions.json`. A masked form of those moves is a finding unless the policy
+  admits it for a function by name. Objdump's `movsd` is SSE2's scalar move of double precision
+  (XED's MOVSD_XMM: the list's MOVSD is the string move), which LLVM uses for the 8-byte pieces of
+  memory copies and zero fills in the two builds of i686 for its default processor (564 in 50
+  functions of each, which no barrier or listed instruction can replace): its memory forms, the
+  legacy encoding of `VMOVSD`, which is on the list, are admitted as plain moves and counted, and
+  its register-to-register form (a merge) and `cmpsd` are findings. An instruction with LOCK is
+  XED's locked one (`lock add` is ADD_LOCK, not on the list), a string instruction with REP takes
+  the size of its operand, and the bytes of each instruction tell EVEX's VPCMP{B,W,D,Q} with an
+  immediate, which objdump prints as `vpcmpeqd` and its kin, from the listed VPCMPEQ{B,W,D,Q}. A
+  call or jump through a register counts as direct only where the relocation that put the address
+  there gives an address (a `mov` from the GOT, a `lea` of the symbol, AArch64's `add`, `adr` or
+  `ldr` from the GOT), one through memory only through the GOT's entry of a symbol, without an index
+  register. A line of objdump's listing that it cannot read is a finding (it reads the
+  pseudo-prefixes `{vex}` and `{evex}`), and so is, in every function of a build (with LTO every
+  function reached), where the upper halves of YMM0 to YMM15 or ZMM0 to ZMM15 may be dirty (no
+  `VZEROUPPER` after an instruction on them): legacy SSE, a return from a state that the function
+  dirtied itself, an indirect call, and a call or jump out of the build but to the panics (let be)
+  and to the C library's `memcpy` and its kin (counted), a call or jump to another function of the
+  build checking that one from a dirty entry. That is a cost of time on Intel's processors that the
+  timing on AMD's does not show, none in these builds. With `--aarch64` it checks eight release
+  builds (`aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, with Cargo's profile and with fat
+  LTO, with and without `constant-time`) against the data-independent-time instructions of Arm's
+  architecture manual (`tools/doit/arm-dit-list.txt`, 541 mnemonics from DDI 0487 M.d, C6.2 and
+  C7.2), with the toolchain's `llvm-objdump`, counting `FMOV` to and from general registers and
+  between vector registers (apart), `UDIV` and `MRS` and `MSR` of DIT against
+  `tools/doit/exceptions-aarch64.json` (another system register, or an operand of SVE or SME, is a
+  finding). It fails closed (exit 2): a scrubbed environment (`RUSTC`, `RUSTC_BOOTSTRAP` and
+  `RUSTUP_TOOLCHAIN` too, the toolchain being rustup's default or `--toolchain`), the compiler, the
+  profile and the flags pinned, each build in an empty target directory with `--locked`, every crate
+  from crates.io's registry but this crate and the driver, from the repository, the driver's lock
+  holding `Cargo.lock`'s versions, sources and checksums, every name of the entries of the policy's
+  `required` that concern a build and a match for each of their patterns (the LTO builds with
+  entries of their own), and a failed self-test. Those builds are clean. Builds for `amdfam10`
+  (SSE4a) and `bdver2` (XOP, AVX without AVX2), tried once, are not: the compiler takes `EXTRQ` in
+  three functions on secrets, and XOP's multiply-adds, permutes and compares and AVX's `VANDPS`,
+  `VORPS` and `VSHUFPS` in 23. Others are not audited: other feature sets, builds without `std` with
+  target features, the backends of `--cfg quadric_qruov_backend`, other profiles (thin LTO, fat LTO
+  with other processors, debug info or line tables), processors, compilers or versions of the
+  dependencies, operations the driver does not call, the caller's generator, and the C library's
+  `memcpy`, `memset` and `bcmp`. To pass, the code on secrets changed where LLVM chose instructions
+  not on the list with those target features (rustc 1.100.1): optimization barriers (an empty `asm!`
+  with the value in a register, `src/barrier.rs`, on x86 and x86-64, nothing elsewhere) on the
+  scalars of the loops of the sampler of secret bytes wherever the target's features go beyond the
+  baseline of x86-64 and i686 (where the compiler took `VPMINSD`, `VPCMPNEQD` or `BEXTR` for them
+  with SSE4.1, AVX, BMI1 or AVX-512), of the coefficient planes of secret vectors (`VPERMT2B`), of
+  the products in the ring on secrets (`VPDPWSSD`), whose bytes are now loaded one by one (`BEXTR`),
+  and of the reductions with side-channel-toolkit's selection (`SHUFPS` on i686), the diagonal of
+  the secret products of signing with an expanded key written without bounds checks, which LLVM had
+  gathered (`VMOVMSKPS`, on public indices), the trace map's permutation as a table (`VBLENDVPS`,
+  `VMOVMSKPS` on i686), the transform of key generation on x86 and x86-64 without AVX2 in SSE2
+  intrinsics (`INSERTQ`, `SHUFPS`, `VMOVW`), the dot products of the portable path on x86 and x86-64
+  as SSE2 intrinsics (`PMADDWD`, its sums behind a barrier with `constant-time` where VNNI is a
+  target feature, where a barrier on each product had kept them scalar), and the detection of the
+  processor's features and the constants of the field in functions of their own, never inlined
+  (`BEXTR`, `BSR`, `LZCNT`, `DIV` on public values).
+- What 0.1.4 had, by the same audit of its sources: its default builds (x86-64 and i686, with or
+  without `constant-time`) applied no instruction off the list to a secret, the ones off it in its
+  functions on secrets taking public values (`BSR` on q and on lengths, `VMOVMSKPS` on the bounds
+  checks of public indices, on i686 `MOVLPS` of the constants of the transform's tables). Its
+  builds for other target processors did, as its docs' advice of `-C target-cpu=native` for builds
+  without `std` would give: with `x86-64-v3` `VPMINSD` in the sampler of secret bytes and `VXORPS`
+  in the `shake` crate's absorption of the secret seed, with `znver4` or `sapphirerapids` also
+  `VPCMPD` in that sampler, `VPERMT2B` on the coefficient planes of secret vectors, `VMOVW` in the
+  portable transform, and `VPDPWSSD` fused in the products of key generation and signing. On
+  AArch64, by the audit's `--aarch64` of its sources: its builds with Cargo's release profile moved
+  only public values by `FMOV` (general) in the functions on secrets (the field's constant m16, the
+  key schedule of the public seed, decoding's check), as this version does, but its builds with one
+  codegen unit and fat LTO, Linux and macOS, applied `FMOV` to secrets in the products of the ring
+  of signing with an expanded key (a secret coefficient and a running sum moved into vector
+  registers), the sites this version keeps in general-purpose registers.
+- SHAKE256 (the secret seed, the randomness of signing, the message, the salts) is a sponge of this
+  crate's own with its own Keccak-f\[1600\] in general-purpose registers, so that no secret reaches
+  the `shake` or the `keccak` crate: the `shake` crate's absorption became `VXORPS` on the secret
+  seeds (`-C target-cpu=znver4` and others), and `keccak` 0.2.3, which a user's build resolves,
+  chooses its permutation at run time, unaudited. It absorbs a lane at a time, and a part of a lane
+  by a copy (a loop of shifts became vector code on AArch64 whose sum left by `FMOV` to a general
+  register, not covered by DIT). Wiped on drop with the feature `zeroize`. The `shake` crate keeps
+  SHAKE128 of the public seed.
+- The crate's own Keccak-f\[1600\] for SHAKE256 is a copy of the `keccak` crate's portable code
+  (version 0.2.3, named in the NOTICE, changed: specialized to 64-bit lanes and 24 rounds, the
+  choice of the last round constants with `last_chunk` removed) and on x86 and x86-64 is compiled
+  once more with BMI1 and BMI2 (`ANDN`, `RORX`, on Intel's list), chosen at run time with the
+  feature `std` and by the target's features without it, as the `keccak` crate does from version
+  0.2.3 on: Callgrind counts the same instructions for it as for that version's on Zen 3 (its first
+  form, the loops without BMI, about 1.4 times as many). The barriers of the sampler of secret bytes
+  stand wherever the target's features go beyond the baseline of x86-64 and i686 (SSE3 and every
+  extension after it that rustc reports), and those of the sums of `VPMADDWD` and of the last
+  products of the SSE2 and AVX2 dot products with `constant-time` where VNNI is a target feature,
+  which the audit checks in both kinds of build (the baseline builds of x86-64 and i686 leave those
+  loops to the vectorizer, whose instructions there are on the list). The SSE2 dot product takes the
+  even and the odd bytes by `PAND` and `PSRLW` where it unpacked them (below). The backend detected
+  is kept for the next calls, and the sampler of public bytes takes its code from its caller, chosen
+  once per expansion of the public seed (it detected the backend for each stream, about 1,800
+  instructions an operation).
+- SHAKE128 of the public matrices runs Keccak-f[1600] with AVX-512 VL on the four states of the AVX2
+  registers: `VPROLQ` for each rotation (three instructions with AVX2), `VPTERNLOGQ` for χ and for
+  the sums of θ, about half the instructions of a round, 1.79 to 1.81 times faster at the lengths of
+  the instances. Each path has a function of its own with its permutation inlined, so that the frame
+  of either holds no spills of the other.
+- AES-128-CTR of the public matrices with VAES on 512-bit registers, four blocks a register, the
+  counters kept in a register and made big-endian by one `VPSHUFB`: 19.8 to 22.1 GB/s against 14.7
+  to 15.2 for VAES on 256-bit registers (most of the gain is the counters: 18.7 to 19.2 GB/s with
+  them on 256-bit registers, a test-only measurement).
+- The rejection sampling of public bytes (P1, P2 and verification's hash t) with AVX-512 VBMI2: the
+  tail packed by `VPCOMPRESSB` of each block of 64 bytes, and each block of 64 bytes of the head
+  given its replacements by one `VPEXPANDB`, the counts by `POPCNT` of the masks.
+- Verification's dot products, of public values, by `VPDPBUSD` with AVX-512 VNNI, four accumulators
+  of 512 bits.
+- `--cfg quadric_qruov_backend="avx2"` keeps the AVX2 code on processors with AVX-512.
+- x86-64 without AVX2 and i686 (with SSE2) take SSE2 code for the products and for the transform of
+  key generation: the dot products by `PMADDWD` on the even and the odd bytes (`PAND`, `PSRLW`, two
+  shifts and two ANDs where unpacking them took four shuffles), the sums of each `PMADDWD` behind a
+  barrier with `constant-time` where VNNI is a target feature, where 0.1.4 left them to the
+  vectorizer. Against 0.1.4's portable path on those processors this version takes 0.63 to 1.01 of
+  the time (x86-64, EPYC Milan with the path forced, the one cell above 1.00 code that the
+  constant-time build shares at 0.93) and 0.73 to 1.00 (i686), where a barrier on each product of
+  the portable code, which the audit needed, had taken 1.5 to 3 times as long. `--cfg
+  quadric_qruov_backend="sse2"` keeps that code on processors with AVX2 (AES-NI without VAES, one
+  Keccak stream at a time, as there), for its tests and comparisons, and `--cfg
+  quadric_qruov_backend="portable"` forces the portable code on x86 too, which the audit does not
+  cover.
+- On AArch64 the products of the ring on secrets (signing with an expanded key: the pairs of
+  vinegar variables) keep each product and each sum in a general-purpose register behind an
+  optimization barrier: built with one codegen unit and fat LTO, LLVM vectorized them, moving
+  secret products into vector registers by `FMOV` (general), which DIT does not cover (DDI 0487
+  M.d, C7.2.157), in the Linux and the macOS builds. The builds with Cargo's release profile had
+  none.
+- The crate docs suggested `-C target-cpu=native` for builds without `std`. With VNNI or VBMI among
+  the target features of the whole crate, as that gives on processors with AVX-512, LLVM chose
+  instructions on secrets that are not on Intel's list (`VPDPWSSD`, `VPERMT2B`), in the AVX2 code of
+  0.1.4 too. They now suggest `-C target-feature=+aes`, or `-C target-cpu=x86-64-v3` and up for the
+  vector code, and say that the audit builds with `std`, so not those builds.
+- Against 0.1.4 from crates.io (2026-12-13, the two in one program, alternated call by call, the
+  medians, final ÷ 0.1.4): with AVX-512 (an AMD EPYC 9B14 in a Google Cloud c3d-standard-8, all 30
+  instances, where 0.1.4 runs its AVX2 code, measured before the last changes to SHAKE256's
+  permutation and to the barriers) the default build takes 0.67 to 0.87 of the time of key
+  generation with AES and 0.58 to 0.75 with SHAKE, of signing 0.77 to 0.88 and 0.50 to 0.68, of
+  verification 0.63 to 0.78 and 0.42 to 0.57, and with `constant-time` 0.94 to 0.96 and 0.61 to
+  0.85, 0.82 to 0.92 and 0.50 to 0.70, 0.63 to 0.78 and 0.43 to 0.57. Without AVX2 (the `sse2` cfg
+  against 0.1.4's portable path, EPYC Milan, each side at its best of four heap layouts) 0.63 to
+  1.01, with and without `constant-time` (the 1.01 is code that the constant-time build shares at
+  0.93). On the Apple M4 0.99 to 1.01, with `constant-time` 0.98 to 1.01. With AVX2 (EPYC Milan,
+  2026-12-14, each side at its best of eight heap layouts, sixteen for the SHAKE instances) 0.987 to
+  1.011, 1.0005 on average (verification 0.999), where Cachegrind counts 1.0001 to 1.0032 times
+  0.1.4's instructions (the sponge, the dispatch and the loops that LLVM chose, verification and
+  signing with ℓ = 3 0.07 to 0.32 % more, signing with ℓ = 10 0.03 to 0.11 %, the detection of the
+  backend for each public stream gone), and on i686 (the best of four layouts) 0.744 to 0.998, every
+  cell below 1.000. Against the package's AVX2 build at its best on the c3d (its `-march=native`
+  build multiplies its secrets by `VPDPBUSD`), the default build takes 0.22 to 0.51 of its time with
+  SHAKE, and with AES 0.76 to 0.96 for key generation, 0.69 to 0.97 for signing and 0.46 to 0.83 for
+  verification, and with `constant-time` key generation with AES takes 1.09 to 1.19 times its time
+  with ℓ = 3 and 0.87 to 1.04 with ℓ = 10, the rest 0.22 to 1.00.
+- The deepest stack on x86-64: key generation 13,536 bytes with AVX-512 (under Intel's emulator) and
+  with AVX2, signing 4,776 and 4,792, signing with an expanded key 4,840 on both (0.1.4 with AVX2:
+  13,672, 4,984 and 4,488).
+
 ## [0.1.4] - 2026-12-12
 
 ### Changed

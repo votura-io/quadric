@@ -9,7 +9,8 @@
 //!
 //! On little-endian AArch64 processors with the AES instructions, and on x86-64 processors with
 //! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`, after
-//! quadric-uov's), eight blocks in flight, sixteen with VAES. Elsewhere the `aes` crate serves.
+//! quadric-uov's), eight blocks in flight, sixteen with VAES on 256-bit registers and 32 on 512-bit
+//! ones. Elsewhere the `aes` crate serves.
 //!
 //! The rest is SHAKE256: `PRG_sk(seed_sk, i) = SHAKE256(seed_sk ‖ BE16(i))` for S' (i = 0) and the
 //! public seed (i = 1), the message representative `µ = SHAKE256(seed_pk ‖ M)` of 64 bytes, the
@@ -23,7 +24,6 @@ use aes::{
     Aes128,
     cipher::{Array, BlockCipherEncrypt, KeyInit, consts::U16},
 };
-use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
 use crate::params::{Params, Prg, SEED_PK_BYTES};
 
@@ -76,13 +76,17 @@ pub(crate) enum Backend {
     /// VAES of x86-64, two blocks to a 256-bit register, with the round keys.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Vaes(aesni::RoundKeys),
+    /// VAES of x86-64 with AVX-512, four blocks to a 512-bit register, with the round keys.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Vaes512(aesni::RoundKeys),
     /// The `aes` crate.
     Crate(Aes128),
 }
 
 impl Backend {
     /// The round keys of `key` for the AES instructions where the processor has them, never with
-    /// `--cfg quadric_qruov_backend="portable"`.
+    /// `--cfg quadric_qruov_backend="portable"`, and without VAES with `"sse2"` (as on processors
+    /// without AVX2).
     fn new(key: &[u8; 16]) -> Self {
         if cfg!(quadric_qruov_backend = "portable") {
             return Backend::Crate(Aes128::new(&Array::from(*key)));
@@ -101,7 +105,12 @@ impl Backend {
             // SAFETY: the processor has AES-NI, as just detected (SSE2 is in the target, as the
             // cfg requires).
             let keys = unsafe { aesni::expand_key(key) };
-            if has_x86_feature!("vaes") && has_x86_feature!("avx2") {
+            if let Some(avx512) = crate::simd::Avx512Token::detect()
+                && avx512.vaes()
+            {
+                return Backend::Vaes512(keys);
+            }
+            if has_x86_feature!("vaes") && crate::simd::avx2_allowed() {
                 return Backend::Vaes(keys);
             }
             return Backend::AesNi(keys);
@@ -173,6 +182,19 @@ impl Backend {
                     out.len() / 16,
                 );
             },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: `Backend::Vaes512` is made only where the processor has AES-NI, VAES and
+            // AVX-512 F, BW and VL (with AVX2), and `out` is valid for writes of `out.len()`
+            // bytes.
+            Backend::Vaes512(keys) => unsafe {
+                aesni::blocks_vaes512(
+                    keys,
+                    index,
+                    first as u32,
+                    out.as_mut_ptr().cast(),
+                    out.len() / 16,
+                );
+            },
             Backend::Crate(cipher) => {
                 // the counter blocks first, which initializes every byte
                 for (i, chunk) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -199,18 +221,127 @@ fn counter_block(index: u32, i: usize) -> Array<u8, U16> {
 
 /// `SHAKE256` of the concatenation of `parts`, `out.len()` bytes.
 pub(crate) fn shake256(parts: &[&[u8]], out: &mut [u8]) {
-    let mut h = Shake256::default();
+    let mut h = Shake256::new();
     for part in parts {
-        h.update(part);
+        h.absorb(part);
     }
-    h.finalize_xof().read(out);
+    h.finalize();
+    h.read(out);
 }
 
 /// The reader of `SHAKE256(seed)`, for the salts.
-pub(crate) fn shake256_reader(seed: &[u8]) -> impl XofReader {
-    let mut h = Shake256::default();
-    h.update(seed);
-    h.finalize_xof()
+pub(crate) fn shake256_reader(seed: &[u8]) -> Shake256 {
+    let mut h = Shake256::new();
+    h.absorb(seed);
+    h.finalize();
+    h
+}
+
+/// The rate of SHAKE256 in bytes, 17 lanes.
+const RATE256: usize = 136;
+
+/// SHAKE256 (FIPS 202) of this crate's own, with its own permutation ([`crate::keccak::f1600`]):
+/// the secret seeds go through it (all of this crate's SHAKE256 does, for one code path), and so
+/// no secret reaches the code of the `shake` or the `keccak` crate. The `shake` crate absorbs by
+/// loops that LLVM vectorizes with instructions of its own choosing (`VXORPS`, not on Intel's
+/// list), and the `keccak` crate chooses its permutation at run time from version 0.2.3 on. Here
+/// each lane of the input goes through a general-purpose register, unknown to the compiler
+/// ([`crate::barrier::opaque_u64`]), into the state by `XOR`. Wiped on drop with the feature
+/// `zeroize`, as the `shake` crate's sponge is.
+pub(crate) struct Shake256 {
+    state: [u64; 25],
+    /// The bytes of the block absorbed so far, or after [`Shake256::finalize`] squeezed (the
+    /// rate when the next read needs the permutation first).
+    pos: usize,
+}
+
+impl Shake256 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [0; 25],
+            pos: 0,
+        }
+    }
+
+    fn permute(&mut self) {
+        crate::keccak::f1600(&mut self.state);
+    }
+
+    /// Absorbs `data`, a lane (little-endian) at a time.
+    pub(crate) fn absorb(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let (at, off) = (self.pos / 8, self.pos % 8);
+            let take = (8 - off).min(data.len());
+            let lane = if take == 8 {
+                u64::from_le_bytes(*data.first_chunk::<8>().unwrap())
+            } else {
+                // the bytes of a part of a lane at their places, zeros around them: copied, where
+                // a loop of shifts became vector code on AArch64 whose sum left by `FMOV` to a
+                // general register (not covered by DIT)
+                let mut bytes = [0u8; 8];
+                bytes[off..off + take].copy_from_slice(&data[..take]);
+                u64::from_le_bytes(bytes)
+            };
+            self.state[at] ^= crate::barrier::opaque_u64(lane);
+            self.pos += take;
+            data = &data[take..];
+            if self.pos == RATE256 {
+                self.permute();
+                self.pos = 0;
+            }
+        }
+    }
+
+    /// Ends the input: SHAKE's domain bits 1111 and the padding 10*1. Then [`Shake256::read`].
+    pub(crate) fn finalize(&mut self) {
+        self.state[self.pos / 8] ^= 0x1f << (8 * (self.pos % 8));
+        self.state[RATE256 / 8 - 1] ^= 1 << 63;
+        self.pos = RATE256;
+    }
+
+    /// The next `out.len()` bytes of the output.
+    pub(crate) fn read(&mut self, mut out: &mut [u8]) {
+        while !out.is_empty() {
+            if self.pos == RATE256 {
+                self.permute();
+                self.pos = 0;
+            }
+            if self.pos.is_multiple_of(8) && out.len() >= 8 {
+                // whole lanes, as many as the block and the output hold
+                let at = self.pos / 8;
+                let lanes = (RATE256 / 8 - at).min(out.len() / 8);
+                let (head, rest) = out.split_at_mut(8 * lanes);
+                for (o, lane) in head
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(&self.state[at..])
+                {
+                    *o = lane.to_le_bytes();
+                }
+                self.pos += 8 * lanes;
+                out = rest;
+                continue;
+            }
+            let (at, off) = (self.pos / 8, self.pos % 8);
+            let bytes = self.state[at].to_le_bytes();
+            let take = (8 - off).min(out.len());
+            if take == 8 {
+                *out.first_chunk_mut::<8>().unwrap() = bytes;
+            } else {
+                out[..take].copy_from_slice(&bytes[off..off + take]);
+            }
+            self.pos += take;
+            out = &mut out[take..];
+        }
+    }
+}
+
+#[cfg(feature = "zeroize")]
+impl Drop for Shake256 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.state);
+    }
 }
 
 /// AES-128-CTR with the AES instructions of AArch64 (`AESE`, `AESMC`), which the `aes` target
@@ -338,7 +469,9 @@ mod aesni {
         _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_si128,
         _mm_storeu_si128, _mm_xor_si128, _mm256_aesenc_epi128, _mm256_aesenclast_epi128,
         _mm256_broadcastsi128_si256, _mm256_set_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
-        _mm256_xor_si256,
+        _mm256_xor_si256, _mm512_add_epi32, _mm512_aesenc_epi128, _mm512_aesenclast_epi128,
+        _mm512_broadcast_i32x4, _mm512_set_epi32, _mm512_set4_epi32, _mm512_setzero_si512,
+        _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_xor_si512,
     };
 
     /// The eleven round keys of AES-128.
@@ -495,11 +628,124 @@ mod aesni {
         // SAFETY: AES-NI, and the rest of the caller's buffer.
         unsafe { blocks(keys, index, i, out.add(16 * at), count - at) };
     }
+
+    /// Registers of four blocks that VAES encrypts together on 512-bit registers.
+    const QUADS: usize = 8;
+
+    /// [`blocks`] with VAES on 512-bit registers: four counter blocks to a register (blocks `i`
+    /// to `i + 3` in its four lanes), [`QUADS`] registers at a time, the last blocks with
+    /// [`blocks_vaes`]. The counters stay in a register, each in the last 32-bit word of its
+    /// lane as a little-endian number: `VPADDD` steps them, `VPSHUFB` makes them big-endian, and
+    /// one `VPXOR` adds the stream's index and the first round key, where building each block
+    /// from its words took a dozen instructions.
+    ///
+    /// # Safety
+    /// The processor has AES-NI, VAES, AVX2 and AVX-512 F and BW, and `out` is as for [`blocks`].
+    #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+    pub(super) unsafe fn blocks_vaes512(
+        keys: &RoundKeys,
+        index: u32,
+        first: u32,
+        out: *mut u8,
+        count: usize,
+    ) {
+        let mut wide = [_mm512_setzero_si512(); 11];
+        for (w, &k) in wide.iter_mut().zip(keys) {
+            *w = _mm512_broadcast_i32x4(k);
+        }
+        // the first round key with the stream's index in place (word 1 of each block)
+        let nonce = _mm_set_epi32(0, 0, index.swap_bytes() as i32, 0);
+        let key0 = _mm512_broadcast_i32x4(_mm_xor_si128(keys[0], nonce));
+        // the bytes of each 32-bit word reversed
+        let swap = _mm512_set4_epi32(0x0c0d_0e0f, 0x0809_0a0b, 0x0405_0607, 0x0001_0203);
+        let lane = |d: u32| first.wrapping_add(d) as i32;
+        let mut counters = _mm512_set_epi32(
+            lane(3),
+            0,
+            0,
+            0,
+            lane(2),
+            0,
+            0,
+            0,
+            lane(1),
+            0,
+            0,
+            0,
+            lane(0),
+            0,
+            0,
+            0,
+        );
+        let step = |n: u32| _mm512_set4_epi32(n as i32, 0, 0, 0);
+        let mut i = first;
+        let mut at = 0;
+        while at + 4 * QUADS <= count {
+            let mut quads = [_mm512_setzero_si512(); QUADS];
+            for (j, p) in (0u32..).zip(quads.iter_mut()) {
+                let c = _mm512_add_epi32(counters, step(4 * j));
+                *p = _mm512_xor_si512(_mm512_shuffle_epi8(c, swap), key0);
+            }
+            for &key in &wide[1..10] {
+                for p in quads.iter_mut() {
+                    *p = _mm512_aesenc_epi128(*p, key);
+                }
+            }
+            for p in quads.iter_mut() {
+                *p = _mm512_aesenclast_epi128(*p, wide[10]);
+            }
+            for (j, p) in quads.into_iter().enumerate() {
+                // SAFETY: `at + 4j + 3 < count`, inside the caller's buffer.
+                unsafe { _mm512_storeu_si512(out.add(16 * (at + 4 * j)).cast(), p) };
+            }
+            counters = _mm512_add_epi32(counters, step(4 * QUADS as u32));
+            i += 4 * QUADS as u32;
+            at += 4 * QUADS;
+        }
+        // SAFETY: AES-NI, VAES and AVX2, and the rest of the caller's buffer.
+        unsafe { blocks_vaes(keys, index, i, out.add(16 * at), count - at) };
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sponge of SHAKE256 against the `shake` crate's: inputs of every length around the
+    /// lanes and the blocks, absorbed whole and in two parts at every lane offset, outputs read
+    /// whole and in pieces that cross lanes and blocks.
+    #[test]
+    fn shake256_is_the_shake_crate_s() {
+        use shake::{ExtendableOutput, Update, XofReader};
+        let data: Vec<u8> = (0..700u32).map(|i| (i * 167 + 13) as u8).collect();
+        for len in (0..300).chain([407, 408, 409, 543, 544, 545, 700]) {
+            let input = &data[..len];
+            let mut oracle = shake::Shake256::default();
+            oracle.update(input);
+            let mut expect = vec![0u8; 600];
+            oracle.finalize_xof().read(&mut expect);
+            for split in [0, 1, 7, 8, 9, 135, 136, 137]
+                .into_iter()
+                .filter(|&s| s <= len)
+            {
+                let mut got = vec![0u8; 600];
+                shake256(&[&input[..split], &input[split..]], &mut got);
+                assert_eq!(got, expect, "length {len}, split {split}");
+            }
+            let mut reader = shake256_reader(input);
+            let mut got = vec![0u8; 600];
+            let mut at = 0;
+            for piece in [1, 7, 8, 3, 120, 136, 137, 5].into_iter().cycle() {
+                let end = (at + piece).min(got.len());
+                reader.read(&mut got[at..end]);
+                at = end;
+                if at == got.len() {
+                    break;
+                }
+            }
+            assert_eq!(got, expect, "length {len}, read in pieces");
+        }
+    }
 
     /// The stream of the `aes` crate, block by block.
     fn reference(key: &[u8; 16], index: u32, len: usize) -> Vec<u8> {
@@ -514,8 +760,9 @@ mod tests {
         out
     }
 
-    /// Every backend gives the stream block by block, for lengths around the groups of eight and
-    /// sixteen blocks and for several streams.
+    /// Every backend gives the stream block by block, for lengths around the groups of eight,
+    /// sixteen and 32 blocks, streams of up to 500 blocks (counters past 255), and several
+    /// streams.
     #[test]
     fn backends_agree() {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -533,12 +780,22 @@ mod tests {
                 Backend::Crate(Aes128::new(&Array::from(key))),
             ];
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            if let Backend::Vaes(keys) = backends[0] {
-                backends.push(Backend::AesNi(keys));
+            match backends[0] {
+                Backend::Vaes512(keys) => {
+                    backends.push(Backend::Vaes(keys));
+                    backends.push(Backend::AesNi(keys));
+                }
+                Backend::Vaes(keys) => backends.push(Backend::AesNi(keys)),
+                _ => {}
             }
             for index in [0u16, 1, 2, 107, 379, 0xffff] {
-                let expected = reference(&key, u32::from(index), 1000);
-                for len in [0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 1000] {
+                let expected = reference(&key, u32::from(index), 8000);
+                // up to 500 blocks: the 32-block steps of VAES on 512-bit registers many times
+                // over, and counters past 255 and 256, whose big-endian bytes carry
+                for len in [
+                    0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 257, 511, 512, 513, 575, 1000, 4095,
+                    4096, 4097, 4111, 4112, 4624, 8000,
+                ] {
                     for backend in &backends {
                         let mut got = vec![0u8; len];
                         backend.stream(index, &mut got);

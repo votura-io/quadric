@@ -1,0 +1,396 @@
+{
+ "about": "The policy of audit.py --aarch64: the AArch64 builds, the release profile they must have, the crates whose code it reads, what is allowed on secrets besides the data-independent-time instructions of Arm's architecture manual (arm-dit-list.txt) and what is counted (exceptions-aarch64.json holds the counts), the functions that only see public values, and the functions that each build must audit. Names are llvm-objdump's demangling of v0 symbols, matched whole: exactly (names) or by a regular expression (patterns). An operand of SVE or SME (the registers z, p, pn, za, zt0) is a finding whatever the mnemonic.",
+ "builds": [
+  {
+   "name": "aarch64-linux",
+   "target": "aarch64-unknown-linux-gnu"
+  },
+  {
+   "name": "aarch64-darwin",
+   "target": "aarch64-apple-darwin"
+  },
+  {
+   "name": "aarch64-linux-lto",
+   "target": "aarch64-unknown-linux-gnu",
+   "lto": true,
+   "profile": {
+    "lto": "fat",
+    "codegen-units": 1
+   },
+   "package_profile": {
+    "codegen-units": 1
+   }
+  },
+  {
+   "name": "aarch64-darwin-lto",
+   "target": "aarch64-apple-darwin",
+   "lto": true,
+   "profile": {
+    "lto": "fat",
+    "codegen-units": 1
+   },
+   "package_profile": {
+    "codegen-units": 1
+   }
+  }
+ ],
+ "features": [
+  "",
+  "constant-time"
+ ],
+ "config": {
+  "build.rustc": "rustc",
+  "build.rustc-wrapper": "",
+  "build.rustc-workspace-wrapper": ""
+ },
+ "profile": {
+  "opt-level": 3,
+  "debug": false,
+  "debug-assertions": false,
+  "overflow-checks": false,
+  "lto": false,
+  "panic": "unwind",
+  "incremental": false,
+  "codegen-units": 16,
+  "strip": "none",
+  "rpath": false
+ },
+ "package_profile": {
+  "opt-level": 3,
+  "codegen-units": 16,
+  "debug-assertions": false,
+  "overflow-checks": false,
+  "debug": false
+ },
+ "profile_reported": {
+  "opt_level": "3",
+  "debug_assertions": false,
+  "overflow_checks": false,
+  "test": false
+ },
+ "crates": [
+  "quadric_qruov_doit_driver",
+  "quadric_qruov",
+  "keccak",
+  "shake",
+  "side_channel_toolkit",
+  "subtle",
+  "zeroize"
+ ],
+ "packages": [
+  "quadric-qruov",
+  "quadric-qruov-doit-driver",
+  "keccak",
+  "shake",
+  "side-channel-toolkit",
+  "subtle",
+  "zeroize"
+ ],
+ "allowed": {
+  "control_flow": {
+   "mnemonics": [
+    "b",
+    "bl",
+    "ret",
+    "cbz",
+    "cbnz",
+    "tbz",
+    "tbnz",
+    "brk",
+    "udf"
+   ],
+   "reason": "Branches and calls, every B.cond too, and the traps of panics (BRK, UDF): they must test public conditions only, which tests/ctgrind.rs checks under Valgrind for the builds it runs, and code review elsewhere. BR and BLR are allowed when their register holds the address of a symbol by the relocation that put it there (an ADD with the low bits after ADRP of its page, an ADR, or an LDR from the GOT, not an LDR of the symbol's contents), else they are findings or a counted jump table."
+  },
+  "no_ops": {
+   "mnemonics": [
+    "nop",
+    "hint",
+    "bti"
+   ],
+   "reason": "No-ops of alignment and landing pads: no data."
+  },
+  "barriers": {
+   "mnemonics": [
+    "dsb",
+    "isb",
+    "sb"
+   ],
+   "reason": "The speculation barriers of side-channel-toolkit with constant-time (SB, or DSB and ISB where the processor lacks it): no data operand."
+  },
+  "constants": {
+   "mnemonics": [
+    "movz",
+    "movn",
+    "movi",
+    "mvni",
+    "adr",
+    "adrp"
+   ],
+   "reason": "Instructions whose only source is an immediate or the address of the code: no data operand (FMOV with an immediate too)."
+  },
+  "mixed": {
+   "mnemonics": [
+    "mov",
+    "ldr",
+    "ldrsw"
+   ],
+   "reason": "Mnemonics of several instructions: every MOV is an alias of a listed instruction (ORR, ADD, UMOV, INS, DUP) or writes an immediate (MOVZ, MOVN), and LDR and LDRSW are listed but for their literal forms, which load a constant of the code."
+  }
+ },
+ "counted": {
+  "fmov": {
+   "mnemonics": [
+    "fmov"
+   ],
+   "reason": "FMOV between a general and a vector register (counted as `fmov to vector` and `fmov to general`) or between vector registers (`fmov register`) is not a data-independent-time instruction (DDI 0487 M.d, C7.2.157). Each one in the functions on secrets moves a public value, read in the assembly of the four builds with line tables (the notes of round 4): the field's constant m16 = floor(2^16/q) into lane 0 for the multiplications by element of Field::reduce16 (to vector), the SubWord of the AES key schedule of the public seed where LTO inlines it (to general), and the OR of the masks of the check c < q of decoding an expanded secret key, zero for every valid key (to general). A secret must never be recorded: an optimization barrier or a NEON form with listed instructions replaces it, as for the products of the ring on secrets, which fat LTO had vectorized with FMOV."
+  },
+  "division": {
+   "mnemonics": [
+    "udiv",
+    "sdiv"
+   ],
+   "reason": "Divisions by a divisor that is not a constant, and the calls and tail calls of compiler_builtins' integer divisions (__udivti3 and its kin, for 128-bit divisions, counted as division bl or division b with the symbol). Each one in the functions on secrets divides public values, read at its source line (the notes of round 4): V = v/ℓ and M = m/ℓ and the sizes derived from them, the lengths of the slices of ring elements and of chunks, the numbers of planes of the transform, and the constants of the field (2^32/q, 2^16/q). A division of a secret must never be recorded."
+  },
+  "system": {
+   "mnemonics": [
+    "mrs",
+    "msr"
+   ],
+   "reason": "PSTATE.DIT read, set and restored around the operations on secrets with constant-time (side-channel-toolkit's guard): MRS and MSR of DIT only (mrs xN, DIT, msr DIT, xN and msr DIT, #imm). MRS and MSR of any other system register are findings. No secret."
+  }
+ },
+ "jump_tables": {
+  "names": [],
+  "reason": "None known on AArch64: every indirect branch through a register that holds no address of a symbol is a finding."
+ },
+ "lto": {
+  "about": "LTO builds: the functions audited are those that the roots (the driver's functions) reach through the symbols that relocations name, not through the public functions or the boundary.",
+  "roots": [
+   "quadric_qruov_doit_driver::keygen_rng",
+   "quadric_qruov_doit_driver::keygen_seed",
+   "quadric_qruov_doit_driver::sign_rng",
+   "quadric_qruov_doit_driver::sign_randomness",
+   "quadric_qruov_doit_driver::expand",
+   "quadric_qruov_doit_driver::sign_expanded_rng",
+   "quadric_qruov_doit_driver::sign_expanded_randomness",
+   "quadric_qruov_doit_driver::secret_key_of",
+   "quadric_qruov_doit_driver::encode",
+   "quadric_qruov_doit_driver::decode",
+   "quadric_qruov_doit_driver::encode_expanded",
+   "quadric_qruov_doit_driver::decode_expanded",
+   "quadric_qruov_doit_driver::clone_secret",
+   "quadric_qruov_doit_driver::clone_expanded",
+   "quadric_qruov_doit_driver::clone_pair",
+   "quadric_qruov_doit_driver::eq_secret",
+   "quadric_qruov_doit_driver::eq_expanded",
+   "quadric_qruov_doit_driver::zeroize_secret",
+   "quadric_qruov_doit_driver::zeroize_expanded",
+   "quadric_qruov_doit_driver::drop_secret",
+   "quadric_qruov_doit_driver::drop_expanded",
+   "quadric_qruov_doit_driver::drop_pair"
+  ],
+  "boundary": [
+   {
+    "patterns": [
+     "core::panicking::.*",
+     "std::panicking::.*",
+     "core::option::(?:unwrap|expect)_failed",
+     "core::result::unwrap_failed",
+     "core::slice::index::.*_fail",
+     "core::cell::panic_already_(?:mutably_)?borrowed",
+     "alloc::raw_vec::handle_error",
+     "alloc::raw_vec::capacity_overflow",
+     "alloc::alloc::handle_alloc_error",
+     "std::alloc::rust_oom",
+     "core::panic::.*",
+     "std::rt::.*",
+     "std::process::abort"
+    ],
+    "reason": "The panics of the standard library (a bounds check, an unwrap, an overflow of a capacity, a failed allocation): reached only when a public condition fails, with public values (indices, lengths, locations), and their formatting runs in the standard library. The builds without LTO do not read the standard library's code either."
+   },
+   {
+    "patterns": [
+     "<?(?:core|alloc|std)::fmt::.*",
+     "<(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize|bool|char|str|&str) as core::fmt::[A-Za-z]+>::fmt"
+    ],
+    "reason": "Formatting, of the messages of panics and of the public errors: the standard library's code, which the builds without LTO do not read either. No secret is formatted: the Debug output of secret keys names their parameters only."
+   },
+   {
+    "patterns": [
+     "std_detect::.*",
+     "cpufeatures::.*"
+    ],
+    "reason": "The detection of the processor's features (std's and the aes crate's), CPUID and XGETBV on x86: no secret."
+   }
+  ]
+ },
+ "public_functions": [
+  {
+   "names": [
+    "<[u8; 3]>::try_map::<core::ops::try_trait::NeverShortCircuit<u8>, <core::ops::try_trait::NeverShortCircuit<u8>>::wrap_mut_1<u8, quadric_qruov::qr::features_by<3, false, alloc::vec::Vec<u8>>::{closure#1}>::{closure#0}>"
+   ],
+   "reason": "Verification and the public key: the signature, the public key (P3 unpacked, P1 and P2 expanded), the message's hash and the products of the public map at the signature (features without OPAQUE) are public."
+  },
+  {
+   "names": [
+    "<aes::backends::aarch64_aes::Aes<11>>::new",
+    "<quadric_qruov::prg::Backend>::blocks",
+    "<quadric_qruov::qr::Expander>::coeffs",
+    "<u16 as aes::backends::soft::fixslice::word::Word>::bitslice",
+    "aes::backends::soft::fixslice::aes128::encrypt::<u16>",
+    "quadric_qruov::keccak::x2::streams",
+    "quadric_qruov::prg::armv8::expand_key"
+   ],
+   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AESE and AESMC code, the aes crate's soft and AES code) and SHAKE128 (two streams at a time on the SHA-3 instructions, FNEG flipping the lanes of the χ step), the key schedules and counter blocks moving between general and vector registers by FMOV."
+  },
+  {
+   "names": [
+    "<quadric_qruov::sample::Accepted>::scan",
+    "quadric_qruov::sample::public"
+   ],
+   "reason": "The sampler of public bytes (the hash of verification, P1 and P2), its masks of rejected bytes leaving the vector registers by FMOV. The secret bytes go through sample::secret, audited."
+  },
+  {
+   "names": [
+    "quadric_qruov::pack::pack",
+    "quadric_qruov::pack::unpack_checked"
+   ],
+   "reason": "Packing and unpacking of the public key and of the signature, which signing declassifies before it packs it."
+  },
+  {
+   "names": [
+    "<quadric_qruov::emi::Emi>::eval_groups"
+   ],
+   "reason": "The constants of the transform of key generation: the groups of the rows of its public matrix of evaluation, summed in vector registers and moved out by FMOV."
+  },
+  {
+   "names": [
+    "<quadric_qruov::Error as core::fmt::Display>::fmt"
+   ],
+   "reason": "The text of an error (a public enum): its jump table and the formatter it writes through."
+  },
+  {
+   "patterns": [
+    "<quadric_qruov_doit_driver::Rng as rand_core::TryRng>::try_(?:next_u32|next_u64|fill_bytes)"
+   ],
+   "reason": "The driver's stand-in for the caller's generator: a generator is the caller's code, out of the audit's reach, so its functions are never inlined into the generic functions that call them."
+  }
+ ],
+ "required": [
+  {
+   "what": "the driver: every operation on secrets, from a crate of its own",
+   "names": [
+    "quadric_qruov_doit_driver::keygen_rng",
+    "quadric_qruov_doit_driver::keygen_seed",
+    "quadric_qruov_doit_driver::sign_rng",
+    "quadric_qruov_doit_driver::sign_randomness",
+    "quadric_qruov_doit_driver::expand",
+    "quadric_qruov_doit_driver::sign_expanded_rng",
+    "quadric_qruov_doit_driver::sign_expanded_randomness",
+    "quadric_qruov_doit_driver::secret_key_of",
+    "quadric_qruov_doit_driver::encode",
+    "quadric_qruov_doit_driver::decode",
+    "quadric_qruov_doit_driver::encode_expanded",
+    "quadric_qruov_doit_driver::decode_expanded",
+    "quadric_qruov_doit_driver::clone_secret",
+    "quadric_qruov_doit_driver::clone_expanded",
+    "quadric_qruov_doit_driver::clone_pair",
+    "quadric_qruov_doit_driver::eq_secret",
+    "quadric_qruov_doit_driver::eq_expanded",
+    "quadric_qruov_doit_driver::zeroize_secret",
+    "quadric_qruov_doit_driver::zeroize_expanded",
+    "quadric_qruov_doit_driver::drop_secret",
+    "quadric_qruov_doit_driver::drop_expanded",
+    "quadric_qruov_doit_driver::drop_pair"
+   ],
+   "builds": [
+    "aarch64-linux",
+    "aarch64-darwin",
+    "aarch64-linux-lto",
+    "aarch64-darwin-lto"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the code on secrets of every target",
+   "names": [
+    "quadric_qruov::sample::secret",
+    "quadric_qruov::keygen_inner",
+    "<quadric_qruov::SecretKey>::sign_inner",
+    "<quadric_qruov::ExpandedSecretKey>::sign_inner",
+    "quadric_qruov::prg::shake256",
+    "quadric_qruov::prg::shake256_reader",
+    "<quadric_qruov::prg::Shake256>::read",
+    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::qr::sign_system",
+    "quadric_qruov::qr::sign_system_expanded",
+    "quadric_qruov::qr::vinegar_part",
+    "<quadric_qruov::field::Field>::mul_rows",
+    "quadric_qruov::solve::echelon_of",
+    "quadric_qruov::solve::solve_full_rank",
+    "<quadric_qruov::solve::Echelon>::new",
+    "quadric_qruov::canonicalize",
+    "quadric_qruov::expand_sk",
+    "quadric_qruov::secret_elements"
+   ],
+   "builds": [
+    "aarch64-linux",
+    "aarch64-darwin"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the NEON transform of key generation",
+   "names": [
+    "quadric_qruov::emi::neon::combine",
+    "quadric_qruov::emi::neon::combine_pair"
+   ],
+   "builds": [
+    "aarch64-linux",
+    "aarch64-darwin"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the UDOT kernels, where UDOT is not a target feature of the build",
+   "names": [
+    "quadric_qruov::emi::products_of::with_dotprod",
+    "quadric_qruov::field::dot_of::with_dotprod",
+    "quadric_qruov::field::mul_rows_of::with_dotprod"
+   ],
+   "builds": [
+    "aarch64-linux"
+   ],
+   "features": "both"
+  },
+  {
+   "what": "the code on secrets of the LTO builds, which read what the driver reaches: the functions that stay functions of their own there",
+   "names": [
+    "quadric_qruov::sample::secret",
+    "quadric_qruov::keygen_inner",
+    "<quadric_qruov::SecretKey>::sign_inner",
+    "<quadric_qruov::ExpandedSecretKey>::sign_inner",
+    "<quadric_qruov::SecretKey>::expand_inner",
+    "quadric_qruov::expand_sk",
+    "quadric_qruov::secret_elements",
+    "quadric_qruov::canonicalize",
+    "quadric_qruov::prg::shake256",
+    "quadric_qruov::prg::shake256_reader",
+    "<quadric_qruov::prg::Shake256>::read",
+    "<quadric_qruov::prg::Shake256>::permute",
+    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::layout::transposed_planes_at",
+    "quadric_qruov::qr::vinegar_part",
+    "<quadric_qruov::field::Field>::mul_rows",
+    "quadric_qruov::solve::echelon_of",
+    "<quadric_qruov::solve::Echelon>::new",
+    "quadric_qruov::solve::solve_full_rank"
+   ],
+   "builds": [
+    "aarch64-linux-lto",
+    "aarch64-darwin-lto"
+   ],
+   "features": "both"
+  }
+ ]
+}

@@ -578,7 +578,9 @@ impl Params {
         self.salt_bytes() + packed_bytes(self.q_bits(), self.v + self.m)
     }
 
-    /// The bits of an element of F_q in the encodings, ⌈log2 q⌉.
+    /// The bits of an element of F_q in the encodings, ⌈log2 q⌉. Never inlined, as
+    /// [`crate::field::Field::new`].
+    #[inline(never)]
     pub(crate) const fn q_bits(&self) -> u32 {
         32 - self.q.leading_zeros()
     }

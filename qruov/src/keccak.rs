@@ -4,8 +4,18 @@
 //! x86-64 with AVX2 (a 256-bit register holds one lane of the four states, after quadric-mqom's
 //! `keccak4`), two on AArch64 with the SHA-3 instructions (`EOR3`, `RAX1`, `XAR` and `BCAX` on the
 //! two 64-bit lanes of a NEON register), one elsewhere (the `shake` crate). The package expands
-//! the streams one at a time with OpenSSL. Everything here is public (the seed and the matrices
-//! it expands), and no branch or address depends on the data anyway.
+//! the streams one at a time with OpenSSL. All that is public (the seed and the matrices it
+//! expands), and no branch or address depends on the data anyway.
+//!
+//! [`f1600`] is the permutation on one state in general-purpose registers, for SHAKE256 of the
+//! secret seeds ([`crate::prg::Shake256`]): this crate's code, which the instruction audit reads in
+//! every build, where the `keccak` crate's (under the `shake` crate) chooses its code at run time
+//! from version 0.2.3 on. It is a copy of that crate's portable code (see the NOTICE), changed
+//! here: specialized to 64-bit lanes and the 24 rounds of Keccak-f\[1600\] (the generic lane type
+//! and number of rounds, and the choice of the last round constants with `last_chunk` and its
+//! check, removed), and its comments rewritten. On x86 and x86-64 it is compiled once more with
+//! BMI1 and BMI2 (`ANDN` and `RORX`, both on Intel's list), chosen at run time, as that crate
+//! compiles it from version 0.2.3 on.
 
 use shake::{ExtendableOutput, Shake128, Update, XofReader};
 
@@ -26,17 +36,6 @@ use crate::params::SEED_PK_BYTES;
 pub(crate) const RATE: usize = 168;
 
 /// The round constants of ι (FIPS 202, section 3.2.5).
-#[cfg_attr(
-    not(any(
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(
-            target_arch = "aarch64",
-            target_feature = "neon",
-            target_endian = "little"
-        )
-    )),
-    allow(dead_code)
-)]
 pub(crate) const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -103,13 +102,13 @@ const PAD_LANE20: u64 = 0x80 << 56;
 
 /// How many streams this processor computes together: 4 with AVX2, 2 with the SHA-3 instructions
 /// of AArch64 (both detected at run time with the feature `std`), 1 otherwise and with
-/// `--cfg quadric_qruov_backend="portable"`.
+/// `--cfg quadric_qruov_backend="portable"` (or `"sse2"` on x86-64).
 pub(crate) fn width() -> usize {
     if cfg!(quadric_qruov_backend = "portable") {
         return 1;
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if has_x86_feature!("avx2") {
+    if crate::simd::avx2_allowed() {
         return 4;
     }
     #[cfg(all(
@@ -188,6 +187,103 @@ fn several(seed: &[u8; SEED_PK_BYTES], indices: &[u16], out: &mut [u8], len: usi
     }
 }
 
+/// The rotations of ρ, in the order of the lanes that π visits from lane 1 (FIPS 202, sections
+/// 3.2.2 and 3.2.3), lane x + 5y being A\[x, y\].
+const RHO: [u32; 24] = [
+    1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
+];
+
+/// The lanes that π visits from lane 1, each taking the one before it.
+const PI: [usize; 24] = [
+    10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
+];
+
+/// The 24 rounds on the state in memory: θ, ρ and π, χ and ι, the loops of FIPS 202's steps, the
+/// `keccak` crate's portable code (`keccak_p_inline` of version 0.2.3, RustCrypto, Apache-2.0 OR
+/// MIT, see the NOTICE), changed here: specialized to `u64` lanes and 24 rounds, so the generic
+/// lane type, the number of rounds as a parameter and the choice of the last `ROUNDS` constants
+/// (`last_chunk` and its check) are gone, and the comments are this crate's. 0.1.4 ran that code
+/// through the `shake` crate, which compiles it with BMI1 and BMI2 too from version 0.2.3 on: with
+/// those Callgrind counts the same instructions as that version's code (2,802,657 for 20 signatures
+/// of qruov1q127l3v156m54aes on Zen 3).
+#[inline(always)]
+fn rounds(state: &mut [u64; 25]) {
+    for rc in &RC {
+        let mut array = [0u64; 5];
+        // θ
+        for x in 0..5 {
+            for y in 0..5 {
+                array[x] ^= state[5 * y + x];
+            }
+        }
+        for x in 0..5 {
+            let t1 = array[(x + 4) % 5];
+            let t2 = array[(x + 1) % 5].rotate_left(1);
+            for y in 0..5 {
+                state[5 * y + x] ^= t1 ^ t2;
+            }
+        }
+        // ρ and π
+        let mut last = state[1];
+        for x in 0..24 {
+            array[0] = state[PI[x]];
+            state[PI[x]] = last.rotate_left(RHO[x]);
+            last = array[0];
+        }
+        // χ
+        for y_step in 0..5 {
+            let y = 5 * y_step;
+            array.copy_from_slice(&state[y..][..5]);
+            for x in 0..5 {
+                let t1 = !array[(x + 1) % 5];
+                let t2 = array[(x + 2) % 5];
+                state[y + x] = array[x] ^ (t1 & t2);
+            }
+        }
+        // ι
+        state[0] ^= *rc;
+    }
+}
+
+/// [`rounds`] with BMI1 and BMI2: `ANDN` for the complements of χ, `RORX` for the rotations (on
+/// x86-64, `SHLD` and `SHRD` on the halves of the lanes on 32-bit x86), all on Intel's list.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[target_feature(enable = "bmi1,bmi2")]
+fn f1600_bmi(state: &mut [u64; 25]) {
+    rounds(state);
+}
+
+/// [`rounds`] for any x86 processor. Never inlined: one copy of the 24 rounds for every caller.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(never)]
+fn f1600_plain(state: &mut [u64; 25]) {
+    rounds(state);
+}
+
+/// Keccak-f\[1600\] (FIPS 202) on one state, in general-purpose registers: `XOR`, `AND`, `NOT`
+/// and rotations by constants, with no branch or address that depends on the state. On x86 and
+/// x86-64 compiled twice, once with BMI1 and BMI2, chosen at run time with the feature `std` and
+/// by the target's features without it.
+#[inline]
+pub(crate) fn f1600(state: &mut [u64; 25]) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        #[cfg(feature = "std")]
+        let bmi = std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2");
+        #[cfg(not(feature = "std"))]
+        let bmi = cfg!(target_feature = "bmi1") && cfg!(target_feature = "bmi2");
+        if bmi {
+            // SAFETY: the processor has BMI1 and BMI2.
+            unsafe { f1600_bmi(state) }
+        } else {
+            f1600_plain(state);
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    rounds(state);
+}
+
 /// One stream with the `shake` crate.
 pub(crate) fn one(seed: &[u8; SEED_PK_BYTES], index: u16, out: &mut [u8]) {
     let mut h = Shake128::default();
@@ -201,25 +297,81 @@ pub(crate) fn one(seed: &[u8; SEED_PK_BYTES], index: u16, out: &mut [u8]) {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x4 {
     use core::arch::x86_64::{
-        __m256i, _mm256_andnot_si256, _mm256_or_si256, _mm256_permute2x128_si256,
+        __m256i, _mm256_andnot_si256, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_rol_epi64,
         _mm256_set_epi64x, _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_slli_epi64,
-        _mm256_srli_epi64, _mm256_storeu_si256, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
-        _mm256_xor_si256,
+        _mm256_srli_epi64, _mm256_storeu_si256, _mm256_ternarylogic_epi64, _mm256_unpackhi_epi64,
+        _mm256_unpacklo_epi64, _mm256_xor_si256,
     };
 
     use super::{PAD_LANE20, RATE, RC, absorbed};
     use crate::params::SEED_PK_BYTES;
+    use crate::simd::Avx512Token;
 
-    /// The four streams of `idx` into `out` (four pieces of `len` bytes).
+    /// The four streams of `idx` into `out` (four pieces of `len` bytes): by [`streams_evex`]
+    /// where the processor has AVX-512 VL, else by [`streams_avx2`]. Each is a function of its own
+    /// with its permutation inlined, which this one, with no target features, inlines neither of,
+    /// so that the frame of each holds the spills of its own permutation only.
     ///
     /// # Safety
     /// The processor has AVX2.
-    #[target_feature(enable = "avx2")]
     pub(super) unsafe fn streams(
         seed: &[u8; SEED_PK_BYTES],
         idx: [u16; 4],
         out: &mut [u8],
         len: usize,
+    ) {
+        match Avx512Token::detect() {
+            // SAFETY: the token proves AVX-512 F and VL, and the caller AVX2.
+            Some(token) => unsafe { streams_evex(token, seed, idx, out, len) },
+            // SAFETY: the caller's.
+            None => unsafe { streams_avx2(seed, idx, out, len) },
+        }
+    }
+
+    /// [`streams`] with [`permute`].
+    ///
+    /// # Safety
+    /// The processor has AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn streams_avx2(
+        seed: &[u8; SEED_PK_BYTES],
+        idx: [u16; 4],
+        out: &mut [u8],
+        len: usize,
+    ) {
+        // SAFETY: AVX2 (this function's feature).
+        unsafe { streams_with(seed, idx, out, len, |a| permute(a)) }
+    }
+
+    /// [`streams`] with [`permute_evex`].
+    ///
+    /// # Safety
+    /// The processor has AVX2 (and the token AVX-512 F and VL).
+    #[target_feature(enable = "avx2,avx512f,avx512vl")]
+    pub(super) unsafe fn streams_evex(
+        token: Avx512Token,
+        seed: &[u8; SEED_PK_BYTES],
+        idx: [u16; 4],
+        out: &mut [u8],
+        len: usize,
+    ) {
+        // SAFETY: AVX2 and AVX-512 F and VL (this function's features).
+        unsafe { streams_with(seed, idx, out, len, |a| permute_evex(token, a)) }
+    }
+
+    /// The body of [`streams_avx2`] and [`streams_evex`], with the permutation `permute`: an
+    /// instance for each, inlined into it (one caller each), and the permutation into that.
+    ///
+    /// # Safety
+    /// AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn streams_with(
+        seed: &[u8; SEED_PK_BYTES],
+        idx: [u16; 4],
+        out: &mut [u8],
+        len: usize,
+        mut permute: impl FnMut(&mut [__m256i; 25]),
     ) {
         let lanes = idx.map(|i| absorbed(seed, i));
         let mut a = [_mm256_setzero_si256(); 25];
@@ -344,6 +496,68 @@ mod x4 {
                     a[x + 5 * y] = _mm256_xor_si256(
                         b[x + 5 * y],
                         _mm256_andnot_si256(b[(x + 1) % 5 + 5 * y], b[(x + 2) % 5 + 5 * y]),
+                    );
+                }
+            }
+            // ι
+            a[0] = _mm256_xor_si256(a[0], _mm256_set1_epi64x(rc as i64));
+        }
+    }
+
+    /// [`permute`] with AVX-512 VL, on the same 256-bit registers: `VPROLQ` rotates a lane in one
+    /// instruction where AVX2 takes three, `VPTERNLOGQ` computes χ (`a ⊕ (¬b ∧ c)`, table `0xd2`)
+    /// in one where AVX2 takes two, and the column sums of θ in two (`a ⊕ b ⊕ c`, table `0x96`)
+    /// where AVX2 takes four: about half the instructions of a round.
+    #[target_feature(enable = "avx2,avx512f,avx512vl")]
+    pub(super) fn permute_evex(_token: Avx512Token, a: &mut [__m256i; 25]) {
+        for rc in RC {
+            // θ
+            let mut c = [_mm256_setzero_si256(); 5];
+            for (x, cx) in c.iter_mut().enumerate() {
+                let s = _mm256_ternarylogic_epi64::<0x96>(a[x], a[x + 5], a[x + 10]);
+                *cx = _mm256_ternarylogic_epi64::<0x96>(s, a[x + 15], a[x + 20]);
+            }
+            for x in 0..5 {
+                let d = _mm256_xor_si256(c[(x + 4) % 5], _mm256_rol_epi64::<1>(c[(x + 1) % 5]));
+                for y in 0..5 {
+                    a[x + 5 * y] = _mm256_xor_si256(a[x + 5 * y], d);
+                }
+            }
+            // ρ and π: lane (x, y) rotated by its offset into lane (y, 2x + 3y)
+            let b = [
+                a[0],
+                _mm256_rol_epi64::<44>(a[6]),
+                _mm256_rol_epi64::<43>(a[12]),
+                _mm256_rol_epi64::<21>(a[18]),
+                _mm256_rol_epi64::<14>(a[24]),
+                _mm256_rol_epi64::<28>(a[3]),
+                _mm256_rol_epi64::<20>(a[9]),
+                _mm256_rol_epi64::<3>(a[10]),
+                _mm256_rol_epi64::<45>(a[16]),
+                _mm256_rol_epi64::<61>(a[22]),
+                _mm256_rol_epi64::<1>(a[1]),
+                _mm256_rol_epi64::<6>(a[7]),
+                _mm256_rol_epi64::<25>(a[13]),
+                _mm256_rol_epi64::<8>(a[19]),
+                _mm256_rol_epi64::<18>(a[20]),
+                _mm256_rol_epi64::<27>(a[4]),
+                _mm256_rol_epi64::<36>(a[5]),
+                _mm256_rol_epi64::<10>(a[11]),
+                _mm256_rol_epi64::<15>(a[17]),
+                _mm256_rol_epi64::<56>(a[23]),
+                _mm256_rol_epi64::<62>(a[2]),
+                _mm256_rol_epi64::<55>(a[8]),
+                _mm256_rol_epi64::<39>(a[14]),
+                _mm256_rol_epi64::<41>(a[15]),
+                _mm256_rol_epi64::<2>(a[21]),
+            ];
+            // χ
+            for y in 0..5 {
+                for x in 0..5 {
+                    a[x + 5 * y] = _mm256_ternarylogic_epi64::<0xd2>(
+                        b[x + 5 * y],
+                        b[(x + 1) % 5 + 5 * y],
+                        b[(x + 2) % 5 + 5 * y],
                     );
                 }
             }
@@ -522,6 +736,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The permutation compiled with BMI1 and BMI2 against the plain one, on states that chain
+    /// one into the next.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "std"))]
+    #[test]
+    fn both_permutations_agree() {
+        let mut a: [u64; 25] =
+            core::array::from_fn(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for _ in 0..8 {
+            let mut b = a;
+            f1600_plain(&mut a);
+            if std::arch::is_x86_feature_detected!("bmi1")
+                && std::arch::is_x86_feature_detected!("bmi2")
+            {
+                // SAFETY: the processor has BMI1 and BMI2.
+                unsafe { f1600_bmi(&mut b) };
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    /// The streams with the permutation of AVX-512 VL against those with AVX2's, where the
+    /// processor has both, for lengths around the rate and several groups of indices. Through the
+    /// stream functions rather than the permutations, so that each permutation keeps its one
+    /// caller and is inlined there in the tests' builds as in the library's (the stack test
+    /// measures them).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[test]
+    fn evex_streams_are_the_avx2_ones() {
+        let Some(token) = crate::simd::Avx512Token::detect() else {
+            return;
+        };
+        let mut state = 0x0070_6572_6d75_7465u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for len in [0usize, 1, 167, 168, 169, 337, 4479] {
+            let seed: [u8; 16] = core::array::from_fn(|_| next() as u8);
+            let first = next() as u16;
+            let idx: [u16; 4] = core::array::from_fn(|k| first.wrapping_add(k as u16));
+            let (mut a, mut b) = (vec![0u8; 4 * len], vec![0u8; 4 * len]);
+            // SAFETY: AVX2 and AVX-512 F and VL (the token)
+            unsafe {
+                x4::streams_avx2(&seed, idx, &mut a, len);
+                x4::streams_evex(token, &seed, idx, &mut b, len);
+            }
+            assert_eq!(a, b, "length {len}");
         }
     }
 }

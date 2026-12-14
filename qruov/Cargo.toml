@@ -1,6 +1,6 @@
 [package]
 name = "quadric-qruov"
-version = "0.1.4"
+version = "0.1.5"
 description = "The QR-UOV signature scheme of the NIST round-3 specification (version 3.0, the 30 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-qruov"
 readme = "README.md"
@@ -15,7 +15,7 @@ include = [
     "/src",
     "/tests",
     "/benches",
-    "/tools",
+    "/tools/kat",
     "/docs/katex-header.html",
     "/README.md",
     "/CHANGELOG.md",
@@ -28,9 +28,9 @@ include = [
 # package does with OpenSSL (`prim.c`). This crate uses the AES instructions of AArch64 and
 # AES-NI directly where it detects them at run time (`src/prg.rs`), and the `aes` crate elsewhere.
 aes = { version = "0.9", default-features = false }
-# SHAKE128 (the public seed of the SHAKE instances) and SHAKE256 (the secret seed, the message,
-# the salts and the randomness of signing). With the feature `zeroize` (below), its own feature
-# `zeroize` wipes the sponge on drop.
+# SHAKE128 (the public seed of the SHAKE instances). SHAKE256 (the secret seed, the message, the
+# salts and the randomness of signing) is this crate's own sponge and permutation (`src/prg.rs`,
+# `src/keccak.rs`), so that no secret reaches the code of the `shake` and `keccak` crates.
 shake = { version = "0.1", default-features = false }
 # Equality without an early exit, for secret keys (`ConstantTimeEq`), with the feature
 # `constant-time`.
@@ -47,9 +47,9 @@ signature = { version = "3.0.0", optional = true, default-features = false, feat
 
 [features]
 default = ["std", "zeroize"]
-# The standard library, which detects the AES instructions and DIT at run time
-# (side-channel-toolkit's `std`). Without it the crate is `no_std` with `alloc`, and only what the
-# target enables at compile time counts.
+# The standard library, which detects the instructions of the processor (the README lists them) and
+# DIT at run time (side-channel-toolkit's `std`). Without it the crate is `no_std` with `alloc`, and
+# only what the target enables at compile time counts.
 std = ["side-channel-toolkit/std"]
 # Off by default. The measures against timing side channels that cost time: Arm's DIT around the
 # computations on secrets, and the comparison of secret keys without an early exit. The
@@ -87,12 +87,16 @@ harness = false
 name = "signature"
 required-features = ["signature"]
 
-# `--cfg quadric_qruov_backend="portable"` (in RUSTFLAGS) expands the AES instances with the
-# `aes` crate on every target, for the tests of that path on processors with the AES
-# instructions.
+# `--cfg quadric_qruov_backend="portable"` (in RUSTFLAGS) forces the portable code: the `aes`
+# crate for the AES instances and the portable products on every target (NEON without `UDOT` on
+# AArch64), for the tests of that code on processors that have more.
+# `--cfg quadric_qruov_backend="sse2"` keeps the code of x86 processors without AVX2 (the SSE2
+# products, AES-NI without VAES, one Keccak stream at a time) on processors with AVX2, and
+# `--cfg quadric_qruov_backend="avx2"` the AVX2 code on processors with AVX-512, for the tests and
+# comparisons of those paths.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_qruov_backend, values("portable"))']
+check-cfg = ['cfg(quadric_qruov_backend, values("portable", "sse2", "avx2"))']
 
 [package.metadata.docs.rs]
 features = ["signature"]

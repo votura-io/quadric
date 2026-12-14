@@ -24,6 +24,7 @@ use crate::layout;
 use crate::params::{Params, SEED_PK_BYTES};
 use crate::prg::PublicPrg;
 use crate::sample;
+use crate::simd::Simd;
 
 /// P1 and P2 of each equation from the public seed.
 pub(crate) struct Expander {
@@ -36,6 +37,8 @@ pub(crate) struct Expander {
     /// For P1 (0) and P2 (1), the group of `width` streams held: those of the equations from
     /// `first`, `tau` bytes each, and which of them are sampled already.
     groups: [Group; 2],
+    /// The code of the rejection sampling on this processor, chosen once.
+    sampler: sample::PublicCode,
 }
 
 /// A group of streams of the SHAKE instances ([`Expander`]).
@@ -46,7 +49,9 @@ struct Group {
 }
 
 impl Expander {
-    pub(crate) fn new(params: &Params, seed_pk: &[u8; SEED_PK_BYTES]) -> Self {
+    /// The expansion of the public seed `seed_pk`, with the backend `simd` that the caller holds
+    /// (for the rejection sampling of each stream).
+    pub(crate) fn new(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], simd: Simd) -> Self {
         let prg = PublicPrg::new(params, seed_pk);
         let width = if prg.shake_seed().is_some() {
             keccak::width()
@@ -64,6 +69,7 @@ impl Expander {
             buf: vec![0u8; params.tau_n1().max(params.tau_n2())],
             width,
             groups: [group(), group()],
+            sampler: sample::PublicCode::of(simd),
         }
     }
 
@@ -111,7 +117,7 @@ impl Expander {
         if w == 1 {
             let buf = &mut self.buf[..tau];
             self.prg.fill((2 * eq + kind) as u16, buf);
-            sample::public(buf, n, q);
+            sample::public(buf, n, q, self.sampler);
             return &self.buf;
         }
         let seed = *self.prg.shake_seed().expect("the SHAKE option");
@@ -132,7 +138,7 @@ impl Expander {
         let k = eq - g.first;
         let stream = &mut g.raw[k * tau..(k + 1) * tau];
         if g.sampled & (1 << k) == 0 {
-            sample::public(stream, n, q);
+            sample::public(stream, n, q, self.sampler);
             g.sampled |= 1 << k;
         }
         &g.raw[k * tau..]
@@ -219,7 +225,7 @@ pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]
     let (row_v, row_m) = (v * ell, m * ell);
     let z_len = ell * row_v;
     let zs = column_phis(&field, params, s);
-    let mut expander = Expander::new(params, seed_pk);
+    let mut expander = Expander::new(params, seed_pk, field.simd());
     let mut p1 = vec![0u8; v * row_v];
     let mut p2t = vec![0u8; m * row_v];
     // A = S'ᵀ·P1 (M rows of V elements), X = S'ᵀ·P2 (M rows of M elements), A·S' column by column
@@ -309,7 +315,7 @@ pub(crate) fn sign_system(
     let mut p1c = vec![0u8; if planes { ell * tp } else { 0 }];
     let mut p1 = vec![0u8; v * row];
     let mut p2t = vec![0u8; m * row];
-    let mut expander = Expander::new(params, seed_pk);
+    let mut expander = Expander::new(params, seed_pk, field.simd());
     let mut w = wipe::SecretVec::from_vec(vec![0u8; row_v]);
     let mut t1 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
     let mut t2 = wipe::SecretVec::from_vec(vec![0u8; m * ell]);
@@ -414,7 +420,7 @@ fn features_of<const OPAQUE: bool, B: FeatureBuf>(
     out: &mut B,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if let crate::simd::Simd::Avx2(token) = field.simd() {
+    if let Simd::Avx2(token) = field.simd() {
         // SAFETY: the token proves AVX2
         unsafe {
             match field.ell() {
@@ -487,15 +493,26 @@ mod features_x86 {
         let mut planes = wipe::SecretVec::from_vec(vec![0u8; L * np]);
         for (j, e) in zb.iter().enumerate() {
             for (b, &c) in e.iter().enumerate() {
-                planes[b * np + j] = c;
+                // secret: unknown to the compiler, which would gather the bytes by permutes of its
+                // own choosing (`VPERMT2B`, not on Intel's list, where VBMI is a target feature)
+                planes[b * np + j] = if OPAQUE {
+                    crate::barrier::opaque_u8(c)
+                } else {
+                    c
+                };
             }
         }
         let perm: [usize; L] = core::array::from_fn(|t| field.perm(t));
-        // the row of the transpose that takes coefficient t: its place under the map
-        let mut source_of = [usize::MAX; 16];
+        // the row of the transpose that takes coefficient t: its place under the map. The other
+        // rows take row L of `bytes`, zeros, so that every source is a pointer and no compare is
+        // left to the compiler (it chose `VMOVMSKPS` for those of public indices, not on Intel's
+        // list, in a function on secrets)
+        let mut source_of = [L; 16];
         for (t, &p) in perm.iter().enumerate() {
             source_of[p] = t;
         }
+        // the coefficients of a block, row t for coefficient t, rows L and on zero
+        let mut bytes = [[0u8; 16]; 16];
         let (fe, fc) = (field.fe(), field.fc());
         let o = out.bytes_mut().as_mut_ptr();
         // SAFETY: AVX2 (this function's feature). Every load of 16 bytes of a plane is below
@@ -554,8 +571,7 @@ mod features_x86 {
                         acc[t - L + fe] =
                             _mm256_add_epi16(acc[t - L + fe], _mm256_mullo_epi16(fcv, top));
                     }
-                    let mut bytes = [[0u8; 16]; L];
-                    for (t, bt) in bytes.iter_mut().enumerate() {
+                    for (t, bt) in bytes.iter_mut().take(L).enumerate() {
                         let s = fold(fold(fold(acc[t], q, shift), q, shift), q, shift);
                         let s = _mm256_min_epu16(s, _mm256_sub_epi16(s, q));
                         let packed = _mm_packus_epi16(
@@ -565,10 +581,7 @@ mod features_x86 {
                         _mm_storeu_si128(bt.as_mut_ptr().cast(), packed);
                     }
                     let first = row_k + (j0 - j_start);
-                    let src = |p: usize| {
-                        let t = source_of[p];
-                        (t < L).then(|| bytes[t].as_ptr())
-                    };
+                    let src = |p: usize| Some(bytes[source_of[p]].as_ptr());
                     transpose_block(src, 16, |e| o.add(start + (first + e) * L));
                     j0 += 16;
                 }
@@ -579,10 +592,13 @@ mod features_x86 {
                     } else {
                         field.mul_ring::<L>(x, &zb[i])
                     };
-                    // through the pointer of the stores
-                    let d = core::slice::from_raw_parts_mut(o.add(start + row_k * L), L);
+                    // through the pointer of the stores, at the places of the map (a permutation of
+                    // 0..L), with no bounds check: the compiler gathered those of public indices
+                    // with `VMOVMSKPS`, not on Intel's list, in a function on secrets
+                    let d = o.add(start + row_k * L);
                     for (&p, &t) in prod.iter().zip(&perm) {
-                        d[t] = p;
+                        debug_assert!(t < L);
+                        d.add(t).write(p);
                     }
                 }
                 k += n2 - j_start;
@@ -683,7 +699,8 @@ pub(crate) fn evaluate(
     p3: &[u8],
     s: &[u8],
 ) -> Vec<u8> {
-    evaluate_with(params, &mut Expander::new(params, seed_pk), p3, s)
+    let mut expander = Expander::new(params, seed_pk, Simd::detect());
+    evaluate_with(params, &mut expander, p3, s)
 }
 
 /// [`evaluate`] with P1 and P2 from `matrices`.
@@ -704,9 +721,10 @@ pub(crate) fn evaluate_with(
     features(&field, oil, oil, true, &mut s22);
     (0..params.m())
         .map(|eq| {
-            let a = field.reduce(field.dot(matrices.p1(eq), &s11));
-            let b = field.reduce(field.dot(matrices.p2(eq), &s12));
-            let c = field.reduce(field.dot(&p3[eq * s22.len()..][..s22.len()], &s22));
+            // public values: the matrices, the signature and its products
+            let a = field.reduce(field.dot_public(matrices.p1(eq), &s11));
+            let b = field.reduce(field.dot_public(matrices.p2(eq), &s12));
+            let c = field.reduce(field.dot_public(&p3[eq * s22.len()..][..s22.len()], &s22));
             field.reduce16(u32::from(a) + 2 * u32::from(b) + u32::from(c))
         })
         .collect()

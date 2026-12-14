@@ -13,3 +13,10 @@ only. tests/kat/ holds digests of the package's KAT files (tools/kat/compact.py)
 
 src/prg.rs takes the AES-128 counter mode on the AES instructions of AArch64 and x86-64 from
 quadric-uov (src/prng.rs, in this repository, Copyright 2026 Votura, Apache-2.0).
+
+src/keccak.rs's Keccak-f[1600] on one state (`rounds`, for this crate's SHAKE256) is the portable
+code of the `keccak` crate 0.2.3 (RustCrypto, src/backends/soft.rs, `keccak_p_inline`, with its
+tables RHO and PI from src/consts.rs), changed: specialized to 64-bit lanes and 24 rounds (the
+generic lane type and number of rounds, and the choice of the last round constants with
+`last_chunk`, removed), the comments rewritten. Copyright (c) 2018-2026 The RustCrypto Project
+Developers, licensed Apache-2.0 OR MIT, used here under Apache-2.0.

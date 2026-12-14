@@ -1,0 +1,68 @@
+# The A64 mnemonics of which every instruction is a data-independent-time instruction, from the
+# Arm Architecture Reference Manual for A-profile, DDI 0487 M.d: chapters C6.2 (base instructions)
+# and C7.2 (SIMD and floating point). An instruction is one when the Operational information of
+# its section says "This instruction is a data-independent-time instruction as described in About
+# PSTATE.DIT" (B1.5.6). An alias or pseudo-instruction takes the status of the instruction whose
+# description, its section says, "gives the operational pseudocode, ... and any operational
+# information for this instruction" (MUL of MADD, CMP of SUBS, MOV (to general) of UMOV). A
+# mnemonic is listed when every A64 instruction of that name is covered: 541 of 1,168. Three are
+# mixed and not listed, audit.py allows them as forms the policy names (MOV: MOVZ and MOVN write an
+# immediate, the other forms are listed, LDR and LDRSW: the literal forms load a constant of the
+# code). Not covered, among others: FMOV, UDIV, SDIV, MOVZ, MOVN, MOVI, ADR, ADRP, the branches,
+# NOP, MRS, MSR, PRFM (MOVK is covered). Extracted with `pdftotext -f 1700 -l 4750` (poppler) and a
+# script that reads each section's heading, title and text, 2026-12-13.
+abs adc adcs add addhn addhn2 addp adds addv aesd
+aese aesimc aesmc and ands asr asrv bcax bfc bfi
+bfm bfxil bic bics bif bit bsl ccmn ccmp cfinv
+cinc cinv cls clz cmeq cmge cmgt cmhi cmhs cmle
+cmlt cmn cmp cmtst cneg cnt crc32b crc32cb crc32ch crc32cw
+crc32cx crc32h crc32w crc32x csel cset csetm csinc csinv csneg
+ctz dup eon eor eor3 ext extr fcsel ins ld1
+ld1r ld2 ld2r ld3 ld3r ld4 ld4r ldadd ldadda ldaddab
+ldaddah ldaddal ldaddalb ldaddalh ldaddb ldaddh ldaddl ldaddlb ldaddlh ldap1
+ldapr ldaprb ldaprh ldapur ldapurb ldapurh ldapursb ldapursh ldapursw ldar
+ldarb ldarh ldatxr ldaxp ldaxr ldaxrb ldaxrh ldclr ldclra ldclrab
+ldclrah ldclral ldclralb ldclralh ldclrb ldclrh ldclrl ldclrlb ldclrlh ldclrp
+ldclrpa ldclrpal ldclrpl ldeor ldeora ldeorab ldeorah ldeoral ldeoralb ldeoralh
+ldeorb ldeorh ldeorl ldeorlb ldeorlh ldiapp ldlar ldlarb ldlarh ldnp
+ldp ldpsw ldraa ldrab ldrb ldrh ldrsb ldrsh ldset ldseta
+ldsetab ldsetah ldsetal ldsetalb ldsetalh ldsetb ldseth ldsetl ldsetlb ldsetlh
+ldsetp ldsetpa ldsetpal ldsetpl ldsmax ldsmaxa ldsmaxab ldsmaxah ldsmaxal ldsmaxalb
+ldsmaxalh ldsmaxb ldsmaxh ldsmaxl ldsmaxlb ldsmaxlh ldsmin ldsmina ldsminab ldsminah
+ldsminal ldsminalb ldsminalh ldsminb ldsminh ldsminl ldsminlb ldsminlh ldtadd ldtadda
+ldtaddal ldtaddl ldtclr ldtclra ldtclral ldtclrl ldtnp ldtp ldtr ldtrb
+ldtrh ldtrsb ldtrsh ldtrsw ldtset ldtseta ldtsetal ldtsetl ldtxr ldumax
+ldumaxa ldumaxab ldumaxah ldumaxal ldumaxalb ldumaxalh ldumaxb ldumaxh ldumaxl ldumaxlb
+ldumaxlh ldumin ldumina lduminab lduminah lduminal lduminalb lduminalh lduminb lduminh
+lduminl lduminlb lduminlh ldur ldurb ldurh ldursb ldursh ldursw ldxp
+ldxr ldxrb ldxrh lsl lslv lsr lsrv luti2 luti4 madd
+mla mls mneg movk msub mul mvn neg negs ngc
+ngcs not orn orr pmul pmull pmull2 raddhn raddhn2 rax1
+rbit rev rev16 rev32 rev64 rmif ror rorv rshrn rshrn2
+rsubhn rsubhn2 saba sabal sabal2 sabd sabdl sabdl2 sadalp saddl
+saddl2 saddlp saddlv saddw saddw2 sbc sbcs sbfiz sbfm sbfx
+sdot setf16 setf8 sha1c sha1h sha1m sha1p sha1su0 sha1su1 sha256h
+sha256h2 sha256su0 sha256su1 sha512h sha512h2 sha512su0 sha512su1 shadd shl shll
+shll2 shrn shrn2 shsub sli sm3partw1 sm3partw2 sm3ss1 sm3tt1a sm3tt1b
+sm3tt2a sm3tt2b sm4e sm4ekey smaddl smax smaxp smaxv smin sminp
+sminv smlal smlal2 smlsl smlsl2 smmla smnegl smov smsubl smulh
+smull smull2 sqdmulh sqrdmlah sqrdmulh sri srshl srshr srsra sshl
+sshll sshll2 sshr ssra ssubl ssubl2 ssubw ssubw2 st1 st2
+st3 st4 stadd staddb staddh staddl staddlb staddlh stclr stclrb
+stclrh stclrl stclrlb stclrlh steor steorb steorh steorl steorlb steorlh
+stilp stl1 stllr stllrb stllrh stlr stlrb stlrh stltxr stlur
+stlurb stlurh stlxp stlxr stlxrb stlxrh stnp stp str strb
+strh stset stsetb stseth stsetl stsetlb stsetlh stsmax stsmaxb stsmaxh
+stsmaxl stsmaxlb stsmaxlh stsmin stsminb stsminh stsminl stsminlb stsminlh sttadd
+sttaddl sttclr sttclrl sttnp sttp sttr sttrb sttrh sttset sttsetl
+sttxr stumax stumaxb stumaxh stumaxl stumaxlb stumaxlh stumin stuminb stuminh
+stuminl stuminlb stuminlh stur sturb sturh stxp stxr stxrb stxrh
+sub subhn subhn2 subs sudot swpp swppa swppal swppl sxtb
+sxth sxtl sxtl2 sxtw tbl tbx trn1 trn2 tst uaba
+uabal uabal2 uabd uabdl uabdl2 uadalp uaddl uaddl2 uaddlp uaddlv
+uaddw uaddw2 ubfiz ubfm ubfx udot uhadd uhsub umaddl umax
+umaxp umaxv umin uminp uminv umlal umlal2 umlsl umlsl2 ummla
+umnegl umov umsubl umulh umull umull2 urshl urshr ursra usdot
+ushl ushll ushll2 ushr usmmla usra usubl usubl2 usubw usubw2
+uxtb uxth uxtl uxtl2 uzp1 uzp2 xar xtn xtn2 zip1
+zip2
