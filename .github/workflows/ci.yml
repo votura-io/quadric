@@ -686,12 +686,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+          targets: i686-unknown-linux-gnu, aarch64-unknown-linux-gnu, aarch64-apple-darwin
       - run: cargo doc --locked --no-deps --all-features
       # With the KaTeX header, as on docs.rs.
       - run: cargo docs-mayo
       - run: cargo docs-mqom
       - run: cargo docs-qruov
       - run: cargo docs-uov
+      # The private items too, on each architecture the crates pick code for and with each value of
+      # their cfg options: a link to an item that exists only on another target, in another
+      # configuration or in the tests breaks only there. Rustdoc needs no linker for these targets.
+      - name: cargo doc --document-private-items, every target and cfg
+        run: |
+          for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            cargo doc --locked --no-deps --all-features --document-private-items --target "$t"
+          done
+          check() {
+            for t in x86_64-unknown-linux-gnu i686-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+              RUSTDOCFLAGS="-D warnings --cfg $2" cargo doc --locked --no-deps --all-features \
+                --document-private-items -p "$1" --target "$t"
+            done
+          }
+          for v in portable sse2 ssse3 avx2; do check quadric-uov "quadric_uov_backend=\"$v\""; done
+          for v in portable aesni neon avx2 sse2; do check quadric-mayo "quadric_mayo_backend=\"$v\""; done
+          for v in portable sse2 avx2; do check quadric-qruov "quadric_qruov_backend=\"$v\""; done
+          for v in portable avx2; do check quadric-mqom "quadric_mqom_backend=\"$v\""; done
+          check quadric-mqom 'quadric_mqom_memory="low"'
 
   package:
     runs-on: ubuntu-latest
