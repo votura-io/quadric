@@ -76,16 +76,33 @@
 //! (built with `PSHUFB`), as quadric-uov uses `PSHUFB`: no feature of this crate asks x86-64
 //! processors for data-independent timing. The AVX2 echelon form takes its masks from compares in
 //! vector registers and from words of bits, as MAYO-C's, and the inverse of the pivot from `PSHUFB`
-//! on a table. Elsewhere (other targets, and x86-64 without AVX2), and for the products that the
-//! vector backends do not take, the product of a vector (an m-vector, a row of the linear system, a
-//! column of `O`) by a scalar adds the vector's multiples by `x`, `x²` and `x³` selected by masks
-//! of the scalar's bits. The scalar products select with masks, and the echelon form and the back
-//! substitution select their rows and columns with masks. The masks pass through optimization
-//! barriers, so that the compiler cannot turn a select into a branch. The source multiplies no
-//! secret as an integer, where the reference's products multiply bit planes by integers and rely on
-//! multiplication taking a time independent of its operands. SHAKE256 runs on a Keccak-f\[1600\] of
-//! this crate on x86-64 and on the `shake` crate on other targets, with no table and no branch on
-//! the data in either.
+//! on a table. On x86-64 processors with GFNI and AVX-512 (F, BW and VL), detected at run time, the
+//! products of m-vectors by scalars use `GF2P8AFFINEQB` instead, as MAYO-C's GFNI build does: the
+//! multiplication by a scalar as a matrix of bits applied to every byte, the matrices of secret
+//! scalars taken from a table in registers by `VPERMT2Q` with the scalar as the index, so that no
+//! address depends on a secret. So are the linear system of signing and the vectors of a signature.
+//! In the release builds that `tools/doit` audits (the x86-64 target for six target CPUs from
+//! `x86-64` to `sapphirerapids`, and i686 for three, each with and without `constant-time`), as the
+//! compiler that ran it built them, every instruction that takes a secret is on Intel's list of
+//! instructions whose time does not depend on their data operands, but for plain moves in other
+//! encodings, zeroing idioms, `DIV` and `BZHI` on lengths, and jumps and calls through registers to
+//! fixed or public targets (the README's side channels). Intel describes that timing for its
+//! processors from Ice Lake on with its DOIT mode enabled (`IA32_UARCH_MISC_CTL[DOITM]`, set by
+//! privileged software), where the GFNI backend runs (Intel's processors with AVX-512 and GFNI),
+//! and lets software assume it on earlier ones, where the AVX2 and SSE2 code also run. The list
+//! says nothing of AMD's processors. Valgrind cannot check
+//! the GFNI paths, as it does not run their instructions. Elsewhere (other targets, and x86-64
+//! without AVX2), and for the products that the vector backends do not take, the product of a
+//! vector (an m-vector, a row of the linear system, a column of `O`) by a scalar adds the vector's
+//! multiples by `x`, `x²` and `x³` selected by masks of the scalar's bits, in assembly of listed
+//! SSE2 instructions on x86 with SSE2 and of instructions that DIT covers on AArch64. The scalar
+//! products select with masks, and the echelon form and the back substitution select their rows and
+//! columns with masks. The masks pass through optimization barriers, so that the compiler cannot
+//! turn a select into a branch. The source multiplies no secret as an integer, where the
+//! reference's products multiply bit planes by integers and rely on multiplication taking a time
+//! independent of its operands. SHAKE256 runs on a Keccak-f\[1600\] of this crate on x86 (x86-64
+//! and i686) and on the `shake` crate on other targets, with no table and no branch on the data in
+//! either.
 //!
 //! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
 //! the comparison of secret keys run with DIT set where the processor has it
@@ -105,21 +122,25 @@
 //!
 //! # Backends
 //!
-//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, AVX2 on
-//! x86-64 processors that have it, and the portable products elsewhere. All give the same outputs.
-//! The NEON products add table lookups three at a time with `EOR3` where the processor has the
-//! SHA-3 instructions (FEAT_SHA3): always where the target enables them, as Apple's do, and on
-//! other targets where the feature `std` detects them at run time, as on Linux servers whose cores
-//! have them. `--cfg quadric_mayo_backend="neon"` keeps two `EOR` instead. On AVX2 the expanded
-//! keys of MAYO_3 and MAYO_5, whose m-vectors are not whole limbs, keep `P1` (and the public key
-//! `P2`) as the stream of AES-128-CTR gives them, which the products read in place, as MAYO-C does.
-//! AES-128-CTR, whose inputs are all public, uses the AES instructions where the processor has
-//! them (FEAT_AES, AES-NI, and VAES with AVX2 for two blocks a register) and the `aes` crate
-//! elsewhere. Building with `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the
-//! portable products and the `aes` crate on every target, as the `aes` crate's own
-//! `--cfg aes_backend="soft"` does for it: a configuration of the final build, not a feature that
-//! a dependency could turn on for everyone. `--cfg quadric_mayo_backend="aesni"` keeps
-//! AES-128-CTR on AES-NI where VAES is there too.
+//! [`Backend::selected`] tells which code multiplies on this processor: NEON on AArch64, GFNI on
+//! x86-64 processors that have it with AVX-512 (F, BW and VL), AVX2 on other x86-64 processors that
+//! have it, and the portable products elsewhere. All give the same outputs. The NEON products add
+//! table lookups three at a time with `EOR3` where the processor has the SHA-3 instructions
+//! (FEAT_SHA3): always where the target enables them, as Apple's do, and on other targets where the
+//! feature `std` detects them at run time, as on Linux servers whose cores have them.
+//! `--cfg quadric_mayo_backend="neon"` keeps two `EOR` instead. On AVX2 the expanded keys of MAYO_3
+//! and MAYO_5, whose m-vectors are not whole limbs, keep `P1` (and the public key `P2`) as the
+//! stream of AES-128-CTR gives them, which the products read in place, as MAYO-C does. AES-128-CTR,
+//! whose inputs are all public, uses the AES instructions where the processor has them (FEAT_AES,
+//! AES-NI, VAES with AVX2 for two blocks a register and with AVX-512 for four) and the `aes` crate
+//! elsewhere. Building with `RUSTFLAGS='--cfg quadric_mayo_backend="portable"'` forces the portable
+//! products and the `aes` crate on every target, as the `aes` crate's own
+//! `--cfg aes_backend="soft"` does for it: a configuration of the final build, not a feature that a
+//! dependency could turn on for everyone. `--cfg quadric_mayo_backend="aesni"` keeps AES-128-CTR on
+//! AES-NI where VAES is there too, `--cfg quadric_mayo_backend="avx2"` the AVX2 code (the
+//! products, and AES-128-CTR on 256-bit registers) where GFNI and AVX-512 are there too, and
+//! `--cfg quadric_mayo_backend="sse2"` runs the code of x86-64 processors without AVX2 (the
+//! portable products on SSE2, and AES-128-CTR on AES-NI) on any x86-64 processor.
 //!
 //! # The `signature` crate
 //!
@@ -135,9 +156,9 @@
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library, which
-//! detects AVX2, AES-NI, BMI1 and BMI2, the AES instructions of AArch64 and DIT at run time.
-//! Without `std` the crate is `no_std` and uses only what the target enables at compile time, for
-//! example with `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
+//! detects AVX2, AVX-512, GFNI, AES-NI, VAES, BMI1 and BMI2, the AES instructions of AArch64 and
+//! DIT at run time. Without `std` the crate is `no_std` and uses only what the target enables at
+//! compile time, for example with `-C target-feature=+avx2,+aes` or `-C target-cpu=native`.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -157,6 +178,8 @@ mod kat_support;
 // backend, which takes their place on AArch64
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod avx2;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod gfni;
 #[cfg_attr(
     all(
         target_arch = "aarch64",
@@ -249,15 +272,22 @@ pub enum Backend {
     Neon,
     /// AVX2 on x86-64 processors that have it: table lookups in registers (`VPSHUFB`).
     Avx2,
+    /// GFNI with AVX-512 on x86-64 processors that have both (AVX-512 F, BW and VL): each product
+    /// an affine map of bytes (`GF2P8AFFINEQB`) on 512-bit registers, two m-vectors and two scalars
+    /// a pair at a time, unless built with `--cfg quadric_mayo_backend="avx2"`. The linear system
+    /// of signing is built so too, and its echelon form runs on AVX2, which these processors have.
+    Gfni,
     /// The portable products: the multiples of a vector by `x`, `x²` and `x³` selected by masks.
     Portable,
 }
 
 impl Backend {
-    /// The backend of this build on this processor: NEON on AArch64 targets with NEON, AVX2 on
-    /// x86-64 processors with AVX2 (detected at run time with the feature `std`, otherwise only
-    /// if the target enables it), and the portable products elsewhere and with
-    /// `--cfg quadric_mayo_backend="portable"`.
+    /// The backend of this build on this processor: NEON on AArch64 targets with NEON, GFNI on
+    /// x86-64 processors with GFNI, AVX-512 (F, BW and VL) and AVX2 unless built with
+    /// `--cfg quadric_mayo_backend="avx2"`, AVX2 on other x86-64 processors with AVX2 (each
+    /// detected at run time with the feature `std`, otherwise only if the target enables it), and
+    /// the portable products elsewhere and with `--cfg quadric_mayo_backend="portable"` or
+    /// `"sse2"`.
     #[must_use]
     pub fn selected() -> Self {
         #[cfg(all(
@@ -267,6 +297,10 @@ impl Backend {
         ))]
         return Self::Neon;
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if gfni::detect().is_some() {
+            return Self::Gfni;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if avx2::detect().is_some() {
             return Self::Avx2;
         }
@@ -274,12 +308,13 @@ impl Backend {
         Self::Portable
     }
 
-    /// The name of the backend: `"neon"`, `"avx2"` or `"portable"`.
+    /// The name of the backend: `"neon"`, `"avx2"`, `"gfni"` or `"portable"`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Neon => "neon",
             Self::Avx2 => "avx2",
+            Self::Gfni => "gfni",
             Self::Portable => "portable",
         }
     }
@@ -315,10 +350,12 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 /// after they return ([`wipe::wipe_stack`]): about twice what they use in an optimized build on
 /// AArch64 and 1.5 times on x86-64, which was at most 4,368 bytes on AArch64 macOS and 5,368 bytes
 /// on x86-64 Linux with AVX2 (2026-12-12, built without the feature `zeroize`, whose wipe a probe
-/// would see, 0.2.3: 4,352 and 5,240) and 5,192 without AVX2 (2026-12-03), each for signing with a
-/// compact key (rustc 1.100, the deepest word changed below the caller's frame, which a probe had
-/// filled with a pattern, in a new thread). On AArch64 macOS the depth changes from run to run, by
-/// up to 520 bytes, and less after a first call in the same thread.
+/// would see, 0.2.3: 4,352 and 5,240) and 5,192 without AVX2 (2026-12-03), and since the SSE2
+/// products 5,608 with GFNI and AVX-512 (an AMD EPYC 9B14), 5,592 with AVX2, 5,256 without AVX2
+/// and 3,892 on i686 (2026-12-13), and 4,384 on AArch64 macOS (an Apple M4, 2026-12-14), each for
+/// signing with a compact key (rustc 1.100, the deepest word changed below the caller's frame,
+/// which a probe had filled with a pattern, in a new thread). On AArch64 macOS the depth changes
+/// from run to run, by up to 520 bytes, and less after a first call in the same thread.
 /// quadric-uov wipes about twice its use as well.
 /// A thread that runs these needs about this much more stack.
 const STACK_WIPE: usize = 8 * 1024;
@@ -421,7 +458,7 @@ fn target_and_lambda<const L: usize, const MB: usize>(
     let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
     shake256(&[digest, salt], hash);
     let mut t = vec![0u8; p.m()];
-    gf16::decode(hash, &mut t);
+    gf16::decode_public(hash, &mut t);
     let (key, iv) = hash[p.m_bytes()..].split_at(16);
     let mut ctr = prng::Ctr::new(
         key.try_into().expect("16 bytes"),
@@ -461,7 +498,7 @@ fn target_and_lambda_into<'a, const L: usize>(
     let mut hash = [0u8; 71 + LAMBDA_SEED_BYTES];
     let hash = &mut hash[..p.m_bytes() + LAMBDA_SEED_BYTES];
     shake256(&[digest, salt], hash);
-    gf16::decode(hash, t);
+    gf16::decode_public(hash, t);
     let (key, iv) = hash[p.m_bytes()..].split_at(16);
     let mut ctr = prng::Ctr::new(
         key.try_into().expect("16 bytes"),
@@ -549,7 +586,7 @@ fn keygen_core<
         // P1 O + P2, goes into whole limbs
         let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
         let mut p2 = wipe::Secret::new(p2);
-        let p3 = avx2::p3_upper::<L, R4, OP>(
+        let p3 = x86_p3_upper::<L, R4, OP>(
             simd,
             p,
             avx2::P1::Packed(&packed),
@@ -573,7 +610,7 @@ fn keygen_core<
     let p3 = neon::p3_upper::<L, R, OP>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let p3 = match avx2::detect() {
-        Some(simd) => avx2::p3_upper::<L, R4, OP>(
+        Some(simd) => x86_p3_upper::<L, R4, OP>(
             simd,
             p,
             avx2::P1::Limbs(mvecs::<L>(&p1)),
@@ -592,6 +629,57 @@ fn keygen_core<
     )))]
     let p3 = portable(mvecs_mut::<L>(&mut p2));
     public_key::<L, MB>(p, parts.pk_seed, &p3)
+}
+
+/// `P3` of key generation on x86-64 with AVX2: the products of the GFNI backend where the processor
+/// has GFNI and AVX-512, else those of AVX2. `p2` becomes `P1 O + P2`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn x86_p3_upper<const L: usize, const R4: usize, const OP: usize>(
+    simd: avx2::Avx2,
+    p: &Params,
+    p1: avx2::P1<'_, L>,
+    p2: &mut [[u64; L]],
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    match gfni::detect() {
+        Some(gfni) => gfni::p3_upper::<L, R4, OP>(gfni, p, p1, p2, o),
+        None => avx2::p3_upper::<L, R4, OP>(simd, p, p1, p2, o),
+    }
+}
+
+/// `L = (P1 + P1ᵀ) O + P2` in place of `P2` on x86-64 with AVX2, as [`x86_p3_upper`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn x86_p1p1t_times_o<const L: usize, const R4: usize, const OP: usize>(
+    simd: avx2::Avx2,
+    p: &Params,
+    p1: avx2::P1<'_, L>,
+    o: &[u8],
+    l: &mut [[u64; L]],
+) {
+    match gfni::detect() {
+        Some(gfni) => gfni::p1p1t_times_o::<L, R4, OP>(gfni, p, p1, o, l),
+        None => avx2::p1p1t_times_o::<L, R4, OP>(simd, p, p1, o, l),
+    }
+}
+
+/// `S P Sᵀ` of verification on x86-64 with AVX2, as [`x86_p3_upper`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn x86_sps<const L: usize, const R4: usize, const K: usize, const KP: usize>(
+    simd: avx2::Avx2,
+    p: &Params,
+    p12: avx2::P12<'_, L>,
+    p3: &[[u64; L]],
+    s: &[u8],
+    lambda: &[[u64; L]],
+) -> Vec<[u64; L]> {
+    match gfni::detect() {
+        Some(gfni) => {
+            let mut sps = vec![[0u64; L]; K * K];
+            gfni::sps::<L, R4, K, KP>(gfni, p, p12, p3, s, lambda, &mut sps);
+            sps
+        }
+        None => avx2::sps::<L, R4, KP>(simd, p, p12, p3, s, lambda),
+    }
 }
 
 /// The compact public key `seed_pk ‖ P3` from the m-vectors of `P3`.
@@ -736,7 +824,7 @@ impl SecretKey {
             let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
             let mut l = wipe::Secret::new(p2);
             let p1 = avx2::P1::Packed(&packed);
-            avx2::p1p1t_times_o::<L, R4, OP>(simd, p, p1, &parts.o, mvecs_mut::<L>(&mut l));
+            x86_p1p1t_times_o::<L, R4, OP>(simd, p, p1, &parts.o, mvecs_mut::<L>(&mut l));
             // the bytes read past each m-vector of P1 land in the padding of L: zeroed, as an
             // expanded key decoded from its bytes has it
             matrix::clear_tails(mvecs_mut::<L>(&mut l), p.m());
@@ -764,7 +852,7 @@ impl SecretKey {
         neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(&p1), &parts.o, mvecs_mut::<L>(&mut l));
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         match avx2::detect() {
-            Some(simd) => avx2::p1p1t_times_o::<L, R4, OP>(
+            Some(simd) => x86_p1p1t_times_o::<L, R4, OP>(
                 simd,
                 p,
                 avx2::P1::Limbs(mvecs::<L>(&p1)),
@@ -1059,6 +1147,12 @@ enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usi
         ot: wipe::SecretVec<[[u8; 16]; OP]>,
         vt: wipe::SecretVec<[[u8; 16]; KP]>,
     },
+    /// The matrices of `O` and the room for those of `V` and for `P1 Vᵀ` (`gfni::SignState`).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Gfni {
+        simd: gfni::Gfni,
+        state: gfni::SignState<KP, OP>,
+    },
     #[cfg_attr(
         all(
             target_arch = "aarch64",
@@ -1088,6 +1182,13 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
             vt: wipe::SecretVec::with_capacity(p.v()),
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Some(simd) = gfni::detect() {
+            return Self::Gfni {
+                simd,
+                state: gfni::SignState::new(simd, p, o),
+            };
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(simd) = avx2::detect() {
             return Self::Avx2 {
                 simd,
@@ -1106,6 +1207,16 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         matches!(self, Self::Portable { .. })
     }
 
+    /// The buffers of an attempt: the GFNI backend keeps `P1 Vᵀ` in its own state and stores every
+    /// m-vector of `M` and `V P1 Vᵀ` before adding to it.
+    fn buffers(&self, p: &Params, use_l: bool) -> matrix::SignBuffers {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if matches!(self, Self::Gfni { .. }) {
+            return matrix::SignBuffers::without_pv(p);
+        }
+        matrix::SignBuffers::new(p, use_l, self.is_portable())
+    }
+
     /// `M` and `V P Vᵀ` of one attempt into `buf`, with the vinegar vectors `vdec`.
     #[allow(clippy::too_many_arguments, unused_variables)]
     fn m_and_vpv<const L: usize, const MB: usize, const R: usize, const R4: usize>(
@@ -1118,8 +1229,8 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         lambda: &[[u64; L]],
         buf: &mut matrix::SignBuffers,
     ) {
-        // P1 is packed only where the AVX2 products run ([`packed_layout`]). Elsewhere, which is
-        // not reached, it goes into whole limbs first
+        // P1 is packed only where the AVX2 or the GFNI products run ([`packed_layout`]). Elsewhere,
+        // which is not reached, it goes into whole limbs first
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let unpacked;
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1127,6 +1238,10 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
             P1View::Packed(bytes) if matches!(self, Self::Avx2 { .. }) => {
                 let p1 = avx2::P1::Packed(bytes);
                 return self.m_and_vpv_avx2::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
+            }
+            P1View::Packed(bytes) if matches!(self, Self::Gfni { .. }) => {
+                let p1 = avx2::P1::Packed(bytes);
+                return self.m_and_vpv_gfni::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
             }
             P1View::Packed(bytes) => {
                 let mut v = Vec::with_capacity(triangle(p.v()));
@@ -1155,6 +1270,11 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
                 let p1 = avx2::P1::Limbs(p1);
                 self.m_and_vpv_avx2::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Gfni { .. } => {
+                let p1 = avx2::P1::Limbs(p1);
+                self.m_and_vpv_gfni::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
+            }
             Self::Portable { om, vt } => {
                 matrix::masks_transposed(vdec, K, vt);
                 matrix::m_and_vpv::<L, K, O>(p, p1, p2_or_l, use_l, om, vt, lambda, buf);
@@ -1178,6 +1298,70 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         if let Self::Avx2 { simd, ot, vt } = self {
             avx2::v_multabs::<KP>(*simd, p, vdec, vt);
             avx2::m_and_vpv::<L, R4, KP, OP>(*simd, p, p1, p2_or_l, use_l, ot, vt, lambda, buf);
+        }
+    }
+
+    /// The linear system of an attempt and a solution of it into `x`, or `false` if `A` has rank
+    /// below `m`: on GFNI `A` with `y − A r` in its last column (`gfni::compute_a`), elsewhere
+    /// `A` ([`matrix::compute_a`]) and then [`solve::sample_solution`].
+    fn solve<const L: usize, const W: usize>(
+        &mut self,
+        p: &Params,
+        buf: &mut matrix::SignBuffers,
+        y: &[u8],
+        r: &[u8],
+        a: &mut [u8],
+        x: &mut [u8],
+    ) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Self::Gfni { simd, state } = self {
+            gfni::compute_a::<L, KP, OP>(*simd, p, mvecs::<L>(&buf.m), y, r, state, a);
+            return solve::sample_solution_prepared::<W>(p, a, r, x);
+        }
+        matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), a);
+        solve::sample_solution::<W>(p, a, y, r, x)
+    }
+
+    /// The vectors of the signature, `s_i = (v_i + O x_i) ‖ x_i`, into `s`: on GFNI from the
+    /// matrices of `O` (`gfni::signature_vectors`), elsewhere from the columns of `O` with their
+    /// multiples ([`matrix::o_columns`], [`matrix::o_times_x`]).
+    fn vectors<const VL: usize>(&self, p: &Params, o: &[u8], x: &[u8], vdec: &[u8], s: &mut [u8]) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Self::Gfni { simd, state } = self {
+            gfni::signature_vectors::<KP, OP>(*simd, p, state, x, vdec, s);
+            return;
+        }
+        let (n, v, od) = (p.n(), p.v(), p.o());
+        let ocols = matrix::o_columns::<VL>(p, o);
+        for i in 0..p.k() {
+            let xi = &x[i * od..(i + 1) * od];
+            let ox = wipe::Secret::new(matrix::o_times_x(&ocols, xi));
+            let si = &mut s[i * n..(i + 1) * n];
+            for (row, (out, &vi)) in si[..v].iter_mut().zip(&vdec[i * v..][..v]).enumerate() {
+                *out = vi ^ gf16::element(&ox[..], row);
+            }
+            si[v..].copy_from_slice(xi);
+        }
+    }
+
+    /// [`Self::m_and_vpv`] on the GFNI backend.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[allow(clippy::too_many_arguments)]
+    fn m_and_vpv_gfni<const L: usize, const R4: usize>(
+        &mut self,
+        p: &Params,
+        p1: avx2::P1<'_, L>,
+        p2_or_l: &[[u64; L]],
+        use_l: bool,
+        vdec: &[u8],
+        lambda: &[[u64; L]],
+        buf: &mut matrix::SignBuffers,
+    ) {
+        if let Self::Gfni { simd, state } = self {
+            let (m, vpv) = (mvecs_mut::<L>(&mut buf.m), mvecs_mut::<L>(&mut buf.vpv));
+            gfni::m_and_vpv::<L, R4, K, O, KP, OP>(
+                *simd, p, p1, p2_or_l, use_l, state, vdec, lambda, m, vpv,
+            );
         }
     }
 }
@@ -1226,13 +1410,12 @@ fn sign_core<
     h.update(seed);
     // the tables of O and of V (vector backends), or their masks (portable)
     let mut products = SignProducts::<K, O, KP, OP>::new(p, o);
-    let ocols = matrix::o_columns::<VL>(p, o);
     // allocated here and not in side-channel-toolkit's `Scratch::zeroed`, which is not inlined:
     // with its frame between this one and the allocator's, signing reached 128 to 176 bytes deeper
     // into the stack on AArch64 macOS (2026-12-11)
     let mut vbytes = wipe::Scratch::from_vec(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
     let mut vdec = wipe::Scratch::from_vec(vec![0u8; k * v]);
-    let mut buf = matrix::SignBuffers::new(p, use_l, products.is_portable());
+    let mut buf = products.buffers(p, use_l);
     let cols = k * od + 1;
     let mut a = wipe::Scratch::from_vec(vec![0u8; p.m() * cols]);
     let mut y = wipe::Scratch::from_vec(vec![0u8; p.m()]);
@@ -1252,22 +1435,13 @@ fn sign_core<
         let lambda = mvecs::<L>(&lambda);
         products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, &vdec, lambda, &mut buf);
         matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
-        matrix::compute_a(p, mvecs_mut::<L>(&mut buf.m), &mut a);
         gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
-        if !solve::sample_solution::<W>(p, &mut a, &y, &rand, &mut x) {
+        if !products.solve::<L, W>(p, &mut buf, &y, &rand, &mut a, &mut x) {
             continue;
         }
         // s_i = (v_i + O x_i) ‖ x_i
         let mut s = wipe::Scratch::from_vec(vec![0u8; k * n]);
-        for i in 0..k {
-            let xi = &x[i * od..(i + 1) * od];
-            let ox = wipe::Secret::new(matrix::o_times_x(&ocols, xi));
-            let si = &mut s[i * n..(i + 1) * n];
-            for (row, (out, &vi)) in si[..v].iter_mut().zip(&vdec[i * v..][..v]).enumerate() {
-                *out = vi ^ gf16::element(&ox[..], row);
-            }
-            si[v..].copy_from_slice(xi);
-        }
+        products.vectors::<VL>(p, o, &x, &vdec, &mut s);
         let mut packed = vec![0u8; (k * n).div_ceil(2)];
         gf16::encode(&s, &mut packed);
         return Ok(Signature { s: packed, salt });
@@ -1373,7 +1547,7 @@ enum P12 {
     /// Each m-vector in `L` whole limbs, its padding zero.
     Limbs { p1: Vec<u64>, p2: Vec<u64> },
     /// The bytes of `P1 ‖ P2` as the stream of AES-128-CTR gives them, `MB` bytes an m-vector, then
-    /// the zero bytes that the products read past the last one ([`avx2::packed_slack`]): where an
+    /// the zero bytes that the products read past the last one (`avx2::packed_slack`): where an
     /// m-vector has padding (MAYO_3 and MAYO_5) and the processor AVX2, whose products read the
     /// m-vectors in place, as MAYO-C's `PINV`. The expansion is then the stream alone.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1385,7 +1559,7 @@ enum P12 {
 enum P1Store {
     /// Each m-vector in `L` whole limbs, its padding zero.
     Limbs(Vec<u64>),
-    /// The `MB` bytes of each m-vector as the stream gives them, then [`avx2::packed_slack`] zero
+    /// The `MB` bytes of each m-vector as the stream gives them, then `avx2::packed_slack` zero
     /// bytes, where [`packed_layout`] holds.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Packed(Vec<u8>),
@@ -1560,10 +1734,11 @@ impl ExpandedPublicKey {
         let m = p.m();
         let mut s_buf = [0u8; S_MAX];
         let s = &mut s_buf[..p.k() * p.n()];
-        gf16::decode(&sig.s, s);
+        gf16::decode_public(&sig.s, s);
         let p3 = mvecs::<L>(&self.p3);
         // MAYO_2 on AVX2: the products with the dimensions fixed at compile time, and `t`, Λ and
-        // `S P Sᵀ` on the stack
+        // `S P Sᵀ` on the stack, the products' own buffers too (on GFNI, `gfni::sps` keeps `P S`
+        // on the heap)
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if avx2::fixed_shape::<L, KP>()
             && MB == 8 * L
@@ -1575,7 +1750,15 @@ impl ExpandedPublicKey {
                 target_and_lambda_into::<L>(p, digest, &sig.salt, &mut t[..m], &mut lambda);
             let mut sps = [[0u64; L]; KK];
             let (p1, p2) = (mvecs::<L>(p1), mvecs::<L>(p2));
-            avx2::sps_fixed::<L, KP, N, V, O, K, KK>(simd, p1, p2, p3, s, lambda, &mut sps);
+            match gfni::detect() {
+                Some(gfni) => {
+                    let p12 = avx2::P12::Limbs(p1, p2);
+                    gfni::sps::<L, R4, K, KP>(gfni, p, p12, p3, s, lambda, &mut sps);
+                }
+                None => {
+                    avx2::sps_fixed::<L, KP, N, V, O, K, KK>(simd, p1, p2, p3, s, lambda, &mut sps)
+                }
+            }
             let mut y = [0u8; M_MAX];
             matrix::compute_rhs_public(p, &mut sps, &[0u8; M_MAX][..m], &mut y[..m]);
             return bool::from(y[..m].ct_eq(&t[..m]));
@@ -1595,10 +1778,10 @@ impl ExpandedPublicKey {
         let mut sps = match (&self.p12, avx2::detect()) {
             (P12::Limbs { p1, p2 }, Some(simd)) => {
                 let p12 = avx2::P12::Limbs(mvecs::<L>(p1), mvecs::<L>(p2));
-                avx2::sps::<L, R4, KP>(simd, p, p12, p3, s, lambda)
+                x86_sps::<L, R4, K, KP>(simd, p, p12, p3, s, lambda)
             }
             (P12::Packed(packed), Some(simd)) => {
-                avx2::sps::<L, R4, KP>(simd, p, avx2::P12::Packed(packed), p3, s, lambda)
+                x86_sps::<L, R4, K, KP>(simd, p, avx2::P12::Packed(packed), p3, s, lambda)
             }
             (P12::Limbs { p1, p2 }, None) => {
                 matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
@@ -1719,23 +1902,30 @@ mod tests {
         assert!(retried > 0);
     }
 
-    /// The report names the backend that the dispatch takes: NEON wherever the target has it,
-    /// AVX2 where the processor has it (or the target enables it, without `std`), the portable
-    /// products otherwise, and always with `--cfg quadric_mayo_backend="portable"`.
+    /// The report names the backend that the dispatch takes: NEON wherever the target has it, GFNI
+    /// where the processor has it with AVX-512 and AVX2 (unless built with
+    /// `--cfg quadric_mayo_backend="avx2"`), AVX2 where the processor has it (or the target enables
+    /// them, without `std`), the portable products otherwise, and always with
+    /// `--cfg quadric_mayo_backend="portable"`.
     #[test]
     fn backend_report_follows_the_dispatch() {
         let selected = Backend::selected();
-        let forced = cfg!(quadric_mayo_backend = "portable");
+        let forced = cfg!(any(
+            quadric_mayo_backend = "portable",
+            all(target_arch = "x86_64", quadric_mayo_backend = "sse2")
+        ));
         let expected = if forced {
             Backend::Portable
         } else if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
             Backend::Neon
         } else {
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            let avx2 = avx2::detect().is_some();
+            let (avx2, gfni) = (avx2::detect().is_some(), gfni::detect().is_some());
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            let avx2 = false;
-            if avx2 {
+            let (avx2, gfni) = (false, false);
+            if gfni {
+                Backend::Gfni
+            } else if avx2 {
                 Backend::Avx2
             } else {
                 Backend::Portable
@@ -1744,15 +1934,22 @@ mod tests {
         assert_eq!(selected, expected);
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         if !forced {
-            assert_eq!(
-                selected == Backend::Avx2,
-                std::arch::is_x86_feature_detected!("avx2")
-            );
+            use std::arch::is_x86_feature_detected as has;
+            let gfni = has!("avx512f") && has!("avx512bw") && has!("avx512vl") && has!("gfni");
+            let kept = cfg!(quadric_mayo_backend = "avx2");
+            assert_eq!(selected == Backend::Gfni, has!("avx2") && gfni && !kept);
+            assert_eq!(selected == Backend::Avx2, has!("avx2") && (!gfni || kept));
         }
         assert_eq!(format!("{selected}"), selected.name());
         assert_eq!(
-            [Backend::Neon, Backend::Avx2, Backend::Portable].map(Backend::name),
-            ["neon", "avx2", "portable"]
+            [
+                Backend::Neon,
+                Backend::Avx2,
+                Backend::Gfni,
+                Backend::Portable
+            ]
+            .map(Backend::name),
+            ["neon", "avx2", "gfni", "portable"]
         );
         eprintln!("backend: {selected}");
     }
@@ -1860,9 +2057,10 @@ mod tests {
     }
 
     /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`]: about a
-    /// fifth of it, more than the 520 bytes by which the depth on AArch64 macOS changes from run to
-    /// run. The deepest operation measured 5,368 bytes on x86-64 with AVX2 and 4,400 on AArch64
-    /// macOS (2026-12-11, compact signing), so a change that deepens it by about
-    /// 1,288 bytes fails the test while the wipe still covers the stack.
+    /// fifth of it, more than the 520 bytes by which the depth on AArch64 macOS has changed from
+    /// run to run. The deepest operation measured 5,608 bytes with GFNI and AVX-512, 5,592 on
+    /// x86-64 with AVX2 and 4,384 on AArch64 macOS (2026-12-13 and 2026-12-14, compact signing),
+    /// so a change that deepens it by about 1,048 bytes (1,064 with AVX2, 2,272 on AArch64 macOS)
+    /// fails the test while the wipe still covers the stack.
     const STACK_MARGIN: usize = 1536;
 }

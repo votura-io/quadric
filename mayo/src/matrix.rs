@@ -14,9 +14,10 @@
 //! [`p1_times_o`], [`ot_times_p1o_p2`], [`p1p1t_times_o`], [`p1_times_vt`], [`v_times_pv`],
 //! [`v_times_l`], [`wt_times_o`], [`lambda_times_o`] and [`o_times_x`], so that a vector backend
 //! can take them over one at a time. Here each m-vector that several scalars multiply is first
-//! multiplied by `x`, `x²` and `x³` ([`x_powers`]), and each product by a scalar then selects
-//! with the masks of its bits ([`madd_masked`]): four masks and XORs a limb, where the
-//! reference's `m_vec_mul_add` multiplies four times. The sums are the same.
+//! multiplied by `x`, `x²` and `x³` ([`gf16::x_powers`]), and each product by a scalar then
+//! selects with the masks of its bits ([`madd_masked`]): four masks and XORs a limb, where the
+//! reference's `m_vec_mul_add` multiplies four times. The sums are the same. The loops over the
+//! scalars that multiply one m-vector are [`gf16::madd_columns`], one assembly loop with SSE2.
 
 use alloc::{vec, vec::Vec};
 use core::hint::black_box;
@@ -24,7 +25,7 @@ use core::hint::black_box;
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
 
-use crate::gf16::{self, Masks, add, madd_masked, x_powers};
+use crate::gf16::{self, Masks, add, madd_columns, madd_columns_two, madd_masked};
 use crate::params::{F_TAIL_LEN, Params, TRI_K_MAX, triangle};
 
 /// The m-vectors of a buffer of limbs, `L` limbs each.
@@ -83,10 +84,8 @@ pub(crate) fn p1_times_o<const L: usize, const O: usize>(
     for r in 0..v {
         let row = fixed_mut::<O, _>(acc, r * O);
         for c in r..v {
-            let e = x_powers(entries.next().expect("an entry of P1"));
-            for (a, f) in row.iter_mut().zip(fixed::<O, _>(om, c * O)) {
-                madd_masked(a, &e, f);
-            }
+            let e = entries.next().expect("an entry of P1");
+            madd_columns::<L, 1>(&mut row[..], e, fixed::<O, _>(om, c * O));
         }
     }
 }
@@ -99,13 +98,13 @@ pub(crate) fn ot_times_p1o_p2<const L: usize, const O: usize>(
     om: &[Masks],
     acc: &mut [[u64; L]],
 ) {
+    // of a constant length, as in `v_times_w`
+    let acc = &mut acc[..O * O];
     for c in 0..p.v() {
         let factors = fixed::<O, _>(om, c * O);
         for (col, e) in fixed::<O, _>(w, c * O).iter().enumerate() {
-            let e = x_powers(e);
-            for (r, f) in factors.iter().enumerate() {
-                madd_masked(&mut acc[r * O + col], &e, f);
-            }
+            // acc[r O + col] for the rows r, a slice of a constant length
+            madd_columns::<L, O>(&mut acc[col..][..(O - 1) * O + 1], e, factors);
         }
     }
 }
@@ -154,19 +153,15 @@ pub(crate) fn p1p1t_times_o<const L: usize, const O: usize>(
         for c in r..v {
             let e = entries.next().expect("an entry of P1");
             if c != r {
-                let e = x_powers(e);
-                for (a, f) in fixed_mut::<O, _>(l, r * O)
-                    .iter_mut()
-                    .zip(fixed::<O, _>(om, c * O))
-                {
-                    madd_masked(a, &e, f);
-                }
-                for (a, f) in fixed_mut::<O, _>(l, c * O)
-                    .iter_mut()
-                    .zip(fixed::<O, _>(om, r * O))
-                {
-                    madd_masked(a, &e, f);
-                }
+                // rows r and c of L, different
+                let (top, bottom) = l.split_at_mut(c * O);
+                madd_columns_two::<L, 1>(
+                    &mut top[r * O..][..O],
+                    fixed::<O, _>(om, c * O),
+                    &mut bottom[..O],
+                    fixed::<O, _>(om, r * O),
+                    e,
+                );
             }
         }
     }
@@ -185,10 +180,8 @@ pub(crate) fn p1_times_vt<const L: usize, const K: usize>(
     for r in 0..v {
         let row = fixed_mut::<K, _>(acc, r * K);
         for c in r..v {
-            let e = x_powers(entries.next().expect("an entry of P1"));
-            for (a, f) in row.iter_mut().zip(fixed::<K, _>(vt, c * K)) {
-                madd_masked(a, &e, f);
-            }
+            let e = entries.next().expect("an entry of P1");
+            madd_columns::<L, 1>(&mut row[..], e, fixed::<K, _>(vt, c * K));
         }
     }
 }
@@ -207,19 +200,14 @@ pub(crate) fn p1_and_p1t_times_vt<const L: usize, const K: usize>(
     let mut entries = p1.iter();
     for r in 0..v {
         for c in r..v {
-            let e = x_powers(entries.next().expect("an entry of P1"));
-            for (a, f) in fixed_mut::<K, _>(pv, r * K)
-                .iter_mut()
-                .zip(fixed::<K, _>(vt, c * K))
-            {
-                madd_masked(a, &e, f);
-            }
-            for (a, f) in fixed_mut::<K, _>(pt, c * K)
-                .iter_mut()
-                .zip(fixed::<K, _>(vt, r * K))
-            {
-                madd_masked(a, &e, f);
-            }
+            let e = entries.next().expect("an entry of P1");
+            madd_columns_two::<L, 1>(
+                &mut pv[r * K..][..K],
+                fixed::<K, _>(vt, c * K),
+                &mut pt[c * K..][..K],
+                fixed::<K, _>(vt, r * K),
+                e,
+            );
         }
     }
 }
@@ -233,13 +221,14 @@ fn v_times_w<const L: usize, const K: usize, const COLS: usize>(
     vt: &[Masks],
     acc: &mut [[u64; L]],
 ) {
+    // of a constant length, so that the bounds of each column's slice below are known: with the
+    // length of `acc` LLVM made a jump table of their checks
+    let acc = &mut acc[..K * COLS];
     for c in 0..p.v() {
         let factors = fixed::<K, _>(vt, c * K);
         for (col, e) in fixed::<COLS, _>(w, c * COLS).iter().enumerate() {
-            let e = x_powers(e);
-            for (r, f) in factors.iter().enumerate() {
-                madd_masked(&mut acc[r * COLS + col], &e, f);
-            }
+            // acc[r COLS + col] for the rows r
+            madd_columns::<L, COLS>(&mut acc[col..][..(K - 1) * COLS + 1], e, factors);
         }
     }
 }
@@ -275,10 +264,7 @@ pub(crate) fn wt_times_o<const L: usize, const K: usize, const O: usize>(
     for r in 0..p.v() {
         let factors = fixed::<O, _>(om, r * O);
         for (j, e) in fixed::<K, _>(w, r * K).iter().enumerate() {
-            let e = x_powers(e);
-            for (a, f) in fixed_mut::<O, _>(acc, j * O).iter_mut().zip(factors) {
-                madd_masked(a, &e, f);
-            }
+            madd_columns::<L, 1>(&mut acc[j * O..][..O], e, factors);
         }
     }
 }
@@ -293,15 +279,12 @@ pub(crate) fn lambda_times_o<const L: usize, const O: usize>(
 ) {
     let acc = fixed_mut::<O, _>(acc, 0);
     for (r, lam) in lambda.iter().enumerate().take(p.v()) {
-        let e = x_powers(lam);
-        for (a, f) in acc.iter_mut().zip(fixed::<O, _>(om, r * O)) {
-            madd_masked(a, &e, f);
-        }
+        madd_columns::<L, 1>(&mut acc[..], lam, fixed::<O, _>(om, r * O));
     }
 }
 
 /// The columns of `O`, `v` elements each, sixteen to a limb, with their multiples by `x`, `x²` and
-/// `x³` ([`x_powers`]), for [`o_times_x`].
+/// `x³` ([`gf16::x_powers`]), for [`o_times_x`].
 pub(crate) fn o_columns<const VL: usize>(
     p: &Params,
     o: &[u8],
@@ -310,11 +293,11 @@ pub(crate) fn o_columns<const VL: usize>(
     let mut cols = wipe::Secret::new(vec![[[0u64; VL]; 4]; od]);
     for (row, elements) in o.chunks_exact(od).enumerate().take(v) {
         for (col, &e) in cols.iter_mut().zip(elements) {
-            col[0][row / 16] |= u64::from(e) << (4 * (row % 16));
+            col[0][row / 16] |= gf16::opaque(u64::from(e)) << (4 * (row % 16));
         }
     }
     for col in cols.iter_mut() {
-        *col = x_powers(&col[0]);
+        gf16::x_powers_in_place(col);
     }
     cols
 }
@@ -354,6 +337,21 @@ impl SignBuffers {
             vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
             pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
             pt: wipe::Secret::new(vec![0u64; if use_l || !portable { 0 } else { v * k * mvl }]),
+            fresh: true,
+        }
+    }
+
+    /// The buffers of an attempt whose products keep `P1 Vᵀ` in their own state and store every
+    /// m-vector of `M` and `V P1 Vᵀ` before adding to it (the GFNI backend): no `P1 Vᵀ` here, and
+    /// no zeroing between attempts.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    pub(crate) fn without_pv(p: &Params) -> Self {
+        let (o, k, mvl) = (p.o(), p.k(), p.m_vec_limbs());
+        Self {
+            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
+            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
+            pv: wipe::Secret::new(Vec::new()),
+            pt: wipe::Secret::new(Vec::new()),
             fresh: true,
         }
     }
@@ -408,16 +406,14 @@ pub(crate) fn m_and_vpv<const L: usize, const K: usize, const O: usize>(
     if use_l {
         // the linear term, explicitly: Λ_v v_i into VPV[i][0], Λ_v O into M_0
         for (r, lam) in lambda.iter().enumerate().take(v) {
-            let e = x_powers(lam);
-            for (i, f) in fixed::<K, _>(vt, r * K).iter().enumerate() {
-                madd_masked(&mut vpv[i * K], &e, f);
-            }
+            // vpv[i K] for the rows i
+            madd_columns::<L, K>(&mut vpv[..(K - 1) * K + 1], lam, fixed::<K, _>(vt, r * K));
         }
         lambda_times_o::<L, O>(p, lambda, om, m);
     } else {
         // (P1 + P1ᵀ) Vᵀ, the diagonal cancelling, then M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2
         for (a, &b) in pv.as_flattened_mut().iter_mut().zip(pt.iter()) {
-            *a ^= b;
+            *a = gf16::opaque(*a ^ b);
         }
         wt_times_o::<L, K, O>(p, pv, om, m);
         v_times_l::<L, K, O>(p, p2_or_l, vt, m);
@@ -428,12 +424,23 @@ pub(crate) fn m_and_vpv<const L: usize, const K: usize, const O: usize>(
     }
 }
 
+/// [`clear_tails`] for public m-vectors, without `opaque` (verification).
+pub(crate) fn clear_tails_public<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
+    if !m.is_multiple_of(16) {
+        let mask = (1u64 << ((m % 16) * 4)) - 1;
+        for v in vecs {
+            v[L - 1] &= mask;
+        }
+    }
+}
+
 /// Clears the elements past `m` in the last limb of each m-vector.
 pub(crate) fn clear_tails<const L: usize>(vecs: &mut [[u64; L]], m: usize) {
     if !m.is_multiple_of(16) {
         let mask = (1u64 << ((m % 16) * 4)) - 1;
         for v in vecs {
-            v[L - 1] &= mask;
+            // through `opaque`: with AVX2 and AVX-512 LLVM made this loop gathers and scatters
+            v[L - 1] = gf16::opaque(v[L - 1] & mask);
         }
     }
 }
@@ -470,7 +477,11 @@ fn compute_rhs_with<const L: usize, const SECRET: bool>(
     y: &mut [u8],
 ) {
     let (m, k) = (p.m(), p.k());
-    clear_tails(vpv, m);
+    if SECRET {
+        clear_tails(vpv, m);
+    } else {
+        clear_tails_public(vpv, m);
+    }
     let top_pos = ((m - 1) % 16) * 4;
     // the tail of f times 1, x, x² and x³, an element a nibble: `top · f` is the sum of those that
     // the bits of `top` select (public constants, so four masks for the four products of `mul`)
@@ -480,36 +491,51 @@ fn compute_rhs_with<const L: usize, const SECRET: bool>(
             sum | u64::from(gf16::mul(fj, 1 << i)) << (4 * jj)
         })
     });
+    // the shifts of `temp` and their products through `gf16::opaque` where they are secret, so
+    // that no shift and mask becomes `BEXTR` and no chain of the limbs a vector
+    let barrier = |x: u64| if SECRET { gf16::opaque(x) } else { x };
     let mut temp = [0u64; L];
     for (row, col) in p.whip().rev() {
         // times z: every element one place up, the element of degree m − 1 out. The reference
         // leaves the element pushed past m − 1 in the last limb, where nothing reads it.
-        let top = (temp[L - 1] >> top_pos) & 0xf;
+        let top = barrier(temp[L - 1] >> top_pos) & 0xf;
         temp[L - 1] <<= 4;
         for j in (0..L - 1).rev() {
-            temp[j + 1] ^= temp[j] >> 60;
+            temp[j + 1] ^= barrier(temp[j] >> 60);
             temp[j] <<= 4;
         }
         // z^m = f(z) − z^m, as −1 = 1. Where `top` is secret the masks go through `black_box`, as
         // in `gf16::mul`, so that no select on it becomes a branch.
-        let masks = [
-            0u64.wrapping_sub(top & 1),
-            0u64.wrapping_sub((top >> 1) & 1),
-            0u64.wrapping_sub((top >> 2) & 1),
-            0u64.wrapping_sub((top >> 3) & 1),
-        ];
+        // (each in general registers on i686, where LLVM put the four in a vector otherwise)
+        let mask = |b: u64| {
+            let v = 0u64.wrapping_sub(barrier(top >> b) & 1);
+            if SECRET { gf16::opaque_x86(v) } else { v }
+        };
+        let masks = [mask(0), mask(1), mask(2), mask(3)];
         let masks = if SECRET { black_box(masks) } else { masks };
-        temp[0] ^= (masks[0] & tails[0])
-            ^ (masks[1] & tails[1])
-            ^ (masks[2] & tails[2])
-            ^ (masks[3] & tails[3]);
-        add(&mut temp, &vpv[row * k + col]);
-        if row != col {
-            add(&mut temp, &vpv[col * k + row]);
+        temp[0] ^= barrier(masks[0] & tails[0])
+            ^ barrier(masks[1] & tails[1])
+            ^ barrier(masks[2] & tails[2])
+            ^ barrier(masks[3] & tails[3]);
+        if SECRET {
+            add(&mut temp, &vpv[row * k + col]);
+            if row != col {
+                add(&mut temp, &vpv[col * k + row]);
+            }
+        } else {
+            gf16::add_public(&mut temp, &vpv[row * k + col]);
+            if row != col {
+                gf16::add_public(&mut temp, &vpv[col * k + row]);
+            }
         }
     }
     for (i, yi) in y.iter_mut().enumerate().take(m) {
-        *yi = t[i] ^ gf16::element(&temp, i);
+        let e = if SECRET {
+            gf16::element(&temp, i)
+        } else {
+            gf16::element_public(&temp, i)
+        };
+        *yi = t[i] ^ e;
     }
 }
 
@@ -557,19 +583,21 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
     let mut src = [0u64; TRI_K_MAX];
     let mut dst = [0u64; TRI_K_MAX + F_TAIL_LEN];
     for c in (0..width).step_by(16) {
+        // the strided copies, the products and the sums through `gf16::opaque`, which keeps these
+        // loops scalar on x86 (built for AVX-512, LLVM had made gathers and scatters of them)
         for (i, s) in src.iter_mut().enumerate().take(tri) {
             let r = m + i;
-            *s = a[(r / 16) * width + c + r % 16];
+            *s = gf16::opaque(a[(r / 16) * width + c + r % 16]);
         }
         dst.fill(0);
         for (i, &s) in src.iter().enumerate().take(tri) {
             let powers = gf16::limb_x_powers(s);
             for (t, ft) in f.iter().enumerate() {
-                dst[t + i] ^= gf16::mul_limb_masked(&powers, ft);
+                dst[t + i] ^= gf16::opaque(gf16::mul_limb_masked(&powers, ft));
             }
         }
         for (i, &d) in dst.iter().enumerate().take(tri + F_TAIL_LEN - 1) {
-            a[(i / 16) * width + c + i % 16] ^= d;
+            a[(i / 16) * width + c + i % 16] ^= gf16::opaque(d);
         }
     }
     src.zeroize();
@@ -592,11 +620,23 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
 /// nibbles).
 #[inline]
 fn spread_nibbles(word: u64) -> [u8; 16] {
+    #[cfg(not(target_arch = "x86"))]
     let spread = |half: u64| {
         let mut x = half & 0xffff_ffff;
         x = (x | (x << 16)) & 0x0000_ffff_0000_ffff;
         x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff;
         (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f
+    };
+    // on i686 the same steps on each 16 bits in a 32-bit word: in 64 bits LLVM took them to SSE2
+    // registers and copied one by `MOVAPD`, which is not on Intel's list
+    #[cfg(target_arch = "x86")]
+    let spread = |half: u64| {
+        let bytes = |y: u32| {
+            let y = (y | (y << 8)) & 0x00ff_00ff;
+            (y | (y << 4)) & 0x0f0f_0f0f
+        };
+        let half = half as u32;
+        u64::from(bytes(half & 0xffff)) | (u64::from(bytes(half >> 16)) << 32)
     };
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&spread(word).to_le_bytes());
@@ -619,6 +659,7 @@ pub(crate) fn add_shifted<const L: usize>(
 ) {
     for (c, mvec) in mcols.iter().enumerate() {
         for (l, &v) in mvec.iter().enumerate() {
+            let v = gf16::opaque(v);
             a[(row0 + l) * width + col + c] ^= v << bits;
             if bits > 0 {
                 a[(row0 + l + 1) * width + col + c] ^= v >> (64 - bits);
@@ -667,7 +708,8 @@ fn transpose_16x16_nibbles(m: &mut [u64; 16]) {
 /// above `P3`, and the signature `s` holds one element a byte, `k` vectors of `n`. The m-vectors
 /// of `P` gather in sixteen bins by the element of `s` that multiplies them, and each set of bins
 /// is then summed with its weights ([`gf16::multiply_bins`]). The bins index memory with `s`, as
-/// in the reference: the signature is public. The bins of one row of `P Sᵀ` at a time, `k` sets
+/// in the reference: the signature is public, as all the inputs are, so the sums take no barrier
+/// ([`gf16::add_public`]). The bins of one row of `P Sᵀ` at a time, `k` sets
 /// of sixteen m-vectors, stay in the first-level cache where those of the whole product, as the
 /// reference holds them, would not (563 KB for MAYO_1). The sums are the same.
 pub(crate) fn sps<const L: usize, const K: usize>(
@@ -688,7 +730,7 @@ pub(crate) fn sps<const L: usize, const K: usize>(
     let bins: &mut [[[u64; L]; 16]; K] = bins.as_mut_slice().try_into().expect("k sets");
     let gather = |bins: &mut [[[u64; L]; 16]; K], e: &[u64; L], j: usize| {
         for (set, &b) in bins.iter_mut().zip(&columns[j]) {
-            add(&mut set[usize::from(b)], e);
+            gf16::add_public(&mut set[usize::from(b)], e);
         }
     };
     // PS = P Sᵀ, n × k, row by row
@@ -712,7 +754,7 @@ pub(crate) fn sps<const L: usize, const K: usize>(
     }
     // Λ into column 0 of PS: S PS then puts Λ s_i in entry (i, 0) of SPS
     for (r, lam) in lambda.iter().enumerate().take(n) {
-        add(&mut ps[r * K], lam);
+        gf16::add_public(&mut ps[r * K], lam);
     }
     // SPS = S PS, k × k, row by row
     let mut sps = Vec::with_capacity(K * K);
@@ -720,7 +762,7 @@ pub(crate) fn sps<const L: usize, const K: usize>(
         for j in 0..n {
             let e = usize::from(s[row * n + j] & 0xf);
             for (set, x) in bins.iter_mut().zip(&ps[j * K..][..K]) {
-                add(&mut set[e], x);
+                gf16::add_public(&mut set[e], x);
             }
         }
         sum_bins(bins, &mut sps);

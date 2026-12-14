@@ -17,7 +17,7 @@ use core::hint::black_box;
 use side_channel_toolkit::{ctgrind, wipe};
 use zeroize::Zeroize;
 
-use crate::gf16::{self, Masks, madd_masked, x_powers};
+use crate::gf16::{self, Masks, madd_masked};
 use crate::params::Params;
 
 /// The most elements of `r`, `k·o` for MAYO_5.
@@ -37,10 +37,151 @@ pub(crate) fn eq_mask(a: usize, b: usize) -> u64 {
 
 /// All ones if `a > b`, else zero (`ct_64_is_greater_than`), for `a, b < 2⁶³`: the sign of
 /// `b − a`, spread by an arithmetic shift, with the barriers of [`eq_mask`].
+#[cfg_attr(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ),
+    allow(dead_code)
+)]
 #[inline(always)]
 pub(crate) fn gt_mask(a: usize, b: usize) -> u64 {
     let difference = black_box((b as i64).wrapping_sub(a as i64));
     black_box((difference >> 63) as u64)
+}
+
+/// Whether the echelon form's helpers below take SSE2 (x86 with SSE2, but for the portable cfg):
+/// packing and unpacking sixteen bytes at a time, the pivot row's sum on registers of two limbs,
+/// and masks and comparisons whose barriers hold their values in registers (`gf16::opaque`) where
+/// elsewhere `black_box` moves them through memory.
+macro_rules! sse2_ef {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2",
+                not(quadric_mayo_backend = "portable")
+            ))]
+            $item
+        )*
+    };
+}
+
+/// The other targets' helpers of the echelon form.
+macro_rules! not_sse2_ef {
+    ($($item:item)*) => {
+        $(
+            #[cfg(not(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2",
+                not(quadric_mayo_backend = "portable")
+            )))]
+            $item
+        )*
+    };
+}
+
+sse2_ef! {
+    /// The words of a row of limbs as bytes, little-endian on x86.
+    fn limb_bytes<const W: usize>(words: &[u64; W]) -> &[u8] {
+        // SAFETY: the 8 W bytes of the array, which outlives the slice. x86 is little-endian, so
+        // byte i of the words holds elements 2 i and 2 i + 1.
+        unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), 8 * W) }
+    }
+
+    /// [`eq_mask`] with its barriers in registers.
+    #[inline(always)]
+    fn eq_mask_ef(a: usize, b: usize) -> u64 {
+        let x = (a ^ b) as u64;
+        let top = gf16::opaque(x | x.wrapping_neg());
+        gf16::opaque(((!top as i64) >> 63) as u64)
+    }
+
+    /// [`gt_mask`] with its barriers in registers.
+    #[inline(always)]
+    fn gt_mask_ef(a: usize, b: usize) -> u64 {
+        let difference = gf16::opaque((b as i64).wrapping_sub(a as i64) as u64) as i64;
+        gf16::opaque((difference >> 63) as u64)
+    }
+
+    /// The masks of an element for the elimination, in registers.
+    #[inline(always)]
+    fn masks_ef(c: u8) -> Masks {
+        Masks::new_reg(c)
+    }
+
+    /// `acc ^= mask & src` on two limbs a register.
+    #[inline(always)]
+    fn xor_row<const W: usize>(acc: &mut [u64; W], src: &[u64; W], mask: u64) {
+        gf16::xor_masked(acc, src, mask);
+    }
+
+    /// A row of elements, one a byte, packed sixteen to a word: whole groups of 32 with SSE2,
+    /// the rest one at a time.
+    fn pack_row<const W: usize>(row: &[u8], out: &mut [u64; W]) {
+        // the bytes of the longest row, MAYO_5's `k·o + 1` = 145 elements in 10 words
+        let mut bytes = [0u8; 8 * (KO_MAX + 1).div_ceil(16)];
+        let bytes = &mut bytes[..8 * W];
+        let done = gf16::pack_nibbles(row, bytes);
+        for (word, chunk) in out.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        bytes.zeroize();
+        for (j, &e) in row.iter().enumerate().skip(done) {
+            // through `gf16::opaque`, which keeps the packing scalar on x86
+            out[j / 16] |= gf16::opaque(u64::from(e)) << (4 * (j % 16));
+        }
+    }
+
+    /// The elements of a packed row, one a byte ([`gf16::decode`]).
+    fn unpack_row<const W: usize>(words: &[u64; W], row: &mut [u8]) {
+        gf16::decode(limb_bytes(words), row);
+    }
+}
+
+not_sse2_ef! {
+    /// [`eq_mask`].
+    #[inline(always)]
+    fn eq_mask_ef(a: usize, b: usize) -> u64 {
+        eq_mask(a, b)
+    }
+
+    /// [`gt_mask`].
+    #[inline(always)]
+    fn gt_mask_ef(a: usize, b: usize) -> u64 {
+        gt_mask(a, b)
+    }
+
+    /// The masks of an element for the elimination.
+    #[inline(always)]
+    fn masks_ef(c: u8) -> Masks {
+        Masks::new(c)
+    }
+
+    /// `acc ^= mask & src`, each word through `gf16::opaque`, which keeps this chain of loads,
+    /// logic and stores scalar.
+    #[inline(always)]
+    fn xor_row<const W: usize>(acc: &mut [u64; W], src: &[u64; W], mask: u64) {
+        for (p, &x) in acc.iter_mut().zip(src) {
+            *p = gf16::opaque(*p ^ (mask & x));
+        }
+    }
+
+    /// A row of elements, one a byte, packed sixteen to a word.
+    fn pack_row<const W: usize>(row: &[u8], out: &mut [u64; W]) {
+        for (j, &e) in row.iter().enumerate() {
+            // through `gf16::opaque`, which keeps the packing scalar on x86
+            out[j / 16] |= gf16::opaque(u64::from(e)) << (4 * (j % 16));
+        }
+    }
+
+    /// The elements of a packed row, one a byte.
+    fn unpack_row<const W: usize>(words: &[u64; W], row: &mut [u8]) {
+        for (j, e) in row.iter_mut().enumerate() {
+            *e = gf16::element(words, j);
+        }
+    }
 }
 
 /// Puts the `nrows × ncols` matrix `a`, one element a byte, row by row, in echelon form with
@@ -62,14 +203,14 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
     debug_assert_eq!(ncols.div_ceil(16), W);
     let mut packed = wipe::Secret::new(vec![[0u64; W]; nrows]);
     for (row, out) in a.chunks_exact(ncols).zip(packed.iter_mut()) {
-        for (j, &e) in row.iter().enumerate() {
-            out[j / 16] |= u64::from(e) << (4 * (j % 16));
-        }
+        pack_row(row, out);
     }
     let mut pivot_row = [0u64; W];
     let mut scaled = [0u64; W];
-    // the scaled pivot row times x, x² and x³, for the products of the elimination
+    // the pivot row times x, x² and x³, for its scaling
     let mut powers = [[0u64; W]; 4];
+    // the masks of the elements of the rows in the pivot column, for the elimination
+    let mut factors = wipe::Secret::new(vec![Masks::default(); nrows]);
     // the number of pivots found so far, secret
     let mut current = 0usize;
     for pivot_col in 0..ncols {
@@ -80,39 +221,33 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
         let mut pivot = 0u8;
         let mut pivot_is_zero = u64::MAX;
         for row in lower..=(nrows - 1).min(upper + 32) {
-            let take = eq_mask(row, current) | (gt_mask(row, current) & pivot_is_zero);
-            for (p, &x) in pivot_row.iter_mut().zip(&packed[row]) {
-                *p ^= take & x;
-            }
+            let take = eq_mask_ef(row, current) | (gt_mask_ef(row, current) & pivot_is_zero);
+            xor_row(&mut pivot_row, &packed[row], take);
             pivot = gf16::element(&pivot_row, pivot_col);
-            pivot_is_zero = eq_mask(usize::from(pivot), 0);
+            pivot_is_zero = eq_mask_ef(usize::from(pivot), 0);
         }
         scaled.fill(0);
-        madd_masked(
-            &mut scaled,
-            &x_powers(&pivot_row),
-            &Masks::new(gf16::inv(pivot)),
-        );
-        powers = x_powers(&scaled);
+        powers[0] = pivot_row;
+        gf16::x_powers_in_place(&mut powers);
+        madd_masked(&mut scaled, &powers, &Masks::new(gf16::inv(pivot)));
         // the scaled pivot row into the current row, if the pivot is not zero
         for row in lower..=upper {
-            let copy = eq_mask(row, current) & !pivot_is_zero;
+            let copy = eq_mask_ef(row, current) & !pivot_is_zero;
             for (x, &s) in packed[row].iter_mut().zip(&scaled) {
                 *x = (!copy & *x) | (copy & s);
             }
         }
-        // the rows below the current one lose their element in the pivot column
-        for row in lower..nrows {
-            let below = gt_mask(row, current) as u8;
-            let e = gf16::element(&packed[row], pivot_col);
-            madd_masked(&mut packed[row], &powers, &Masks::new(below & e));
+        // the rows below the current one lose their element in the pivot column: the masks of
+        // the elements first, then the products of the scaled pivot row in one loop
+        for (row, f) in factors.iter_mut().enumerate().take(nrows).skip(lower) {
+            let below = gt_mask_ef(row, current) as u8;
+            *f = masks_ef(below & gf16::element(&packed[row], pivot_col));
         }
+        gf16::madd_columns::<W, 1>(&mut packed[lower..], &scaled, &factors[lower..nrows]);
         current += (!pivot_is_zero & 1) as usize;
     }
     for (row, words_of_row) in a.chunks_exact_mut(ncols).zip(packed.iter()) {
-        for (j, e) in row.iter_mut().enumerate() {
-            *e = gf16::element(words_of_row, j);
-        }
+        unpack_row(words_of_row, row);
     }
     pivot_row.zeroize();
     scaled.zeroize();
@@ -124,10 +259,9 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
 fn word_of_bytes(bytes: &[u8], i: usize) -> u64 {
     match bytes.get(8 * i..8 * i + 8) {
         Some(full) => u64::from_le_bytes(full.try_into().expect("8 bytes")),
-        None => bytes[8 * i..]
-            .iter()
-            .enumerate()
-            .fold(0, |w, (j, &b)| w | u64::from(b) << (8 * j)),
+        None => bytes[8 * i..].iter().enumerate().fold(0, |w, (j, &b)| {
+            w | gf16::opaque_x86(u64::from(b)) << (8 * j)
+        }),
     }
 }
 
@@ -150,27 +284,27 @@ pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     // bit b of each element of r spread over its byte, eight elements a word, zero past k·o
     let mut masks = [[0u64; 4]; KO_MAX.div_ceil(8)];
     for (w, mask) in masks.iter_mut().enumerate().take(words) {
-        let rw = word_of_bytes(r, w);
+        let rw = gf16::opaque_x86(word_of_bytes(r, w));
         for (b, m) in mask.iter_mut().enumerate() {
             // 0 or 1 a byte, times 255 without a multiplication: no carry crosses a byte
             let bits = (rw >> b) & LOW_BITS;
-            *m = (bits << 8).wrapping_sub(bits);
+            *m = gf16::opaque_x86((bits << 8).wrapping_sub(bits));
         }
     }
     for (row, &yi) in a.chunks_exact_mut(ko + 1).zip(y) {
         let mut sum = 0u64;
         for (w, mask) in masks.iter().enumerate().take(words) {
-            let aw = word_of_bytes(&row[..ko], w);
-            sum ^= (aw & mask[0])
-                ^ ((aw << 1) & mask[1])
-                ^ ((aw << 2) & mask[2])
-                ^ ((aw << 3) & mask[3]);
+            // through `gf16::opaque`, which keeps this loop scalar on x86
+            let aw = gf16::opaque(word_of_bytes(&row[..ko], w));
+            // and each product on i686 (`gf16::opaque_x86`)
+            let product = |b: usize| gf16::opaque_x86((aw << b) & gf16::opaque_x86(mask[b]));
+            sum ^= product(0) ^ product(1) ^ product(2) ^ product(3);
         }
         sum ^= sum >> 32;
         sum ^= sum >> 16;
         sum ^= sum >> 8;
         // the sum has degree at most 6: x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2
-        let top = sum & 0x70;
+        let top = gf16::opaque(sum & 0x70);
         row[ko] = yi ^ ((sum ^ (top >> 4) ^ (top >> 3)) & 0xf) as u8;
     }
     masks.as_flattened_mut().zeroize();
@@ -257,11 +391,47 @@ pub(crate) fn sample_solution<const W: usize>(
     true
 }
 
+/// [`sample_solution`] for a system whose last column already holds `y − A r`, which the GFNI
+/// backend computes together with `A` (`gfni::compute_a`): `x` takes `r`, then the echelon form,
+/// the test of the rank and the back substitution, as there.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) fn sample_solution_prepared<const W: usize>(
+    p: &Params,
+    a: &mut [u8],
+    r: &[u8],
+    x: &mut [u8],
+) -> bool {
+    let (m, ko) = (p.m(), p.k() * p.o());
+    let cols = ko + 1;
+    debug_assert!(a.len() == m * cols && r.len() == ko && x.len() == ko + 1);
+    x[..ko].copy_from_slice(r);
+    x[ko] = 0;
+    let simd = crate::avx2::detect();
+    match simd {
+        Some(simd) => crate::avx2::echelon_form(simd, a, m, cols),
+        None => echelon_form::<W>(a, m, cols),
+    }
+    let mut full_rank = 0u8;
+    for &e in &a[(m - 1) * cols..][..ko] {
+        full_rank |= e;
+    }
+    // whether an attempt fails is public: the reference marks it so as well
+    if ctgrind::declassify(full_rank) == 0 {
+        return false;
+    }
+    match simd {
+        Some(simd) => crate::avx2::back_substitution(simd, a, x, m, ko),
+        None => back_substitution(a, x, m, ko),
+    }
+    true
+}
+
 /// The back substitution of [`sample_solution`] on the echelon form `a` (`m` rows of `k·o + 1`
 /// elements, one a byte), `x` holding `r`: from the last row up, the column of each row's leading
 /// one, secret, is found under masks among `row, …, row + ⌊32/(m − row)⌋`, `x` gains the row's
 /// value there, and the rows above lose that value times their element in that column, which
-/// changes their last column (`y`). The vector backends do the same on columns transposed once.
+/// changes their last column (`y`). The vector backends do the same on columns transposed once, and
+/// so does x86 with SSE2 (`back_substitution_columns`).
 #[cfg_attr(
     all(
         target_arch = "aarch64",
@@ -271,6 +441,37 @@ pub(crate) fn sample_solution<const W: usize>(
     allow(dead_code)
 )]
 pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    back_substitution_columns(a, x, m, ko);
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    )))]
+    back_substitution_rows(a, x, m, ko);
+}
+
+/// [`back_substitution`] on the bytes of `a`, the rows above eight at a time: each column's eight
+/// elements gathered into a word, multiplied at once (`gf16::mul_fx8`) and scattered.
+#[cfg_attr(
+    all(
+        any(
+            all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ),
+            all(target_arch = "aarch64", target_feature = "neon")
+        ),
+        not(quadric_mayo_backend = "portable"),
+        not(test)
+    ),
+    allow(dead_code)
+)]
+fn back_substitution_rows(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
     let cols = ko + 1;
     for row in (0..m).rev() {
         let mut finished = 0u8;
@@ -285,15 +486,52 @@ pub(crate) fn back_substitution(a: &mut [u8], x: &mut [u8], m: usize, ko: usize)
             // solution is the same.
             for start in (0..row).step_by(8) {
                 let len = 8.min(row - start);
+                // the strided bytes and the shifts of the product through `gf16::opaque`: no
+                // gather, and no shift and mask as `BEXTR`, on x86
                 let mut column = 0u64;
                 for i in 0..len {
-                    column |= u64::from(a[(start + i) * cols + col]) << (8 * i);
+                    column |= gf16::opaque(u64::from(a[(start + i) * cols + col])) << (8 * i);
                 }
                 let product = gf16::mul_fx8(u, column);
                 for i in 0..len {
-                    a[(start + i) * cols + ko] ^= ((product >> (8 * i)) & 0xf) as u8;
+                    a[(start + i) * cols + ko] ^= (gf16::opaque(product >> (8 * i)) & 0xf) as u8;
                 }
             }
+            finished |= correct;
+        }
+    }
+}
+
+/// [`back_substitution`] on x86 with SSE2: the columns of the system copied once into a buffer of
+/// columns, each padded to whole registers, so that the rows above a leading one lose their
+/// multiple of its value in one product of the column by a scalar over whole registers
+/// (`gf16::column_madd`), not eight gathered and scattered bytes at a time.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_mayo_backend = "portable")
+))]
+#[inline(never)]
+fn back_substitution_columns(a: &[u8], x: &mut [u8], m: usize, ko: usize) {
+    let cols = ko + 1;
+    let mp = m.div_ceil(16) * 16;
+    let mut t = wipe::Secret::new(vec![0u8; cols * mp]);
+    for (r, row) in a.chunks_exact(cols).enumerate().take(m) {
+        for (c, &e) in row.iter().enumerate() {
+            t[c * mp + r] = e;
+        }
+    }
+    let y = ko * mp;
+    for row in (0..m).rev() {
+        let mut finished = 0u8;
+        let col_upper_bound = (row + 32 / (m - row)).min(ko);
+        for col in row..=col_upper_bound {
+            let correct = (!eq_mask(usize::from(t[col * mp + row]), 0) as u8) & !finished;
+            let u = correct & t[y + row];
+            x[col] ^= u;
+            // the rows above lose u times their element in this column (the column of `y` itself
+            // too, where the reference updates it as well: the solution is the same)
+            gf16::column_madd(&mut t, y, col * mp, row, u);
             finished |= correct;
         }
     }
@@ -354,6 +592,37 @@ mod tests {
             x[col] ^= b[i * cols + ko];
         }
         Some(x)
+    }
+
+    /// The back substitution on columns (x86 with SSE2) against the one on rows, on the echelon
+    /// forms of random systems of full rank.
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    #[test]
+    fn back_substitution_on_columns_agrees_with_the_one_on_rows() {
+        let mut rng = StdRng::seed_from_u64(0x6273_7365);
+        for &p in Params::ALL {
+            let (m, ko) = (p.m(), p.k() * p.o());
+            let cols = ko + 1;
+            let mut done = 0;
+            while done < 6 {
+                let mut a: Vec<u8> = (0..m * cols).map(|_| rng.random_range(0..16)).collect();
+                with_shape!(p, [W = row_words] => echelon_form::<W>(&mut a, m, cols));
+                if a[(m - 1) * cols..][..ko].iter().all(|&e| e == 0) {
+                    continue;
+                }
+                let mut x: Vec<u8> = (0..=ko).map(|_| rng.random_range(0..16)).collect();
+                x[ko] = 0;
+                let (a2, mut x2) = (a.clone(), x.clone());
+                back_substitution_rows(&mut a, &mut x, m, ko);
+                back_substitution_columns(&a2, &mut x2, m, ko);
+                assert_eq!(x, x2, "{}", p.name());
+                done += 1;
+            }
+        }
     }
 
     #[test]

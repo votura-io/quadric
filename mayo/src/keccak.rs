@@ -1,25 +1,27 @@
 //! SHAKE256 (FIPS 202): the seeds, the digest of the message, the salt, the target and the
 //! vinegar vectors.
 //!
-//! On x86-64 the sponge runs on a Keccak-f\[1600\] of this crate, each round written out lane by
-//! lane on a copy of the state that LLVM keeps in registers, two rounds a turn of the loop, as
-//! MAYO-C's `KeccakF1600_StatePermute` does (`common/fips202.c`). Where the processor has BMI1 and
-//! BMI2 the same code is compiled for them, `ANDN` taking the complements of χ and `RORX` the
-//! rotations. The `shake` crate's `keccak` 0.2 takes about 6,400 instructions a permutation there,
-//! its rounds looped over the state in memory. Elsewhere this is the `shake` crate, with the SHA-3
-//! instructions of AArch64 where the processor has them.
+//! On x86 (x86-64 and i686) the sponge runs on a Keccak-f\[1600\] of this crate, each round written
+//! out lane by lane on a copy of the state that LLVM keeps in registers, two rounds a turn of the
+//! loop, as MAYO-C's `KeccakF1600_StatePermute` does (`common/fips202.c`). Where the processor has
+//! BMI1 and BMI2 the same code is compiled for them, `ANDN` taking the complements of χ and `RORX`
+//! the rotations. The `shake` crate's `keccak` 0.2 takes about 6,400 instructions a permutation
+//! there, its rounds looped over the state in memory. Elsewhere this is the `shake` crate, with the
+//! SHA-3 instructions of AArch64 where the processor has them.
 //!
 //! Every position and length is public, and the permutation has no branch and no address that
 //! depends on the data. With the feature `zeroize` the state of the sponge is wiped on drop, as the
 //! `shake` crate's feature `zeroize` does: while signing, it holds the secret seed.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub(crate) use x86::Shake256;
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 pub(crate) use other::Shake256;
 
-#[cfg(target_arch = "x86_64")]
+// On i686 too, where LLVM built the `shake` crate's absorption for processors with AVX into
+// `VXORPS` and `VMOVLPS` (not on Intel's list), and where the barrier of `absorb` holds.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86 {
     use side_channel_toolkit::wipe;
     use zeroize::Zeroize;
@@ -147,7 +149,7 @@ mod x86 {
         rounds(state);
     }
 
-    /// [`rounds`] for any x86-64.
+    /// [`rounds`] for any x86 processor.
     fn f1600_plain(state: &mut [u64; 25]) {
         rounds(state);
     }
@@ -181,7 +183,8 @@ mod x86 {
         }
         let (lanes, tail) = data.as_chunks::<8>();
         for (lane, bytes) in state[pos / 8..][..lanes.len()].iter_mut().zip(lanes) {
-            *lane ^= u64::from_le_bytes(*bytes);
+            // through `opaque`: LLVM made this loop `VXORPS` (the input may be secret)
+            *lane = crate::gf16::opaque(*lane ^ u64::from_le_bytes(*bytes));
         }
         pos += 8 * lanes.len();
         for (i, &byte) in tail.iter().enumerate() {
@@ -367,7 +370,7 @@ mod x86 {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
 mod other {
     use shake::digest::{ExtendableOutput, Update, XofReader};
 

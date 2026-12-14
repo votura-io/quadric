@@ -1,0 +1,20 @@
+# The program that the audit builds and reads (doit.py): every operation of quadric-mayo that takes
+# or makes secrets, for the four parameter sets, in one release binary. doit.py builds a copy of
+# this directory with the workspace's Cargo.lock, so that the dependencies are the workspace's.
+[package]
+name = "quadric-mayo-doit-driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+quadric-mayo = { path = "../../.." }
+# The generator of `keygen` and `sign`, and the explicit wipes, as a caller has them.
+rand_core = { version = "0.10", default-features = false }
+zeroize = { version = "1", default-features = false }
+
+[features]
+constant-time = ["quadric-mayo/constant-time"]
+
+# Its own workspace: the crate's workspace does not list it.
+[workspace]

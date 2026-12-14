@@ -11,10 +11,12 @@
 //! AES-NI, the stream comes from the instructions directly (`armv8`, `aesni`): the counter blocks
 //! are formed in registers and eight blocks are in flight, which the `aes` crate's batches of
 //! blocks prepared in memory do not reach. On x86-64 processors with VAES and AVX2 two blocks
-//! share a 256-bit register and fourteen are in flight (`vaes`), which halves the instructions.
+//! share a 256-bit register and fourteen are in flight (`vaes`), which halves the instructions,
+//! and with AVX-512 too four blocks share a 512-bit register (`vaes512`), the counters kept and
+//! counted in registers as in MAYO-C's GFNI build.
 //! Elsewhere the `aes` crate serves, and so it does with `--cfg quadric_mayo_backend="portable"`
 //! (`--cfg quadric_mayo_backend="aesni"` stops at AES-NI). Without the feature `std` the
-//! instructions are used only where the target enables them at compile time ([`has_aes`],
+//! instructions are used only where the target enables them at compile time (`has_aes`,
 //! `has_vaes`).
 
 use alloc::vec::Vec;
@@ -58,6 +60,10 @@ enum Backend {
     /// schedule.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Vaes(aesni::RoundKeys),
+    /// VAES of x86-64 on 512-bit registers (four blocks a register), with the round keys of
+    /// AES-NI's key schedule.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Vaes512(aesni::RoundKeys),
     /// The `aes` crate.
     Crate(Aes128),
 }
@@ -83,7 +89,9 @@ impl Ctr {
             // SAFETY: the processor has AES-NI, as `has_aes` found (SSE2 is in the baseline).
             let keys = unsafe { aesni::expand_key(key) };
             return Self {
-                backend: if has_vaes() {
+                backend: if has_vaes512() {
+                    Backend::Vaes512(keys)
+                } else if has_vaes() {
                     Backend::Vaes(keys)
                 } else {
                     Backend::AesNi(keys)
@@ -112,6 +120,17 @@ impl Ctr {
         (has_aes() && has_vaes()).then(|| Self {
             // SAFETY: the processor has AES-NI, as `has_aes` found.
             backend: Backend::Vaes(unsafe { aesni::expand_key(key) }),
+            iv: *iv,
+            next: 0,
+        })
+    }
+
+    /// The stream of `key` and `iv` on VAES with 512-bit registers, or `None` without it.
+    #[cfg(all(test, target_arch = "x86_64", target_feature = "sse2"))]
+    fn with_vaes512(key: &[u8; 16], iv: &[u8; 16]) -> Option<Self> {
+        (has_aes() && has_vaes512()).then(|| Self {
+            // SAFETY: the processor has AES-NI, as `has_aes` found.
+            backend: Backend::Vaes512(unsafe { aesni::expand_key(key) }),
             iv: *iv,
             next: 0,
         })
@@ -205,6 +224,18 @@ impl Ctr {
                     out.len(),
                 );
             },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: `Backend::Vaes512` is made only where the processor has AES-NI, AVX2, VAES
+            // and AVX-512 F and BW, and `out` is valid for writes of `out.len()` bytes.
+            Backend::Vaes512(keys) => unsafe {
+                vaes512::fill(
+                    keys,
+                    &self.iv,
+                    self.next,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                );
+            },
             Backend::Crate(cipher) => {
                 // the counter blocks first, which initializes every byte
                 for (i, chunk) in out.chunks_mut(16).enumerate() {
@@ -255,13 +286,14 @@ fn has_aes() -> bool {
 
 /// Whether [`Ctr`] encrypts on VAES, two blocks a 256-bit register, where AES-NI is there too
 /// ([`has_aes`]): AVX2 and VAES detected at run time with the feature `std`, otherwise only where
-/// the target enables them at compile time, and never with `--cfg quadric_mayo_backend="portable"`
-/// or `"aesni"`.
+/// the target enables them at compile time, and never with `--cfg quadric_mayo_backend="portable"`,
+/// `"aesni"` or `"sse2"`.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn has_vaes() -> bool {
     if cfg!(any(
         quadric_mayo_backend = "portable",
-        quadric_mayo_backend = "aesni"
+        quadric_mayo_backend = "aesni",
+        quadric_mayo_backend = "sse2"
     )) {
         return false;
     }
@@ -270,6 +302,22 @@ fn has_vaes() -> bool {
         && std::arch::is_x86_feature_detected!("vaes");
     #[cfg(not(feature = "std"))]
     cfg!(all(target_feature = "avx2", target_feature = "vaes"))
+}
+
+/// Whether [`Ctr`] encrypts on VAES with 512-bit registers, four blocks a register: where it
+/// would on 256-bit ones ([`has_vaes`]) and AVX-512 F and BW are there too, detected at run time
+/// with the feature `std`, otherwise only where the target enables them at compile time, and never
+/// with `--cfg quadric_mayo_backend="avx2"`, which keeps the AVX2 code.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn has_vaes512() -> bool {
+    if cfg!(quadric_mayo_backend = "avx2") || !has_vaes() {
+        return false;
+    }
+    #[cfg(feature = "std")]
+    return std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw");
+    #[cfg(not(feature = "std"))]
+    cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"))
 }
 
 /// `iv ⊕ i` for the block counter `i`. The largest expansion, `P1 ‖ P2` of MAYO_5, takes 52,616
@@ -633,6 +681,98 @@ mod vaes {
     }
 }
 
+/// AES-128-CTR with VAES on 512-bit registers, four blocks a register, after the GFNI build of
+/// MAYO-C's `aes_ctr_vaes_bulk`: the round keys in registers, and the counters of the blocks in
+/// the last word of each 128-bit lane, counted with `VPADDD` and put big-endian by `VPSHUFB`, so
+/// that no counter block passes through a general register. The groups of whole registers go
+/// here, the rest of the stream to `vaes::fill`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+mod vaes512 {
+    use core::arch::x86_64::{
+        __m512i, _mm_loadu_si128, _mm512_add_epi32, _mm512_aesenc_epi128, _mm512_aesenclast_epi128,
+        _mm512_broadcast_i32x4, _mm512_set_epi32, _mm512_set4_epi32, _mm512_setzero_si512,
+        _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_xor_si512,
+    };
+
+    use super::aesni::RoundKeys;
+
+    /// Registers of four blocks encrypted together. Six took 0.2 to 2.5 % less time than four (as
+    /// MAYO-C's loop has) for `P1 ‖ P2` and eight 0.5 to 1.7 % more than six, on an AMD EPYC 9B14
+    /// (Zen 4) for MAYO_1, 2, 3 and 5 (2026-12-13).
+    const REGS: usize = 6;
+
+    /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
+    /// `vaes::fill`.
+    ///
+    /// # Safety
+    /// The processor has AES-NI, AVX2, VAES and AVX-512 F and BW, and `out` is valid for writes of
+    /// `len` bytes, which need not be initialized.
+    #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+    pub(super) unsafe fn fill(
+        keys: &RoundKeys,
+        iv: &[u8; 16],
+        next: usize,
+        out: *mut u8,
+        len: usize,
+    ) {
+        let k: [__m512i; 11] = core::array::from_fn(|r| _mm512_broadcast_i32x4(keys[r]));
+        // SAFETY: `iv` is sixteen bytes.
+        let iv128 = unsafe { _mm_loadu_si128(iv.as_ptr().cast()) };
+        // the IV XORed with the first round key: the counter block and the key fold into one
+        let iv_k0 = _mm512_xor_si512(_mm512_broadcast_i32x4(iv128), k[0]);
+        // the bytes of each word reversed: the counter, in the last word of a lane, big-endian
+        let swap = _mm512_set4_epi32(0x0c0d_0e0f, 0x0809_0a0b, 0x0405_0607, 0x0001_0203);
+        let step = _mm512_set4_epi32(4, 0, 0, 0);
+        // the caller keeps the counter below 2³², and the lanes count on from it as `u32`
+        let lane = |d: u32| (next as u32).wrapping_add(d) as i32;
+        let mut counters = _mm512_set_epi32(
+            lane(3),
+            0,
+            0,
+            0,
+            lane(2),
+            0,
+            0,
+            0,
+            lane(1),
+            0,
+            0,
+            0,
+            lane(0),
+            0,
+            0,
+            0,
+        );
+        let mut at = 0;
+        while at + 64 * REGS <= len {
+            let mut blocks = [_mm512_setzero_si512(); REGS];
+            for b in &mut blocks {
+                *b = _mm512_xor_si512(_mm512_shuffle_epi8(counters, swap), iv_k0);
+                counters = _mm512_add_epi32(counters, step);
+            }
+            for &key in &k[1..10] {
+                for b in &mut blocks {
+                    *b = _mm512_aesenc_epi128(*b, key);
+                }
+            }
+            for (j, b) in blocks.into_iter().enumerate() {
+                // SAFETY: `at + 64 j + 64 ≤ len`, inside the caller's buffer.
+                unsafe {
+                    _mm512_storeu_si512(
+                        out.add(at + 64 * j).cast(),
+                        _mm512_aesenclast_epi128(b, k[10]),
+                    )
+                };
+            }
+            at += 64 * REGS;
+        }
+        if at < len {
+            // SAFETY: AES-NI, AVX2 and VAES, and the rest of the caller's buffer.
+            unsafe { super::vaes::fill(keys, iv, next + at / 16, out.add(at), len - at) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -692,10 +832,12 @@ mod tests {
             if round % 4 == 1 {
                 iv = [0; 16];
             }
-            // around the groups of eight blocks of AES-NI and of fourteen of VAES
+            // around the groups of eight blocks of AES-NI, of fourteen of VAES and of twenty-four
+            // of VAES on 512-bit registers
             for len in [
-                0, 1, 15, 16, 17, 127, 128, 129, 223, 224, 225, 255, 256, 257, 447, 448, 449, 640,
-                864, 1000,
+                0, 1, 15, 16, 17, 127, 128, 129, 223, 224, 225, 255, 256, 257, 383, 384, 385, 447,
+                448, 449, 511, 512, 513, 607, 608, 609, 640, 767, 768, 769, 864, 1000, 1151, 1152,
+                1153, 1504,
             ] {
                 let mut expected = vec![0u8; len];
                 Ctr::with_crate(&key, &iv).fill(&mut expected);
@@ -704,9 +846,13 @@ mod tests {
                 assert_eq!(got, expected, "round {round}, length {len}");
                 // each backend of x86-64 the processor has, whichever `new` chose
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                for ctr in [Ctr::with_aesni(&key, &iv), Ctr::with_vaes(&key, &iv)]
-                    .into_iter()
-                    .flatten()
+                for ctr in [
+                    Ctr::with_aesni(&key, &iv),
+                    Ctr::with_vaes(&key, &iv),
+                    Ctr::with_vaes512(&key, &iv),
+                ]
+                .into_iter()
+                .flatten()
                 {
                     let mut ctr = ctr;
                     let mut got = vec![0u8; len];

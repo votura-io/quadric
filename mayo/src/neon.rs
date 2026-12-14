@@ -49,7 +49,41 @@ use zeroize::Zeroize;
 use crate::gf16;
 use crate::params::{Params, triangle};
 use crate::solve::{eq_mask, gt_mask};
+
 use side_channel_toolkit::wipe::SecretVec;
+
+/// Types whose bytes all zero are a valid value: unsigned integers and arrays of them.
+///
+/// # Safety
+///
+/// Every value of all-zero bytes must be a valid value of the type.
+unsafe trait ZeroBytes: Copy {}
+// SAFETY: integers, whose every bit pattern is a value.
+unsafe impl ZeroBytes for u8 {}
+// SAFETY: as `u8`.
+unsafe impl ZeroBytes for u64 {}
+// SAFETY: an array of such elements, without padding.
+unsafe impl<T: ZeroBytes, const N: usize> ZeroBytes for [T; N] {}
+
+/// `n` zero elements, allocated zeroed as `vec![[0; N]; n]` allocates them (`alloc_zeroed`), but
+/// without that macro's `alloc::vec::from_elem`, which tests the element for zero by moving it from
+/// a vector register to a general one with `FMOV`, which DIT does not cover: `tools/doit` reads
+/// that code wherever this crate instantiates it and could not tell a secret element there.
+fn zeroed<T: ZeroBytes>(n: usize) -> Vec<T> {
+    const { assert!(size_of::<T>() > 0, "elements of some size") };
+    if n == 0 {
+        return Vec::new();
+    }
+    let layout = core::alloc::Layout::array::<T>(n).expect("capacity overflow");
+    // SAFETY: a layout of nonzero size, `n` elements of nonzero size.
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if p.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `n` elements of `T` from the global allocator with `T`'s layout, the capacity of the
+    // allocation, all their bytes zero, which is a valid `T` (`ZeroBytes`).
+    unsafe { Vec::from_raw_parts(p, n, n) }
+}
 
 /// `x^k` in GF(16) for `k = 0, …, 31` (`x` generates the multiplicative group, of order 15).
 const EXP: [u8; 32] = {
@@ -686,7 +720,7 @@ fn p3_upper_body<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     let od = p.o();
     let ot = o_multabs_in::<OP>(p, o);
     p1_times_o::<X, L, R, OP>(p, p1, &ot, p2);
-    let mut full = SecretVec::from_vec(vec![[0u64; L]; od * od]);
+    let mut full = SecretVec::from_vec(zeroed::<[u64; L]>(od * od));
     ot_times_w::<X, L, R, OP>(p, p2, &ot, &mut full);
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
@@ -869,7 +903,7 @@ fn sps_body<X: Xor3, const L: usize, const R: usize, const KP: usize>(
     let t = Tables::load();
     let tails = shared_tails::<L, R, KP>();
     // PS = P Sᵀ, n × k, row by row
-    let mut ps = vec![[0u64; L]; n * k];
+    let mut ps = zeroed::<[u64; L]>(n * k);
     for r in 0..v {
         let pairs = || {
             let p1_row = p1[row_start(v, r)..][..v - r].iter().zip(&st[r..v]);
@@ -947,7 +981,7 @@ fn sps_body<X: Xor3, const L: usize, const R: usize, const KP: usize>(
         gf16::add(&mut ps[r * k], lam);
     }
     // SPS = S PS, k × k, column by column
-    let mut sps = vec![[0u64; L]; k * k];
+    let mut sps = zeroed::<[u64; L]>(k * k);
     for c in 0..k {
         let pairs = || (0..n).map(|r| (&ps[r * k + c], &st[r]));
         head_products::<X, L, R, KP, _>(&t, pairs, k, &mut sps, c, k);
@@ -1009,7 +1043,7 @@ fn echelon_form_in<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert_eq!(ncols.div_ceil(16), W);
     debug_assert!(ncols - nrows + 33 <= WINDOW_MAX);
     let t = Tables::load();
-    let mut rows = SecretVec::from_vec(vec![[[0u8; 16]; W]; nrows]);
+    let mut rows = SecretVec::from_vec(zeroed::<[[u8; 16]; W]>(nrows));
     for (row, src) in rows.iter_mut().zip(a.chunks_exact(ncols)) {
         row.as_flattened_mut()[..ncols].copy_from_slice(src);
     }

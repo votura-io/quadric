@@ -3,6 +3,196 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [0.2.5] - 2026-12-14
+
+### Added
+
+- A GFNI backend on x86-64 processors with GFNI and AVX-512 (F, BW and VL), detected at run time
+  with the feature `std` (`src/gfni.rs`, `Backend::Gfni`, named `"gfni"`), after MAYO-C's GFNI
+  build: the products of m-vectors by scalars of key generation, the expansion of a secret key,
+  signing and verification as affine maps of bytes (`GF2P8AFFINEQB`). The multiplication by a scalar
+  is linear over GF(2), a matrix of 8 × 8 bits applied to each byte. Two m-vectors share the bytes
+  of a register, a nibble each, so that one matrix of 2 × 2 blocks of scalars gives four products
+  and two sums an element, two pairs of entries a turn adding into one three-input XOR
+  (`VPTERNLOGQ`). Signing keeps `P1 Vᵀ`, and verification `P S`, in that form, and multiplies both
+  halves of a pair by one scalar for `V (P1 Vᵀ)`, `(P1 Vᵀ)ᵀ O` and `S (P S)`, as MAYO-C does. The
+  matrices of secret scalars come from a table of the sixteen in two registers by `VPERMT2Q`, the
+  scalar its index in a register. The linear system of signing is built there too (MAYO-C's
+  `compute_A`: each block of `A` sums its `k` shifted blocks of `M` in registers, moved by 8 × 8
+  transposes of 64-bit lanes, the rows above `m` fold and `y − A r` comes with `GF2P8AFFINEQB`, and
+  16 × 16 transposes of nibbles spread `A` into bytes), and so is `O x` of the vectors of a
+  signature, one matrix of an element of `O` a 64-bit lane. The echelon form and the back
+  substitution stay on AVX2. On an AMD EPYC 9B14 (Zen 4, a Google Cloud c3d-standard-8 instance) the
+  operations that multiply take 0.43 to 0.79 times the time of the AVX2 code (key generation 0.58 to
+  0.78, the expansion of a secret key 0.49 to 0.70, signing 0.54 to 0.73, verification 0.43 to
+  0.79), and against the package's GFNI build 0.71 to 0.96 for key generation, the expansion of a
+  secret key and signing with a compact key, 0.75 to 1.03 for signing with an expanded one (1.03 for
+  MAYO_2 by criterion's mean, 1.00 call by call) and 0.73 to 0.93 for verification (the README's
+  performance). The deepest stack of the operations is 5,608 bytes with the GFNI code (on the EPYC
+  9B14), 5,592 with the AVX2 code, 5,256 with the SSE2 code of processors without AVX2 and 3,892
+  on i686 (signing with a compact key, the final code of this version, 2026-12-13).
+- AES-128-CTR on 512-bit VAES where AVX-512 is there too (`prng::vaes512`): four blocks a register,
+  six registers in flight, the round keys in registers and the counters kept and counted in
+  registers (`VPADDD`, put big-endian by `VPSHUFB`), after MAYO-C's GFNI build. The expansion of a
+  public key takes 0.91 to 0.92 times the time of the 256-bit path, and 0.98 to 1.06 times that of
+  the package's GFNI build.
+- `--cfg quadric_mayo_backend="avx2"`, which keeps the AVX2 code (the products, and AES-128-CTR on
+  256-bit registers) where GFNI and AVX-512 are there too, for comparisons and for tests of that
+  path.
+- A test of each GFNI product against the portable one, for the four parameter sets, from packed
+  `P1` and `P1 ‖ P2` too, over attempts that reuse the state of a signature, with every output
+  buffer filled with a pattern first (`P3` comes as a new vector), of the GFNI linear system and of
+  the vectors of a signature against the portable code, and of the matrices, blocks of scalars and
+  transposes against scalar code, each skipped with a note where the processor lacks GFNI or
+  AVX-512. The test of AES-128-CTR takes lengths around the groups of the 512-bit path too.
+
+- `tools/doit`: the instruction audit of x86-64 and i686. It builds a program that runs every
+  operation on a secret key (key generation from a seed and from a generator, the encodings,
+  comparisons, clones and wipes of both forms of the secret key, its expansion, signing with each
+  form, verification) in release for six target CPUs of x86-64 (`x86-64` to `sapphirerapids`), for
+  i686 (its own CPU, `znver3` and `haswell`), and for x86-64 at its default CPU with one codegen
+  unit and fat LTO (`x86-64-lto`), with and without `constant-time`, each from an empty directory,
+  with the dependencies of `Cargo.lock` (`--locked`, and every package checked by `cargo metadata`
+  to come from the source that the lock names), the profile, the compiler and its flags pinned
+  whatever the environment and the config files say (the toolchain that the caller chose resolved
+  once to the paths of its `rustc` and `cargo`, which must be a stable release, and
+  `RUSTC_BOOTSTRAP`, `RUSTUP_TOOLCHAIN` and the like dropped), and fails on any instruction that
+  takes a secret and is not on Intel's list of instructions whose time does not depend on their data
+  operands (an instruction with the prefix `LOCK` read as XED's locked form, which the list does not
+  name, and objdump's `vpcmpeq*` into a mask register by its encoding, which tells `VPCMPEQD` from
+  `VPCMPD` with the predicate 0), on jumps and calls through registers or tables, on bytes that
+  objdump cannot decode and lines it cannot read as instructions (a pseudo-prefix such as `{vex}` is
+  dropped only where it names an encoding), and on a legacy SSE instruction in a function with
+  256-bit or 512-bit code (the SSE/AVX transition on Intel's processors), but for the documented
+  exceptions (its README: unmasked `VMOVUPS` and `VMOVAPS`, and the memory forms of SSE2's `MOVSD`,
+  XED's `MOVSD_XMM`, the legacy encoding of the listed `VMOVSD`, as a judgment beyond the list, but
+  not the masked moves, `MOVSD` between registers, `CMPSD` or the double-precision moves), whose
+  `DIV`, `BZHI` and memory `MOVSD` (and calls and tail calls of the division helpers) it pins by
+  their count in each function of each build (`allowed.json`). `--moves` counts the moves beyond the
+  list. It exits with 1 on a finding and with 2 when a build or a tool fails, a build lacks one of
+  the functions that compute on secrets (each instance named, the product kernels among them),
+  `allowed.json` cannot be read or written, or the host is not x86-64 Linux. Compile only, Python's
+  standard library. With `--aarch64` it audits the same program for `aarch64-unknown-linux-gnu` and
+  `aarch64-apple-darwin`, in the release profile and with one codegen unit and fat LTO, with and
+  without `constant-time` (eight builds, compile only, on any Linux host), against the A64
+  instructions that the Arm Architecture Reference Manual calls data-independent-time instructions
+  (`arm-dit.txt`, from DDI 0487 M.d), from the assembly of every codegen unit (the files checked to
+  come from one compilation with all units present) and of the one module after LTO, reading
+  functions only (not the data of statics), with its own documented exceptions (`FMOV (general)`,
+  kept apart from `FMOV (register)`, which none may have, `UDIV` and `BR`/`BLR` only where each was
+  read in this crate's functions, pinned, and `MRS` and `MSR` of `PSTATE.DIT` only), and bytes in a
+  function's code and operands of SVE and SME as findings. It reads a function whose label carries
+  any suffix of LLVM's, and stops on a label of an audited crate that it cannot read.
+- `--cfg quadric_mayo_backend="sse2"`, which runs on any x86-64 processor the code of those without
+  AVX2 (the portable products on SSE2, and AES-128-CTR on AES-NI), for comparisons and for tests
+  of that path.
+
+### Changed
+
+- Every instruction that takes a secret is on Intel's list (or a documented exception) in the twenty
+  x86 builds that `tools/doit` audits (for i686's own CPU with the memory forms of `MOVSD`, the next
+  point). It was not so in 0.2.4's builds, its default one among them (215 instructions off the list
+  in 38 functions): there LLVM had turned `gf16::add` in the AVX2 products (`avx2::m_and_vpv_in`,
+  `avx2::p3_upper_in`) into `VXORPS` on secret m-vectors, `gf16::element` in the right-hand side of
+  signing into `ANDPD`, the multiples by `x` of the columns of `O` into `SHUFPS`, and the portable
+  products and linear system into `ANDPD`, `XORPD`, `SHUFPD` and `MOVLHPS`. Built for newer
+  processors it had turned loops of the portable code on secrets into gathers and scatters,
+  `VPERMT2B`, floating-point logic and `BLSI` and `BZHI`, and for i686 into floating-point logic and
+  shuffles (`ANDPS`, `UNPCKLPS`, `MOVLHPS`, `SHUFPS`). An empty `asm!` on x86 (`gf16::opaque`) now
+  holds such values in general registers, on i686 the multiples by the powers of `x`, the masked
+  sums of the products and the sums of m-vectors work on the 32-bit halves of each limb
+  (`gf16::halves`), the AVX2 echelon form takes its lowest set bit without `BLSI`, and the AVX2
+  `y − A r` folds its lanes in general registers, each word through the barrier. As a precaution the
+  barrier also stands where a shift and a mask of a secret, or a chain of loads, logic and stores on
+  secrets, has the shape that became an instruction off the list elsewhere (`BEXTR` where LLVM tunes
+  for AMD's processors, floating-point logic): the bits of a scalar in `gf16::mul` and in its masks,
+  the right-hand side of signing, the portable echelon form and back substitution. SHAKE256 runs on
+  the crate's own Keccak-f\[1600\] on i686 too (on x86, then, no secret reaches the `shake` and
+  `keccak` crates), where LLVM had built the `shake` crate's absorption for processors with AVX into
+  `VXORPS` and `VMOVLPS` on the secret seed. The barrier is the identity on targets other than x86
+  and AArch64 (on AArch64 it holds values in general registers since the change below that closes
+  the DIT gap). Against the code before, the default build took 0.98 to 1.02 times the time on an
+  AMD EPYC 9B14 with GFNI (criterion, mean 1.004, and per call, mean 1.003) and 0.99 to 1.02 on an
+  AMD EPYC Milan with AVX2 (per call on a shared machine, mean 1.006). The barriers added after that
+  (in the sums that fold `A`, in the AVX2 `y − A r` and in the portable linear system) changed the
+  time of signing by at most 0.6 % (0.994 to 1.003 times with GFNI and 0.994 to 1.005 with the AVX2
+  code, per call on the EPYC 9B14). The barriers kept the portable products scalar at first, where
+  LLVM had used SSE2 with the instructions above. They run on SSE2 assembly of listed instructions
+  now (below).
+- In the two builds for i686's own CPU (`pentium4`, SSE2 without AVX), with and without
+  `constant-time`, LLVM loads and stores 64-bit values with SSE2's `MOVSD` (XED's `MOVSD_XMM`: 1,119
+  sites in 45 functions, the 8-byte pieces of the copies of secret data), which Intel's list does
+  not name, its `MOVSD` being the string move, which the audit had taken it for until 2026-12-14. No
+  change to the crate's code removes them: with AVX, as for `znver3` and `haswell`, LLVM takes
+  `VMOVSD`, which the list names, and on x86-64 general registers. The audit admits these memory
+  forms, a 64-bit load or store, as the legacy encoding of `VMOVSD`, under the judgment that admits
+  `VMOVUPS`, each site pinned. `MOVSD` between registers, a merge, and `CMPSD` remain findings, and
+  none of the twenty builds has one.
+
+- `Backend` has the variant `Gfni` (the enum is `#[non_exhaustive]`), which `Backend::selected`
+  returns on processors with GFNI and AVX-512.
+- On x86 with SSE2 (x86-64 processors without AVX2, and i686), the portable products are assembly of
+  instructions on Intel's list (`gf16::sse2`: `MOVDQU`, `MOVDQA`, `MOVQ`, `PSHUFD`, `PUNPCKLQDQ`,
+  `PUNPCKLBW`, `PUNPCKHBW`, `PACKUSWB`, `PAND`, `POR`, `PXOR`, `PSLLQ`, `PSRLQ`, `PSLLW`, `PSRLW`).
+  The products of one m-vector by the scalars of a row or a column of a matrix are one loop
+  (`gf16::madd_columns`), the m-vector's multiples by `x`, `x²` and `x³` prepared in registers once
+  (two lanes of two limbs and the odd limb on x86-64, one lane on i686), the masks of two bits
+  loaded as they lie in memory and multiplying crossed pairs of limbs, so that a lane takes two
+  shuffles and eight logic operations, and an entry of `P1` and its transpose share the prepared
+  multiples. The back substitution of signing works on columns, sixteen rows to a register, and the
+  decoding of secret nibbles sixteen bytes at a time. The echelon form packs and unpacks its rows
+  sixteen elements a register (`PACKUSWB`, `PUNPCKLBW`), sums the candidate rows into the pivot row
+  two limbs a register, and keeps its masks and comparisons in registers behind `gf16::opaque`,
+  where `black_box` moved them through memory. On i686, which has too few general registers for the
+  eight of x86-64's kernels, the kernels of an entry of `P1` and its transpose read the second
+  target's accumulator and masks from memory between their two loops. Against 0.2.4's portable code
+  on an AMD EPYC Milan (`--cfg quadric_mayo_backend="portable"`, which also moves 0.2.4's
+  AES-128-CTR to the `aes` crate) the SSE2 path (`--cfg quadric_mayo_backend="sse2"`) takes 0.21 to
+  1.03 times the time (median 0.71), with `constant-time` 0.20 to 1.02 (median 0.68): key generation
+  and the expansion of a secret key 0.62 to 0.72, signing 0.67 to 0.80 with a compact key and 0.80
+  to 0.96 with an expanded one, verification 0.51 to 0.68 with a compact key and 0.95 to 1.03 with
+  an expanded one (0.991 to 0.996 of 0.2.4's instructions per call). On i686 0.59 to 1.03 (median
+  0.95), with `constant-time` 0.57 to 1.05 (median 0.97): key generation, the expansion of a secret
+  key and signing 0.57 to 0.78 for MAYO_1, MAYO_3 and MAYO_5 and 0.92 to 1.02 for MAYO_2,
+  verification and the expansion of a public key 0.94 to 1.05 at 0.2.4's instructions per call (per
+  call, eight rounds alternated, 2026-12-13, the README's performance).
+- On AArch64 the portable kernels that the NEON backend calls (the right-hand side of signing, the
+  columns of `O`, `O x`) are assembly of instructions that DIT covers (`gf16::a64`), and
+  `gf16::opaque` holds values in general registers on AArch64 too: LLVM had vectorized that code
+  with `FMOV` between vector and general registers on secrets, which DIT does not cover, in 0.2.4 as
+  well. The AArch64 audit (`tools/doit --aarch64`) passes in its eight builds. Against 0.2.4 on an
+  Apple M4 the operations take 0.986 to 1.024 times the time (median 1.003), with `constant-time`
+  0.986 to 1.018 (median 1.005): signing up to 2.4 % more (MAYO_2 with an expanded key), the cost of
+  those barriers and kernels (per call, four rounds alternated, 2026-12-13).
+- The NEON backend allocates its buffers of zeros zeroed (`neon::zeroed`, `alloc_zeroed`, as
+  `vec![[0; N]; n]` allocates a zero element) rather than by `vec!`, whose `alloc::vec::from_elem`
+  tests the element for zero by moving it from a vector register to a general one with
+  `FMOV (general)` on AArch64: a zero here, but in a function that every caller with that element
+  type shares, where the AArch64 audit could not tell a secret element from it. The AVX2 transposes
+  of the linear system read the m-vectors after the first through a pointer to the whole slice, and
+  `gf16::Masks`, which the SSE2 kernels read at a stride of 32 bytes, is `repr(transparent)`.
+- In builds with AVX enabled at compile time (`-C target-cpu=haswell` and later, `x86-64-v3`, also
+  for i686) the SSE2 kernels are assembled in the VEX encoding of the same instructions (`sse!` in
+  `gf16::sse2`): beside the compiler's 256-bit code their legacy encoding paid the SSE/AVX
+  transition on Intel's processors, in 13 to 22 functions of each such build (the products, the
+  decoding of `O`, the right-hand side of signing, the echelon form on i686), which the audit now
+  finds. On i686 the spreading of nibbles into bytes of the linear system works on 32-bit words,
+  where LLVM had copied a 64-bit value by `MOVAPD`, which is not on Intel's list.
+- In the AVX2 functions the sums of m-vectors are assembly in the VEX encoding: the SSE2 assembly,
+  legacy-encoded and inlined there after 256-bit code, made key generation take up to 1.39 times as
+  long on Zen 3. For the upper triangle of `P3` they take 32 bytes at a time, as the products write
+  its entries: with 16 bytes at a time key generation of MAYO_2 took 1.02 to 1.04 times 0.2.4's time
+  on the EPYC with 0.3 % more instructions. The sums of shifted m-vectors of the linear system on
+  AVX2 are assembly too, where a build with one codegen unit and fat LTO had made floating-point
+  instructions (`VUNPCKLPD`, `VXORPS`) of their intrinsics, and their shift counts reach the
+  registers by `VMOVD` in assembly, where LLVM had used `VMOVSS`. Against 0.2.4 on an AMD EPYC Milan
+  with AVX2 the operations take 0.95 to 1.08 times the time (median 1.00), with `constant-time` 0.93
+  to 1.03 (median 0.99), the two builds timing the same code on x86 and differing by up to 0.13 in a
+  cell, which is what that shared machine resolves, at 0.997 to 1.016 times 0.2.4's instructions per
+  call (signing 1.005 to 1.016). On an AMD EPYC 9B14 with GFNI and AVX-512 the operations take 0.43
+  to 0.92 times 0.2.4's time (median 0.63), with `constant-time` alike (per call, eight and six
+  rounds alternated, 2026-12-13).
+
 ## [0.2.4] - 2026-12-12
 
 ### Added

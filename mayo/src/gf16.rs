@@ -33,15 +33,22 @@ const MSB: u64 = 0x8888_8888_8888_8888;
 #[inline]
 pub(crate) fn mul(a: u8, b: u8) -> u8 {
     let m = black_box([
-        0u8.wrapping_sub(a & 1),
-        0u8.wrapping_sub((a >> 1) & 1),
-        0u8.wrapping_sub((a >> 2) & 1),
-        0u8.wrapping_sub((a >> 3) & 1),
+        0u8.wrapping_sub(bit(a, 0)),
+        0u8.wrapping_sub(bit(a, 1)),
+        0u8.wrapping_sub(bit(a, 2)),
+        0u8.wrapping_sub(bit(a, 3)),
     ]);
     let p = (m[0] & b) ^ (m[1] & (b << 1)) ^ (m[2] & (b << 2)) ^ (m[3] & (b << 3));
-    // x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2
-    let top = p & 0xf0;
+    // x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2 (the high nibble through `opaque`, as `bit`)
+    let top = opaque(u64::from(p & 0xf0)) as u8;
     (p ^ (top >> 4) ^ (top >> 3)) & 0x0f
+}
+
+/// Bit `k` of `a`, the shift through [`opaque`]: a shift and a mask of one value become `BEXTR`
+/// (BMI1, not on Intel's list) where LLVM tunes for AMD's processors.
+#[inline(always)]
+fn bit(a: u8, k: u32) -> u8 {
+    (opaque(u64::from(a) >> k) & 1) as u8
 }
 
 /// $`a^{-1}`$ as $`a^{14}`$, and 0 for 0 (`inverse_f`).
@@ -59,10 +66,10 @@ pub(crate) fn inv(a: u8) -> u8 {
 #[inline]
 pub(crate) fn mul_fx8(a: u8, b: u64) -> u64 {
     let m = black_box([
-        0u64.wrapping_sub(u64::from(a & 1)),
-        0u64.wrapping_sub(u64::from((a >> 1) & 1)),
-        0u64.wrapping_sub(u64::from((a >> 2) & 1)),
-        0u64.wrapping_sub(u64::from((a >> 3) & 1)),
+        0u64.wrapping_sub(u64::from(bit(a, 0))),
+        0u64.wrapping_sub(u64::from(bit(a, 1))),
+        0u64.wrapping_sub(u64::from(bit(a, 2))),
+        0u64.wrapping_sub(u64::from(bit(a, 3))),
     ]);
     let p = (m[0] & b) ^ (m[1] & (b << 1)) ^ (m[2] & (b << 2)) ^ (m[3] & (b << 3));
     let top = p & 0xf0f0_f0f0_f0f0_f0f0;
@@ -114,17 +121,1509 @@ pub(crate) fn mul_limb(s: u64, c: &Mults) -> u64 {
 /// The masks of the bits of a scalar `c`: mask `b` all ones if bit `b` of `c` is set, else zero.
 /// With the multiples of an m-vector by $`x^b`$ ([`x_powers`]) they give its product by `c`
 /// without multiplications ([`madd_masked`]). The masks pass through an optimization barrier, so
-/// that the compiler cannot turn their use into a select or a branch.
+/// that the compiler cannot turn their use into a select or a branch. Transparent: the SSE2
+/// kernels read the four masks at offset 0, an element every 32 bytes.
 #[derive(Clone, Copy, Default, Zeroize)]
+#[repr(transparent)]
 pub(crate) struct Masks([u64; 4]);
 
 impl Masks {
+    /// [`Masks::new`] with each mask through [`opaque`] in a register, not through memory, where
+    /// that barrier is one (x86 and AArch64), for the loops that compute many masks: the masks of
+    /// the echelon form's elimination.
+    #[cfg_attr(
+        not(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2",
+            not(quadric_mayo_backend = "portable")
+        )),
+        allow(dead_code)
+    )]
+    #[inline(always)]
+    pub(crate) fn new_reg(c: u8) -> Self {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+        {
+            // the shift through `opaque` before the mask, as in `bit`: no `BEXTR`
+            let c = u64::from(c);
+            Self(core::array::from_fn(|b| {
+                opaque(0u64.wrapping_sub(opaque(c >> b) & 1))
+            }))
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+        {
+            Self::new(c)
+        }
+    }
+
     /// The masks of `c`, a nibble.
     #[inline(always)]
     pub(crate) fn new(c: u8) -> Self {
         Self(black_box(core::array::from_fn(|b| {
-            0u64.wrapping_sub(u64::from((c >> b) & 1))
+            0u64.wrapping_sub(u64::from(bit(c, b as u32)))
         })))
+    }
+}
+
+/// `x` through an empty `asm!` on x86 (x86-64, and i686 in two halves) and AArch64, which holds it
+/// in general registers at that point. LLVM can then neither vectorize a loop that passes a secret
+/// through it nor fuse the shifts and masks around it, so that the code on secrets keeps to
+/// instructions of Intel's list (`AND`, `XOR`, `SHL`, `SHR`, `MOV`) in the builds that `tools/doit`
+/// audits: without it, the loops of this module and of the portable products became floating-point
+/// logic (`ANDPD`, `VXORPS`) in the default build, and gathers, scatters, `VPERMT2B` and `BZHI`
+/// built for newer processors. On AArch64 it keeps such loops off NEON, where LLVM moved secrets
+/// between vector and general registers with `FMOV`, which DIT does not cover. On other targets
+/// `x` itself, their code unchanged.
+#[inline(always)]
+pub(crate) fn opaque(x: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut x = x;
+        // SAFETY: a template of a comment only, which reads and writes the one register and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        x
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        // the two halves, as `inout(reg)` takes no 64-bit value on i686
+        let (mut lo, mut hi) = (x as u32, (x >> 32) as u32);
+        // SAFETY: a template of a comment only, which reads and writes the two registers and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} {1} */",
+                inout(reg) lo,
+                inout(reg) hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut x = x;
+        // SAFETY: a template of a comment only, which reads and writes the one register and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        x
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    x
+}
+
+/// [`opaque`] on 32-bit x86 (i686), `x` itself elsewhere. There a 64-bit operation takes two
+/// instructions, and LLVM packed words from memory and from general registers into SSE2 registers
+/// and worked on them with floating-point logic and shuffles (`ANDPS`, `UNPCKLPS`, `MOVLHPS`,
+/// `SHUFPS`) where only the result of an operation on secrets went through [`opaque`]: the
+/// operands of the solver's products take it too.
+#[inline(always)]
+pub(crate) fn opaque_x86(x: u64) -> u64 {
+    #[cfg(target_arch = "x86")]
+    {
+        opaque(x)
+    }
+    #[cfg(not(target_arch = "x86"))]
+    x
+}
+
+/// x86 with SSE2 (every x86-64 processor, and i686, whose Rust targets enable it), but for
+/// `--cfg quadric_mayo_backend="portable"`: the multiples by the powers of `x`, the masked sums of
+/// the products and the sums of m-vectors two limbs to a 128-bit register, the odd limb in the low
+/// half, the products of one m-vector by many scalars in one loop ([`madd_columns`]), and for the
+/// linear system the products of a column by a scalar sixteen rows a register ([`column_madd`]) and
+/// the packing and unpacking of elements sixteen to a register. They are written as assembly so
+/// that each instruction is one of Intel's list (`MOVDQU`, `MOVDQA`, `MOVQ`, `PSHUFD`,
+/// `PUNPCKLQDQ`, `PUNPCKLBW`, `PUNPCKHBW`, `PACKUSWB`, `PAND`, `POR`, `PXOR`, `PSLLQ`, `PSRLQ`,
+/// `PSLLW`, `PSRLW`, and `MOV`, `ADD`, `DEC`, `TEST` and jumps on public counts): LLVM vectorized
+/// the same loops into floating-point logic (`ANDPD`, `XORPD`, `SHUFPD`, `MOVLHPS`) in 0.2.4, and
+/// the barriers of round 3 kept them scalar, at up to twice the time on processors without AVX2.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_mayo_backend = "portable")
+))]
+mod sse2 {
+    use core::arch::asm;
+
+    use super::{MSB, Masks};
+
+    /// One SSE2 instruction of the kernels below, in the legacy encoding (`PAND d, s`), or where
+    /// the build enables AVX (`-C target-cpu=haswell` and later, `x86-64-v3`) in the VEX encoding
+    /// of the same operation on the same registers (`VPAND d, d, s`), also on Intel's list. With
+    /// AVX the compiler's code beside these kernels uses 256-bit registers, and a legacy SSE
+    /// instruction after it, with no `VZEROUPPER` between them, pays the SSE/AVX transition on
+    /// Intel's processors (a change of state on Haswell and Broadwell, a merge with the upper
+    /// halves from Skylake on).
+    #[cfg(not(target_feature = "avx"))]
+    macro_rules! sse {
+        ($op:literal, $d:expr, $s:expr) => {
+            concat!($op, " ", $d, ", ", $s, "\n")
+        };
+        ($op:literal, $d:expr, $s:expr, $i:expr) => {
+            concat!($op, " ", $d, ", ", $s, ", ", $i, "\n")
+        };
+    }
+
+    /// `sse!` with AVX: moves and shuffles take the same operands, the others the destination as
+    /// their first source too.
+    #[cfg(target_feature = "avx")]
+    macro_rules! sse {
+        ("movdqu", $d:expr, $s:expr) => {
+            concat!("vmovdqu ", $d, ", ", $s, "\n")
+        };
+        ("movdqa", $d:expr, $s:expr) => {
+            concat!("vmovdqa ", $d, ", ", $s, "\n")
+        };
+        ("movq", $d:expr, $s:expr) => {
+            concat!("vmovq ", $d, ", ", $s, "\n")
+        };
+        ("movd", $d:expr, $s:expr) => {
+            concat!("vmovd ", $d, ", ", $s, "\n")
+        };
+        ("pshufd", $d:expr, $s:expr, $i:expr) => {
+            concat!("vpshufd ", $d, ", ", $s, ", ", $i, "\n")
+        };
+        ($op:literal, $d:expr, $s:expr) => {
+            concat!("v", $op, " ", $d, ", ", $d, ", ", $s, "\n")
+        };
+    }
+
+    /// The high bit of each nibble in both halves of a register.
+    static MSB2: [u64; 2] = [MSB, MSB];
+
+    /// `x · s` on the register `{s}`, `{t}` a scratch register: as `super::times_x`.
+    macro_rules! times_x {
+        () => {
+            concat!(
+                sse!("movdqa", "{t}", "{s}"),
+                sse!("pand", "{t}", "{msb}"),
+                sse!("pxor", "{s}", "{t}"),
+                sse!("psllq", "{s}", "1"),
+                sse!("psrlq", "{t}", "3"),
+                sse!("pxor", "{s}", "{t}"),
+                sse!("psllq", "{t}", "1"),
+                sse!("pxor", "{s}", "{t}"),
+            )
+        };
+    }
+
+    /// `super::madd_masked`.
+    #[inline(always)]
+    pub(super) fn madd_masked<const L: usize>(
+        acc: &mut [u64; L],
+        powers: &[[u64; L]; 4],
+        c: &Masks,
+    ) {
+        // SAFETY: the masks are the four words of `c`, and the loop reads the pairs of limbs of
+        // the four rows of `powers`, `8 L` bytes apart, and reads and writes those of `acc`, then
+        // the last limb of each when `L` is odd.
+        unsafe {
+            asm!(
+                sse!("movq", "{m0}", "qword ptr [{c}]"),
+                sse!("pshufd", "{m0}", "{m0}", "0x44"),
+                sse!("movq", "{m1}", "qword ptr [{c} + 8]"),
+                sse!("pshufd", "{m1}", "{m1}", "0x44"),
+                sse!("movq", "{m2}", "qword ptr [{c} + 16]"),
+                sse!("pshufd", "{m2}", "{m2}", "0x44"),
+                sse!("movq", "{m3}", "qword ptr [{c} + 24]"),
+                sse!("pshufd", "{m3}", "{m3}", "0x44"),
+                "mov {n}, {pairs}",
+                "test {n}, {n}",
+                "jz 3f",
+                "2:",
+                sse!("movdqu", "{t0}", "xmmword ptr [{p}]"),
+                sse!("pand", "{t0}", "{m0}"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{p} + {s1}]"),
+                sse!("pand", "{t1}", "{m1}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{p} + {s2}]"),
+                sse!("pand", "{t1}", "{m2}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{p} + {s3}]"),
+                sse!("pand", "{t1}", "{m3}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "xmmword ptr [{a}]", "{t0}"),
+                "add {p}, 16",
+                "add {a}, 16",
+                "dec {n}",
+                "jnz 2b",
+                "3:",
+                "mov {n}, {odd}",
+                "test {n}, {n}",
+                "jz 4f",
+                sse!("movq", "{t0}", "qword ptr [{p}]"),
+                sse!("pand", "{t0}", "{m0}"),
+                sse!("movq", "{t1}", "qword ptr [{p} + {s1}]"),
+                sse!("pand", "{t1}", "{m1}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "{t1}", "qword ptr [{p} + {s2}]"),
+                sse!("pand", "{t1}", "{m2}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "{t1}", "qword ptr [{p} + {s3}]"),
+                sse!("pand", "{t1}", "{m3}"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "{t1}", "qword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "qword ptr [{a}]", "{t0}"),
+                "4:",
+                a = inout(reg) acc.as_mut_ptr() => _,
+                p = inout(reg) powers.as_ptr().cast::<u64>() => _,
+                c = in(reg) c.0.as_ptr(),
+                n = out(reg) _,
+                m0 = out(xmm_reg) _,
+                m1 = out(xmm_reg) _,
+                m2 = out(xmm_reg) _,
+                m3 = out(xmm_reg) _,
+                t0 = out(xmm_reg) _,
+                t1 = out(xmm_reg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                s1 = const 8 * L,
+                s2 = const 16 * L,
+                s3 = const 24 * L,
+                options(nostack),
+            );
+        }
+    }
+
+    /// `super::add`.
+    #[inline(always)]
+    pub(super) fn add<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+        // SAFETY: the loop reads the pairs of limbs of `src` and reads and writes those of
+        // `acc`, then the last limb of each when `L` is odd.
+        unsafe {
+            asm!(
+                "mov {n}, {pairs}",
+                "test {n}, {n}",
+                "jz 3f",
+                "2:",
+                sse!("movdqu", "{t0}", "xmmword ptr [{s}]"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "xmmword ptr [{a}]", "{t0}"),
+                "add {s}, 16",
+                "add {a}, 16",
+                "dec {n}",
+                "jnz 2b",
+                "3:",
+                "mov {n}, {odd}",
+                "test {n}, {n}",
+                "jz 4f",
+                sse!("movq", "{t0}", "qword ptr [{s}]"),
+                sse!("movq", "{t1}", "qword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "qword ptr [{a}]", "{t0}"),
+                "4:",
+                a = inout(reg) acc.as_mut_ptr() => _,
+                s = inout(reg) src.as_ptr() => _,
+                n = out(reg) _,
+                t0 = out(xmm_reg) _,
+                t1 = out(xmm_reg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                options(nostack),
+            );
+        }
+    }
+
+    /// `x · {r}` in place, the masks of the high bits in `{m01}`, `{t}` a scratch register.
+    macro_rules! times_x_of {
+        ($r:literal) => {
+            concat!(
+                sse!("movdqa", "{t}", concat!("{", $r, "}")),
+                sse!("pand", "{t}", "{m01}"),
+                sse!("pxor", concat!("{", $r, "}"), "{t}"),
+                sse!("psllq", concat!("{", $r, "}"), "1"),
+                sse!("psrlq", "{t}", "3"),
+                sse!("pxor", concat!("{", $r, "}"), "{t}"),
+                sse!("psllq", "{t}", "1"),
+                sse!("pxor", concat!("{", $r, "}"), "{t}"),
+            )
+        };
+    }
+
+    /// One full lane of `e` (two limbs, loaded by `$load` into `{$b01}`) prepared for the products
+    /// by masks taken two at a time: with `p_k` its multiple by `x^k`, the four registers hold
+    /// `(p0.lo, p1.hi)`, `(p1.lo, p0.hi)`, `(p2.lo, p3.hi)` and `(p3.lo, p2.hi)`, so that the
+    /// masks `(m0, m1)` and `(m2, m3)` as they lie in memory, and the same with their halves
+    /// swapped, multiply them with one `PAND` each and the four products of a limb meet in its
+    /// half of the register. `{m01}` holds the masks of the high bits, `{t}`, `{w01}` and `{w23}`
+    /// are scratch registers.
+    macro_rules! lane_setup {
+        ($load:expr, $b01:literal, $a01:literal, $b23:literal, $a23:literal) => {
+            concat!(
+                $load,
+                sse!("movdqa", concat!("{", $a01, "}"), concat!("{", $b01, "}")),
+                times_x_of!($a01),
+                sse!("movdqa", concat!("{", $b23, "}"), concat!("{", $a01, "}")),
+                times_x_of!($b23),
+                sse!("movdqa", concat!("{", $a23, "}"), concat!("{", $b23, "}")),
+                times_x_of!($a23),
+                sse!("pshufd", "{w01}", concat!("{", $a01, "}"), "0x4e"),
+                sse!("pshufd", "{w23}", concat!("{", $b01, "}"), "0x4e"),
+                sse!("punpcklqdq", concat!("{", $b01, "}"), "{w01}"),
+                sse!("punpcklqdq", concat!("{", $a01, "}"), "{w23}"),
+                sse!("pshufd", "{w01}", concat!("{", $a23, "}"), "0x4e"),
+                sse!("pshufd", "{w23}", concat!("{", $b23, "}"), "0x4e"),
+                sse!("punpcklqdq", concat!("{", $b23, "}"), "{w01}"),
+                sse!("punpcklqdq", concat!("{", $a23, "}"), "{w23}"),
+            )
+        };
+    }
+
+    /// The odd last limb of `e` (loaded by `$load` into `{$h01}`, its high half zero) prepared as
+    /// `(p0, p1)` and `(p2, p3)`, which `half_column!` multiplies by the masks as they lie in
+    /// memory.
+    macro_rules! half_setup {
+        ($load:expr, $h01:literal, $h23:literal) => {
+            concat!(
+                $load,
+                sse!("movdqa", concat!("{", $h23, "}"), concat!("{", $h01, "}")),
+                times_x_of!($h23),
+                sse!(
+                    "punpcklqdq",
+                    concat!("{", $h01, "}"),
+                    concat!("{", $h23, "}")
+                ),
+                times_x_of!($h23),
+                sse!("movdqa", "{w01}", concat!("{", $h23, "}")),
+                times_x_of!("w01"),
+                sse!("punpcklqdq", concat!("{", $h23, "}"), "{w01}"),
+            )
+        };
+    }
+
+    /// The head of the loop over the columns: the masks of column `j`, `(m0, m1)` and `(m2, m3)`,
+    /// at `{fe} + {i}`, `{i}` from `−32 N` up to zero, and the same with their halves swapped.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! columns_head {
+        () => {
+            concat!(
+                "2:\n",
+                sse!("movdqu", "{m01}", "xmmword ptr [{fe} + {i}]"),
+                sse!("movdqu", "{m23}", "xmmword ptr [{fe} + {i} + 16]"),
+                sse!("pshufd", "{w01}", "{m01}", "0x4e"),
+                sse!("pshufd", "{w23}", "{m23}", "0x4e"),
+            )
+        };
+    }
+
+    /// One full lane of one column, the accumulator's at `{acc}` plus the offset: the four
+    /// products of `lane_setup!`'s registers by the masks, copied into `{t}`.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! lane_column {
+        ($off:literal, $b01:literal, $a01:literal, $b23:literal, $a23:literal) => {
+            concat!(
+                sse!("movdqu", "{a}", concat!("xmmword ptr [{acc} + ", $off, "]")),
+                sse!("movdqa", "{t}", "{m01}"),
+                sse!("pand", "{t}", concat!("{", $b01, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("movdqa", "{t}", "{w01}"),
+                sse!("pand", "{t}", concat!("{", $a01, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("movdqa", "{t}", "{m23}"),
+                sse!("pand", "{t}", concat!("{", $b23, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("movdqa", "{t}", "{w23}"),
+                sse!("pand", "{t}", concat!("{", $a23, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("movdqu", concat!("xmmword ptr [{acc} + ", $off, "]"), "{a}"),
+            )
+        };
+    }
+
+    /// `lane_column!` for the last lane that needs the swapped masks, which it uses up.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! lane_column_swapped_last {
+        ($off:literal, $b01:literal, $a01:literal, $b23:literal, $a23:literal) => {
+            concat!(
+                sse!("movdqu", "{a}", concat!("xmmword ptr [{acc} + ", $off, "]")),
+                sse!("movdqa", "{t}", "{m01}"),
+                sse!("pand", "{t}", concat!("{", $b01, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("pand", "{w01}", concat!("{", $a01, "}")),
+                sse!("pxor", "{a}", "{w01}"),
+                sse!("movdqa", "{t}", "{m23}"),
+                sse!("pand", "{t}", concat!("{", $b23, "}")),
+                sse!("pxor", "{a}", "{t}"),
+                sse!("pand", "{w23}", concat!("{", $a23, "}")),
+                sse!("pxor", "{a}", "{w23}"),
+                sse!("movdqu", concat!("xmmword ptr [{acc} + ", $off, "]"), "{a}"),
+            )
+        };
+    }
+
+    /// `lane_column!` for the last lane of the column, which uses up all four masks.
+    #[cfg(target_arch = "x86_64")]
+    macro_rules! lane_column_last {
+        ($off:literal, $b01:literal, $a01:literal, $b23:literal, $a23:literal) => {
+            concat!(
+                sse!("movdqu", "{a}", concat!("xmmword ptr [{acc} + ", $off, "]")),
+                sse!("pand", "{m01}", concat!("{", $b01, "}")),
+                sse!("pxor", "{a}", "{m01}"),
+                sse!("pand", "{w01}", concat!("{", $a01, "}")),
+                sse!("pxor", "{a}", "{w01}"),
+                sse!("pand", "{m23}", concat!("{", $b23, "}")),
+                sse!("pxor", "{a}", "{m23}"),
+                sse!("pand", "{w23}", concat!("{", $a23, "}")),
+                sse!("pxor", "{a}", "{w23}"),
+                sse!("movdqu", concat!("xmmword ptr [{acc} + ", $off, "]"), "{a}"),
+            )
+        };
+    }
+
+    /// The odd last limb of one column: `(m0 p0 + m2 p2, m1 p1 + m3 p3)`, its halves summed by a
+    /// swap, into the low half of the accumulator's limb (the masks used up).
+    macro_rules! half_column {
+        ($off:literal, $h01:literal, $h23:literal) => {
+            concat!(
+                sse!("pand", "{m01}", concat!("{", $h01, "}")),
+                sse!("pand", "{m23}", concat!("{", $h23, "}")),
+                sse!("pxor", "{m01}", "{m23}"),
+                sse!("pshufd", "{t}", "{m01}", "0x4e"),
+                sse!("pxor", "{m01}", "{t}"),
+                sse!("movq", "{a}", concat!("qword ptr [{acc} + ", $off, "]")),
+                sse!("pxor", "{a}", "{m01}"),
+                sse!("movq", concat!("qword ptr [{acc} + ", $off, "]"), "{a}"),
+            )
+        };
+    }
+
+    /// The tail of the loop over the columns: the accumulator `{sb}` bytes further, the next
+    /// masks.
+    macro_rules! columns_tail {
+        () => {
+            concat!("add {acc}, {sb}\n", "add {i}, 32\n", "jnz 2b\n")
+        };
+    }
+
+    /// One kernel of [`madd_columns`] from the template of its setup and of its loop over the
+    /// columns, and its xmm registers: `$name` for one target, and `$name2` for two targets with
+    /// the same multiples, the loop run again on the second's accumulator and masks (the products
+    /// of an entry of `P1` and of its transpose), which i686 reads from memory between the loops.
+    ///
+    /// # Safety
+    ///
+    /// `e` and `acc` (and `acc2`) point to the group's lanes in m-vectors of `L` limbs, `acc` (and
+    /// `acc2`) to the first of `n ≥ 1` m-vectors `S` apart, all valid for reads and writes, and
+    /// `fe` (and `fe2`) one past `n` masks.
+    macro_rules! kernel {
+        ($(#[$meta:meta])* $name:ident, $name2:ident,
+         [$($setup:tt)*], [$($column:tt)*], [$($reg:ident),*]) => {
+            $(#[$meta])*
+            #[inline(always)]
+            unsafe fn $name<const L: usize, const S: usize>(
+                acc: *mut u64,
+                e: *const u64,
+                fe: *const Masks,
+                n: usize,
+            ) {
+                // SAFETY: as the function's contract, `{i}` runs from `−32 n` to zero.
+                unsafe {
+                    asm!(
+                        sse!("movdqu", "{m01}", "xmmword ptr [{k}]"),
+                        $($setup)*
+                        $($column)*
+                        acc = inout(reg) acc => _,
+                        e = in(reg) e,
+                        fe = in(reg) fe,
+                        i = inout(reg) (32 * n).wrapping_neg() => _,
+                        k = in(reg) MSB2.as_ptr(),
+                        $($reg = out(xmm_reg) _,)*
+                        sb = const 8 * L * S,
+                        options(nostack),
+                    );
+                }
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            #[inline(always)]
+            unsafe fn $name2<const L: usize, const S: usize>(
+                acc: *mut u64,
+                acc2: *mut u64,
+                e: *const u64,
+                fe: *const Masks,
+                fe2: *const Masks,
+                n: usize,
+            ) {
+                // SAFETY: as the function's contract, `{i}` runs from `−32 n` to zero twice.
+                unsafe {
+                    asm!(
+                        sse!("movdqu", "{m01}", "xmmword ptr [{k}]"),
+                        $($setup)*
+                        $($column)*
+                        "mov {acc}, {acc2}",
+                        "mov {fe}, {fe2}",
+                        "mov {i}, {i2}",
+                        $($column)*
+                        acc = inout(reg) acc => _,
+                        acc2 = in(reg) acc2,
+                        e = in(reg) e,
+                        // written between the loops: an input the compiler would think unchanged
+                        fe = inout(reg) fe => _,
+                        fe2 = in(reg) fe2,
+                        i = inout(reg) (32 * n).wrapping_neg() => _,
+                        i2 = in(reg) (32 * n).wrapping_neg(),
+                        k = in(reg) MSB2.as_ptr(),
+                        $($reg = out(xmm_reg) _,)*
+                        sb = const 8 * L * S,
+                        options(nostack),
+                    );
+                }
+            }
+
+            #[cfg(target_arch = "x86")]
+            #[inline(always)]
+            unsafe fn $name2<const L: usize, const S: usize>(
+                acc: *mut u64,
+                acc2: *mut u64,
+                e: *const u64,
+                fe: *const Masks,
+                fe2: *const Masks,
+                n: usize,
+            ) {
+                let second = Second {
+                    msb: MSB2,
+                    acc: acc2,
+                    fe: fe2,
+                    i: (32 * n).wrapping_neg(),
+                };
+                // SAFETY: as the function's contract, `{i}` runs from `−32 n` to zero twice, and
+                // `{k}` points to `second`, which outlives the block.
+                unsafe {
+                    asm!(
+                        sse!("movdqu", "{m01}", "xmmword ptr [{k}]"),
+                        $($setup)*
+                        $($column)*
+                        "mov {acc}, dword ptr [{k} + {acc_at}]",
+                        "mov {fe}, dword ptr [{k} + {fe_at}]",
+                        "mov {i}, dword ptr [{k} + {i_at}]",
+                        $($column)*
+                        acc = inout(reg) acc => _,
+                        e = in(reg) e,
+                        // written between the loops: an input the compiler would think unchanged
+                        fe = inout(reg) fe => _,
+                        i = inout(reg) (32 * n).wrapping_neg() => _,
+                        k = in(reg) &raw const second,
+                        $($reg = out(xmm_reg) _,)*
+                        sb = const 8 * L * S,
+                        acc_at = const core::mem::offset_of!(Second, acc),
+                        fe_at = const core::mem::offset_of!(Second, fe),
+                        i_at = const core::mem::offset_of!(Second, i),
+                        options(nostack),
+                    );
+                }
+            }
+        };
+    }
+
+    /// The second target of i686's two-target kernels, after the masks of the high bits: x86-64's
+    /// keep it in three more general registers, eight in all, more than i686 has (seven at most,
+    /// fewer where LLVM keeps `esi` or `ebp`), so these read it between the loops through the
+    /// register that held the masks' address.
+    #[cfg(target_arch = "x86")]
+    #[repr(C)]
+    #[allow(dead_code, reason = "read by the assembly only")]
+    struct Second {
+        msb: [u64; 2],
+        acc: *mut u64,
+        fe: *const Masks,
+        i: usize,
+    }
+
+    kernel!(
+        /// `acc[j·S] += f_j · e` on one full lane (two limbs) of the m-vectors, for the `n` masks
+        /// `f_j` that end at `fe`, in eight registers (i686 has eight): the products of the masks
+        /// `(m0, m1)` first, then of `(m2, m3)`, each pair and its swap used up.
+        columns_1,
+        columns_1_two,
+        [lane_setup!(
+            sse!("movdqu", "{b01}", "xmmword ptr [{e}]"),
+            "b01",
+            "a01",
+            "b23",
+            "a23"
+        ),],
+        [
+            "2:",
+            sse!("movdqu", "{m01}", "xmmword ptr [{fe} + {i}]"),
+            sse!("pshufd", "{w01}", "{m01}", "0x4e"),
+            sse!("pand", "{m01}", "{b01}"),
+            sse!("pand", "{w01}", "{a01}"),
+            sse!("pxor", "{m01}", "{w01}"),
+            sse!("movdqu", "{t}", "xmmword ptr [{fe} + {i} + 16]"),
+            sse!("pshufd", "{w01}", "{t}", "0x4e"),
+            sse!("pand", "{t}", "{b23}"),
+            sse!("pand", "{w01}", "{a23}"),
+            sse!("pxor", "{t}", "{w01}"),
+            sse!("pxor", "{m01}", "{t}"),
+            sse!("movdqu", "{w23}", "xmmword ptr [{acc}]"),
+            sse!("pxor", "{w23}", "{m01}"),
+            sse!("movdqu", "xmmword ptr [{acc}]", "{w23}"),
+            columns_tail!(),
+        ],
+        [m01, w01, w23, t, b01, a01, b23, a23]
+    );
+
+    kernel!(
+        /// [`columns_1`] on the odd last limb, in the low half of the registers.
+        columns_half,
+        columns_half_two,
+        [half_setup!(
+            sse!("movq", "{h01}", "qword ptr [{e}]"),
+            "h01",
+            "h23"
+        ),],
+        [
+            "2:",
+            sse!("movdqu", "{m01}", "xmmword ptr [{fe} + {i}]"),
+            sse!("movdqu", "{m23}", "xmmword ptr [{fe} + {i} + 16]"),
+            half_column!("0", "h01", "h23"),
+            columns_tail!(),
+        ],
+        [m01, m23, w01, t, a, h01, h23]
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    kernel!(
+        /// [`columns_1`] on two full lanes, their prepared multiples in registers through the loop
+        /// and the swapped masks shared (x86-64's sixteen registers).
+        columns_2,
+        columns_2_two,
+        [
+            lane_setup!(
+                sse!("movdqu", "{b01_0}", "xmmword ptr [{e}]"),
+                "b01_0",
+                "a01_0",
+                "b23_0",
+                "a23_0"
+            ),
+            lane_setup!(
+                sse!("movdqu", "{b01_1}", "xmmword ptr [{e} + 16]"),
+                "b01_1",
+                "a01_1",
+                "b23_1",
+                "a23_1"
+            ),
+        ],
+        [
+            columns_head!(),
+            lane_column!("0", "b01_0", "a01_0", "b23_0", "a23_0"),
+            lane_column_last!("16", "b01_1", "a01_1", "b23_1", "a23_1"),
+            columns_tail!(),
+        ],
+        [
+            m01, m23, w01, w23, t, a, b01_0, a01_0, b23_0, a23_0, b01_1, a01_1, b23_1, a23_1
+        ]
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    kernel!(
+        /// [`columns_2`] and the odd last limb after the two lanes: all sixteen registers of
+        /// x86-64.
+        columns_2_half,
+        columns_2_half_two,
+        [
+            lane_setup!(
+                sse!("movdqu", "{b01_0}", "xmmword ptr [{e}]"),
+                "b01_0",
+                "a01_0",
+                "b23_0",
+                "a23_0"
+            ),
+            lane_setup!(
+                sse!("movdqu", "{b01_1}", "xmmword ptr [{e} + 16]"),
+                "b01_1",
+                "a01_1",
+                "b23_1",
+                "a23_1"
+            ),
+            half_setup!(sse!("movq", "{h01}", "qword ptr [{e} + 32]"), "h01", "h23"),
+        ],
+        [
+            columns_head!(),
+            lane_column!("0", "b01_0", "a01_0", "b23_0", "a23_0"),
+            lane_column_swapped_last!("16", "b01_1", "a01_1", "b23_1", "a23_1"),
+            half_column!("32", "h01", "h23"),
+            columns_tail!(),
+        ],
+        [
+            m01, m23, w01, w23, t, a, b01_0, a01_0, b23_0, a23_0, b01_1, a01_1, b23_1, a23_1, h01,
+            h23
+        ]
+    );
+
+    /// `super::madd_columns`: the lanes of the m-vectors in groups whose multiples stay in
+    /// registers through the loop over the columns, two full lanes and the odd limb at most on
+    /// x86-64, one lane on i686 (eight registers).
+    #[inline(always)]
+    pub(super) fn madd_columns<const L: usize, const S: usize>(
+        acc: &mut [[u64; L]],
+        e: &[u64; L],
+        f: &[Masks],
+    ) {
+        let n = f.len();
+        if n == 0 {
+            return;
+        }
+        assert!(acc.len() > (n - 1) * S, "the m-vectors S apart");
+        let a = acc.as_mut_ptr().cast::<u64>();
+        let e = e.as_ptr();
+        let fe = f.as_ptr_range().end;
+        let full = L / 2;
+        // SAFETY: the assertion keeps the `n` m-vectors `S` apart from `a` in `acc`, and each
+        // group's lanes lie in the `L` limbs of an m-vector: `2 lane + 2 ≤ L` for a full lane,
+        // `L − 1` for the odd limb, `2 (full − 2) + 5 = L` for the last group of x86-64.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let paired = paired_lanes::<L>();
+                let mut lane = 0;
+                while lane + 2 <= paired {
+                    columns_2::<L, S>(a.add(2 * lane), e.add(2 * lane), fe, n);
+                    lane += 2;
+                }
+                if lane < paired {
+                    columns_1::<L, S>(a.add(2 * lane), e.add(2 * lane), fe, n);
+                }
+                if paired < full {
+                    columns_2_half::<L, S>(a.add(2 * paired), e.add(2 * paired), fe, n);
+                } else if L % 2 == 1 {
+                    columns_half::<L, S>(a.add(L - 1), e.add(L - 1), fe, n);
+                }
+            }
+            #[cfg(target_arch = "x86")]
+            {
+                for lane in 0..full {
+                    columns_1::<L, S>(a.add(2 * lane), e.add(2 * lane), fe, n);
+                }
+                if L % 2 == 1 {
+                    columns_half::<L, S>(a.add(L - 1), e.add(L - 1), fe, n);
+                }
+            }
+        }
+    }
+
+    /// The full lanes of x86-64's groups of two (the rest: one lane, or two and the odd limb).
+    #[cfg(target_arch = "x86_64")]
+    const fn paired_lanes<const L: usize>() -> usize {
+        let full = L / 2;
+        if L % 2 == 1 && full >= 2 {
+            full - 2
+        } else {
+            full
+        }
+    }
+
+    /// `super::madd_columns_two`: each group's multiples prepared once for both targets.
+    #[inline(always)]
+    pub(super) fn madd_columns_two<const L: usize, const S: usize>(
+        acc: &mut [[u64; L]],
+        f: &[Masks],
+        acc2: &mut [[u64; L]],
+        f2: &[Masks],
+        e: &[u64; L],
+    ) {
+        #[cfg(target_arch = "x86")]
+        {
+            let n = f.len();
+            assert_eq!(n, f2.len(), "as many masks for both");
+            if n == 0 {
+                return;
+            }
+            assert!(acc.len() > (n - 1) * S, "the m-vectors S apart");
+            assert!(acc2.len() > (n - 1) * S, "the m-vectors S apart");
+            let (a, a2) = (
+                acc.as_mut_ptr().cast::<u64>(),
+                acc2.as_mut_ptr().cast::<u64>(),
+            );
+            let e = e.as_ptr();
+            let (fe, fe2) = (f.as_ptr_range().end, f2.as_ptr_range().end);
+            // SAFETY: as in `madd_columns`, for both targets.
+            unsafe {
+                for lane in 0..L / 2 {
+                    let o = 2 * lane;
+                    columns_1_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                }
+                if L % 2 == 1 {
+                    let o = L - 1;
+                    columns_half_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let n = f.len();
+            assert_eq!(n, f2.len(), "as many masks for both");
+            if n == 0 {
+                return;
+            }
+            assert!(acc.len() > (n - 1) * S, "the m-vectors S apart");
+            assert!(acc2.len() > (n - 1) * S, "the m-vectors S apart");
+            let (a, a2) = (
+                acc.as_mut_ptr().cast::<u64>(),
+                acc2.as_mut_ptr().cast::<u64>(),
+            );
+            let e = e.as_ptr();
+            let (fe, fe2) = (f.as_ptr_range().end, f2.as_ptr_range().end);
+            let full = L / 2;
+            let paired = paired_lanes::<L>();
+            // SAFETY: as in `madd_columns`, for both targets.
+            unsafe {
+                let mut lane = 0;
+                while lane + 2 <= paired {
+                    let o = 2 * lane;
+                    columns_2_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                    lane += 2;
+                }
+                if lane < paired {
+                    let o = 2 * lane;
+                    columns_1_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                }
+                if paired < full {
+                    let o = 2 * paired;
+                    columns_2_half_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                } else if L % 2 == 1 {
+                    let o = L - 1;
+                    columns_half_two::<L, S>(a.add(o), a2.add(o), e.add(o), fe, fe2, n);
+                }
+            }
+        }
+    }
+
+    /// The bytes `0x01` and then `0x0e`, sixteen of each, for [`column_madd`]'s `x ·` on bytes.
+    #[repr(C, align(16))]
+    struct ByteMasks([u8; 32]);
+
+    static BYTE_MASKS: ByteMasks = ByteMasks({
+        let mut b = [0x0eu8; 32];
+        let mut i = 0;
+        while i < 16 {
+            b[i] = 0x01;
+            i += 1;
+        }
+        b
+    });
+
+    /// `x · {c}` on sixteen elements a byte each, in place, `{t}` a scratch register: each byte
+    /// shifted up within its low nibble, the bit pushed out folded back as `x^4 = x + 1`.
+    macro_rules! times_x_bytes {
+        () => {
+            concat!(
+                sse!("movdqa", "{t}", "{c}"),
+                sse!("psrlw", "{t}", "3"),
+                sse!("pand", "{t}", "xmmword ptr [{kc}]"),
+                sse!("psllw", "{c}", "1"),
+                sse!("pand", "{c}", "xmmword ptr [{kc} + 16]"),
+                sse!("pxor", "{c}", "{t}"),
+                sse!("psllw", "{t}", "1"),
+                sse!("pxor", "{c}", "{t}"),
+            )
+        };
+    }
+
+    /// `{acc} = u · {c}` from the masks of `u`'s bits in `{m0}` to `{m3}`, `{c}` used up.
+    macro_rules! column_product {
+        () => {
+            concat!(
+                sse!("movdqa", "{acc}", "{m0}"),
+                sse!("pand", "{acc}", "{c}"),
+                times_x_bytes!(),
+                sse!("movdqa", "{tmp}", "{m1}"),
+                sse!("pand", "{tmp}", "{c}"),
+                sse!("pxor", "{acc}", "{tmp}"),
+                times_x_bytes!(),
+                sse!("movdqa", "{tmp}", "{m2}"),
+                sse!("pand", "{tmp}", "{c}"),
+                sse!("pxor", "{acc}", "{tmp}"),
+                times_x_bytes!(),
+                sse!("movdqa", "{tmp}", "{m3}"),
+                sse!("pand", "{tmp}", "{c}"),
+                sse!("pxor", "{acc}", "{tmp}"),
+            )
+        };
+    }
+
+    /// `super::column_madd`: sixteen rows a register, the last register's rows from `rows` on
+    /// masked out. In eight registers, for i686.
+    pub(super) fn column_madd(t: &mut [u8], dst: usize, src: usize, rows: usize, u: u8) {
+        if rows == 0 {
+            return;
+        }
+        let (full, rem) = (rows / 16, rows % 16);
+        let end = 16 * full + 16;
+        assert!(
+            dst + end <= t.len() && src + end <= t.len(),
+            "whole registers in `t`"
+        );
+        let c = Masks::new(u);
+        let last: u128 = (1u128 << (8 * rem)) - 1;
+        // the masks of the bits of u, each in both halves of a register, and of the last rows
+        let b: [u64; 10] = [
+            c.0[0],
+            c.0[0],
+            c.0[1],
+            c.0[1],
+            c.0[2],
+            c.0[2],
+            c.0[3],
+            c.0[3],
+            last as u64,
+            (last >> 64) as u64,
+        ];
+        let base = t.as_mut_ptr();
+        // SAFETY: the assertion keeps the `full + 1` registers from `dst` and from `src` in `t`.
+        // The two may be the same, as each register of the column is read before the same one of
+        // `dst` is written.
+        unsafe {
+            asm!(
+                sse!("movdqu", "{m0}", "xmmword ptr [{b}]"),
+                sse!("movdqu", "{m1}", "xmmword ptr [{b} + 16]"),
+                sse!("movdqu", "{m2}", "xmmword ptr [{b} + 32]"),
+                sse!("movdqu", "{m3}", "xmmword ptr [{b} + 48]"),
+                "test {n}, {n}",
+                "jz 3f",
+                "2:",
+                sse!("movdqu", "{c}", "xmmword ptr [{s}]"),
+                column_product!(),
+                sse!("movdqu", "{t}", "xmmword ptr [{d}]"),
+                sse!("pxor", "{t}", "{acc}"),
+                sse!("movdqu", "xmmword ptr [{d}]", "{t}"),
+                "add {s}, 16",
+                "add {d}, 16",
+                "dec {n}",
+                "jnz 2b",
+                "3:",
+                sse!("movdqu", "{c}", "xmmword ptr [{s}]"),
+                column_product!(),
+                sse!("movdqu", "{t}", "xmmword ptr [{b} + 64]"),
+                sse!("pand", "{acc}", "{t}"),
+                sse!("movdqu", "{t}", "xmmword ptr [{d}]"),
+                sse!("pxor", "{t}", "{acc}"),
+                sse!("movdqu", "xmmword ptr [{d}]", "{t}"),
+                d = inout(reg) base.add(dst) => _,
+                s = inout(reg) base.add(src).cast_const() => _,
+                n = inout(reg) full => _,
+                b = in(reg) b.as_ptr(),
+                kc = in(reg) BYTE_MASKS.0.as_ptr(),
+                m0 = out(xmm_reg) _,
+                m1 = out(xmm_reg) _,
+                m2 = out(xmm_reg) _,
+                m3 = out(xmm_reg) _,
+                c = out(xmm_reg) _,
+                t = out(xmm_reg) _,
+                acc = out(xmm_reg) _,
+                tmp = out(xmm_reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    /// The bytes `0x0f`, for [`decode_blocks`].
+    static LOW_NIBBLES: [u8; 16] = [0x0f; 16];
+
+    /// `super::decode` on the whole groups of sixteen bytes of `bytes` into `out` (two nibbles a
+    /// byte, the low one first): the nibbles masked out of each byte and its copy shifted down
+    /// (`PSRLW`, `PAND`), interleaved by `PUNPCKLBW` and `PUNPCKHBW`. Returns the bytes done.
+    pub(super) fn decode_blocks(bytes: &[u8], out: &mut [u8]) -> usize {
+        let blocks = bytes.len() / 16;
+        assert!(out.len() >= 32 * blocks, "two nibbles a byte");
+        if blocks == 0 {
+            return 0;
+        }
+        // SAFETY: the loop reads the `blocks` groups of sixteen bytes of `bytes` and writes as
+        // many groups of 32 of `out`, in bounds by the assertion.
+        unsafe {
+            asm!(
+                sse!("movdqu", "{m}", "xmmword ptr [{k}]"),
+                "2:",
+                sse!("movdqu", "{x}", "xmmword ptr [{s}]"),
+                sse!("movdqa", "{h}", "{x}"),
+                sse!("psrlw", "{h}", "4"),
+                sse!("pand", "{x}", "{m}"),
+                sse!("pand", "{h}", "{m}"),
+                sse!("movdqa", "{t}", "{x}"),
+                sse!("punpcklbw", "{t}", "{h}"),
+                sse!("punpckhbw", "{x}", "{h}"),
+                sse!("movdqu", "xmmword ptr [{d}]", "{t}"),
+                sse!("movdqu", "xmmword ptr [{d} + 16]", "{x}"),
+                "add {s}, 16",
+                "add {d}, 32",
+                "dec {n}",
+                "jnz 2b",
+                s = inout(reg) bytes.as_ptr() => _,
+                d = inout(reg) out.as_mut_ptr() => _,
+                n = inout(reg) blocks => _,
+                k = in(reg) LOW_NIBBLES.as_ptr(),
+                m = out(xmm_reg) _,
+                x = out(xmm_reg) _,
+                h = out(xmm_reg) _,
+                t = out(xmm_reg) _,
+                options(nostack),
+            );
+        }
+        16 * blocks
+    }
+
+    /// The words `0x00ff`, for [`pack_nibbles`].
+    static LOW_BYTES: [u16; 8] = [0x00ff; 8];
+
+    /// The inverse of [`decode_blocks`]: the whole groups of 32 elements of `nibbles` (one a byte,
+    /// below 16) into 16 bytes of `out` each, two to a byte, the first in the low nibble: each pair
+    /// of bytes as a word ORed with itself shifted down by 4 (`PSRLW`, `POR`), its low byte kept
+    /// (`PAND`) and the words of two registers packed to bytes (`PACKUSWB`). Returns the elements
+    /// done.
+    pub(super) fn pack_nibbles(nibbles: &[u8], out: &mut [u8]) -> usize {
+        let blocks = nibbles.len() / 32;
+        assert!(out.len() >= 16 * blocks, "two elements a byte");
+        if blocks == 0 {
+            return 0;
+        }
+        // SAFETY: the loop reads the `blocks` groups of 32 bytes of `nibbles` and writes as many
+        // groups of 16 of `out`, in bounds by the assertion.
+        unsafe {
+            asm!(
+                sse!("movdqu", "{m}", "xmmword ptr [{k}]"),
+                "2:",
+                sse!("movdqu", "{x}", "xmmword ptr [{s}]"),
+                sse!("movdqu", "{y}", "xmmword ptr [{s} + 16]"),
+                sse!("movdqa", "{t}", "{x}"),
+                sse!("psrlw", "{t}", "4"),
+                sse!("por", "{x}", "{t}"),
+                sse!("pand", "{x}", "{m}"),
+                sse!("movdqa", "{t}", "{y}"),
+                sse!("psrlw", "{t}", "4"),
+                sse!("por", "{y}", "{t}"),
+                sse!("pand", "{y}", "{m}"),
+                sse!("packuswb", "{x}", "{y}"),
+                sse!("movdqu", "xmmword ptr [{d}]", "{x}"),
+                "add {s}, 32",
+                "add {d}, 16",
+                "dec {n}",
+                "jnz 2b",
+                s = inout(reg) nibbles.as_ptr() => _,
+                d = inout(reg) out.as_mut_ptr() => _,
+                n = inout(reg) blocks => _,
+                k = in(reg) LOW_BYTES.as_ptr(),
+                m = out(xmm_reg) _,
+                x = out(xmm_reg) _,
+                y = out(xmm_reg) _,
+                t = out(xmm_reg) _,
+                options(nostack),
+            );
+        }
+        32 * blocks
+    }
+
+    /// `super::xor_masked`: `mask` in both halves of a register (`MOVQ`, `PSHUFD`), then each pair
+    /// of limbs of `src` ANDed with it and XORed into `acc`, the odd limb in the low half.
+    #[inline(always)]
+    pub(super) fn xor_masked<const L: usize>(acc: &mut [u64; L], src: &[u64; L], mask: u64) {
+        let mask = [mask];
+        // SAFETY: the loop reads the pairs of limbs of `src` and reads and writes those of `acc`,
+        // then the last limb of each when `L` is odd. The mask is one word.
+        unsafe {
+            asm!(
+                sse!("movq", "{m}", "qword ptr [{k}]"),
+                sse!("pshufd", "{m}", "{m}", "0x44"),
+                "mov {n}, {pairs}",
+                "test {n}, {n}",
+                "jz 3f",
+                "2:",
+                sse!("movdqu", "{t0}", "xmmword ptr [{s}]"),
+                sse!("pand", "{t0}", "{m}"),
+                sse!("movdqu", "{t1}", "xmmword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movdqu", "xmmword ptr [{a}]", "{t0}"),
+                "add {s}, 16",
+                "add {a}, 16",
+                "dec {n}",
+                "jnz 2b",
+                "3:",
+                "mov {n}, {odd}",
+                "test {n}, {n}",
+                "jz 4f",
+                sse!("movq", "{t0}", "qword ptr [{s}]"),
+                sse!("pand", "{t0}", "{m}"),
+                sse!("movq", "{t1}", "qword ptr [{a}]"),
+                sse!("pxor", "{t0}", "{t1}"),
+                sse!("movq", "qword ptr [{a}]", "{t0}"),
+                "4:",
+                a = inout(reg) acc.as_mut_ptr() => _,
+                s = inout(reg) src.as_ptr() => _,
+                k = in(reg) mask.as_ptr(),
+                n = out(reg) _,
+                m = out(xmm_reg) _,
+                t0 = out(xmm_reg) _,
+                t1 = out(xmm_reg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                options(nostack),
+            );
+        }
+    }
+
+    /// `super::x_powers_in_place`: the multiples of the first row of `p` into the others, two
+    /// limbs at a time.
+    #[inline(always)]
+    pub(super) fn x_powers_in_place<const L: usize>(p: &mut [[u64; L]; 4]) {
+        // SAFETY: as in `x_powers`, `{e}` and `{o}` the same address: each pair of limbs of the
+        // first row is read before the same pair of the four rows is written.
+        unsafe {
+            let o = p.as_mut_ptr().cast::<u64>();
+            asm!(
+                sse!("movdqu", "{msb}", "xmmword ptr [{k}]"),
+                "mov {n}, {pairs}",
+                "test {n}, {n}",
+                "jz 3f",
+                "2:",
+                sse!("movdqu", "{s}", "xmmword ptr [{o}]"),
+                times_x!(),
+                sse!("movdqu", "xmmword ptr [{o} + {s1}]", "{s}"),
+                times_x!(),
+                sse!("movdqu", "xmmword ptr [{o} + {s2}]", "{s}"),
+                times_x!(),
+                sse!("movdqu", "xmmword ptr [{o} + {s3}]", "{s}"),
+                "add {o}, 16",
+                "dec {n}",
+                "jnz 2b",
+                "3:",
+                "mov {n}, {odd}",
+                "test {n}, {n}",
+                "jz 4f",
+                sse!("movq", "{s}", "qword ptr [{o}]"),
+                times_x!(),
+                sse!("movq", "qword ptr [{o} + {s1}]", "{s}"),
+                times_x!(),
+                sse!("movq", "qword ptr [{o} + {s2}]", "{s}"),
+                times_x!(),
+                sse!("movq", "qword ptr [{o} + {s3}]", "{s}"),
+                "4:",
+                o = inout(reg) o => _,
+                k = in(reg) MSB2.as_ptr(),
+                n = out(reg) _,
+                msb = out(xmm_reg) _,
+                s = out(xmm_reg) _,
+                t = out(xmm_reg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                s1 = const 8 * L,
+                s2 = const 16 * L,
+                s3 = const 24 * L,
+                options(nostack),
+            );
+        }
+    }
+}
+
+/// AArch64 with NEON, but for `--cfg quadric_mayo_backend="portable"`: the same three, two limbs
+/// to a 128-bit register, the odd limb in the low half, as assembly whose every instruction DIT
+/// covers (`LDR`, `LDUR`, `STR`, `STUR` of SIMD registers, `LD1R`, `AND`, `EOR`, `SHL`, `USHR`, and
+/// `MOV`, `ADD`, `SUBS` and branches on the constant counts). Where LLVM vectorized these loops
+/// itself, as in signing, it moved limbs between vector and general registers with `FMOV`, which
+/// DIT does not cover.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    not(quadric_mayo_backend = "portable")
+))]
+mod a64 {
+    use core::arch::asm;
+    use core::mem::MaybeUninit;
+
+    use super::{MSB, Masks};
+
+    /// The high bit of each nibble in both halves of a register.
+    static MSB2: [u64; 2] = [MSB, MSB];
+
+    /// `x · s` on the register `{s}`, `{t}` a scratch register: as `super::times_x`.
+    macro_rules! times_x {
+        () => {
+            concat!(
+                "and {t:v}.16b, {s:v}.16b, {msb:v}.16b\n",
+                "eor {s:v}.16b, {s:v}.16b, {t:v}.16b\n",
+                "shl {s:v}.2d, {s:v}.2d, #1\n",
+                "ushr {t:v}.2d, {t:v}.2d, #3\n",
+                "eor {s:v}.16b, {s:v}.16b, {t:v}.16b\n",
+                "shl {t:v}.2d, {t:v}.2d, #1\n",
+                "eor {s:v}.16b, {s:v}.16b, {t:v}.16b\n",
+            )
+        };
+    }
+
+    /// `super::x_powers`.
+    #[inline(always)]
+    pub(super) fn x_powers<const L: usize>(e: &[u64; L]) -> [[u64; L]; 4] {
+        let mut out = MaybeUninit::<[[u64; L]; 4]>::uninit();
+        // SAFETY: the loop reads the `L / 2` pairs of limbs of `e` and writes those of the four
+        // rows of `out`, `8 L` bytes apart, and the tail the last limb of each when `L` is odd:
+        // every limb of `out` is written, so it is initialized after.
+        unsafe {
+            asm!(
+                "ldr {msb:q}, [{k}]",
+                "mov {n}, #{pairs}",
+                "cbz {n}, 3f",
+                "2:",
+                "ldr {s:q}, [{e}]",
+                "str {s:q}, [{o}]",
+                times_x!(),
+                "stur {s:q}, [{o}, #{s1}]",
+                times_x!(),
+                "stur {s:q}, [{o}, #{s2}]",
+                times_x!(),
+                "stur {s:q}, [{o}, #{s3}]",
+                "add {e}, {e}, #16",
+                "add {o}, {o}, #16",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                "3:",
+                "mov {n}, #{odd}",
+                "cbz {n}, 4f",
+                "ldr {s:d}, [{e}]",
+                "str {s:d}, [{o}]",
+                times_x!(),
+                "stur {s:d}, [{o}, #{s1}]",
+                times_x!(),
+                "stur {s:d}, [{o}, #{s2}]",
+                times_x!(),
+                "stur {s:d}, [{o}, #{s3}]",
+                "4:",
+                e = inout(reg) e.as_ptr() => _,
+                o = inout(reg) out.as_mut_ptr().cast::<u64>() => _,
+                k = in(reg) MSB2.as_ptr(),
+                n = out(reg) _,
+                msb = out(vreg) _,
+                s = out(vreg) _,
+                t = out(vreg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                s1 = const 8 * L,
+                s2 = const 16 * L,
+                s3 = const 24 * L,
+                options(nostack),
+            );
+            out.assume_init()
+        }
+    }
+
+    /// `super::madd_masked`.
+    #[inline(always)]
+    pub(super) fn madd_masked<const L: usize>(
+        acc: &mut [u64; L],
+        powers: &[[u64; L]; 4],
+        c: &Masks,
+    ) {
+        // SAFETY: the masks are the four words of `c`, and the loop reads the pairs of limbs of
+        // the four rows of `powers`, `8 L` bytes apart, and reads and writes those of `acc`, then
+        // the last limb of each when `L` is odd.
+        unsafe {
+            asm!(
+                "ld1r {{{m0:v}.2d}}, [{c}], #8",
+                "ld1r {{{m1:v}.2d}}, [{c}], #8",
+                "ld1r {{{m2:v}.2d}}, [{c}], #8",
+                "ld1r {{{m3:v}.2d}}, [{c}]",
+                "mov {n}, #{pairs}",
+                "cbz {n}, 3f",
+                "2:",
+                "ldr {t0:q}, [{p}]",
+                "and {t0:v}.16b, {t0:v}.16b, {m0:v}.16b",
+                "ldur {t1:q}, [{p}, #{s1}]",
+                "and {t1:v}.16b, {t1:v}.16b, {m1:v}.16b",
+                "eor {t0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+                "ldur {t1:q}, [{p}, #{s2}]",
+                "and {t1:v}.16b, {t1:v}.16b, {m2:v}.16b",
+                "eor {t0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+                "ldur {t1:q}, [{p}, #{s3}]",
+                "and {t1:v}.16b, {t1:v}.16b, {m3:v}.16b",
+                "eor {t0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+                "ldr {t1:q}, [{a}]",
+                "eor {t0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+                "str {t0:q}, [{a}]",
+                "add {p}, {p}, #16",
+                "add {a}, {a}, #16",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                "3:",
+                "mov {n}, #{odd}",
+                "cbz {n}, 4f",
+                "ldr {t0:d}, [{p}]",
+                "and {t0:v}.8b, {t0:v}.8b, {m0:v}.8b",
+                "ldur {t1:d}, [{p}, #{s1}]",
+                "and {t1:v}.8b, {t1:v}.8b, {m1:v}.8b",
+                "eor {t0:v}.8b, {t0:v}.8b, {t1:v}.8b",
+                "ldur {t1:d}, [{p}, #{s2}]",
+                "and {t1:v}.8b, {t1:v}.8b, {m2:v}.8b",
+                "eor {t0:v}.8b, {t0:v}.8b, {t1:v}.8b",
+                "ldur {t1:d}, [{p}, #{s3}]",
+                "and {t1:v}.8b, {t1:v}.8b, {m3:v}.8b",
+                "eor {t0:v}.8b, {t0:v}.8b, {t1:v}.8b",
+                "ldr {t1:d}, [{a}]",
+                "eor {t0:v}.8b, {t0:v}.8b, {t1:v}.8b",
+                "str {t0:d}, [{a}]",
+                "4:",
+                a = inout(reg) acc.as_mut_ptr() => _,
+                p = inout(reg) powers.as_ptr().cast::<u64>() => _,
+                c = inout(reg) c.0.as_ptr() => _,
+                n = out(reg) _,
+                m0 = out(vreg) _,
+                m1 = out(vreg) _,
+                m2 = out(vreg) _,
+                m3 = out(vreg) _,
+                t0 = out(vreg) _,
+                t1 = out(vreg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                s1 = const 8 * L,
+                s2 = const 16 * L,
+                s3 = const 24 * L,
+                options(nostack),
+            );
+        }
+    }
+
+    /// `super::add`.
+    #[inline(always)]
+    pub(super) fn add<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+        // SAFETY: the loop reads the pairs of limbs of `src` and reads and writes those of
+        // `acc`, then the last limb of each when `L` is odd.
+        unsafe {
+            asm!(
+                "mov {n}, #{pairs}",
+                "cbz {n}, 3f",
+                "2:",
+                "ldr {t0:q}, [{s}]",
+                "ldr {t1:q}, [{a}]",
+                "eor {t0:v}.16b, {t0:v}.16b, {t1:v}.16b",
+                "str {t0:q}, [{a}]",
+                "add {s}, {s}, #16",
+                "add {a}, {a}, #16",
+                "subs {n}, {n}, #1",
+                "b.ne 2b",
+                "3:",
+                "mov {n}, #{odd}",
+                "cbz {n}, 4f",
+                "ldr {t0:d}, [{s}]",
+                "ldr {t1:d}, [{a}]",
+                "eor {t0:v}.8b, {t0:v}.8b, {t1:v}.8b",
+                "str {t0:d}, [{a}]",
+                "4:",
+                a = inout(reg) acc.as_mut_ptr() => _,
+                s = inout(reg) src.as_ptr() => _,
+                n = out(reg) _,
+                t0 = out(vreg) _,
+                t1 = out(vreg) _,
+                pairs = const L / 2,
+                odd = const L % 2,
+                options(nostack),
+            );
+        }
+    }
+}
+
+/// 32-bit x86 (i686): the multiples by the powers of `x`, the masked sums of the products and the
+/// sums of m-vectors on the two 32-bit halves of each limb, each half through an empty `asm!`
+/// before and after each operation. On whole limbs [`opaque`] joins its two registers into a
+/// 64-bit value, and LLVM built the limbs that these functions store from such pairs in SSE2
+/// registers (`UNPCKLPS`). The operations act within nibbles, so on the halves as on the limb.
+#[cfg(all(
+    target_arch = "x86",
+    any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+))]
+mod halves {
+    use super::Masks;
+
+    /// `x` through an empty `asm!`, in a general register.
+    #[inline(always)]
+    fn opaque32(x: u32) -> u32 {
+        let mut x = x;
+        // SAFETY: a template of a comment only, which reads and writes the one register and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        x
+    }
+
+    /// The halves of a limb, the low one first (x86 is little-endian).
+    #[inline(always)]
+    fn of(x: &u64) -> &[u32; 2] {
+        // SAFETY: `[u32; 2]` has the size of `u64` and no larger alignment, and every bit
+        // pattern is valid for both.
+        unsafe { &*core::ptr::from_ref(x).cast::<[u32; 2]>() }
+    }
+
+    /// [`of`], to write.
+    #[inline(always)]
+    fn of_mut(x: &mut u64) -> &mut [u32; 2] {
+        // SAFETY: as in `of`, the borrow exclusive.
+        unsafe { &mut *core::ptr::from_mut(x).cast::<[u32; 2]>() }
+    }
+
+    /// `super::times_x` on a half.
+    #[inline(always)]
+    fn times_x(s: u32) -> u32 {
+        let s = opaque32(s);
+        let t = s & 0x8888_8888;
+        let u = t >> 3;
+        opaque32(((s ^ t) << 1) ^ u ^ (u << 1))
+    }
+
+    /// `super::x_powers` on halves.
+    #[inline(always)]
+    pub(super) fn x_powers<const L: usize>(e: &[u64; L]) -> [[u64; L]; 4] {
+        let mut p = [*e; 4];
+        for b in 1..4 {
+            let (done, rest) = p.split_at_mut(b);
+            for (out, prev) in rest[0].iter_mut().zip(&done[b - 1]) {
+                let (out, prev) = (of_mut(out), of(prev));
+                out[0] = times_x(prev[0]);
+                out[1] = times_x(prev[1]);
+            }
+        }
+        p
+    }
+
+    /// `super::add` on halves.
+    #[inline(always)]
+    pub(super) fn add<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+        for (a, s) in acc.iter_mut().zip(src) {
+            for (ah, &sh) in of_mut(a).iter_mut().zip(of(s)) {
+                *ah = opaque32(opaque32(*ah) ^ opaque32(sh));
+            }
+        }
+    }
+
+    /// `super::madd_masked` on halves.
+    #[inline(always)]
+    pub(super) fn madd_masked<const L: usize>(
+        acc: &mut [u64; L],
+        powers: &[[u64; L]; 4],
+        c: &Masks,
+    ) {
+        for (l, a) in acc.iter_mut().enumerate() {
+            for (h, ah) in of_mut(a).iter_mut().enumerate() {
+                let product = |b: usize| opaque32(opaque32(of(&powers[b][l])[h]) & of(&c.0[b])[h]);
+                *ah = opaque32(*ah ^ product(0) ^ product(1) ^ product(2) ^ product(3));
+            }
+        }
     }
 }
 
@@ -132,6 +1631,7 @@ impl Masks {
 /// nibble folded back as `x^4 = x + 1`.
 #[inline(always)]
 fn times_x(s: u64) -> u64 {
+    let s = opaque(s);
     let t = s & MSB;
     let u = t >> 3;
     ((s ^ t) << 1) ^ u ^ (u << 1)
@@ -153,24 +1653,228 @@ pub(crate) fn mul_limb_masked(powers: &[u64; 4], c: &Masks) -> u64 {
 }
 
 /// `e`, `x·e`, `x²·e` and `x³·e`, for [`madd_masked`]: computed once for an m-vector that many
-/// scalars multiply.
+/// scalars multiply. With SSE2 the products use [`madd_columns`] and [`x_powers_in_place`].
+#[cfg_attr(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable"),
+        not(test)
+    ),
+    allow(dead_code)
+)]
 #[inline(always)]
 pub(crate) fn x_powers<const L: usize>(e: &[u64; L]) -> [[u64; L]; 4] {
-    let x1 = e.map(times_x);
-    let x2 = x1.map(times_x);
-    let x3 = x2.map(times_x);
-    [*e, x1, x2, x3]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    {
+        let mut p = [*e, [0; L], [0; L], [0; L]];
+        sse2::x_powers_in_place(&mut p);
+        p
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    {
+        a64::x_powers(e)
+    }
+    #[cfg(all(
+        target_arch = "x86",
+        any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+    ))]
+    {
+        halves::x_powers(e)
+    }
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "x86",
+            any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        )
+    )))]
+    {
+        let x1 = e.map(times_x);
+        let x2 = x1.map(times_x);
+        let x3 = x2.map(times_x);
+        [*e, x1, x2, x3]
+    }
 }
 
 /// `acc += c · e` from the multiples of `e` by the powers of `x` and the masks of `c`:
 /// $`c \cdot e = \sum_b c_b x^b e`$.
 #[inline(always)]
 pub(crate) fn madd_masked<const L: usize>(acc: &mut [u64; L], powers: &[[u64; L]; 4], c: &Masks) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    sse2::madd_masked(acc, powers, c);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    a64::madd_masked(acc, powers, c);
+    #[cfg(all(
+        target_arch = "x86",
+        any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+    ))]
+    halves::madd_masked(acc, powers, c);
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "x86",
+            any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        )
+    )))]
     for (l, a) in acc.iter_mut().enumerate() {
-        *a ^= (powers[0][l] & c.0[0])
-            ^ (powers[1][l] & c.0[1])
-            ^ (powers[2][l] & c.0[2])
-            ^ (powers[3][l] & c.0[3]);
+        *a = opaque(
+            *a ^ (powers[0][l] & c.0[0])
+                ^ (powers[1][l] & c.0[1])
+                ^ (powers[2][l] & c.0[2])
+                ^ (powers[3][l] & c.0[3]),
+        );
+    }
+}
+
+/// `acc[j·S] += f_j · e` for the scalars `f_j` of `f`, `acc` holding at least `(n − 1) S + 1`
+/// m-vectors for `n` of them: [`x_powers`] of `e` once and [`madd_masked`] for each, the loops of
+/// the products of matrices of scalars by matrices of m-vectors. With SSE2 one assembly loop over
+/// the scalars for each group of lanes, the multiples held in registers.
+#[inline(always)]
+pub(crate) fn madd_columns<const L: usize, const S: usize>(
+    acc: &mut [[u64; L]],
+    e: &[u64; L],
+    f: &[Masks],
+) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    sse2::madd_columns::<L, S>(acc, e, f);
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    )))]
+    {
+        assert!(
+            f.is_empty() || acc.len() > (f.len() - 1) * S,
+            "the m-vectors S apart"
+        );
+        let e = x_powers(e);
+        for (j, c) in f.iter().enumerate() {
+            madd_masked(&mut acc[j * S], &e, c);
+        }
+    }
+}
+
+/// [`madd_columns`] of one `e` into two targets, `acc` with the scalars of `f` and `acc2` with
+/// those of `f2` (as many): the products of an entry of `P1` and of its transpose. With SSE2 the
+/// multiples of `e` are prepared once for both.
+#[inline(always)]
+pub(crate) fn madd_columns_two<const L: usize, const S: usize>(
+    acc: &mut [[u64; L]],
+    f: &[Masks],
+    acc2: &mut [[u64; L]],
+    f2: &[Masks],
+    e: &[u64; L],
+) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    sse2::madd_columns_two::<L, S>(acc, f, acc2, f2, e);
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    )))]
+    {
+        madd_columns::<L, S>(acc, e, f);
+        madd_columns::<L, S>(acc2, e, f2);
+    }
+}
+
+/// `t[dst + r] += u · t[src + r]` for the rows `r < rows` of two columns of a system, one element
+/// a byte, in a buffer that holds whole registers of both from `dst` and from `src` (`dst` and
+/// `src` may be the same): sixteen rows a register on x86 with SSE2, for the back substitution.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_mayo_backend = "portable")
+))]
+#[inline(always)]
+pub(crate) fn column_madd(t: &mut [u8], dst: usize, src: usize, rows: usize, u: u8) {
+    sse2::column_madd(t, dst, src, rows, u);
+}
+
+/// `acc ^= mask & src` for m-vectors or rows of limbs, with `mask` 0 or all ones: two limbs to a
+/// register on x86 with SSE2, for the echelon form's search of the pivot row.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_mayo_backend = "portable")
+))]
+#[inline(always)]
+pub(crate) fn xor_masked<const L: usize>(acc: &mut [u64; L], src: &[u64; L], mask: u64) {
+    sse2::xor_masked(acc, src, mask);
+}
+
+/// [`encode`]'s packing of elements two to a byte for whole groups of 32 (x86 with SSE2), the rest
+/// left to the caller: returns the elements done.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2",
+    not(quadric_mayo_backend = "portable")
+))]
+#[inline(always)]
+pub(crate) fn pack_nibbles(nibbles: &[u8], out: &mut [u8]) -> usize {
+    sse2::pack_nibbles(nibbles, out)
+}
+
+/// The rows of `p` after its first: `x`, `x²` and `x³` times the first, as [`x_powers`].
+#[inline(always)]
+pub(crate) fn x_powers_in_place<const L: usize>(p: &mut [[u64; L]; 4]) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    sse2::x_powers_in_place(p);
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    )))]
+    {
+        *p = x_powers(&p[0]);
     }
 }
 
@@ -186,6 +1890,47 @@ pub(crate) fn madd<const L: usize>(acc: &mut [u64; L], src: &[u64; L], c: &Mults
 /// `acc += src` for m-vectors (`m_vec_add`).
 #[inline(always)]
 pub(crate) fn add<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    sse2::add(acc, src);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    a64::add(acc, src);
+    #[cfg(all(
+        target_arch = "x86",
+        any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+    ))]
+    halves::add(acc, src);
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2",
+            not(quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "x86",
+            any(not(target_feature = "sse2"), quadric_mayo_backend = "portable")
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        )
+    )))]
+    for (a, &s) in acc.iter_mut().zip(src) {
+        *a = opaque(*a ^ s);
+    }
+}
+
+/// [`add`] for public m-vectors, without [`opaque`], so that LLVM may vectorize it (verification).
+#[inline(always)]
+pub(crate) fn add_public<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
     for (a, &s) in acc.iter_mut().zip(src) {
         *a ^= s;
     }
@@ -253,8 +1998,40 @@ pub(crate) fn multiply_bins<const L: usize>(bins: &mut [[u64; L]; 16]) -> [u64; 
 
 /// `Decode_vec`: the first `out.len()` nibbles of `bytes`, the low nibble of each byte first.
 pub(crate) fn decode(bytes: &[u8], out: &mut [u8]) {
-    // pairs of elements from whole bytes, a loop that LLVM vectorizes (one byte, its two nibbles
-    // at a time, it ran at about 5 cycles a byte on Zen 3)
+    // pairs of elements from whole bytes, one byte and its two nibbles at a time: a loop that LLVM
+    // vectorizes elsewhere, and that `opaque` keeps scalar on x86, where SSE2 assembly takes the
+    // whole groups of sixteen bytes first
+    let (pairs, last) = out.as_chunks_mut::<2>();
+    let n = pairs.len().min(bytes.len());
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    let done = sse2::decode_blocks(&bytes[..n], pairs[..n].as_flattened_mut());
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_mayo_backend = "portable")
+    )))]
+    let done = 0;
+    for (pair, &byte) in pairs[done..n].iter_mut().zip(&bytes[done..n]) {
+        // through `opaque` on x86: with VBMI, LLVM made this loop `VPERMT2B`. On AArch64 its
+        // vector code keeps to instructions that DIT covers (`tools/doit --aarch64`)
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        let b = opaque(u64::from(byte));
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+        let b = u64::from(byte);
+        *pair = [(b & 0xf) as u8, (b >> 4) as u8];
+    }
+    if let [e] = last {
+        *e = bytes[pairs.len()] & 0xf;
+    }
+}
+
+/// [`decode`] for public bytes (a signature, `t`), without [`opaque`], so that LLVM may vectorize
+/// it.
+pub(crate) fn decode_public(bytes: &[u8], out: &mut [u8]) {
     let (pairs, last) = out.as_chunks_mut::<2>();
     for (pair, &byte) in pairs.iter_mut().zip(bytes) {
         *pair = [byte & 0xf, byte >> 4];
@@ -346,6 +2123,12 @@ pub(crate) fn pack_m_vecs<const L: usize, const MB: usize>(limbs: &[[u64; L]], o
 /// Element `j` of an m-vector or of a packed row.
 #[inline(always)]
 pub(crate) fn element(limbs: &[u64], j: usize) -> u8 {
+    (opaque(limbs[j / 16] >> (4 * (j % 16))) & 0xf) as u8
+}
+
+/// [`element`] of public limbs, without [`opaque`].
+#[inline(always)]
+pub(crate) fn element_public(limbs: &[u64], j: usize) -> u8 {
     ((limbs[j / 16] >> (4 * (j % 16))) & 0xf) as u8
 }
 
@@ -368,6 +2151,21 @@ mod tests {
             }
         }
         p as u8
+    }
+
+    /// The decoding of secret nibbles (SSE2 assembly on x86 for whole groups of sixteen bytes)
+    /// against that of public ones, for every length of output around those groups.
+    #[test]
+    fn decode_agrees_with_decode_public() {
+        let bytes: Vec<u8> = (0..80u32)
+            .map(|i| (i.wrapping_mul(0x9e) ^ (i >> 3)) as u8)
+            .collect();
+        for n in 0..=2 * bytes.len() {
+            let (mut a, mut b) = (vec![0xa5u8; n], vec![0x5au8; n]);
+            decode(&bytes, &mut a);
+            decode_public(&bytes, &mut b);
+            assert_eq!(a, b, "{n} nibbles");
+        }
     }
 
     #[test]

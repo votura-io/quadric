@@ -16,28 +16,25 @@
 //! operation whose time could depend on a secret is the table lookup itself, as with `PSHUFB` in
 //! quadric-uov and `TBL` on NEON. No branch and no memory address depends on a secret.
 
+use core::arch::asm;
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8,
-    _mm_cmpgt_epi8, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_or_si128,
-    _mm_set1_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_sll_epi64, _mm_slli_epi16,
-    _mm_srl_epi64, _mm_srli_si128, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
+    _mm_cmpgt_epi8, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_slli_epi16, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
     _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi8,
-    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
-    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpeq_epi32,
-    _mm256_cmpgt_epi8, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
-    _mm256_movemask_epi8, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
-    _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setr_m128i, _mm256_setzero_si256,
-    _mm256_shuffle_epi8, _mm256_sll_epi64, _mm256_slli_epi16, _mm256_srl_epi64, _mm256_srli_epi16,
-    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
-    _mm256_xor_si256,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi8, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpeq_epi32, _mm256_cmpgt_epi8,
+    _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_movemask_epi8,
+    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_set1_epi32,
+    _mm256_setr_epi32, _mm256_setr_m128i, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_slli_epi16, _mm256_srli_epi16, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_xor_si256,
 };
 
 use alloc::{vec, vec::Vec};
 use side_channel_toolkit::{ct, wipe::SecretVec};
 use zeroize::Zeroize;
 
-use crate::gf16;
 use crate::params::{Params, triangle};
 
 /// Proof that the processor has AVX2, made only by [`detect`].
@@ -46,13 +43,18 @@ pub(crate) struct Avx2(());
 
 /// [`Avx2`] if the processor has AVX2: detected at run time with the feature `std` (cached by the
 /// standard library after the first call), and otherwise only if the target enables AVX2 at
-/// compile time. Never with `--cfg quadric_mayo_backend="portable"`.
+/// compile time. Never with `--cfg quadric_mayo_backend="portable"` or `"sse2"`.
 pub(crate) fn detect() -> Option<Avx2> {
     #[cfg(feature = "std")]
     let avx2 = std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(feature = "std"))]
     let avx2 = cfg!(target_feature = "avx2");
-    if avx2 && !cfg!(quadric_mayo_backend = "portable") {
+    if avx2
+        && !cfg!(any(
+            quadric_mayo_backend = "portable",
+            quadric_mayo_backend = "sse2"
+        ))
+    {
         Some(Avx2(()))
     } else {
         None
@@ -1226,7 +1228,7 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
         out.push(full[r * od + r]);
         for c in r + 1..od {
             let mut e = full[r * od + c];
-            gf16::add(&mut e, &full[c * od + r]);
+            add_vex_wide(&mut e, &full[c * od + r]);
             out.push(e);
         }
     }
@@ -1425,7 +1427,7 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
     let (m, vpv, pv) = (mvecs_mut::<L>(m), mvecs_mut::<L>(vpv), mvecs_mut::<L>(pv));
     p1_times_vt::<L, R, KP>(p, p1, vt, pv);
     for r in 0..v {
-        gf16::add(&mut pv[r * k], &lambda[r]);
+        add_vex(&mut pv[r * k], &lambda[r]);
     }
     v_times_w::<L, R, KP>(p, pv, k, vt, vpv);
     if use_l {
@@ -1437,7 +1439,7 @@ fn m_and_vpv_in<const L: usize, const R: usize, const KP: usize, const OP: usize
         v_times_w::<L, R, KP>(p, p2_or_l, o, vt, m);
     }
     for col in 0..o {
-        gf16::add(&mut m[col], &lambda[v + col]);
+        add_vex(&mut m[col], &lambda[v + col]);
     }
 }
 
@@ -1507,7 +1509,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     };
     products::<L, R, KP, _>(&t, o, p3_row, k, &mut ps, 1);
     for (row, lam) in ps.chunks_exact_mut(k).zip(lambda) {
-        gf16::add(&mut row[0], lam);
+        add_vex(&mut row[0], lam);
     }
     let mut sps = vec![[0u64; L]; k * k];
     let ps: &[[u64; L]] = &ps;
@@ -1902,11 +1904,15 @@ fn pivot_column<const REGS: usize, const FIRST: usize>(
         candidate |= u64::from((masks.eq[i] | masks.gt[i]) >> 31) << i;
     }
     let both = nonzero & candidate;
-    let first = both & both.wrapping_neg();
+    // the lowest set bit as an AND with the negation through `opaque`: LLVM fused `x & -x` into
+    // `BLSI`, which is not on Intel's list, where BMI1 is enabled
+    let first = both & crate::gf16::opaque(both.wrapping_neg());
     let take = candidate & (first | first.wrapping_sub(1));
     let mut pivot_row = [_mm256_setzero_si256(); REGS];
     for (i, row) in (lower..=last).enumerate() {
-        let mask = _mm256_set1_epi8(0u8.wrapping_sub(((take >> i) & 1) as u8) as i8);
+        // the shift through `opaque`: no `BEXTR` of the secret `take`
+        let mask =
+            _mm256_set1_epi8(0u8.wrapping_sub((crate::gf16::opaque(take >> i) & 1) as u8) as i8);
         for (j, pr) in pivot_row[FIRST..].iter_mut().enumerate() {
             // SAFETY: register `FIRST + j` of a row is inside the buffer.
             let x = unsafe { _mm256_loadu_si256(rows.as_ptr().add(reg(row, FIRST + j)).cast()) };
@@ -2002,16 +2008,19 @@ fn subtract_a_times_r_in(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
                 _mm256_or_si256(_mm256_cmpeq_epi8(av, _mm256_setzero_si256()), zero_r[j]);
             sum = _mm256_xor_si256(sum, _mm256_andnot_si256(either_zero, product));
         }
-        // the 32 sums folded into one
-        let mut x = _mm_xor_si128(
-            _mm256_castsi256_si128(sum),
-            _mm256_extracti128_si256::<1>(sum),
-        );
-        x = _mm_xor_si128(x, _mm_srli_si128::<8>(x));
-        x = _mm_xor_si128(x, _mm_srli_si128::<4>(x));
-        x = _mm_xor_si128(x, _mm_srli_si128::<2>(x));
-        x = _mm_xor_si128(x, _mm_srli_si128::<1>(x));
-        row[ko] = yi ^ (_mm_cvtsi128_si32(x) as u8 & 0xf);
+        // the 32 sums folded into one in general registers: folded in vector registers, LLVM
+        // took `VXORPD` for the XORs, which is not on Intel's list
+        let mut words = [0u64; 4];
+        // SAFETY: the 32 bytes of `words`.
+        unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), sum) };
+        // each word through `opaque`, so that the fold stays in general registers
+        let w = words.map(crate::gf16::opaque);
+        let mut x = w[0] ^ w[1] ^ w[2] ^ w[3];
+        x ^= x >> 32;
+        x ^= x >> 16;
+        x ^= x >> 8;
+        words.zeroize();
+        row[ko] = yi ^ (x as u8 & 0xf);
     }
     padded.zeroize();
     row_copy.zeroize();
@@ -2142,52 +2151,272 @@ fn back_substitution_in(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
     }
 }
 
-/// `d[..4] ^= v`.
+/// `acc += src` for m-vectors in the functions of this module, two limbs at a time in the VEX
+/// encoding (`VMOVDQU`, `VPXOR`, `VMOVQ`), the odd limb in the low half. [`crate::gf16::add`] is
+/// SSE2 assembly in the legacy encoding, for processors without AVX: inlined here, after 256-bit
+/// code, it made key generation take up to 1.39 times as long on the EPYC (MAYO_2, Zen 3).
 #[inline]
 #[target_feature(enable = "avx2")]
-fn xor_words4(d: &mut [u64], v: __m256i) {
+fn add_vex<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+    // SAFETY: the loop reads the pairs of limbs of `src` and reads and writes those of `acc`,
+    // then the last limb of each when `L` is odd.
+    unsafe {
+        asm!(
+            "mov {n}, {pairs}",
+            "test {n}, {n}",
+            "jz 3f",
+            "2:",
+            "vmovdqu {t0}, xmmword ptr [{s}]",
+            "vpxor {t0}, {t0}, xmmword ptr [{a}]",
+            "vmovdqu xmmword ptr [{a}], {t0}",
+            "add {s}, 16",
+            "add {a}, 16",
+            "dec {n}",
+            "jnz 2b",
+            "3:",
+            "mov {n}, {odd}",
+            "test {n}, {n}",
+            "jz 4f",
+            "vmovq {t0}, qword ptr [{s}]",
+            "vmovq {t1}, qword ptr [{a}]",
+            "vpxor {t0}, {t0}, {t1}",
+            "vmovq qword ptr [{a}], {t0}",
+            "4:",
+            a = inout(reg) acc.as_mut_ptr() => _,
+            s = inout(reg) src.as_ptr() => _,
+            n = out(reg) _,
+            t0 = out(xmm_reg) _,
+            t1 = out(xmm_reg) _,
+            pairs = const L / 2,
+            odd = const L % 2,
+            options(nostack),
+        );
+    }
+}
+
+/// [`add_vex`] four limbs a 256-bit register, then two, then the odd limb, in assembly blocks that
+/// the constant `L` unrolls: for the upper triangle of `P3`, whose entries the products of this
+/// module write 32 bytes at a time (`flush`). With the two-limb loop there, key generation of
+/// MAYO_2 took 1.02 to 1.04 times 0.2.4's time on the EPYC (Zen 3), with 0.3 % more instructions
+/// (Callgrind).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn add_vex_wide<const L: usize>(acc: &mut [u64; L], src: &[u64; L]) {
+    let mut i = 0;
+    while i + 4 <= L {
+        // SAFETY: the limbs `i..i + 4` of `acc` and `src`, below `L`.
+        unsafe {
+            asm!(
+                "vmovdqu {t}, ymmword ptr [{s}]",
+                "vpxor {t}, {t}, ymmword ptr [{a}]",
+                "vmovdqu ymmword ptr [{a}], {t}",
+                a = in(reg) acc.as_mut_ptr().add(i),
+                s = in(reg) src.as_ptr().add(i),
+                t = out(ymm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        i += 4;
+    }
+    if i + 2 <= L {
+        // SAFETY: the limbs `i` and `i + 1` of `acc` and `src`, below `L`.
+        unsafe {
+            asm!(
+                "vmovdqu {t}, xmmword ptr [{s}]",
+                "vpxor {t}, {t}, xmmword ptr [{a}]",
+                "vmovdqu xmmword ptr [{a}], {t}",
+                a = in(reg) acc.as_mut_ptr().add(i),
+                s = in(reg) src.as_ptr().add(i),
+                t = out(xmm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        i += 2;
+    }
+    if i < L {
+        // SAFETY: the limb `i` of `acc` and `src`, below `L`.
+        unsafe {
+            asm!(
+                "vmovq {t}, qword ptr [{s}]",
+                "vmovq {u}, qword ptr [{a}]",
+                "vpxor {t}, {t}, {u}",
+                "vmovq qword ptr [{a}], {t}",
+                a = in(reg) acc.as_mut_ptr().add(i),
+                s = in(reg) src.as_ptr().add(i),
+                t = out(xmm_reg) _,
+                u = out(xmm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+}
+
+/// The limbs `base..base + 4` of the first four m-vectors of `cols`, transposed into four rows
+/// (`avx2_transpose_4x4_epi64`). In assembly (`VPUNPCKLQDQ`, `VPUNPCKHQDQ`, `VPERM2I128`): from
+/// the intrinsics LLVM made `VUNPCKLPD` and `VXORPS`, not on Intel's list, in a build with one
+/// codegen unit and fat LTO.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose4<const L: usize>(cols: &[[u64; L]], base: usize) -> [__m256i; 4] {
+    let cols = &cols[..4];
+    assert!(base + 4 <= L, "four limbs");
+    let (r0, r1, r2, r3): (__m256i, __m256i, __m256i, __m256i);
+    // SAFETY: the limbs `base..base + 4` of the four m-vectors, `8 L` bytes apart, through a
+    // pointer to the whole slice of four.
+    unsafe {
+        asm!(
+            "vmovdqu {t0}, ymmword ptr [{p}]",
+            "vmovdqu {t1}, ymmword ptr [{p} + {s1}]",
+            "vmovdqu {t2}, ymmword ptr [{p} + {s2}]",
+            "vmovdqu {t3}, ymmword ptr [{p} + {s3}]",
+            "vpunpcklqdq {u0}, {t0}, {t1}",
+            "vpunpckhqdq {u1}, {t0}, {t1}",
+            "vpunpcklqdq {u2}, {t2}, {t3}",
+            "vpunpckhqdq {u3}, {t2}, {t3}",
+            "vperm2i128 {r0}, {u0}, {u2}, 0x20",
+            "vperm2i128 {r1}, {u1}, {u3}, 0x20",
+            "vperm2i128 {r2}, {u0}, {u2}, 0x31",
+            "vperm2i128 {r3}, {u1}, {u3}, 0x31",
+            p = in(reg) cols.as_ptr().cast::<u64>().add(base),
+            s1 = const 8 * L,
+            s2 = const 16 * L,
+            s3 = const 24 * L,
+            t0 = out(ymm_reg) _,
+            t1 = out(ymm_reg) _,
+            t2 = out(ymm_reg) _,
+            t3 = out(ymm_reg) _,
+            u0 = out(ymm_reg) _,
+            u1 = out(ymm_reg) _,
+            u2 = out(ymm_reg) _,
+            u3 = out(ymm_reg) _,
+            r0 = out(ymm_reg) r0,
+            r1 = out(ymm_reg) r1,
+            r2 = out(ymm_reg) r2,
+            r3 = out(ymm_reg) r3,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    [r0, r1, r2, r3]
+}
+
+/// A count of bits for [`xor_shifted4`] and [`xor_shifted2`] in the low word of a register, moved
+/// there by `VMOVD` in assembly: from `_mm_cvtsi32_si128` LLVM stored the count and loaded it with
+/// `VMOVSS`, which is not on Intel's list.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn shift_count(bits: u32) -> __m128i {
+    let count: __m128i;
+    // SAFETY: a move between registers.
+    unsafe {
+        asm!(
+            "vmovd {c}, {b:e}",
+            c = out(xmm_reg) count,
+            b = in(reg) bits,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    count
+}
+
+/// [`transpose4`] for two m-vectors and two limbs, `base` and `base + 1`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn transpose2<const L: usize>(cols: &[[u64; L]], base: usize) -> [__m128i; 2] {
+    let cols = &cols[..2];
+    assert!(base + 2 <= L, "two limbs");
+    let (r0, r1): (__m128i, __m128i);
+    // SAFETY: the limbs `base` and `base + 1` of the two m-vectors, `8 L` bytes apart, through
+    // a pointer to the whole slice of two.
+    unsafe {
+        asm!(
+            "vmovdqu {t0}, xmmword ptr [{p}]",
+            "vmovdqu {t1}, xmmword ptr [{p} + {s1}]",
+            "vpunpcklqdq {r0}, {t0}, {t1}",
+            "vpunpckhqdq {r1}, {t0}, {t1}",
+            p = in(reg) cols.as_ptr().cast::<u64>().add(base),
+            s1 = const 8 * L,
+            t0 = out(xmm_reg) _,
+            t1 = out(xmm_reg) _,
+            r0 = out(xmm_reg) r0,
+            r1 = out(xmm_reg) r1,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+    }
+    [r0, r1]
+}
+
+/// `d[..4] ^= r << count` (`LEFT`) or `r >> count`, the shift of each word by the count in the
+/// low word of `count`, in assembly as [`transpose4`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn xor_shifted4<const LEFT: bool>(d: &mut [u64], r: __m256i, count: __m128i) {
     let d = &mut d[..4];
     // SAFETY: the four words of `d`.
     unsafe {
-        let p = d.as_mut_ptr().cast::<__m256i>();
-        _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), v));
+        if LEFT {
+            asm!(
+                "vpsllq {t}, {r}, {c}",
+                "vpxor {t}, {t}, ymmword ptr [{d}]",
+                "vmovdqu ymmword ptr [{d}], {t}",
+                d = in(reg) d.as_mut_ptr(),
+                r = in(ymm_reg) r,
+                c = in(xmm_reg) count,
+                t = out(ymm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            asm!(
+                "vpsrlq {t}, {r}, {c}",
+                "vpxor {t}, {t}, ymmword ptr [{d}]",
+                "vmovdqu ymmword ptr [{d}], {t}",
+                d = in(reg) d.as_mut_ptr(),
+                r = in(ymm_reg) r,
+                c = in(xmm_reg) count,
+                t = out(ymm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 
-/// `d[..2] ^= v`.
+/// [`xor_shifted4`] for two words.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn xor_words2(d: &mut [u64], v: __m128i) {
+fn xor_shifted2<const LEFT: bool>(d: &mut [u64], r: __m128i, count: __m128i) {
     let d = &mut d[..2];
     // SAFETY: the two words of `d`.
     unsafe {
-        let p = d.as_mut_ptr().cast::<__m128i>();
-        _mm_storeu_si128(p, _mm_xor_si128(_mm_loadu_si128(p), v));
+        if LEFT {
+            asm!(
+                "vpsllq {t}, {r}, {c}",
+                "vpxor {t}, {t}, xmmword ptr [{d}]",
+                "vmovdqu xmmword ptr [{d}], {t}",
+                d = in(reg) d.as_mut_ptr(),
+                r = in(xmm_reg) r,
+                c = in(xmm_reg) count,
+                t = out(xmm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            asm!(
+                "vpsrlq {t}, {r}, {c}",
+                "vpxor {t}, {t}, xmmword ptr [{d}]",
+                "vmovdqu xmmword ptr [{d}], {t}",
+                d = in(reg) d.as_mut_ptr(),
+                r = in(xmm_reg) r,
+                c = in(xmm_reg) count,
+                t = out(xmm_reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
     }
 }
 
-/// The words `s[..4]`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load_words4(s: &[u64]) -> __m256i {
-    let s = &s[..4];
-    // SAFETY: the four words of `s`.
-    unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
-}
-
-/// The words `s[..2]`.
-#[inline]
-#[target_feature(enable = "avx2")]
-fn load_words2(s: &[u64]) -> __m128i {
-    let s = &s[..2];
-    // SAFETY: the two words of `s`.
-    unsafe { _mm_loadu_si128(s.as_ptr().cast()) }
-}
-
 /// [`crate::matrix::add_shifted`] after MAYO-C's AVX2 `m_compute_A_acc`: limbs `l, …, l + 3` of
-/// the m-vectors of four columns transposed in registers (`avx2_transpose_4x4_epi64`) into the
-/// words of four rows, shifted left by `bits` and right by `64 − bits` into their rows of `A`;
-/// then two columns with SSE2, and an odd last column with the portable code. Where MAYO-C reads
+/// the m-vectors of four columns transposed in registers ([`transpose4`]) into the words of four
+/// rows, shifted left by `bits` and right by `64 − bits` into their rows of `A`
+/// ([`xor_shifted4`]). Then two columns on 128-bit registers, and an odd last column with the
+/// portable code. Where MAYO-C reads
 /// past the last limb into slack, a group of limbs short of four is the group that ends at the
 /// last limb, of which the rows already done are skipped.
 #[inline(never)]
@@ -2201,35 +2430,19 @@ fn add_shifted_in<const L: usize>(
     bits: usize,
 ) {
     const { assert!(L >= 4) };
-    let (shl, shr) = (
-        _mm_cvtsi32_si128(bits as i32),
-        _mm_cvtsi32_si128(64 - bits as i32),
-    );
+    let (shl, shr) = (shift_count(bits as u32), shift_count(64 - bits as u32));
     let o = mcols.len();
     let mut c = 0;
     while c + 4 <= o {
         let mut l = 0;
         while l < L {
             let base = l.min(L - 4);
-            let (t0, t1, t2, t3) = (
-                load_words4(&mcols[c][base..]),
-                load_words4(&mcols[c + 1][base..]),
-                load_words4(&mcols[c + 2][base..]),
-                load_words4(&mcols[c + 3][base..]),
-            );
-            let (u0, u1) = (_mm256_unpacklo_epi64(t0, t1), _mm256_unpackhi_epi64(t0, t1));
-            let (u2, u3) = (_mm256_unpacklo_epi64(t2, t3), _mm256_unpackhi_epi64(t2, t3));
-            let rows = [
-                _mm256_permute2x128_si256::<0x20>(u0, u2),
-                _mm256_permute2x128_si256::<0x20>(u1, u3),
-                _mm256_permute2x128_si256::<0x31>(u0, u2),
-                _mm256_permute2x128_si256::<0x31>(u1, u3),
-            ];
+            let rows = transpose4::<L>(&mcols[c..], base);
             for (j, &r) in rows.iter().enumerate().skip(l - base) {
                 let i = (row0 + base + j) * width + col + c;
-                xor_words4(&mut a[i..], _mm256_sll_epi64(r, shl));
+                xor_shifted4::<true>(&mut a[i..], r, shl);
                 if bits > 0 {
-                    xor_words4(&mut a[i + width..], _mm256_srl_epi64(r, shr));
+                    xor_shifted4::<false>(&mut a[i + width..], r, shr);
                 }
             }
             l = base + 4;
@@ -2240,16 +2453,12 @@ fn add_shifted_in<const L: usize>(
         let mut l = 0;
         while l < L {
             let base = l.min(L - 2);
-            let (t0, t1) = (
-                load_words2(&mcols[c][base..]),
-                load_words2(&mcols[c + 1][base..]),
-            );
-            let rows = [_mm_unpacklo_epi64(t0, t1), _mm_unpackhi_epi64(t0, t1)];
+            let rows = transpose2::<L>(&mcols[c..], base);
             for (j, &r) in rows.iter().enumerate().skip(l - base) {
                 let i = (row0 + base + j) * width + col + c;
-                xor_words2(&mut a[i..], _mm_sll_epi64(r, shl));
+                xor_shifted2::<true>(&mut a[i..], r, shl);
                 if bits > 0 {
-                    xor_words2(&mut a[i + width..], _mm_srl_epi64(r, shr));
+                    xor_shifted2::<false>(&mut a[i + width..], r, shr);
                 }
             }
             l = base + 2;
@@ -2397,6 +2606,7 @@ mod tests {
     use rand::{RngExt, SeedableRng, rngs::StdRng};
 
     use super::*;
+    use crate::gf16;
     use crate::matrix::{self, SignBuffers};
     use crate::params::with_shape;
 
