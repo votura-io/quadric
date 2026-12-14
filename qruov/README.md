@@ -530,18 +530,20 @@ the release profile with debug info or line tables: the audited builds have none
 default, and the builds with line tables that served to read the source lines of divisions and of
 `FMOV` were not audited), other target processors and target features (on AArch64 any `-C
 target-cpu`: the audit builds each target's default, the generic one of Linux and the M1 of macOS,
-and on x86-64 those of the list above: builds for `amdfam10`, with SSE4a, and `bdver2`, with XOP and
-AVX without AVX2, tried once, take instructions off the list on secrets, SSE4a's `EXTRQ` in three
-functions and XOP's `VPMADCSWD`, `VPMACSDD`, `VPPERM`, `VPCMOV`, `VPCOM` and `VPSHL` and AVX's
-`VANDPS`, `VORPS` and `VSHUFPS` in 23, and are not in the audit), the code of the standard library
-that the crates call (the LTO builds read what the driver reaches, up to panics, formatting and the
-detection of the processor), other versions of rustc, other versions of the dependencies than
-`Cargo.lock`'s (a user's build resolves the newest compatible ones: `keccak` 0.2.3, for one, chooses
-its permutation at run time, which is why SHAKE256 of the secrets runs on this crate's own
-permutation and no secret reaches that crate), any operation on secrets that the driver does not
-call (the traits of `signature` among them), the generator that a caller passes, and the code of the
-C library (`memcpy`, `memset`, `bcmp`), which the crate calls with secrets to move, wipe or compare
-them.
+and on x86-64 those of the list above: builds for `amdfam10` (SSE4a), `bdver2` (XOP, AVX without
+AVX2), `sandybridge` (AVX without AVX2) and `core2` (SSSE3 without SSE4.1), tried once, take
+instructions off the list on secrets, for `amdfam10` SSE4a's `EXTRQ` in 3 functions, for `bdver2`
+XOP's `VPMADCSWD`, `VPMACSDD`, `VPMACSWW`, `VPPERM`, `VPCMOV`, `VPCOM` and `VPSHL` and AVX's
+`VANDPS`, `VORPS`, `VSHUFPS` and a `VXORPS` that zeroes nothing in 23, for `sandybridge` those of
+AVX in 8, and for `core2` `rep movsq` (XED's REP_MOVSQ) in 29, and are not in the audit), the code
+of the standard library that the crates call (the LTO builds read what the driver reaches, up to
+panics, formatting and the detection of the processor), other versions of rustc, other versions of
+the dependencies than `Cargo.lock`'s (a user's build resolves the newest compatible ones: `keccak`
+0.2.3, for one, chooses its permutation at run time, which is why SHAKE256 of the secrets runs on
+this crate's own permutation and no secret reaches that crate), any operation on secrets that the
+driver does not call (the traits of `signature` among them), the generator that a caller passes, and
+the code of the C library (`memcpy`, `memset`, `bcmp`), which the crate calls with secrets to move,
+wipe or compare them.
 
 The secrets are wiped on drop, the buffers of secret values being side-channel-toolkit's
 `SecretVec`, which also wipes the allocation a vector moves out of when it grows, and key generation

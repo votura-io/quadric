@@ -75,11 +75,14 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   holding `Cargo.lock`'s versions, sources and checksums, every name of the entries of the policy's
   `required` that concern a build and a match for each of their patterns (the LTO builds with
   entries of their own), and a failed self-test. Those builds are clean. Builds for `amdfam10`
-  (SSE4a) and `bdver2` (XOP, AVX without AVX2), tried once, are not: the compiler takes `EXTRQ` in
-  three functions on secrets, and XOP's multiply-adds, permutes and compares and AVX's `VANDPS`,
-  `VORPS` and `VSHUFPS` in 23. Others are not audited: other feature sets, builds without `std` with
-  target features, the backends of `--cfg quadric_qruov_backend`, other profiles (thin LTO, fat LTO
-  with other processors, debug info or line tables), processors, compilers or versions of the
+  (SSE4a), `bdver2` (XOP, AVX without AVX2), `sandybridge` (AVX without AVX2) and `core2` (SSSE3
+  without SSE4.1), tried once, are not: on secrets the compiler takes `EXTRQ` in three functions for
+  `amdfam10`, XOP's multiply-adds, permutes, shifts and compares and AVX's `VANDPS`, `VORPS`,
+  `VSHUFPS` and a `VXORPS` that zeroes nothing in 23 for `bdver2`, those of AVX in 8 for
+  `sandybridge`, and `rep movsq` (XED's REP_MOVSQ, not on the list) in 29 for `core2`. Their
+  hardening is open. Others are not audited: other feature sets, builds without `std` with target
+  features, the backends of `--cfg quadric_qruov_backend`, other profiles (thin LTO, fat LTO with
+  other processors, debug info or line tables), processors, compilers or versions of the
   dependencies, operations the driver does not call, the caller's generator, and the C library's
   `memcpy`, `memset` and `bcmp`. To pass, the code on secrets changed where LLVM chose instructions
   not on the list with those target features (rustc 1.100.1): optimization barriers (an empty `asm!`
