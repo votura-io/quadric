@@ -2,26 +2,26 @@
 //! product of matrices here comes down to ([`Dots`]), and the entry points that compile each hot
 //! loop once per backend with that backend's target features ([`dispatched`]).
 //!
-//! * [`NeonDot`]: AArch64 with the dot-product instructions of Armv8.2 (`UDOT`, four products of
+//! * `NeonDot`: AArch64 with the dot-product instructions of Armv8.2 (`UDOT`, four products of
 //!   bytes summed into each 32-bit lane), detected at run time with the feature `std`.
-//! * [`Neon`]: AArch64 without them, `UMULL` and `UADALP`.
-//! * [`Avx2`]: x86-64 with AVX2 (`VPMADDUBSW` and `VPMADDWD`), detected at run time with the
+//! * `Neon`: AArch64 without them, `UMULL` and `UADALP`.
+//! * `Avx2`: x86-64 with AVX2 (`VPMADDUBSW` and `VPMADDWD`), detected at run time with the
 //!   feature `std`.
-//! * [`Avx512`]: x86-64 with AVX-512 F, BW and VL besides AVX2 (the same instructions on 512-bit
+//! * `Avx512`: x86-64 with AVX-512 F, BW and VL besides AVX2 (the same instructions on 512-bit
 //!   registers, the tails by masked loads), detected at run time with the feature `std`. Its
 //!   entry points compile the hot loops once more with those features, besides the AVX2 and the
 //!   portable instances, and it is the AVX2 variant's token that holds its proof
 //!   (`Avx2Token::avx512`).
-//! * `Avx512Vnni`: [`Avx512`] with `VPDPBUSD` (AVX-512 VNNI) for `VPMADDUBSW` and `VPMADDWD`, where
+//! * `Avx512Vnni`: `Avx512` with `VPDPBUSD` (AVX-512 VNNI) for `VPMADDUBSW` and `VPMADDWD`, where
 //!   the processor has VNNI, in the builds without the feature `constant-time` only. Its entry
 //!   points compile the hot loops once more, with VNNI.
 //! * [`Portable`]: the rest. On x86 and x86-64 its products are SSE2 code (`PMADDWD`, the baseline
 //!   of both targets), elsewhere they are left to the compiler's vectorizer.
 //!
-//! `--cfg quadric_qruov_backend="portable"` keeps [`Neon`] on AArch64 and [`Portable`] elsewhere,
+//! `--cfg quadric_qruov_backend="portable"` keeps `Neon` on AArch64 and [`Portable`] elsewhere,
 //! with the products of the vectorizer on x86 too, `--cfg quadric_qruov_backend="sse2"` keeps
 //! [`Portable`] with the SSE2 products on x86-64 processors with AVX2, and
-//! `--cfg quadric_qruov_backend="avx2"` keeps [`Avx2`] on x86-64 processors with AVX-512, for the
+//! `--cfg quadric_qruov_backend="avx2"` keeps `Avx2` on x86-64 processors with AVX-512, for the
 //! tests of those paths on processors that have more. On AArch64 the portable code is never
 //! used on secrets: LLVM ends its vectorized sums with `FMOV` (general), which Arm's DIT does not
 //! cover (DDI 0487 M.d, C7.2.157).

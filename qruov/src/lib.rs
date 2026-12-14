@@ -164,6 +164,24 @@
 //! `verify` and `to_bytes` keep their names, so the trait methods of those names are called through
 //! the trait, as `Verifier::verify(&public, msg, &sig)`.
 //!
+//! # Backends
+//!
+//! [`Backend::selected`] tells which code computes the products of F_q on this processor: on
+//! AArch64 NEON, with the dot-product instructions (`UDOT`) where the processor has them, on
+//! x86-64 AVX-512 (F, BW and VL), or else AVX2, on processors that have them, or else SSE2 on
+//! x86-64 and on 32-bit x86 targets that have it, and the portable products elsewhere. All give the
+//! same outputs.
+//! The rest of the code detects the processor on its own: the expansion of the public seed of the
+//! AES instances takes the AES instructions where the processor has them (`AESE` on AArch64,
+//! AES-NI on x86-64, with VAES on 256-bit registers where it has AVX2 and on 512-bit ones where it
+//! has AVX-512) and the `aes` crate elsewhere, that of the SHAKE instances expands four streams at
+//! once on AVX2 (by `VPTERNLOGQ` and `VPROLQ` where the processor has AVX-512 VL) and two with the
+//! SHA-3 instructions of AArch64, and the permutation of SHAKE256, which the secret seeds go
+//! through, takes BMI1 and BMI2 on x86-64 and x86 where the processor has them.
+//! `--cfg quadric_qruov_backend` holds these back as it does the products (see [`Backend`]): with
+//! `"portable"` the `aes` crate and one SHAKE128 stream at a time, with `"sse2"` AES-NI without
+//! VAES and one stream at a time, with `"avx2"` the code of AVX2.
+//!
 //! # `no_std`
 //!
 //! The crate needs `alloc` and, with the feature `std` (on by default), the standard library, which
@@ -289,6 +307,106 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// The code that computes the products of F_q on this processor ([`Backend::selected`]): the dot
+/// products of bytes that key generation, signing and verification come down to, and their tiles
+/// (the transform of key generation, the products by S' and by the vinegar variables, the echelon
+/// form of signing, the evaluation of verification). Every backend gives the same outputs, and each
+/// runs on secrets without a branch or a memory address that depends on them (see the side
+/// channels above, which say what each takes on secrets with and without the feature
+/// `constant-time`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Backend {
+    /// NEON on AArch64 with the dot-product instructions of Armv8.2 (`UDOT`, four products of
+    /// bytes summed into each 32-bit lane), on little-endian targets where the processor has them.
+    NeonDot,
+    /// NEON on AArch64 without `UDOT` (`UMULL` and `UADALP`), and on every AArch64 processor with
+    /// `--cfg quadric_qruov_backend="portable"`.
+    Neon,
+    /// AVX-512 F, BW and VL with AVX2 on x86-64 processors that have them: the hot loops compiled
+    /// once more with those features, 64 bytes a step on 512-bit registers (`VPMADDUBSW` and
+    /// `VPMADDWD`, the last bytes by masked loads). Where the processor has AVX-512 VNNI too,
+    /// `VPDPBUSD` takes the dot products of verification, whose bytes are public, in every build,
+    /// and the products on secrets of key generation and signing only in the builds without the
+    /// feature `constant-time`: it is not on Intel's list of data-operand-independent-timing
+    /// instructions. Where it has AVX-512 VBMI2, `VPCOMPRESSB` and `VPEXPANDB` serve the rejection
+    /// sampling of the public matrices and of verification's hash, public values only.
+    Avx512,
+    /// AVX2 on x86-64 processors that have it (`VPMADDUBSW` and `VPMADDWD` on 256-bit registers),
+    /// and on those with AVX-512 too when built with `--cfg quadric_qruov_backend="avx2"`.
+    Avx2,
+    /// SSE2 on x86-64 processors without AVX2, on 32-bit x86 targets that have it (`i686`), and on
+    /// x86-64 processors with AVX2 when built with `--cfg quadric_qruov_backend="sse2"`: the dot
+    /// products by `PMADDWD`, and the sums and folds of the transform of key generation on 128-bit
+    /// registers.
+    Sse2,
+    /// The portable products, left to the compiler's vectorizer: on targets other than AArch64 with
+    /// NEON and x86 with SSE2, and on x86 with `--cfg quadric_qruov_backend="portable"`.
+    Portable,
+}
+
+impl Backend {
+    /// The backend of this build on this processor: on AArch64 NEON, with `UDOT` where the
+    /// processor has it (on little-endian targets, detected at run time with the feature `std`,
+    /// otherwise only if the target enables it), on x86-64 AVX-512 (F, BW and VL) with AVX2, or
+    /// else AVX2, where the processor has them (detected likewise), or else SSE2, which 32-bit x86
+    /// targets such as `i686` have too, and the portable products elsewhere.
+    /// `--cfg quadric_qruov_backend="portable"` forces the portable products on x86 and the NEON
+    /// products without `UDOT` on AArch64, `"sse2"` keeps x86-64 from AVX2 and above, and `"avx2"`
+    /// from AVX-512.
+    #[must_use]
+    pub fn selected() -> Self {
+        match simd::Simd::detect() {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            simd::Simd::NeonDot(_) => Self::NeonDot,
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            simd::Simd::Neon => Self::Neon,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            simd::Simd::Avx2(token) => {
+                if token.avx512().is_some() {
+                    Self::Avx512
+                } else {
+                    Self::Avx2
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            simd::Simd::Portable => {
+                // the products of `Simd::Portable` are SSE2 code on these targets
+                // (`simd::portable_dot`, `emi::sse2`)
+                if cfg!(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2",
+                    not(quadric_qruov_backend = "portable")
+                )) {
+                    Self::Sse2
+                } else {
+                    Self::Portable
+                }
+            }
+        }
+    }
+
+    /// The name of the backend: `"neon-dot"`, `"neon"`, `"avx512"`, `"avx2"`, `"sse2"` or
+    /// `"portable"`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NeonDot => "neon-dot",
+            Self::Neon => "neon",
+            Self::Avx512 => "avx512",
+            Self::Avx2 => "avx2",
+            Self::Sse2 => "sse2",
+            Self::Portable => "portable",
+        }
+    }
+}
+
+impl core::fmt::Display for Backend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 fn check_length(bytes: &[u8], expected: usize) -> Result<(), Error> {
     if bytes.len() == expected {
@@ -1046,8 +1164,9 @@ pub fn keygen_from_randomness(params: &Params, seed_sk: &[u8]) -> Result<KeyPair
 /// The bytes of stack that key generation and signing overwrite below their frames once they
 /// return, with the feature `zeroize` ([`wipe::wipe_stack`]): 2.4 times the deepest that
 /// side-channel-toolkit's `stack_depth` measures (the test `stack_wipe_covers_the_frames`, which
-/// fails within 8 KiB of it), 13,536 bytes for key generation of qruov1q127l10v540m60aes on x86-64
-/// (whose transform holds a table of 8.8 KB) and 5,056 on AArch64 (0.1.4).
+/// fails within 8 KiB of it): for 0.1.6, 13,536 bytes for key generation of
+/// qruov1q127l10v540m60aes on x86-64 with AVX2 (an AMD EPYC Milan, the transform's table of weights
+/// taking 8.8 KB) and 4,672 for signing of qruov1q127l10v540m60shake on AArch64 (an Apple M4).
 const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]
@@ -1165,5 +1284,106 @@ mod tests {
             std::eprintln!("deepest stack of {op}: {depth} bytes ({name})");
         }
         std::eprintln!("(wipe {STACK_WIPE}, margin {MARGIN})");
+    }
+
+    /// The report names the backend that the dispatch takes, recomputed here from the processor's
+    /// features and the build's cfg: on AArch64 NEON, with `UDOT` where the processor has it on a
+    /// little-endian target and not with `--cfg quadric_qruov_backend="portable"`, on x86-64
+    /// AVX-512 (F, BW and VL) with AVX2, or else AVX2, where the processor has them and neither
+    /// `"portable"` nor `"sse2"` holds them back (`"avx2"` holds back AVX-512), or else SSE2 on x86
+    /// and x86-64 where the target has it but with `"portable"`, and the portable products
+    /// otherwise.
+    #[test]
+    fn backend_report_follows_the_dispatch() {
+        let selected = Backend::selected();
+        let portable = cfg!(quadric_qruov_backend = "portable");
+        let expected = if cfg!(all(target_arch = "aarch64", target_feature = "neon")) {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            let dot = has_aarch64_feature!("dotprod");
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )))]
+            let dot = false;
+            if dot && !portable {
+                Backend::NeonDot
+            } else {
+                Backend::Neon
+            }
+        } else {
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let (avx512, avx2) = {
+                let allowed = !portable && !cfg!(quadric_qruov_backend = "sse2");
+                let avx2 = allowed && has_x86_feature!("avx2");
+                (
+                    avx2 && !cfg!(quadric_qruov_backend = "avx2")
+                        && has_x86_feature!("avx512f")
+                        && has_x86_feature!("avx512bw")
+                        && has_x86_feature!("avx512vl"),
+                    avx2,
+                )
+            };
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let (avx512, avx2) = (false, false);
+            if avx512 {
+                Backend::Avx512
+            } else if avx2 {
+                Backend::Avx2
+            } else if cfg!(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            )) && !portable
+            {
+                Backend::Sse2
+            } else {
+                Backend::Portable
+            }
+        };
+        assert_eq!(selected, expected);
+        // against the standard library's detection where the build leaves the choice to the
+        // processor
+        #[cfg(all(feature = "std", target_arch = "x86_64"))]
+        if !cfg!(any(
+            quadric_qruov_backend = "portable",
+            quadric_qruov_backend = "sse2",
+            quadric_qruov_backend = "avx2"
+        )) {
+            use std::arch::is_x86_feature_detected as has;
+            let avx512 = has!("avx512f") && has!("avx512bw") && has!("avx512vl");
+            assert_eq!(selected == Backend::Avx512, has!("avx2") && avx512);
+            assert_eq!(selected == Backend::Avx2, has!("avx2") && !avx512);
+            assert_eq!(selected == Backend::Sse2, !has!("avx2"));
+        }
+        #[cfg(all(
+            feature = "std",
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        if !portable {
+            assert_eq!(
+                selected == Backend::NeonDot,
+                std::arch::is_aarch64_feature_detected!("dotprod")
+            );
+        }
+        assert_eq!(std::format!("{selected}"), selected.name());
+        assert_eq!(
+            [
+                Backend::NeonDot,
+                Backend::Neon,
+                Backend::Avx512,
+                Backend::Avx2,
+                Backend::Sse2,
+                Backend::Portable
+            ]
+            .map(Backend::name),
+            ["neon-dot", "neon", "avx512", "avx2", "sse2", "portable"]
+        );
+        std::eprintln!("backend: {selected}");
     }
 }

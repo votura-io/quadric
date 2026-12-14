@@ -17,7 +17,7 @@
 //! feature `ctgrind`, or outside Valgrind, it runs the same operations and checks nothing, and
 //! fails if `CTGRIND_REQUIRED=1`.
 
-use quadric_qruov::{Params, SecretKey};
+use quadric_qruov::{Backend, Params, SecretKey};
 use rand::{Rng, SeedableRng, TryCryptoRng, TryRng, rngs::StdRng};
 use rand_core::Infallible;
 use side_channel_toolkit::ctgrind::{declassify, public, running_on_valgrind, secret};
@@ -69,6 +69,7 @@ fn main() {
         eprintln!("ctgrind: CTGRIND_REQUIRED=1, but this run would check nothing");
         std::process::exit(1);
     }
+    eprintln!("ctgrind: backend {}", Backend::selected());
     let mut rng = SecretRng(StdRng::seed_from_u64(0x0071_7275_6f76));
     let names = std::env::var("CTGRIND_PARAMS").unwrap_or_default();
     let selected: Vec<Params> = if names.trim().is_empty() {

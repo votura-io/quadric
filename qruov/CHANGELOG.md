@@ -5,8 +5,30 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ## [Unreleased]
 
+### Added
+
+- `Backend` and `Backend::selected`, which tell which code computes the products of F_q on the
+  running processor (`NeonDot`, `Neon`, `Avx512`, `Avx2`, `Sse2`, `Portable`), with `Backend::name`
+  and `Display`, as quadric-uov's and quadric-mayo's. The crate's documentation gains a section on
+  the backends, which also says how the expansion of the public seed and SHAKE choose their code,
+  and the constant-time check prints the backend it runs.
+
 ### Changed
 
+- Signing with ℓ = 10 lays out P1 and P2 of each equation (the symmetric matrix from its upper
+  triangle, the transpose of P2) in functions of their own, never inlined, whose copies of whole
+  elements check no bound in their loops. Cachegrind counts 0.859 to 0.871 times 0.1.5's
+  instructions for signing with ℓ = 10 and AES and 0.922 to 0.926 with SHAKE (x86-64 with AVX2), and
+  the same count for the other operations (one cell 0.9999). Signing with ℓ = 10 takes 0.89 to 0.94
+  times 0.1.5's time with AES and 0.94 to 0.96 with SHAKE on the Apple M4, 0.92 to 0.93 and 0.96 on
+  the AMD EPYC Milan with AVX2, 0.89 to 0.90 and 0.93 on the AMD EPYC 9B14 with AVX-512, and 0.95
+  and 0.99 on i686, with and without `constant-time`. In 0.1.5 the transpose, inlined into
+  `qr::sign_system`, took one instruction an element more than in the code before its last change, a
+  reload of a value of the caller that the register allocator had placed in its loop.
+- The audit's records (`tools/doit/exceptions.json`, `tools/doit/exceptions-aarch64.json`) count the
+  divisions of public lengths of the new functions and of the helpers they instantiate, and the
+  plain moves, zeroing idioms and divisions that the compiler placed in other functions once the
+  crate had more of them, each reviewed against 0.1.5's counts.
 - The README's figures of the AVX-512 code (Performance) are those of 0.1.5 as published, measured
   again on the AMD EPYC 9B14 (2026-12-14), where the entry of 0.1.5 below gives its code before the
   last changes. Against 0.1.4 the default build takes 0.67 to 0.87 of the time of key generation
@@ -18,6 +40,12 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   generation with AES takes 1.08 to 1.17 times its time with ℓ = 3 and 0.86 to 1.02 with ℓ = 10, the
   rest 0.22 to 0.99. Against its own AVX2 code the AVX-512 code takes 0.67 to 0.86, 0.74 to 0.88 and
   0.63 to 0.76 with AES and 0.56 to 0.75 with SHAKE (each side at its best heap layout).
+
+### Fixed
+
+- The documentation of the private items (`cargo doc --document-private-items`) builds without
+  warnings on every target and with each `--cfg quadric_qruov_backend`: 14 links to items of
+  other targets, of another configuration or of the tests are code spans, and CI checks it.
 
 ## [0.1.5] - 2026-12-14
 

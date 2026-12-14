@@ -70,7 +70,7 @@ impl Field {
     }
 
     /// [`Field::dot`] of public bytes, for verification: with AVX-512 VNNI where the processor has
-    /// it ([`crate::simd::dot_vnni`], `VPDPBUSD`, which is not on Intel's list of
+    /// it (`crate::simd::dot_vnni`, `VPDPBUSD`, which is not on Intel's list of
     /// data-independent-timing instructions), whatever the build.
     pub(crate) fn dot_public(&self, a: &[u8], b: &[u8]) -> u32 {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -253,7 +253,7 @@ impl Field {
     }
 
     /// The product `a·b` in the ring for ℓ = L, the schoolbook sums, then the folds of
-    /// `x^ℓ = fc·x^fe + 1` from the top degree down and the reductions modulo q: [`Field::mul_poly`]
+    /// `x^ℓ = fc·x^fe + 1` from the top degree down and the reductions modulo q: `Field::mul_poly`
     /// with the loops of a known length.
     #[inline]
     pub(crate) fn mul_ring<const L: usize>(&self, a: &[u8; L], b: &[u8; L]) -> [u8; L] {

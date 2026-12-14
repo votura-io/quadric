@@ -173,28 +173,45 @@ macro_rules! with_ell {
 use with_ell;
 
 /// The symmetric V × V matrix of the upper triangle `upper` (row by row), into `out`.
+///
+/// This and [`transpose`] lay out the public P1 and P2 of each equation for signing with ℓ = 10,
+/// and are never inlined: inlined into [`sign_system`], their loops took the registers that its
+/// other values left (in 0.1.5 a reload of one of those, placed inside the loop of [`transpose`],
+/// cost an instruction an element). The strided side of each copy goes by whole rows
+/// (`chunks_exact`), the element's place in a row the same for the whole loop, so that no bounds
+/// check is left in it: about 9 instructions an element here and 7 in [`transpose`] (Callgrind,
+/// x86-64), where the indexed copies took 26 and 19.
+#[inline(never)]
 fn symmetric<const L: usize>(upper: &[u8], v: usize, out: &mut [u8]) {
-    let row = v * L;
-    let mut at = 0;
+    let (tri, _) = upper.as_chunks::<L>();
+    let (outs, _) = out.as_chunks_mut::<L>();
+    let mut tri = &tri[..v * (v + 1) / 2];
+    let outs = &mut outs[..v * v];
     for i in 0..v {
+        let (row, rest) = tri.split_at(v - i);
+        tri = rest;
         // row i from the diagonal on, as stored
-        let len = (v - i) * L;
-        out[i * row + i * L..][..len].copy_from_slice(&upper[at..at + len]);
-        // and down column i
-        let (elems, _) = upper[at..at + len].as_chunks::<L>();
-        for (j, e) in (i..v).zip(elems).skip(1) {
-            out[j * row + i * L..][..L].copy_from_slice(e);
+        outs[i * v + i..][..v - i].copy_from_slice(row);
+        // and down column i: element i of each row below
+        for (below, e) in outs[(i + 1) * v..].chunks_exact_mut(v).zip(&row[1..]) {
+            below[i] = *e;
         }
-        at += len;
     }
 }
 
-/// The transpose of a `rows × cols` matrix of ring elements.
+/// The transpose of a `rows × cols` matrix of ring elements (see [`symmetric`]).
+#[inline(never)]
 fn transpose<const L: usize>(a: &[u8], rows: usize, cols: usize, out: &mut [u8]) {
     let (elems, _) = a.as_chunks::<L>();
-    for i in 0..rows {
-        for j in 0..cols {
-            out[(j * rows + i) * L..][..L].copy_from_slice(&elems[i * cols + j]);
+    let (outs, _) = out.as_chunks_mut::<L>();
+    let elems = &elems[..rows * cols];
+    // row j of the transpose is column j of `a`, element j of each row
+    for j in 0..cols {
+        for (o, row) in outs[j * rows..][..rows]
+            .iter_mut()
+            .zip(elems.chunks_exact(cols))
+        {
+            *o = row[j];
         }
     }
 }
@@ -411,7 +428,7 @@ impl FeatureBuf for wipe::SecretVec<u8> {
     }
 }
 
-/// [`features`] on AVX2 ([`features_x86`]), elsewhere by [`features_by`].
+/// [`features`] on AVX2 (`features_x86`), elsewhere by [`features_by`].
 fn features_of<const OPAQUE: bool, B: FeatureBuf>(
     field: &Field,
     z: &[u8],

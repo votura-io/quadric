@@ -12,6 +12,12 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 2
   },
@@ -21,16 +27,22 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 1
   },
   "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
-  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
-  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
   "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
@@ -147,10 +159,22 @@
    "division udiv": 2
   },
   "quadric_qruov::qr::sign_system": {
-   "division udiv": 8
+   "division udiv": 9
   },
   "quadric_qruov::qr::sign_system_expanded": {
    "division udiv": 2
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,
@@ -173,6 +197,12 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 2
   },
@@ -182,16 +212,22 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 1
   },
   "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
-  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
-  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
   "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
@@ -308,10 +344,22 @@
    "division udiv": 2
   },
   "quadric_qruov::qr::sign_system": {
-   "division udiv": 8
+   "division udiv": 9
   },
   "quadric_qruov::qr::sign_system_expanded": {
    "division udiv": 2
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,
@@ -346,6 +394,12 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 2
   },
@@ -355,19 +409,13 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
   "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
@@ -482,6 +530,18 @@
   },
   "quadric_qruov::qr::sign_system_expanded": {
    "division udiv": 2
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,
@@ -507,6 +567,12 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division udiv": 2
   },
@@ -516,19 +582,13 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division udiv": 1
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division udiv": 1
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division udiv": 1
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksExact<u16> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksExactMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division udiv": 1
-  },
-  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
    "division udiv": 1
   },
   "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
@@ -651,6 +711,18 @@
   },
   "quadric_qruov::qr::sign_system_expanded": {
    "division udiv": 2
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,
@@ -709,6 +781,18 @@
    "division udiv": 3
   },
   "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
    "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
@@ -772,6 +856,18 @@
    "division udiv": 3
   },
   "quadric_qruov::keygen_inner": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
    "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
@@ -845,6 +941,18 @@
   "quadric_qruov::keygen_inner": {
    "division udiv": 1
   },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
+  },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,
    "fmov to vector": 2
@@ -914,6 +1022,18 @@
    "division udiv": 1,
    "system mrs": 1,
    "system msr": 3
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division udiv": 1
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division udiv": 1
   },
   "quadric_qruov::qr::vinegar_part": {
    "division udiv": 1,

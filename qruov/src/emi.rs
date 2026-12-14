@@ -657,7 +657,7 @@ impl Emi {
     /// The ℓ coefficient planes of the reductions modulo f of the products whose LL evaluations
     /// are the planes of `input` (`in_stride` apart, `n` elements each, a multiple of 16), into the
     /// planes of `out` (`out_stride` apart), reduced below q: [`Emi::combine`] by the
-    /// interpolation, for ℓ = 3 on AVX2 by [`avx2::interpolate3`].
+    /// interpolation, for ℓ = 3 on AVX2 by `avx2::interpolate3`.
     fn interpolate(
         &self,
         input: &[u8],
@@ -694,7 +694,7 @@ impl Emi {
 
     /// The LL evaluations of the reductions modulo f of the products whose evaluations are the
     /// planes of `input`, into the planes of `out`, reduced below q: [`Emi::combine`] by the
-    /// reevaluation, for ℓ = 3 on AVX2 by [`avx2::interpolate3`] with its evaluation.
+    /// reevaluation, for ℓ = 3 on AVX2 by `avx2::interpolate3` with its evaluation.
     fn reevaluate(
         &self,
         input: &[u8],
@@ -1033,7 +1033,7 @@ mod portable {
 
     /// [`super::Emi::combine_pair`] in portable code, the even and the odd sums on 16 lanes each.
     /// Not on x86 and x86-64, where the vectorizer chose instructions not on Intel's list for it
-    /// (`INSERTQ`, `SHUFPS`, `VMOVW`): [`super::sse2::combine_pair`] there, but with
+    /// (`INSERTQ`, `SHUFPS`, `VMOVW`): `super::sse2::combine_pair` there, but with
     /// `--cfg quadric_qruov_backend="portable"`, which the audit does not cover.
     #[cfg(not(all(
         any(target_arch = "x86_64", target_arch = "x86"),

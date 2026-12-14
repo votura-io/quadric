@@ -23,7 +23,7 @@ use crate::simd::Simd;
 /// only as far as the replacements need.
 ///
 /// On AVX2 (with `POPCNT`) the tail is packed first and each block of 32 bytes of the head takes
-/// its replacements by one shuffle, without a loop or a branch per rejected byte ([`packed`]):
+/// its replacements by one shuffle, without a loop or a branch per rejected byte (`packed`):
 /// verification, mostly this and AES, takes 1.32 times less time than with the scan of 0.1.3 for
 /// qruov1q31l3v165m60aes, 1.64 times less for qruov1q7l10v740m100aes, 1.19 times less for
 /// qruov3q127l3v228m78aes, and 0.94 times for qruov1q127l3v156m54aes, whose short streams of

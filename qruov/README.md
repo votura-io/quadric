@@ -208,6 +208,10 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   q = 7, and two tests of the expanded keys), and every week the unit tests, that program, the
   negative tests and the tests of the expanded keys in full, and the known answers but those of
   qruov5q7l10v1490m190shake, which take hours under the emulator.
+* **The backend** (unit test): `Backend::selected` against the dispatch of the products,
+  recomputed from the processor's features and the build's cfg, with each
+  `--cfg quadric_qruov_backend` in CI, and against the standard library's detection where the
+  build leaves the choice to the processor.
 
 ## Provenance of the known answers
 
@@ -549,7 +553,7 @@ The secrets are wiped on drop, the buffers of secret values being side-channel-t
 `SecretVec`, which also wipes the allocation a vector moves out of when it grows, and key generation
 and signing overwrite 32 KiB of the stack below their frames, with the feature `zeroize`, on by
 default: 8 KiB or more beyond the deepest that a test measures (side-channel-toolkit's
-`stack_depth`, 13,536 bytes on x86-64 and 5,056 on AArch64). Wiping is best effort: the
+`stack_depth`, 13,536 bytes on x86-64 and 4,672 on AArch64). Wiping is best effort: the
 compiler may copy a secret where no wiped object reaches.
 
 Signing fails with `Error::SigningFailed` when the rank of L is below m − ∆, as the package's
@@ -590,6 +594,15 @@ assumes at most 2⁶¹ signatures per key. Signing again with fresh randomness s
   instance's (the inherent `verify` still refuses a signature of another instance). There is no
   deterministic `Signer`: the specification defines no deterministic signing and asks for random
   or pseudorandom values in signing (section 4.9).
+
+`Backend::selected()` tells which code computes the products of F_q on the running processor:
+`NeonDot` (NEON with `UDOT`), `Neon`, `Avx512`, `Avx2`, `Sse2` or `Portable`. To force the portable
+products, the `aes` crate for the AES instances and one SHAKE128 stream at a time, build with
+`RUSTFLAGS='--cfg quadric_qruov_backend="portable"'` (on AArch64 the NEON products without `UDOT`),
+`"sse2"` keeps x86-64 from AVX2 and above (the SSE2 products, AES-NI without VAES, one stream at a
+time), and `"avx2"` from AVX-512. It is a configuration of the final build, not a feature, so that
+no dependency can slow down every user of the crate. The outputs are the same, and CI runs the
+tests, the known answers and the constant-time check with each.
 
 The minimum Rust version is 1.95. A new minimum comes only in a minor release and only to a
 compiler stable for at least six months.
@@ -685,7 +698,7 @@ computes its shuffles.)
 
 On x86-64 with AVX-512 (an AMD EPYC 9B14, Zen 4, in a Google Cloud c3d-standard-8 instance with
 nothing else running, rustc 1.100.1, gcc 15.2 for the package, the dependencies at the versions of
-the repository's lock, this version as published, measured on 2026-12-14), the AVX-512 code against
+the repository's lock, 0.1.5 as published, measured on 2026-12-14), the AVX-512 code against
 its own AVX2 code (`--cfg quadric_qruov_backend="avx2"` in a copy of the same sources, the two
 interleaved in one program call by call, every function and loop aligned to 64 bytes, glibc's
 thresholds raised, the medians, each instance under five layouts of the heap) took 0.67 to 0.86
@@ -703,7 +716,7 @@ GB/s, on 512-bit ones 19.8 to 22.1, against 14.7 to 15.2 in 0.1.4).
 Against 0.1.4 from crates.io on the same instance (2026-12-14, nothing else running, vCPU 2, the two
 in one program, alternated call by call, every function and block not reached by fallthrough aligned
 to 64 bytes on both sides, glibc's thresholds raised, the medians under five layouts of the heap,
-all 30 instances), where 0.1.4, which has no AVX-512 code, runs its AVX2 code, this version's
+all 30 instances), where 0.1.4, which has no AVX-512 code, runs its AVX2 code, 0.1.5's
 default build takes 0.67 to 0.87 times its time for key generation with AES, 0.74 to 0.88 for
 signing and 0.64 to 0.77 for verification, and with SHAKE 0.58 to 0.75, 0.48 to 0.70 and 0.42 to
 0.57. With `constant-time` it takes 0.92 to 0.97 for key generation with AES, 0.80 to 0.90 for
@@ -751,45 +764,75 @@ and after, the default build takes 0.22 to 0.51 times its time for the SHAKE ins
 
 On the other paths, against 0.1.4 from crates.io with the same driver (the twelve instances of the
 earlier tables, each side's medians, final ÷ 0.1.4): on the Apple M4 (rustc 1.100.1, two layouts of
-the heap, load average 3.1 to 4.0, 2026-12-13, the AArch64 code unchanged since) this version takes
-0.99 to 1.01 times 0.1.4's time with the default features and 0.98 to 1.01 with `constant-time`. On
-x86-64 without AVX2, the SSE2 code (`--cfg quadric_qruov_backend="sse2"` on the EPYC, each side at
-the best of four layouts of the heap, 2026-12-13) against 0.1.4's portable path there (its
-`portable` cfg), key generation takes 0.63 to 0.76 times the time with AES and 0.74 to 0.80 with
-SHAKE, signing 0.68 to 0.85 and 0.80 to 0.94, verification 0.81 to 0.87 and 0.92 to 1.01, in both
-builds. The AES instances' ratios hold both the products and the AES (0.1.4's `portable` cfg took
-the `aes` crate, this version's `sse2` cfg this crate's AES-NI code, as each runs on such a
-processor), and the 1.01, verification of qruov1q7l10v740m100shake, is code that the constant-time
-build shares at 0.93. With AVX2 (the EPYC, each side at the best of eight layouts of the heap for
-the AES instances and of sixteen for the SHAKE instances, whose medians move with the layout of the
-heap and with the build by up to two times, 2026-12-14) this version takes 0.987 to 1.011 times
-0.1.4's time, 1.0005 on average (key generation 1.001, signing 1.002, verification 0.999), 43 of the
-72 cells above 1.000 and 9 above 1.005, at most 1.011 (key generation of qruov1q127l3v156m54shake),
-where cells within 1 to 2 % of 1.00 are not resolved on that shared machine (the same cell moved by
-up to 0.04 between two runs of the day before). Cachegrind counts 1.0001 to 1.0032 times 0.1.4's
-instructions for these cells (1.0009 on average): the public sampler no longer detects the backend
-for each stream (2,000 to 4,000 instructions fewer an operation than the day before), and what is
-left is this crate's sponge, the dispatch and the forms of loops that LLVM chose, the most in
-verification and signing with ℓ = 3 (0.07 to 0.32 % and 0.09 to 0.22 %), and signing with ℓ = 10
-executes 0.03 to 0.11 % more (0.02 to 0.07 % fewer the day before: `qr::sign_system` itself takes
-more, for reasons not found). On i686 (the EPYC, through a 32-bit glibc of its own, each side at the
-best of four layouts) this version takes 0.744 to 0.998 times 0.1.4's time, every cell below 1.000:
-key generation 0.74 to 0.83 with AES and 0.87 to 0.91 with SHAKE, signing 0.79 to 0.92 and 0.95 to
-0.98, verification 0.94 to 0.97 and 1.00 (0.996 to 0.998), with the dot products on the even and the
-odd bytes (with the bytes unpacked, key generation had taken up to 1.02). The pure portable code,
-which `--cfg quadric_qruov_backend="portable"` forces on both sides for their tests, takes 0.80 to
-1.02 times 0.1.4's (two layouts), with and without `constant-time`: that is not the code of any
-processor in a build without that cfg.
+the heap, load average 3.1 to 4.0, 2026-12-13, the AArch64 code unchanged since) 0.1.5 takes 0.99 to
+1.01 times 0.1.4's time with the default features and 0.98 to 1.01 with `constant-time`. On x86-64
+without AVX2, the SSE2 code (`--cfg quadric_qruov_backend="sse2"` on the EPYC, each side at the best
+of four layouts of the heap, 2026-12-13) against 0.1.4's portable path there (its `portable` cfg),
+key generation takes 0.63 to 0.76 times the time with AES and 0.74 to 0.80 with SHAKE, signing 0.68
+to 0.85 and 0.80 to 0.94, verification 0.81 to 0.87 and 0.92 to 1.01, in both builds. The AES
+instances' ratios hold both the products and the AES (0.1.4's `portable` cfg took the `aes` crate,
+0.1.5's `sse2` cfg this crate's AES-NI code, as each runs on such a processor), and the 1.01,
+verification of qruov1q7l10v740m100shake, is code that the constant-time build shares at 0.93. With
+AVX2 (the EPYC, each side at the best of eight layouts of the heap for the AES instances and of
+sixteen for the SHAKE instances, whose medians move with the layout of the heap and with the build
+by up to two times, 2026-12-14) 0.1.5 takes 0.987 to 1.011 times 0.1.4's time, 1.0005 on average
+(key generation 1.001, signing 1.002, verification 0.999), 43 of the 72 cells above 1.000 and 9
+above 1.005, at most 1.011 (key generation of qruov1q127l3v156m54shake), where cells within 1 to 2 %
+of 1.00 are not resolved on that shared machine (the same cell moved by up to 0.04 between two runs
+of the day before). Cachegrind counts 1.0001 to 1.0032 times 0.1.4's instructions for these cells
+(1.0009 on average): the public sampler no longer detects the backend for each stream (2,000 to
+4,000 instructions fewer an operation than the day before), and what is left is this crate's sponge,
+the dispatch and the forms of loops that LLVM chose, the most in verification and signing with ℓ = 3
+(0.07 to 0.32 % and 0.09 to 0.22 %), and signing with ℓ = 10 executes 0.03 to 0.11 % more (0.02 to
+0.07 % fewer the day before: `qr::sign_system` itself takes more, by one instruction an element of
+the transpose of P2 inlined into it, a reload that the register allocator placed in that loop, which
+this version takes out of it, below). On i686 (the EPYC, through a 32-bit glibc of its own, each
+side at the best of four layouts) 0.1.5 takes 0.744 to 0.998 times 0.1.4's time, every cell below
+1.000: key generation 0.74 to 0.83 with AES and 0.87 to 0.91 with SHAKE, signing 0.79 to 0.92 and
+0.95 to 0.98, verification 0.94 to 0.97 and 1.00 (0.996 to 0.998), with the dot products on the even
+and the odd bytes (with the bytes unpacked, key generation had taken up to 1.02). The pure portable
+code, which `--cfg quadric_qruov_backend="portable"` forces on both sides for their tests, takes
+0.80 to 1.02 times 0.1.4's (two layouts), with and without `constant-time`: that is not the code of
+any processor in a build without that cfg.
 
-Key generation writes at most 4,352 bytes of stack on AArch64, signing 5,056, the expansion of the
-secret key 4,160 and signing with it 3,168 (measured for 0.1.4, not again for the AArch64 code of
-this version). On x86-64 key generation reaches 13,536 bytes with AVX-512 (measured under Intel's
-emulator) and with AVX2, of which the weights of the transform of ℓ = 10 take up to 8,832, the
-expansion, which shares its products, 13,344, signing 4,776 and 4,792, and signing with an expanded
-key 4,840 on both (0.1.4 with AVX2: 13,672, 13,480, 4,984 and 4,488). These are the most over all
-instances, the matrices being on the heap, as the unit test `stack_wipe_covers_the_frames` measures
-them (side-channel-toolkit's `stack_depth`, in a release build without `zeroize`, on 2026-12-14),
-which fails if one comes within 8 KiB of the 32 KiB wipe. The wipe is 2.4 times the largest.
+This version signs with ℓ = 10 in less time than 0.1.5: the loops that lay out P1 and P2 of each
+equation for it are functions of their own, never inlined, whose copies of whole elements check no
+bound in their loops. In 0.1.5 the transpose of P2, inlined into `qr::sign_system`, took one
+instruction an element more than the code before its last change, a reload that the register
+allocator had placed in that loop. Against 0.1.5 from crates.io, with the driver above (the two in
+one program, alternated call by call, every function and block not reached by fallthrough aligned to
+64 bytes on both sides, the twelve instances of the earlier tables, the default features and
+`constant-time`, each side at the best of its medians over the layouts of the heap, rustc 1.100.1,
+2026-12-14), this version takes these times of 0.1.5's, the two builds alike:
+
+| machine and path | signing, ℓ = 10, AES | signing, ℓ = 10, SHAKE | key generation, verification, signing with ℓ = 3 |
+|---|---|---|---|
+| Apple M4 (two layouts, load average 2.3 to 4.0) | 0.894 to 0.935 | 0.940 to 0.959 | 0.987 to 1.005 |
+| AMD EPYC Milan with AVX2 (eight layouts with AES, sixteen with SHAKE) | 0.915 to 0.926 | 0.957 to 0.960 | 0.995 to 1.005 |
+| AMD EPYC Milan, i686 with SSE2 (four layouts) | 0.948 to 0.953 | 0.990 to 0.992 | 0.993 to 1.003 |
+| AMD EPYC 9B14 with AVX-512 (five layouts, nothing else running) | 0.888 to 0.896 | 0.932 to 0.935 | 0.994 to 1.005 |
+
+On the EPYC Milan, a shared machine at a load average of 117 to 123 from other users, the runs had
+32 cores to themselves. Cachegrind counts 0.859 to 0.871 times 0.1.5's instructions for signing with
+ℓ = 10 and AES and 0.922 to 0.926 with SHAKE on the AVX2 path, and the same counts in the other
+cells but one (verification of qruov3q127l3v228m78aes, 0.9999), whose differences of time are
+therefore the placement of the code. On i686 it counts 0.988 to 0.990 for signing with ℓ = 10 and
+SHAKE and 1.0000 to 1.0005 for the other cells of SHAKE. The cells of AES there move with the `aes`
+crate's software AES, which expands the public matrices under Valgrind (its 32-bit x86 reports no
+AES-NI, and run natively the `aes` crate takes AES-NI where the processor has it) and which each
+side's codegen units compile apart: 0.953 to 0.981 of 0.1.5's instructions in every operation, at
+the same times.
+
+The unit test `stack_wipe_covers_the_frames` (side-channel-toolkit's `stack_depth`, in a release
+build without `zeroize`) measured this version's stack on 2026-12-14, the most over all instances,
+the matrices being on the heap. On the Apple M4 key generation writes at most 4,176 bytes, signing
+4,672, the expansion of the secret key 3,984 and signing with it 2,512. On the AMD EPYC Milan of the
+tables above, with AVX2, key generation writes at most 13,536 bytes, the expansion, which shares its
+products, 13,344, signing 4,792 and signing with an expanded key 4,840. On the AMD EPYC 9B14, with
+AVX-512, they write 13,520, 13,328, 4,776 and 4,784. On both, key generation holds on its stack the
+table of weights of the transform's AVX2 code, 8,832 bytes as declared (23 rows of 12 pairs of
+256-bit registers). The test fails if a figure comes within 8 KiB of the 32 KiB wipe, which is 2.4
+times the largest.
 
 ## License
 
