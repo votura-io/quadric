@@ -40,6 +40,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   generation with AES takes 1.08 to 1.17 times its time with ℓ = 3 and 0.86 to 1.02 with ℓ = 10, the
   rest 0.22 to 0.99. Against its own AVX2 code the AVX-512 code takes 0.67 to 0.86, 0.74 to 0.88 and
   0.63 to 0.76 with AES and 0.56 to 0.75 with SHAKE (each side at its best heap layout).
+- The requirement of side-channel-toolkit is 0.2.1 (0.2 before). The modules of it that this crate
+  uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of
+  the repository's lock before, and the crate takes the same features of it.
 
 ### Fixed
 

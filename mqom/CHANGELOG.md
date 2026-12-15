@@ -59,6 +59,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   AES-NI key schedules (1.56 to 5.3 times their time on Intel's Ice Lake and Sapphire Rapids) and
   two levels of a tree at a time instead of four (completing a pre-signature up to 9 % slower, the
   deepest stack the same) were measured and not taken.
+- The requirement of side-channel-toolkit is 0.2.1 (0.2 before). The modules of it that this crate
+  uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of the
+  repository's lock before, and the crate takes the same features of it.
 
 ### Fixed
 

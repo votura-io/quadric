@@ -58,6 +58,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   toolkit's wipe), two more memory `movsd` in signing on i686 (the bookkeeping of the one buffer),
   and fewer indirect calls in signing with fat LTO (fewer buffers to allocate and wipe). No finding
   in any build.
+- The requirement of side-channel-toolkit is 0.2.1 (0.2 before). The modules of it that this crate
+  uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of
+  the repository's lock before, and the crate takes the same features of it.
 
 ## [0.2.5] - 2026-12-14
 

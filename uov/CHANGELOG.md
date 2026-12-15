@@ -43,6 +43,9 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   last changes: 0.468 to 0.953 times the time of 0.2.4 with and without `constant-time`, 0.51 to
   0.95 times its own AVX2 path's, and 0.42 to 0.74 times the faster of the package's builds but in
   the verification of uov-Is with the expanded key, 1.03 (12.6 against 12.2 µs, 1.01 before).
+- The requirement of side-channel-toolkit is 0.2.1 (0.2 before). The modules of it that this crate
+  uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of the
+  repository's lock before, and the crate takes the same features of it.
 
 ## [0.2.5] - 2026-12-14
 
