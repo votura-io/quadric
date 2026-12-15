@@ -1466,7 +1466,9 @@ struct Job<'a> {
 /// `lookup` (the products of the bytes whose nibbles are given, by a table), `lookup1` (the
 /// products of bytes below 16, each its own low nibble, by the low half of a table: the GF(16)
 /// path) and `table` (a [`MulTable`] in registers), from which the macro makes `split`, `mul` and
-/// `table_of`, and their tails go through zero-padded copies. Those that multiply otherwise
+/// `table_of`, and their tails go through zero-padded copies. With `asm` (`dot_kernels!(…, asm)`,
+/// SSSE3 and AVX2, sixteen vector registers) the module defines `groups` too, the products of one
+/// entry for several sums (see `groups`). Those that multiply otherwise
 /// (`dot_kernels!(@custom …)`, AVX-512 and GFNI) define `split`, `mul` and `table_of`
 /// themselves, and with `MASKED` the masked `load_n` and `store_n` of the first `n ≤ W` bytes of
 /// a vector: every entry is read in place, the last vector of a block that does not fill a
@@ -1481,7 +1483,7 @@ struct Job<'a> {
     all(target_arch = "x86_64", target_feature = "sse2")
 ))]
 macro_rules! dot_kernels {
-    ($feature:literal) => {
+    (@lookups $feature:literal) => {
         /// The vector `x` as the products take it: its nibbles, or over GF(16) one element a byte
         /// the vector itself.
         #[inline]
@@ -1522,11 +1524,37 @@ macro_rules! dot_kernels {
         unsafe fn store_n(_: *mut u8, _: usize, _: Vector) {
             unreachable!("no masked stores")
         }
-
+    };
+    ($feature:literal) => {
+        dot_kernels!(@lookups $feature);
+        dot_kernels!(@groups $feature);
+        dot_kernels!(@kernels $feature);
+    };
+    ($feature:literal, asm) => {
+        dot_kernels!(@lookups $feature);
         dot_kernels!(@kernels $feature);
     };
     (@custom $feature:literal) => {
+        dot_kernels!(@groups $feature);
         dot_kernels!(@kernels $feature);
+    };
+    (@groups $feature:literal) => {
+        /// The products of one entry for several sums: [`groups_rust`].
+        ///
+        /// # Safety
+        /// As for [`groups_rust`].
+        #[inline]
+        #[target_feature(enable = $feature)]
+        unsafe fn groups<const V: usize, const G: usize, F: Field>(
+            sum: &mut [[Vector; V]; G],
+            ptr: *const u8,
+            last: usize,
+            tab: &[&[MulTable]; G],
+            i: usize,
+        ) {
+            // SAFETY: the caller's.
+            unsafe { groups_rust::<V, G, F>(sum, ptr, last, tab, i) }
+        }
     };
     (@kernels $feature:literal) => {
         /// `acc += Σ_i c_i · src[i·stride..][..acc.len()]` with the scalars of `tables`
@@ -1903,8 +1931,7 @@ macro_rules! dot_kernels {
         }
 
         /// The products of one entry at `ptr` (`V` vectors) added to the `G` sums: with one sum,
-        /// vector by vector, and with several, the nibbles of every vector first, shared by the
-        /// sums (over GF(16) the vectors themselves, an element being its own low nibble).
+        /// vector by vector, and with several by `groups` (the backend's, or [`groups_rust`]).
         ///
         /// # Safety
         /// The processor has the backend's instructions, `ptr` is valid for reads of
@@ -1936,25 +1963,46 @@ macro_rules! dot_kernels {
                     *s = xor(*s, product::<F>(tl, th, x));
                 }
             } else {
-                let mut lo = [zero(); V];
-                let mut hi = [zero(); V];
+                // SAFETY: the caller's conditions, which are those of `groups`.
+                unsafe { groups::<V, G, F>(sum, ptr, last, tab, i) };
+            }
+        }
+
+        /// The products of one entry at `ptr` (`V` vectors) added to the `G` sums, `G ≥ 2`: the
+        /// nibbles of every vector first, shared by the sums (over GF(16) the vectors themselves,
+        /// an element being its own low nibble), then each sum by its table of entry `i`.
+        ///
+        /// # Safety
+        /// As for `step` with several sums: the processor has the backend's instructions, `ptr` is
+        /// valid for reads of `W·(V − 1) + last` bytes with `MASKED` (`1 ≤ last ≤ W`), of `W·V`
+        /// without, and `i` is below the length of every slice of `tab`.
+        #[inline]
+        #[target_feature(enable = $feature)]
+        unsafe fn groups_rust<const V: usize, const G: usize, F: Field>(
+            sum: &mut [[Vector; V]; G],
+            ptr: *const u8,
+            last: usize,
+            tab: &[&[MulTable]; G],
+            i: usize,
+        ) {
+            let mut lo = [zero(); V];
+            let mut hi = [zero(); V];
+            for v in 0..V {
+                // SAFETY: vector v of what `ptr` is valid for.
+                let x = unsafe { entry_vector::<V>(ptr, v, last) };
+                (lo[v], hi[v]) = split::<F>(x);
+            }
+            for (s, t) in sum.iter_mut().zip(tab) {
+                let t = if CHECKED_GROUPS {
+                    &t[i]
+                } else {
+                    // SAFETY: `i` is below the length of each slice of `tab`, the caller's
+                    // condition.
+                    unsafe { t.get_unchecked(i) }
+                };
+                let (tl, th) = table_of::<F>(t);
                 for v in 0..V {
-                    // SAFETY: as above.
-                    let x = unsafe { entry_vector::<V>(ptr, v, last) };
-                    (lo[v], hi[v]) = split::<F>(x);
-                }
-                for (s, t) in sum.iter_mut().zip(tab) {
-                    let t = if CHECKED_GROUPS {
-                        &t[i]
-                    } else {
-                        // SAFETY: `i` is below the length of each slice of `tab`, the caller's
-                        // condition, as several sums come with tables.
-                        unsafe { t.get_unchecked(i) }
-                    };
-                    let (tl, th) = table_of::<F>(t);
-                    for v in 0..V {
-                        s[v] = xor(s[v], mul::<F>(tl, th, lo[v], hi[v]));
-                    }
+                    s[v] = xor(s[v], mul::<F>(tl, th, lo[v], hi[v]));
                 }
             }
         }
@@ -2391,13 +2439,11 @@ mod x86 {
         /// One sum of eight vectors, with the vector, its nibbles, the table and the mask, in the
         /// sixteen vector registers.
         const MAX_VECTORS: usize = 8;
-        /// Whether `step` checks the index of the table of each of several sums. With sixteen
-        /// registers LLVM spilled more without the check: unchecked, the AVX2 kernels of two sums
-        /// of three vectors and of four sums of two stored a register to the stack and loaded it
-        /// back in every entry (checked, neither did), and the expansion of the secret key of
-        /// uov-III and uov-V took 1.2 times as long (AMD EPYC Milan, 2026-12-13), and the SSSE3
-        /// kernel of four sums of two spilled two registers an entry instead of one. One sum
-        /// needs no check (`step`).
+        /// Whether `groups_rust` checks the index of the table of each of several sums, where
+        /// `groups` falls back to it (where the target has AVX, and over GF(16) one element a byte,
+        /// which the products of several sums of key generation and of the expansion of a secret
+        /// key do not take, only the tests). With sixteen registers LLVM spilled more without the
+        /// check (2026-12-13).
         const CHECKED_GROUPS: bool = true;
 
         /// The outputs that a group sums together and the vectors of its blocks, for entries of
@@ -2487,7 +2533,406 @@ mod x86 {
             }
         }
 
-        dot_kernels!("ssse3");
+        /// The products of one entry for two or four sums over GF(256) and GF(16) packed in `asm!`
+        /// where the target lacks AVX: two sums of three vectors ([`two_sums_of_three`]) and four
+        /// sums of two ([`four_sums_of_two`]) one `asm!` an entry, each half of a table loaded once
+        /// and copied for its lookups but the last (`PSHUFB` overwrites the table it looks up), the
+        /// other blocks one `asm!` a vector ([`group2`], [`group4`]). Compiled from the same
+        /// products in Rust, LLVM's allocation of these loops changed with the code around them: in
+        /// 0.2.5 the kernel of four sums of two vectors stored a sum to the stack and loaded it
+        /// back in every entry, where 0.2.4's compiled form of the same source had not, and key
+        /// generation took 1.05 to 1.07 times 0.2.4's time on an AMD EPYC Milan (2026-12-13). A
+        /// table loaded for each of its lookups instead of copied, the first form of these kernels,
+        /// took 1.03 to 1.04 times 0.2.4's time in key generation of uov-Ip with fewer instructions
+        /// (2026-12-15). Where the target has AVX, the code of SSSE3 runs on processors with AVX
+        /// but not AVX2, and legacy SSE code beside AVX code costs a transition on Intel's
+        /// processors ([`super::xor128`]): there these products stay in Rust ([`groups_rust`]),
+        /// whose VEX code LLVM writes, as they do over GF(16) one element a byte.
+        ///
+        /// # Safety
+        /// As for `groups_rust`: `ptr` is valid for reads of `16·V` bytes (no masked loads here),
+        /// and `i` is below the length of every slice of `tab`.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn groups<const V: usize, const G: usize, F: Field>(
+            sum: &mut [[Vector; V]; G],
+            ptr: *const u8,
+            last: usize,
+            tab: &[&[MulTable]; G],
+            i: usize,
+        ) {
+            if !F::ONE_LOOKUP && !cfg!(target_feature = "avx") {
+                let mask = _mm_set1_epi8(0x0f);
+                // the table of entry i of sum g at `t + o(tab[g])` bytes, `tab[g]` from `tab[0]`,
+                // whose provenance is exposed, as the `asm!` reads it through `t`
+                let t = tab[0].as_ptr().wrapping_add(i);
+                let o = |g: &&[MulTable]| {
+                    g.as_ptr()
+                        .expose_provenance()
+                        .wrapping_sub(tab[0].as_ptr().addr())
+                };
+                match (&mut sum[..], &tab[..]) {
+                    ([s0, s1], [_, t1]) => {
+                        let o1 = o(t1);
+                        if let ([a0, a1, a2], [b0, b1, b2]) = (&mut s0[..], &mut s1[..]) {
+                            // SAFETY: the three vectors of the entry, the tables of entry i (`t +
+                            // o1` is `t1.as_ptr() + i`, `i` below the slices' length), SSSE3.
+                            unsafe {
+                                two_sums_of_three([a0, a1, a2], [b0, b1, b2], ptr, t, o1, mask)
+                            };
+                        } else {
+                            for v in 0..V {
+                                // SAFETY: vector v of the entry, the tables as above, SSSE3.
+                                unsafe {
+                                    group2(&mut s0[v], &mut s1[v], ptr.add(W * v), t, o1, mask)
+                                };
+                            }
+                        }
+                        return;
+                    }
+                    ([s0, s1, s2, s3], [_, t1, t2, t3]) => {
+                        let offsets = [o(t1), o(t2), o(t3)];
+                        if let ([a0, a1], [b0, b1], [c0, c1], [d0, d1]) =
+                            (&mut s0[..], &mut s1[..], &mut s2[..], &mut s3[..])
+                        {
+                            let a = [[a0, a1], [b0, b1], [c0, c1], [d0, d1]];
+                            // SAFETY: the two vectors of the entry, the four tables of entry i,
+                            // SSSE3.
+                            unsafe { four_sums_of_two(a, ptr, t, offsets, mask) };
+                        } else {
+                            for v in 0..V {
+                                let a = [&mut s0[v], &mut s1[v], &mut s2[v], &mut s3[v]];
+                                // SAFETY: as above, for vector v.
+                                unsafe { group4(a, ptr.add(W * v), t, offsets, mask) };
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            // SAFETY: the caller's.
+            unsafe { groups_rust::<V, G, F>(sum, ptr, last, tab, i) }
+        }
+
+        /// The products of the 48 bytes at `p`, three vectors, by the tables at `t` and `t + o1`
+        /// bytes added to `a` and `b`: the nibbles of the vectors split by `mask`, then each half
+        /// of each table loaded once, looked up by the nibbles of every vector (`PSHUFB`), a copy
+        /// for each lookup but the last, and the products added (`PXOR`). No address depends on
+        /// the bytes.
+        ///
+        /// # Safety
+        /// SSSE3, `p` valid for reads of 48 bytes and `t`, `t + o1` of a table each.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn two_sums_of_three(
+            a: [&mut Vector; 3],
+            b: [&mut Vector; 3],
+            p: *const u8,
+            t: *const MulTable,
+            o1: usize,
+            mask: Vector,
+        ) {
+            let [a0, a1, a2] = a;
+            let [b0, b1, b2] = b;
+            // SAFETY: the caller's: SSSE3, and the loads read the 48 bytes at `p` and the two
+            // tables (each half 16-byte aligned, `MulTable`'s alignment), nothing else.
+            unsafe {
+                core::arch::asm!(
+                    "movdqu {x0}, xmmword ptr [{p}]",
+                    "movdqu {x1}, xmmword ptr [{p} + 16]",
+                    "movdqu {x2}, xmmword ptr [{p} + 32]",
+                    "movdqa {h0}, {x0}",
+                    "psrlw {h0}, 4",
+                    "pand {x0}, {m}",
+                    "pand {h0}, {m}",
+                    "movdqa {h1}, {x1}",
+                    "psrlw {h1}, 4",
+                    "pand {x1}, {m}",
+                    "pand {h1}, {m}",
+                    "movdqa {h2}, {x2}",
+                    "psrlw {h2}, 4",
+                    "pand {x2}, {m}",
+                    "pand {h2}, {m}",
+                    "movdqa {tb}, xmmword ptr [{t}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x1}",
+                    "pxor {a1}, {s}",
+                    "pshufb {tb}, {x2}",
+                    "pxor {a2}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h1}",
+                    "pxor {a1}, {s}",
+                    "pshufb {tb}, {h2}",
+                    "pxor {a2}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o1}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {b0}, {s}",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x1}",
+                    "pxor {b1}, {s}",
+                    "pshufb {tb}, {x2}",
+                    "pxor {b2}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o1} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {b0}, {s}",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h1}",
+                    "pxor {b1}, {s}",
+                    "pshufb {tb}, {h2}",
+                    "pxor {b2}, {tb}",
+                    p = in(reg) p,
+                    t = in(reg) t,
+                    o1 = in(reg) o1,
+                    m = in(xmm_reg) mask,
+                    x0 = out(xmm_reg) _,
+                    x1 = out(xmm_reg) _,
+                    x2 = out(xmm_reg) _,
+                    h0 = out(xmm_reg) _,
+                    h1 = out(xmm_reg) _,
+                    h2 = out(xmm_reg) _,
+                    tb = out(xmm_reg) _,
+                    s = out(xmm_reg) _,
+                    a0 = inout(xmm_reg) *a0,
+                    a1 = inout(xmm_reg) *a1,
+                    a2 = inout(xmm_reg) *a2,
+                    b0 = inout(xmm_reg) *b0,
+                    b1 = inout(xmm_reg) *b1,
+                    b2 = inout(xmm_reg) *b2,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
+        }
+
+        /// [`two_sums_of_three`] for four sums of two vectors (the 32 bytes at `p`), whose tables
+        /// are at `t` and `t + o[k]` bytes.
+        ///
+        /// # Safety
+        /// SSSE3, `p` valid for reads of 32 bytes and the four addresses of a table each.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn four_sums_of_two(
+            a: [[&mut Vector; 2]; 4],
+            p: *const u8,
+            t: *const MulTable,
+            o: [usize; 3],
+            mask: Vector,
+        ) {
+            let [[a0, a1], [b0, b1], [c0, c1], [d0, d1]] = a;
+            // SAFETY: the caller's: SSSE3, and the loads read the 32 bytes at `p` and the four
+            // tables, nothing else.
+            unsafe {
+                core::arch::asm!(
+                    "movdqu {x0}, xmmword ptr [{p}]",
+                    "movdqu {x1}, xmmword ptr [{p} + 16]",
+                    "movdqa {h0}, {x0}",
+                    "psrlw {h0}, 4",
+                    "pand {x0}, {m}",
+                    "pand {h0}, {m}",
+                    "movdqa {h1}, {x1}",
+                    "psrlw {h1}, 4",
+                    "pand {x1}, {m}",
+                    "pand {h1}, {m}",
+                    "movdqa {tb}, xmmword ptr [{t}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {a0}, {s}",
+                    "pshufb {tb}, {x1}",
+                    "pxor {a1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {a0}, {s}",
+                    "pshufb {tb}, {h1}",
+                    "pxor {a1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o1}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {b0}, {s}",
+                    "pshufb {tb}, {x1}",
+                    "pxor {b1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o1} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {b0}, {s}",
+                    "pshufb {tb}, {h1}",
+                    "pxor {b1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o2}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {c0}, {s}",
+                    "pshufb {tb}, {x1}",
+                    "pxor {c1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o2} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {c0}, {s}",
+                    "pshufb {tb}, {h1}",
+                    "pxor {c1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o3}]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {x0}",
+                    "pxor {d0}, {s}",
+                    "pshufb {tb}, {x1}",
+                    "pxor {d1}, {tb}",
+                    "movdqa {tb}, xmmword ptr [{t} + {o3} + 16]",
+                    "movdqa {s}, {tb}",
+                    "pshufb {s}, {h0}",
+                    "pxor {d0}, {s}",
+                    "pshufb {tb}, {h1}",
+                    "pxor {d1}, {tb}",
+                    p = in(reg) p,
+                    t = in(reg) t,
+                    o1 = in(reg) o[0],
+                    o2 = in(reg) o[1],
+                    o3 = in(reg) o[2],
+                    m = in(xmm_reg) mask,
+                    x0 = out(xmm_reg) _,
+                    x1 = out(xmm_reg) _,
+                    h0 = out(xmm_reg) _,
+                    h1 = out(xmm_reg) _,
+                    tb = out(xmm_reg) _,
+                    s = out(xmm_reg) _,
+                    a0 = inout(xmm_reg) *a0,
+                    a1 = inout(xmm_reg) *a1,
+                    b0 = inout(xmm_reg) *b0,
+                    b1 = inout(xmm_reg) *b1,
+                    c0 = inout(xmm_reg) *c0,
+                    c1 = inout(xmm_reg) *c1,
+                    d0 = inout(xmm_reg) *d0,
+                    d1 = inout(xmm_reg) *d1,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
+        }
+
+        /// The products of the sixteen bytes at `p` by the tables at `t` and `t + o1` bytes added
+        /// to `a0` and `a1`: the nibbles split by `mask`, then for each sum the low half of its
+        /// table looked up by the low nibbles and the high half by the high ones (`PSHUFB`), each
+        /// half loaded for its one lookup, the products added (`PXOR`). No address depends on the
+        /// bytes.
+        ///
+        /// # Safety
+        /// SSSE3, `p` valid for reads of 16 bytes and `t`, `t + o1` of a table each.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn group2(
+            a0: &mut Vector,
+            a1: &mut Vector,
+            p: *const u8,
+            t: *const MulTable,
+            o1: usize,
+            mask: Vector,
+        ) {
+            // SAFETY: the caller's: SSSE3, and the loads read the 16 bytes at `p` and the two
+            // tables (each half 16-byte aligned, `MulTable`'s alignment), nothing else.
+            unsafe {
+                core::arch::asm!(
+                    "movdqu {x}, xmmword ptr [{p}]",
+                    "movdqa {h}, {x}",
+                    "psrlw {h}, 4",
+                    "pand {x}, {m}",
+                    "pand {h}, {m}",
+                    "movdqa {s}, xmmword ptr [{t}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o1}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a1}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o1} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a1}, {s}",
+                    p = in(reg) p,
+                    t = in(reg) t,
+                    o1 = in(reg) o1,
+                    m = in(xmm_reg) mask,
+                    x = out(xmm_reg) _,
+                    h = out(xmm_reg) _,
+                    s = out(xmm_reg) _,
+                    a0 = inout(xmm_reg) *a0,
+                    a1 = inout(xmm_reg) *a1,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
+        }
+
+        /// [`group2`] for four sums, whose tables are at `t` and `t + o[k]` bytes.
+        ///
+        /// # Safety
+        /// SSSE3, `p` valid for reads of 16 bytes and the four addresses of a table each.
+        #[inline]
+        #[target_feature(enable = "ssse3")]
+        unsafe fn group4(
+            a: [&mut Vector; 4],
+            p: *const u8,
+            t: *const MulTable,
+            o: [usize; 3],
+            mask: Vector,
+        ) {
+            let [a0, a1, a2, a3] = a;
+            // SAFETY: as in `group2`, for the four tables.
+            unsafe {
+                core::arch::asm!(
+                    "movdqu {x}, xmmword ptr [{p}]",
+                    "movdqa {h}, {x}",
+                    "psrlw {h}, 4",
+                    "pand {x}, {m}",
+                    "pand {h}, {m}",
+                    "movdqa {s}, xmmword ptr [{t}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a0}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o1}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a1}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o1} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a1}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o2}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a2}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o2} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a2}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o3}]",
+                    "pshufb {s}, {x}",
+                    "pxor {a3}, {s}",
+                    "movdqa {s}, xmmword ptr [{t} + {o3} + 16]",
+                    "pshufb {s}, {h}",
+                    "pxor {a3}, {s}",
+                    p = in(reg) p,
+                    t = in(reg) t,
+                    o1 = in(reg) o[0],
+                    o2 = in(reg) o[1],
+                    o3 = in(reg) o[2],
+                    m = in(xmm_reg) mask,
+                    x = out(xmm_reg) _,
+                    h = out(xmm_reg) _,
+                    s = out(xmm_reg) _,
+                    a0 = inout(xmm_reg) *a0,
+                    a1 = inout(xmm_reg) *a1,
+                    a2 = inout(xmm_reg) *a2,
+                    a3 = inout(xmm_reg) *a3,
+                    options(pure, readonly, nostack, preserves_flags),
+                );
+            }
+        }
+
+        dot_kernels!("ssse3", asm);
     }
 
     /// The sums of products with AVX2 (`dot_kernels!`), 32 bytes per vector, the tables in
@@ -2505,7 +2950,9 @@ mod x86 {
         const W: usize = 32;
         /// As for SSSE3, in the sixteen 256-bit registers.
         const MAX_VECTORS: usize = 8;
-        /// As for SSSE3.
+        /// As for SSSE3: `groups_rust` checks the index where `groups` falls back to it (over
+        /// GF(16) one element a byte, and for blocks of more than three vectors, which AVX2's
+        /// `plan` never makes).
         const CHECKED_GROUPS: bool = true;
 
         /// As for SSSE3.
@@ -2615,7 +3062,230 @@ mod x86 {
             )
         }
 
-        dot_kernels!("avx2");
+        /// The products of one entry for several sums over GF(256) and GF(16) packed, for blocks
+        /// of up to three vectors: the nibbles of the vectors by [`nibbles_of`], then each sum by
+        /// [`lookup_sum`], both in `asm!`, and [`groups_rust`] otherwise. AVX2's lookups do not
+        /// overwrite the table, so each half of a table is broadcast once for the vectors of the
+        /// entry: the kernels of two sums of three vectors and of four sums of two keep their sums,
+        /// the nibbles, the table and a product in fifteen of the sixteen registers, the mask read
+        /// from memory. Compiled from the same products in Rust, LLVM's allocation of these loops
+        /// changed with the code around them: in 0.2.5 they loaded two table offsets from the stack
+        /// in every entry and the mask from memory, where 0.2.4's compiled form of the same source
+        /// had kept them in registers (1.3 to 3.4 % more instructions in key generation and the
+        /// expansion of the secret key, AMD EPYC Milan, 2026-12-13).
+        ///
+        /// # Safety
+        /// As for `groups_rust`: `ptr` is valid for reads of `32·V` bytes (no masked loads here),
+        /// and `i` is below the length of every slice of `tab`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn groups<const V: usize, const G: usize, F: Field>(
+            sum: &mut [[Vector; V]; G],
+            ptr: *const u8,
+            last: usize,
+            tab: &[&[MulTable]; G],
+            i: usize,
+        ) {
+            if !F::ONE_LOOKUP && V <= 3 {
+                // SAFETY: the `V` vectors of the entry, AVX2.
+                let (lo, hi) = unsafe { nibbles_of::<V>(ptr) };
+                // the table of entry i of sum g at `t + offset of g`, `tab[g]` from `tab[0]`, whose
+                // provenance is exposed, as the `asm!` reads it through `t`
+                let t = tab[0].as_ptr().wrapping_add(i);
+                for (s, tg) in sum.iter_mut().zip(tab) {
+                    let o = tg
+                        .as_ptr()
+                        .expose_provenance()
+                        .wrapping_sub(tab[0].as_ptr().addr());
+                    // SAFETY: `t + o` is `tg.as_ptr() + i`, the table of entry i of this sum (`i`
+                    // below the slice's length), AVX2.
+                    unsafe { lookup_sum(s, &lo, &hi, t, o) };
+                }
+                return;
+            }
+            // SAFETY: the caller's.
+            unsafe { groups_rust::<V, G, F>(sum, ptr, last, tab, i) }
+        }
+
+        /// `0x0f` in every byte, the mask of the nibbles.
+        static NIBBLES: [u8; 32] = [0x0f; 32];
+
+        /// The low and the high nibbles of the `V` vectors of 32 bytes at `p` (one to three).
+        ///
+        /// # Safety
+        /// AVX2, `p` valid for reads of `32·V` bytes, and `V ≤ 3`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn nibbles_of<const V: usize>(p: *const u8) -> ([Vector; V], [Vector; V]) {
+            let mut lo = [zero(); V];
+            let mut hi = [zero(); V];
+            let m = NIBBLES.as_ptr();
+            // SAFETY (of each): the caller's: AVX2, and the loads read the 32·V bytes at `p` and
+            // the mask.
+            match (&mut lo[..], &mut hi[..]) {
+                ([l0], [h0]) => unsafe {
+                    core::arch::asm!(
+                        "vmovdqu {l0}, ymmword ptr [{p}]",
+                        "vpsrlw {h0}, {l0}, 4",
+                        "vpand {l0}, {l0}, ymmword ptr [{m}]",
+                        "vpand {h0}, {h0}, ymmword ptr [{m}]",
+                        p = in(reg) p,
+                        m = in(reg) m,
+                        l0 = out(ymm_reg) *l0,
+                        h0 = out(ymm_reg) *h0,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                ([l0, l1], [h0, h1]) => unsafe {
+                    core::arch::asm!(
+                        "vmovdqu {l0}, ymmword ptr [{p}]",
+                        "vmovdqu {l1}, ymmword ptr [{p} + 32]",
+                        "vpsrlw {h0}, {l0}, 4",
+                        "vpsrlw {h1}, {l1}, 4",
+                        "vpand {l0}, {l0}, ymmword ptr [{m}]",
+                        "vpand {h0}, {h0}, ymmword ptr [{m}]",
+                        "vpand {l1}, {l1}, ymmword ptr [{m}]",
+                        "vpand {h1}, {h1}, ymmword ptr [{m}]",
+                        p = in(reg) p,
+                        m = in(reg) m,
+                        l0 = out(ymm_reg) *l0,
+                        h0 = out(ymm_reg) *h0,
+                        l1 = out(ymm_reg) *l1,
+                        h1 = out(ymm_reg) *h1,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                ([l0, l1, l2], [h0, h1, h2]) => unsafe {
+                    core::arch::asm!(
+                        "vmovdqu {l0}, ymmword ptr [{p}]",
+                        "vmovdqu {l1}, ymmword ptr [{p} + 32]",
+                        "vmovdqu {l2}, ymmword ptr [{p} + 64]",
+                        "vpsrlw {h0}, {l0}, 4",
+                        "vpsrlw {h1}, {l1}, 4",
+                        "vpsrlw {h2}, {l2}, 4",
+                        "vpand {l0}, {l0}, ymmword ptr [{m}]",
+                        "vpand {h0}, {h0}, ymmword ptr [{m}]",
+                        "vpand {l1}, {l1}, ymmword ptr [{m}]",
+                        "vpand {h1}, {h1}, ymmword ptr [{m}]",
+                        "vpand {l2}, {l2}, ymmword ptr [{m}]",
+                        "vpand {h2}, {h2}, ymmword ptr [{m}]",
+                        p = in(reg) p,
+                        m = in(reg) m,
+                        l0 = out(ymm_reg) *l0,
+                        h0 = out(ymm_reg) *h0,
+                        l1 = out(ymm_reg) *l1,
+                        h1 = out(ymm_reg) *h1,
+                        l2 = out(ymm_reg) *l2,
+                        h2 = out(ymm_reg) *h2,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                _ => unreachable!("at most three vectors"),
+            }
+            (lo, hi)
+        }
+
+        /// `a[v] += lo[v], hi[v] looked up in the table at t + o bytes` for the `V` vectors of an
+        /// entry (one to three): both halves of the table broadcast to both lanes once
+        /// (`VBROADCASTI128`), the low half looked up by the low nibbles and the high half by the
+        /// high ones (`VPSHUFB`), the products added (`VPXOR`). No address depends on the bytes.
+        ///
+        /// # Safety
+        /// AVX2, `t + o` (bytes) valid for reads of a table, and `V ≤ 3`.
+        #[inline]
+        #[target_feature(enable = "avx2")]
+        unsafe fn lookup_sum<const V: usize>(
+            a: &mut [Vector; V],
+            lo: &[Vector; V],
+            hi: &[Vector; V],
+            t: *const MulTable,
+            o: usize,
+        ) {
+            // SAFETY (of each): the caller's: AVX2, and the loads read the table at `t + o`.
+            match (&mut a[..], &lo[..], &hi[..]) {
+                ([a0], [l0], [h0]) => unsafe {
+                    core::arch::asm!(
+                        "vbroadcasti128 {tl}, xmmword ptr [{t} + {o}]",
+                        "vbroadcasti128 {th}, xmmword ptr [{t} + {o} + 16]",
+                        "vpshufb {s}, {tl}, {l0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        "vpshufb {s}, {th}, {h0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        t = in(reg) t,
+                        o = in(reg) o,
+                        l0 = in(ymm_reg) *l0,
+                        h0 = in(ymm_reg) *h0,
+                        tl = out(ymm_reg) _,
+                        th = out(ymm_reg) _,
+                        s = out(ymm_reg) _,
+                        a0 = inout(ymm_reg) *a0,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                ([a0, a1], [l0, l1], [h0, h1]) => unsafe {
+                    core::arch::asm!(
+                        "vbroadcasti128 {tl}, xmmword ptr [{t} + {o}]",
+                        "vbroadcasti128 {th}, xmmword ptr [{t} + {o} + 16]",
+                        "vpshufb {s}, {tl}, {l0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        "vpshufb {s}, {th}, {h0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        "vpshufb {s}, {tl}, {l1}",
+                        "vpxor {a1}, {a1}, {s}",
+                        "vpshufb {s}, {th}, {h1}",
+                        "vpxor {a1}, {a1}, {s}",
+                        t = in(reg) t,
+                        o = in(reg) o,
+                        l0 = in(ymm_reg) *l0,
+                        h0 = in(ymm_reg) *h0,
+                        l1 = in(ymm_reg) *l1,
+                        h1 = in(ymm_reg) *h1,
+                        tl = out(ymm_reg) _,
+                        th = out(ymm_reg) _,
+                        s = out(ymm_reg) _,
+                        a0 = inout(ymm_reg) *a0,
+                        a1 = inout(ymm_reg) *a1,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                ([a0, a1, a2], [l0, l1, l2], [h0, h1, h2]) => unsafe {
+                    core::arch::asm!(
+                        "vbroadcasti128 {tl}, xmmword ptr [{t} + {o}]",
+                        "vbroadcasti128 {th}, xmmword ptr [{t} + {o} + 16]",
+                        "vpshufb {s}, {tl}, {l0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        "vpshufb {s}, {th}, {h0}",
+                        "vpxor {a0}, {a0}, {s}",
+                        "vpshufb {s}, {tl}, {l1}",
+                        "vpxor {a1}, {a1}, {s}",
+                        "vpshufb {s}, {th}, {h1}",
+                        "vpxor {a1}, {a1}, {s}",
+                        "vpshufb {s}, {tl}, {l2}",
+                        "vpxor {a2}, {a2}, {s}",
+                        "vpshufb {s}, {th}, {h2}",
+                        "vpxor {a2}, {a2}, {s}",
+                        t = in(reg) t,
+                        o = in(reg) o,
+                        l0 = in(ymm_reg) *l0,
+                        h0 = in(ymm_reg) *h0,
+                        l1 = in(ymm_reg) *l1,
+                        h1 = in(ymm_reg) *h1,
+                        l2 = in(ymm_reg) *l2,
+                        h2 = in(ymm_reg) *h2,
+                        tl = out(ymm_reg) _,
+                        th = out(ymm_reg) _,
+                        s = out(ymm_reg) _,
+                        a0 = inout(ymm_reg) *a0,
+                        a1 = inout(ymm_reg) *a1,
+                        a2 = inout(ymm_reg) *a2,
+                        options(pure, readonly, nostack, preserves_flags),
+                    );
+                },
+                _ => unreachable!("at most three vectors"),
+            }
+        }
+
+        dot_kernels!("avx2", asm);
     }
 
     /// A token that AVX-512 (F, BW and VL), GFNI and AVX2 are available: only

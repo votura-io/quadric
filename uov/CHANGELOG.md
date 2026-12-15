@@ -7,6 +7,37 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ### Changed
 
+- The products of key generation and of the expansion of a secret key with SSSE3 and AVX2, which sum
+  two or four outputs at once over the same entries, are `asm!` of the instructions they had
+  (README, "Side channels"). SSSE3: two sums of three vectors and four sums of two one `asm!` an
+  entry, each half of a table loaded once and copied for its lookups, the other blocks one `asm!` a
+  vector, and where the target has AVX the Rust form as before. AVX2: the nibbles of an entry's
+  vectors in one `asm!`, then one `asm!` a sum, which broadcasts the halves of its table once for
+  every vector. Compiled from the same products in Rust, LLVM's allocation of the sixteen registers
+  in these loops changed with the code around them: in 0.2.5 the SSSE3 kernel of four sums of two
+  vectors stored a sum to the stack and loaded it back in every entry, and the AVX2 kernels loaded
+  two table offsets from the stack and the mask from memory in every entry, where 0.2.4's compiled
+  form of the same source did neither. Instructions an entry, 0.2.4, 0.2.5 and now: SSSE3 four sums
+  of two vectors 74, 77 and 63, two sums of three 60, 62 and 56, AVX2 four sums of two 58, 58 and
+  53, two sums of three 48, 50 and 45. In a key generation and an expansion of a secret key, 0.908
+  to 0.943 times 0.2.4's instructions on AVX2 (0.2.5 0.990 to 1.034) and 0.851 to 0.940 on SSSE3
+  (0.2.5 1.023 to 1.041, Cachegrind), and 0.919 to 0.982 times 0.2.4's time with SSSE3 on the AMD
+  EPYC 9B14 and on an AMD EPYC Milan (0.2.5 up to 1.07 on the Milan), 0.886 to 1.007 with AVX2 on
+  the 9B14 and 0.925 to 1.033 on the Milan, shared with other users (README). The products of one
+  sum (signing, verification), AVX-512, NEON and the portable code are 0.2.5's.
+- The pieces of the stream of the public seed shorter than a block are copied by
+  `copy_nonoverlapping`, and a piece of no bytes not at all. As loops of bytes, LLVM had compiled
+  them into `memcpy` calls in the default build of 0.2.5 on x86-64 and into loops in its build with
+  `constant-time`, so that the two builds ran different code in the expansion of the public key and
+  the verification with the compressed key, and on AArch64 into loops. Now both builds call
+  `memcpy`, for pieces of 1 to 15 bytes: a call for nothing at every row of uov-Is, whose rows are
+  whole blocks, took about 0.5 % of the expansion of its public key on an AMD EPYC Milan. The AES
+  code was the same in both builds: the expansion of uov-Ip's public key with `constant-time` at
+  1.03 of 0.2.4's time on the AMD EPYC Milan (README of 0.2.5) was 0.2.4's own constant-time build
+  measuring fast in that run, whose two builds hold the same code. The expansion of a public key
+  takes 0.933 to 1.000 times 0.2.4's instructions and 0.981 to 1.001 times 0.2.5's (Cachegrind,
+  AVX2), and on the Apple M4, before the guard of empty pieces, 0.970 to 0.984 of 0.2.5's time
+  without `constant-time`.
 - The README's figures of the AVX-512 path (Performance) are those of 0.2.5 as published, measured
   again on the AMD EPYC 9B14 (2026-12-14), where the entry of 0.2.5 below gives its code before the
   last changes: 0.468 to 0.953 times the time of 0.2.4 with and without `constant-time`, 0.51 to

@@ -165,15 +165,20 @@ registers, sixteen bytes at a time, without lookups and without a test of a scal
 without `constant-time`. Inputs that do not fill a vector are copied into a zeroed buffer first. The
 elimination and the tables of the products build the table of each scalar in registers too, with
 `PMUL` and `TBL` on AArch64 (as the package's NEON build) and with masks of the bits of each index
-and `PSHUFB` on x86-64. Over GF(16) the keys of uov-Is keep their encodings, two elements a byte,
-and so do the vectors of key generation, signing and the public map of the compressed key: a byte is
-looked up by its two nibbles as over GF(256), in a table whose halves hold the products moved to
-either nibble, so that one byte gives the products of both its elements. The table of a GF(16)
-scalar is the carry-less products reduced modulo x⁴ + x + 1 by one more `TBL` on AArch64, and on
-x86-64 `EXP[(LOG c + LOG i) mod 15]`, looked up by `PSHUFB`. The expanded public key keeps its rows
-one element a byte, as `PublicKey::row` gives them, and its public map looks each byte up once. The
-portable path of other targets (`i586`, 32-bit Arm, RISC-V, WebAssembly) multiplies without tables,
-eight bytes at a time in a `u64`, and its elimination is the reference's. `RUSTFLAGS='--cfg
+and `PSHUFB` on x86-64. With SSSE3 and AVX2 the products of key generation and of the expansion of a
+secret key, which sum two or four outputs at once over the same entries, are `asm!` of the same
+instructions (`PSHUFB`, `PAND`, `PSRLW`, `PXOR`, loads of the entry and of its tables from addresses
+that depend on the entry's index alone, and their VEX forms), so that the compiler's allocation of
+the sixteen vector registers no longer changes with the code around them (Performance). Over GF(16)
+the keys of uov-Is keep their encodings, two elements a byte, and so do the vectors of key
+generation, signing and the public map of the compressed key: a byte is looked up by its two nibbles
+as over GF(256), in a table whose halves hold the products moved to either nibble, so that one byte
+gives the products of both its elements. The table of a GF(16) scalar is the carry-less products
+reduced modulo x⁴ + x + 1 by one more `TBL` on AArch64, and on x86-64 `EXP[(LOG c + LOG i) mod 15]`,
+looked up by `PSHUFB`. The expanded public key keeps its rows one element a byte, as
+`PublicKey::row` gives them, and its public map looks each byte up once. The portable path of other
+targets (`i586`, 32-bit Arm, RISC-V, WebAssembly) multiplies without tables, eight bytes at a time
+in a `u64`, and its elimination is the reference's. `RUSTFLAGS='--cfg
 quadric_uov_backend="portable"'` forces that path, and the `aes` crate, on every target, `"sse2"`
 keeps x86-64 from SSSE3 and above and gives the stream of the public seed to the `aes` crate as
 well, `"ssse3"` keeps it from AVX2 and VAES, and `"avx2"` from AVX-512 and GFNI: a configuration of
@@ -350,7 +355,7 @@ compressed secret key and the `O` it expands to sign, the vinegar vector and its
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
 and signing then overwrite 8 KiB of stack below their frames, more than twice what they use (at most
-3,744 bytes on x86-64 with AVX2 and 2,872 with AVX-512 and GFNI, for signing uov-Is from the seed
+3,760 bytes on x86-64 with AVX2 and 2,872 with AVX-512 and GFNI, for signing uov-Is from the seed
 with `constant-time`, 2,744 on 32-bit x86 (SSE2), and 2,928 on AArch64 macOS, for signing uov-Is
 from the seed, as the test `stack_wipe_covers_the_operations` measures them), which held copies of
 secrets that no type owns. Wiping is best effort: the compiler may copy a secret where no wiped
@@ -444,17 +449,19 @@ uov-Is, in the same runs:
 | signing from the seed (pkc-skc) | 48.4 µs | 50.2 µs | 2,454 µs | 71.1 µs |
 | verification (expanded key) | 9.8 µs | 9.8 µs | 20.9 µs | 11.6 µs |
 | verification (compressed key) | 25.2 µs | 25.2 µs | 2,242 µs | 29.9 µs |
-| expansion of the public key | 27.4 µs | 26.9 µs |  |  |
+| expansion of the public key | 25.2 µs | 25.7 µs |  |  |
 
 Key generation takes 1.50 times less time than in the NEON build, signing 1.56 times less (1.47 from
 the seed) and verification 1.18 (expanded key) and 1.19 (compressed key) times less. Against 0.2.2,
 which kept the elements of GF(16) one a byte inside, measured again after the alignment of the key
 buffers (two runs of each alternated), signing takes 1.36 times less time (1.37 from the seed),
 verification with the compressed key 1.24 times less and key generation 1.14 times less, and the
-expansion of the public key 1.10 times as long. Since 0.2.4 the expansion takes 0.89 to 0.90 times
-the time of 0.2.3 (the two versions in one process, alternated call by call), so the table's 27.4 µs
-is 0.2.3's. The feature `constant-time` costs signing 12 % here (4 % from the seed), and the other
-operations differ by up to 3.1 % either way.
+expansion of the public key 1.10 times as long. The table's expansion of the public key is this
+version's, the median of five processes of the comparison with 0.2.4 below (2026-12-15), not
+criterion's: 0.2.3 took 27.4 µs here (26.9 with `constant-time`), and since 0.2.4 the expansion
+takes 0.89 to 0.90 times 0.2.3's time (the two versions in one process, alternated call by call).
+The feature `constant-time` costs signing 12 % here (4 % from the seed), and the other operations
+differ by up to 3.1 % either way.
 
 On x86-64 the crate was measured on an AMD EPYC Milan (Zen 3) virtual machine shared with other
 users, under a load average of 99 to 115, so the times are slower than on an idle machine and only
@@ -574,44 +581,54 @@ the same counts, their sums of products the same but for the branches, and their
 outputs at once, behind key generation and the expansion of a secret key, other counts: the macro
 that makes them for every backend now also makes the AVX-512 ones.
 
-Against 0.2.4, both versions in one process and their calls alternated as above (2026-12-13, rustc
-1.100.0 on x86 and 1.100.1 on the M4, seven processes on x86 and five on the M4, the ratio of the
-medians of this version to 0.2.4's in every operation of every set, without and with
-`constant-time`):
+Against 0.2.4 and 0.2.5, the three and a copy of this version under another crate name (the A/A
+control) in one process, their calls in turn and the order rotated every round (2026-12-15, rustc
+1.100.1, the median over the processes of each side's median, the ratio of this version's to the
+older one's in every operation of every set, without and with `constant-time`):
 
-* AVX-512 and GFNI (AMD EPYC 9B14, 2026-12-14, rustc 1.100.1, this version as published), where
-  0.2.4 takes its AVX2 path: 0.468 to 0.953, the expansion of the public key 0.885 to 0.953.
-* AVX2 (AMD EPYC Milan): 0.93 to 1.07 without `constant-time` and 0.92 to 1.03 with it, against an
-  A/A run of this version and a copy of itself of 0.98 to 1.02 and 0.99 to 1.06. Every operation
-  takes at most 1.005 of 0.2.4's time but three. The verification of uov-Is with the expanded key
-  without `constant-time` takes 1.07 (with it 1.00), with 0.84 times 0.2.4's instructions
-  (Cachegrind) and the key at the same alignment, where 0.2.4 itself took 16.8 µs in one build and
-  19.3 µs in the other for the same code: the placement of the code. The expansion of the public key
-  of uov-Ip with `constant-time` takes 1.03 (without it 1.00), the same AES code, and the expansion
-  of the secret key of uov-Is 1.01 (0.99 to 1.07 in the seven processes). With the kernels' bounds
-  check of each entry's table this verification took 6 % more instructions than 0.2.4: the kernels
-  of one sum now go without it. Those of several sums keep it on AVX2 and SSSE3, where without it
-  LLVM spilled a register in every entry, and reload two table offsets an entry from the stack that
-  0.2.4 keeps in registers: key generation and the expansion of the secret key of uov-Is, uov-III
-  and uov-V take 1.3 to 3.4 % more instructions than 0.2.4, and 0.97 to 1.01 of its time.
-* SSSE3 (forced with `"ssse3"`, both versions on it): 0.93 to 1.07 with and without the feature. Key
-  generation and the expansion of the secret key of uov-Is, uov-III and uov-V take 1.05 to 1.07
-  (every process 1.05 or more): the SSSE3 kernel of four sums of two vectors stores a register to
-  the stack and loads it back in every entry, which 0.2.4's compiled form of the same code does not.
-  The verification of uov-Is takes 1.05, its loop one instruction shorter than 0.2.4's and without a
-  spill (not explained).
-* x86-64 without SSSE3 (forced with `"sse2"`, against 0.2.4's portable products, which it takes
-  there): 0.19 to 0.81 without `constant-time` and 0.14 to 0.94 with it, the expansion of the public
-  key 0.59 to 1.00.
-* i686 (SSE2, against 0.2.4's portable products): 0.22 to 0.95 without `constant-time` and 0.24 to
-  0.92 with it, the expansion of the public key, the AES of the public seed, 0.96 to 1.03.
-* The Apple M4 (NEON): 0.96 to 1.03 without and with `constant-time`, against an A/A run of 0.98 to
-  1.01. Key generation and the expansion of the secret key take 0.99 of 0.2.4's time in every set
-  (1.02 to 1.04 for uov-Is before the kernels lost the bounds check), the verifications 0.96 to 1.01
-  and signing 0.96 to 1.01. The expansion of the public key takes 1.00 to 1.03, with 0.2.4's
-  instructions (1.000 to 1.009, `/usr/bin/time -l`) and an A/A run of 0.98 to 0.99 for it: the
-  placement of the same AES-128-CTR loop (1.02 to 1.04 before the stream of the public seed was
-  inlined again outside x86).
+* AVX-512 and GFNI (AMD EPYC 9B14, the instance above, five processes, 1 s a side), where 0.2.4
+  takes its AVX2 path: 0.486 to 0.948 without `constant-time` and 0.477 to 0.943 with it. Against
+  0.2.5, whose products these are, 0.981 to 1.023, against an A/A of 0.977 to 1.036.
+* AVX2 on the AMD EPYC 9B14 (`--cfg quadric_uov_backend="avx2"`, five processes, 1 s a side): 0.895
+  to 1.020 without `constant-time` and 0.901 to 1.024 with it, against an A/A of 0.962 to 1.008, and
+  with every function of both aligned to 64 bytes (`-C llvm-args=-align-all-functions=6`) 0.886 to
+  1.004 and 0.909 to 1.019. Key generation and the expansion of a secret key take 0.886 to 1.007 of
+  0.2.4's time, with 0.908 to 0.943 of its instructions (Cachegrind, 0.2.5 0.990 to 1.034). Above
+  1.01: signing uov-V, 1.02 (aligned 1.004 and 1.019), and the verification of uov-Is with the
+  expanded key with `constant-time`, 1.024 (its processes 0.975 to 1.071, aligned 1.007), both the
+  code of 0.2.5, whose own copy in the same processes these cells measure at up to 1.032.
+* AVX2 on the AMD EPYC Milan (shared with other users, seven processes, 2 s a side): 0.941 to 1.042
+  without `constant-time`, 0.923 to 1.052 with it and 0.925 to 1.027 aligned, against an A/A of
+  0.949 to 1.059. Key generation and the expansion of a secret key take 0.925 to 1.033. The
+  verification of uov-Is with the expanded key takes 1.03 to 1.05 there, aligned too, with 0.84
+  times 0.2.4's instructions: the code of 0.2.5, which the 9B14 above runs at 0.2.4's time.
+* SSSE3 (`"ssse3"`, both versions on it), on the AMD EPYC 9B14 (five processes, 1 s a side) and the
+  Milan (seven processes, 2 s a side): key generation and the expansion of a secret key take 0.919
+  to 0.970 of 0.2.4's time on the 9B14 and 0.929 to 0.982 on the Milan, with and without
+  `constant-time` and aligned, and 0.884 to 0.983 of 0.2.5's, with 0.851 to 0.940 of 0.2.4's
+  instructions (0.2.5: 1.023 to 1.041, and 1.05 to 1.07 of its time for uov-Is, uov-III and uov-V on
+  the Milan). The other operations, the code of 0.2.5 but for the copies of the stream: 0.960 to
+  1.062 on the 9B14 and 0.872 to 1.025 on the Milan, against A/A runs of 0.974 to 1.029. Above 1.02:
+  signing uov-Ip on the 9B14, 1.045 to 1.062 (1.003 to 1.023 on the Milan) with 0.987 of 0.2.4's
+  instructions and at most 1.010 of 0.2.5's time, signing uov-V with `constant-time` there, 1.022 to
+  1.025, and three verification cells, each in one run (1.021 to 1.025). The verification of uov-Is
+  with the expanded key, 1.05 in 0.2.5's measurement, takes 1.004 to 1.009 on the 9B14.
+* The Apple M4 (NEON, five processes, 1 s a side): 0.962 to 1.014 without `constant-time` and 0.967
+  to 1.011 with it, against an A/A of 0.995 to 1.012 and 0.995 to 1.026. Key generation and the
+  expansion of the secret key take 0.986 to 0.995, the verifications 0.962 to 0.996 and signing
+  0.979 to 1.010. Above 1.00: the expansion of the public key, 0.997 to 1.014, with 0.993 to 1.005
+  times 0.2.4's instructions (`/usr/bin/time -l`), cells in which this version and its own copy
+  measured 1.3 to 2.6 % apart with `constant-time`, and signing uov-Is without `constant-time`,
+  1.010, with 0.972 of the instructions. Against 0.2.5 the expansion of the public key takes 0.970
+  to 0.984 without `constant-time` (the copies of the stream, Changelog).
+* x86-64 without SSSE3 and i686, where this version's code differs from 0.2.5's only in the copies
+  of the stream: 0.2.5 against 0.2.4's portable products, 2026-12-13, rustc 1.100.0, seven processes
+  as above:
+  * x86-64 without SSSE3 (forced with `"sse2"`, against 0.2.4's portable products, which it takes
+    there): 0.19 to 0.81 without `constant-time` and 0.14 to 0.94 with it, the expansion of the
+    public key 0.59 to 1.00.
+  * i686 (SSE2, against 0.2.4's portable products): 0.22 to 0.95 without `constant-time` and 0.24 to
+    0.92 with it, the expansion of the public key, the AES of the public seed, 0.96 to 1.03.
 
 On 32-bit x86 (i686, with SSE2) and on x86-64 processors without SSSE3 this version multiplies with
 SSE2 where 0.2.4 took the portable products. The portable products, which `--cfg

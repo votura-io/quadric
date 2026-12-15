@@ -485,9 +485,9 @@ pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
 
 /// The bytes of stack that key generation, the expansion of a seed and signing overwrite after they
 /// return ([`wipe::wipe_stack`]): more than twice what they use in an optimized build, which was at
-/// most 2,928 bytes on AArch64 macOS (signing uov-Is from the seed, 2026-12-13), 3,744 on x86-64
+/// most 2,928 bytes on AArch64 macOS (signing uov-Is from the seed, 2026-12-13), 3,760 on x86-64
 /// Linux with AVX2 (signing uov-Is from the seed with the feature `constant-time`, AMD EPYC Milan,
-/// 2026-12-13) and 2,872 with AVX-512 and GFNI (the same, under Intel SDE as a Sapphire Rapids,
+/// 2026-12-15) and 2,872 with AVX-512 and GFNI (the same, under Intel SDE as a Sapphire Rapids,
 /// 2026-12-13), as the test `stack_wipe_covers_the_operations` measures them (rustc 1.100,
 /// side-channel-toolkit's `stack_depth` over the four operations of the four sets, with and without
 /// the feature `constant-time`, the most of three new threads, without the feature `zeroize`). A
@@ -1828,8 +1828,8 @@ mod tests {
 
     /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`], as
     /// quadric-mayo's: more than the 520 bytes by which the depth on AArch64 macOS changed from run
-    /// to run there. The deepest operation measured 3,744 bytes on x86-64 with AVX2 (signing uov-Is
-    /// from the seed with `constant-time`, 2026-12-13) and 2,928 on AArch64 macOS (signing uov-Is
+    /// to run there. The deepest operation measured 3,760 bytes on x86-64 with AVX2 (signing uov-Is
+    /// from the seed with `constant-time`, 2026-12-15) and 2,928 on AArch64 macOS (signing uov-Is
     /// from the seed, 2026-12-13), so a change that deepens it by about 2,900 bytes fails the test
     /// while the wipe still covers the stack.
     const STACK_MARGIN: usize = 1536;

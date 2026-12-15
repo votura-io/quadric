@@ -210,13 +210,25 @@ impl Ctr {
         unsafe { out.set_len(start + len) };
     }
 
-    /// The next `out.len()` bytes of the stream, into memory that need not be initialized.
+    /// The next `out.len()` bytes of the stream, into memory that need not be initialized. The
+    /// pieces of a block, fewer than 16 bytes, are copied by `copy_nonoverlapping`: as loops of
+    /// bytes LLVM made them calls of `memcpy` in one build and loops in another, so that the
+    /// default build of 0.2.5 and that with `constant-time` ran different code here (x86-64,
+    /// rustc 1.100). A piece of no bytes is not copied: a call of `memcpy` for nothing at every
+    /// row of uov-Is, whose rows are whole blocks, took about 0.5 % of the expansion of its public
+    /// key (AMD EPYC Milan, 2026-12-15). The lengths are those of the rows of the public key,
+    /// public.
     fn fill_uninit(&mut self, out: &mut [MaybeUninit<u8>]) {
         // what is left of the last block
         let head = out.len().min(16 - self.used);
         let (first, out) = out.split_at_mut(head);
-        for (dst, &byte) in first.iter_mut().zip(&self.rest[self.used..]) {
-            dst.write(byte);
+        if head != 0 {
+            let rest = &self.rest[self.used..][..head];
+            // SAFETY: `first` and `rest` are `head` bytes each, and `rest` is part of `self`,
+            // which `out` does not overlap (a `&mut` of each).
+            unsafe {
+                core::ptr::copy_nonoverlapping(rest.as_ptr(), first.as_mut_ptr().cast(), head)
+            };
         }
         self.used += head;
         // whole blocks, straight into `out`
@@ -226,8 +238,14 @@ impl Ctr {
         // and the start of one more
         if !tail.is_empty() {
             self.refill();
-            for (dst, &byte) in tail.iter_mut().zip(&self.rest) {
-                dst.write(byte);
+            // SAFETY: `tail` has fewer than 16 bytes (the rest of a division by 16), `rest` 16,
+            // and they do not overlap, as above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.rest.as_ptr(),
+                    tail.as_mut_ptr().cast(),
+                    tail.len(),
+                );
             }
             self.used = tail.len();
         }
