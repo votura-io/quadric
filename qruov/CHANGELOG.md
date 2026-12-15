@@ -43,6 +43,11 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 - The requirement of side-channel-toolkit is 0.2.1 (0.2 before). The modules of it that this crate
   uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of
   the repository's lock before, and the crate takes the same features of it.
+- In CI's x86-64-v3 builds of the audit, the copies of the `map` of the `aes` crate's arrays of
+  eleven round keys, with the 11 and 115 moves (`vmovaps`) of its `broadcast_keys`, are in the
+  default build and no longer in the constant-time build, the other way round from 0.1.5's: the same
+  code, which the compiler places in one build or the other as the inputs of the builds change
+  (`tools/doit/exceptions.json`).
 
 ### Fixed
 
