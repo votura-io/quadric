@@ -357,17 +357,18 @@ runs, on the inputs that it runs: it does not see instructions whose time depend
 operands, or the microarchitecture.
 
 The secrets are wiped on drop (side-channel-toolkit's `wipe`): the seed, `O` with the bytes it was
-decoded from, and `L` of the keys, and the temporaries of key generation, expansion and signing,
+decoded from, and `L` of the keys, the matrices of the elements of `O` that an expanded key keeps
+where the GFNI backend signs, and the temporaries of key generation, expansion and signing,
 among them `P1 O + P2`, the vinegar vectors and their factors, the matrices `M_i`, the linear
 systems and their solutions, and the sponges that hold the secret seed. `P1` and `P2` are not wiped:
 the public key determines them. Key generation, the expansion of a secret key and signing then
 overwrite 8 KiB of stack below their frames, which held copies of secrets that no type owns. In this
-version they used at most 5,608 bytes of it with GFNI and AVX-512 (an AMD EPYC 9B14), 5,592 with
-AVX2 (an AMD EPYC Milan), 5,256 with the SSE2 code of processors without AVX2, 3,892 on i686 and
-4,384 on AArch64 macOS (an Apple M4), each for signing with a compact key (rustc 1.100, 2026-12-13
-and 2026-12-14, measured in a new thread by filling the stack below the caller with a pattern, the
-most of eight runs on macOS, where the depth changes from run to run, by up to 520 bytes and by 64
-in these eight, less after a first call in the same thread). Wiping is best effort: the compiler may
+version they used at most 5,688 bytes of it with AVX2 (an AMD EPYC Milan), 5,480 with GFNI and
+AVX-512 (an AMD EPYC 9B14), 5,320 with the SSE2 code of processors without AVX2, 3,908 on i686 and
+4,352 on AArch64 macOS (an Apple M4), each for signing with a compact key (rustc 1.100, 2026-12-15,
+measured in a new thread by filling the stack below the caller with a pattern, on macOS in one run,
+where the depth changes from run to run, by up to 520 bytes, less after a first call in the same
+thread: 0.2.5 reached 4,384 in eight runs). Wiping is best effort: the compiler may
 copy a secret where no wiped object reaches.
 
 ## Features
@@ -628,6 +629,27 @@ for the expansion of a public key, with the default features and with `constant-
 the same runs this crate took 0.69 to 1.04 times the time of the package's GFNI build
 (`bench_ref.c`, the median of two runs), above 1 for the expansion of a public key of MAYO_1 and
 MAYO_2 (1.04, 1.03) and the signing of MAYO_2 with an expanded key (1.00).
+
+This version against 0.2.5, 0.2.4 and the package's GFNI build on a c3d-standard-8 of the same
+kind (2026-12-15, rustc 1.100.1, gcc 15.2) in one program that links all four: their calls take
+turns on the same inputs (one key pair, sixteen messages and randomizers, MAYO-C's `randombytes`
+returning them, so that its keys and signatures equal this crate's, which the program checks), and
+the ratio of a cell is the median of its 300 paired calls' ratios, then the median over eight
+rounds that move the heap. With GFNI it takes 0.969 to 1.017 times 0.2.5's time (the median of the
+28 cells 0.993): 0.969 to 0.990 to sign with an expanded key, 0.978 to 0.994 to expand a public
+key, and 1.000 to 1.017 to expand a secret one, which now keeps the matrices of `O` for signing.
+Against the package's GFNI build it takes 0.70 to 0.98 of the time, but for the expansion of a
+public key of MAYO_1 and MAYO_2 (1.011 and 1.016) and the signing of MAYO_2 with an expanded key
+(1.006 with the default features, 1.001 with `constant-time`, 0.991 and 0.996 with every function
+aligned to 64 bytes, and 0.985 in a process of its own). In those expansions the AES loops of both
+take the same time by perf's samples, and the difference is the work around them, mostly the
+allocation of the expanded key, which the package's API leaves to its caller. The AVX2 code there
+(`--cfg quadric_mayo_backend="avx2"`) takes 0.983 to 1.009 times 0.2.4's time (median 0.999) and
+0.977 to 1.001 times 0.2.5's, on a machine quiet enough to resolve the 1 to 3 % that the shared
+AMD EPYC Milan could not. On that AMD EPYC Milan (AVX2 and 256-bit VAES, the same program, a load
+average of about 120) this version takes 0.959 to 1.023 times 0.2.5's time (median 0.988), 0.959
+to 0.968 for the expansion of a public key, whose counters stay in registers now, and on an Apple
+M4 0.986 to 1.003 (median 0.996), signing with an expanded key 0.987 to 0.998 there.
 
 ## License
 

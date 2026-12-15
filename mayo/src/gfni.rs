@@ -322,23 +322,41 @@ fn blocks_of_columns<const NP: usize>(
 /// The [`matrix`] of each element of `x`, in its order.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 fn matrices_of(x: &[u8], out: &mut SecretVec<u64>) {
-    let table = Table::load();
     out.clear();
     out.reserve(x.len());
-    let spare = out.spare_capacity_mut()[..x.len()]
-        .as_mut_ptr()
-        .cast::<u64>();
+    matrices_into(x, &mut out.spare_capacity_mut()[..x.len()]);
+    // SAFETY: `matrices_into` wrote a word for each element.
+    unsafe { out.set_len(x.len()) };
+}
+
+/// [`matrices_of`] into `out`, a word for each element of `x`, which it initializes.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+fn matrices_into(x: &[u8], out: &mut [MaybeUninit<u64>]) {
+    assert!(out.len() >= x.len(), "a word for each element");
+    let table = Table::load();
+    let spare = out.as_mut_ptr().cast::<u64>();
     for i in (0..x.len()).step_by(8) {
         let n = (x.len() - i).min(8);
         // SAFETY: the masked load reads the `n` elements from `i`, the masked store writes `n`
-        // words of the spare capacity from `i`.
+        // words of `out` from `i`.
         unsafe {
             let e = _mm_maskz_loadu_epi8(byte_mask(n), x.as_ptr().add(i).cast());
             _mm512_mask_storeu_epi64(spare.add(i).cast(), byte_mask(n) as u8, table.of8(e));
         }
     }
-    // SAFETY: the loop wrote a word for each element.
+}
+
+/// The matrices of the elements of `O` (`v × o`, one element a byte) that an expanded secret key
+/// keeps, so that signing with it reads them ([`SignState::with_matrices`]) rather than making
+/// them for each signature. The caller wipes them.
+pub(crate) fn o_matrices(_: Gfni, p: &Params, o: &[u8]) -> Vec<u64> {
+    let x = &o[..p.v() * p.o()];
+    let mut out = Vec::with_capacity(x.len());
+    // SAFETY: a `Gfni` token exists only where the processor has AVX-512 and GFNI.
+    unsafe { matrices_into(x, &mut out.spare_capacity_mut()[..x.len()]) };
+    // SAFETY: `matrices_into` wrote a word for each element.
     unsafe { out.set_len(x.len()) };
+    out
 }
 
 /// An m-vector of `L` limbs in two registers. Up to eight limbs, a chunk of 32 bytes (four limbs,
@@ -2071,13 +2089,14 @@ fn compute_a_in<const L: usize>(
     ar.zeroize();
 }
 
-/// The data of `O` for the attempts of a signature, the [`matrix`] of each element, and the room
-/// for the blocks and matrices of `V` and for `P1 Vᵀ` spread, which each attempt fills. All wiped
-/// on drop. `OP` only types the backend's state as the AVX2 one's. `P1 Vᵀ` is kept as
+/// The data of `O` for the attempts of a signature, the [`matrix`] of each element (made here, or
+/// kept by an expanded secret key, which wipes them), and the room for the blocks and matrices of
+/// `V` and for `P1 Vᵀ` spread, which each attempt fills. What it holds is wiped on drop. `OP` only
+/// types the backend's state as the AVX2 one's. `P1 Vᵀ` is kept as
 /// `MaybeUninit`: a [`narrow`] register of a pair writes 16 bytes of its 64, and only those are
 /// read.
-pub(crate) struct SignState<const KP: usize, const OP: usize> {
-    os: SecretVec<u64>,
+pub(crate) struct SignState<'a, const KP: usize, const OP: usize> {
+    os: Os<'a>,
     bv: SecretVec<[u64; KP]>,
     vs: SecretVec<u64>,
     pv: SecretVec<MaybeUninit<__m512i>>,
@@ -2089,12 +2108,28 @@ pub(crate) struct SignState<const KP: usize, const OP: usize> {
     rm: SecretVec<u64>,
 }
 
-impl<const KP: usize, const OP: usize> SignState<KP, OP> {
+/// The matrices of the elements of `O`: made for one signature, or kept by an expanded secret key
+/// ([`o_matrices`]).
+enum Os<'a> {
+    Made(SecretVec<u64>),
+    Kept(&'a [u64]),
+}
+
+impl<'a, const KP: usize, const OP: usize> SignState<'a, KP, OP> {
     /// The data of `O` (`v × o`, one element a byte).
     pub(crate) fn new(_: Gfni, p: &Params, o: &[u8]) -> Self {
         let mut os = SecretVec::new();
         // SAFETY: a `Gfni` token exists only where the processor has AVX-512 and GFNI.
         unsafe { matrices_of(&o[..p.v() * p.o()], &mut os) };
+        Self::with(Os::Made(os))
+    }
+
+    /// The matrices of `O` that an expanded secret key keeps ([`o_matrices`]).
+    pub(crate) fn with_matrices(_: Gfni, os: &'a [u64]) -> Self {
+        Self::with(Os::Kept(os))
+    }
+
+    fn with(os: Os<'a>) -> Self {
         Self {
             os,
             bv: SecretVec::new(),
@@ -2103,6 +2138,14 @@ impl<const KP: usize, const OP: usize> SignState<KP, OP> {
             acc: SecretVec::new(),
             mt: SecretVec::new(),
             rm: SecretVec::new(),
+        }
+    }
+
+    /// The matrices of `O`.
+    fn os(&self) -> &[u64] {
+        match &self.os {
+            Os::Made(os) => os,
+            Os::Kept(os) => os,
         }
     }
 }
@@ -2126,7 +2169,7 @@ fn m_and_vpv_in<
     p1: P1<'_, L>,
     p2_or_l: &[[u64; L]],
     use_l: bool,
-    state: &mut SignState<KP, OP>,
+    state: &mut SignState<'_, KP, OP>,
     vdec: &[u8],
     lambda: &[[u64; L]],
     m: &mut [[u64; L]],
@@ -2178,12 +2221,12 @@ fn m_and_vpv_in<
     }
     if use_l {
         t_times_w::<L, ZP, KP, false>(p, p2_or_l, &state.bv, k, m);
-        lambda_times_o::<L, O>(p, lambda, &state.os, m);
+        lambda_times_o::<L, O>(p, lambda, state.os(), m);
     } else {
         // SAFETY: the v·KP·ZP registers of P1 Vᵀ, the matrices of O and the k × o outputs.
         unsafe {
             p1t_times_vt::<L, ZP, KP>(p, p1, &state.bv, state.pv.as_mut_ptr().cast());
-            pairs_times_o::<L, ZP, KP, O>(p, state.pv.as_ptr().cast(), &state.os, m);
+            pairs_times_o::<L, ZP, KP, O>(p, state.pv.as_ptr().cast(), state.os(), m);
         }
         t_times_w::<L, ZP, KP, true>(p, p2_or_l, &state.bv, k, m);
     }
@@ -2405,7 +2448,7 @@ pub(crate) fn m_and_vpv<
     p1: P1<'_, L>,
     p2_or_l: &[[u64; L]],
     use_l: bool,
-    state: &mut SignState<KP, OP>,
+    state: &mut SignState<'_, KP, OP>,
     vdec: &[u8],
     lambda: &[[u64; L]],
     m: &mut [[u64; L]],
@@ -2424,7 +2467,7 @@ pub(crate) fn compute_a<const L: usize, const KP: usize, const OP: usize>(
     mm: &[[u64; L]],
     y: &[u8],
     r: &[u8],
-    state: &mut SignState<KP, OP>,
+    state: &mut SignState<'_, KP, OP>,
     a: &mut [u8],
 ) {
     let space = (&mut state.acc, &mut state.mt, &mut state.rm);
@@ -2436,13 +2479,13 @@ pub(crate) fn compute_a<const L: usize, const KP: usize, const OP: usize>(
 pub(crate) fn signature_vectors<const KP: usize, const OP: usize>(
     _: Gfni,
     p: &Params,
-    state: &SignState<KP, OP>,
+    state: &SignState<'_, KP, OP>,
     x: &[u8],
     vdec: &[u8],
     s: &mut [u8],
 ) {
     // SAFETY: a `Gfni` token exists only where the processor has AVX-512 and GFNI.
-    unsafe { signature_vectors_in(p, &state.os, x, vdec, s) }
+    unsafe { signature_vectors_in(p, state.os(), x, vdec, s) }
 }
 
 /// `S P Sᵀ` of verification, with `Λ s_i` in entry `(i, 0)`, into `sps` (`k × k` m-vectors).

@@ -352,7 +352,9 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 /// on x86-64 Linux with AVX2 (2026-12-12, built without the feature `zeroize`, whose wipe a probe
 /// would see, 0.2.3: 4,352 and 5,240) and 5,192 without AVX2 (2026-12-03), and since the SSE2
 /// products 5,608 with GFNI and AVX-512 (an AMD EPYC 9B14), 5,592 with AVX2, 5,256 without AVX2
-/// and 3,892 on i686 (2026-12-13), and 4,384 on AArch64 macOS (an Apple M4, 2026-12-14), each for
+/// and 3,892 on i686 (2026-12-13), and 4,384 on AArch64 macOS (an Apple M4, 2026-12-14), and since
+/// signing keeps its secret bytes in one buffer 5,480 with GFNI, 5,688 with AVX2 (an AMD EPYC
+/// Milan), 5,320 without AVX2, 3,908 on i686 and 4,352 on AArch64 macOS (2026-12-15), each for
 /// signing with a compact key (rustc 1.100, the deepest word changed below the caller's frame,
 /// which a probe had filled with a pattern, in a new thread). On AArch64 macOS the depth changes
 /// from run to run, by up to 520 bytes, and less after a first call in the same thread.
@@ -434,6 +436,35 @@ fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
         left -= count;
     }
     (p1.into_flattened(), p2.into_flattened())
+}
+
+/// `P1 ‖ P2` as m-vectors of `L` limbs in one buffer, as an expanded public key holds them
+/// ([`P12`]): the stream in one pass, written into the limbs in place where an m-vector is its
+/// limbs without padding (`MB = 8 L`, MAYO_1 and MAYO_2), as MAYO-C's `expand_P1_P2` writes it,
+/// and otherwise read sixteen m-vectors at a time and unpacked as [`expand_p1_p2_unpacked`] does.
+fn expand_p12<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> Vec<u64> {
+    let n = triangle(p.v()) + p.v() * p.o();
+    let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
+    if MB == 8 * L {
+        let mut p12 = Vec::with_capacity(n * L);
+        ctr.fill_limbs(&mut p12, n * L);
+        return p12;
+    }
+    // sixteen m-vectors are `MB` whole blocks, so each pass but the last ends on a block
+    let mut chunk = [[0u8; MB]; 16];
+    let mut p12 = Vec::with_capacity(n);
+    let mut left = n;
+    while left > 0 {
+        let count = left.min(16);
+        let bytes = &mut chunk.as_flattened_mut()[..count * MB];
+        ctr.fill(bytes);
+        gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut p12);
+        left -= count;
+    }
+    p12.into_flattened()
 }
 
 /// The most elements of a target (`m`, MAYO_5's), for the buffers of verification on the stack.
@@ -832,6 +863,7 @@ impl SecretKey {
                 params: *p,
                 seed: self.seed,
                 o_bytes: core::mem::take(&mut *parts.o_bytes),
+                o_mats: o_matrices(p, &parts.o),
                 o: core::mem::take(&mut *parts.o),
                 p1: P1Store::Packed(packed),
                 l: core::mem::take(&mut *l),
@@ -874,6 +906,7 @@ impl SecretKey {
             params: *p,
             seed: self.seed,
             o_bytes: core::mem::take(&mut *parts.o_bytes),
+            o_mats: o_matrices(p, &parts.o),
             o: core::mem::take(&mut *parts.o),
             p1: P1Store::Limbs(p1),
             l: core::mem::take(&mut *l),
@@ -921,11 +954,11 @@ impl SecretKey {
             if packed_layout(p) {
                 let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
                 let p1 = P1View::Packed(&packed);
-                return sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, p1, &p2, false, msg, r);
+                return sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, None, p1, &p2, false, msg, r);
             }
             let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
             let p1 = P1View::Limbs(&p1);
-            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, p1, &p2, false, msg, r)
+            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &parts.o, None, p1, &p2, false, msg, r)
         })
     }
 }
@@ -940,6 +973,9 @@ pub struct ExpandedSecretKey {
     o: Vec<u8>,
     p1: P1Store,
     l: Vec<u64>,
+    /// Where the GFNI backend signs, the matrix of each element of `O` (`gfni::o_matrices`), which
+    /// signing would otherwise make, and wipe, for each signature. Empty elsewhere. Wiped on drop.
+    o_mats: Vec<u64>,
 }
 
 impl core::fmt::Debug for ExpandedSecretKey {
@@ -950,12 +986,31 @@ impl core::fmt::Debug for ExpandedSecretKey {
     }
 }
 
+/// The matrices of the elements of `O` that an expanded secret key keeps where the GFNI backend
+/// signs ([`ExpandedSecretKey`]'s `o_mats`), else none.
+#[allow(unused_variables)]
+fn o_matrices(p: &Params, o: &[u8]) -> Vec<u64> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Some(simd) = gfni::detect() {
+        return gfni::o_matrices(simd, p, o);
+    }
+    Vec::new()
+}
+
+impl ExpandedSecretKey {
+    /// The matrices of `O` for the GFNI backend, where the key keeps them.
+    fn kept_o_mats(&self) -> Option<&[u64]> {
+        (!self.o_mats.is_empty()).then_some(&self.o_mats[..])
+    }
+}
+
 impl Zeroize for ExpandedSecretKey {
     fn zeroize(&mut self) {
         wipe::wipe(&mut self.seed);
         wipe::wipe_vec(&mut self.o_bytes);
         wipe::wipe_vec(&mut self.o);
         wipe::wipe_vec(&mut self.l);
+        wipe::wipe_vec(&mut self.o_mats);
     }
 }
 
@@ -1036,6 +1091,7 @@ impl ExpandedSecretKey {
             params: *p,
             seed,
             o_bytes: o_bytes.to_vec(),
+            o_mats: o_matrices(p, &o),
             o,
             p1,
             l,
@@ -1118,7 +1174,7 @@ impl ExpandedSecretKey {
             K = k, O = o, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs, OP = o_pairs,
         ] => {
             let p1 = self.p1.view();
-            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, p1, &self.l, true, msg, r)
+            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, self.kept_o_mats(), p1, &self.l, true, msg, r)
         })
     }
 }
@@ -1131,7 +1187,7 @@ thread_local! {
 
 /// How the attempts of signing multiply: with the tables of `O` and of `V` on a vector backend, or
 /// with their masks in the portable products.
-enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usize> {
+enum SignProducts<'a, const K: usize, const O: usize, const KP: usize, const OP: usize> {
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
@@ -1151,7 +1207,7 @@ enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usi
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Gfni {
         simd: gfni::Gfni,
-        state: gfni::SignState<KP, OP>,
+        state: gfni::SignState<'a, KP, OP>,
     },
     #[cfg_attr(
         all(
@@ -1165,13 +1221,18 @@ enum SignProducts<const K: usize, const O: usize, const KP: usize, const OP: usi
     Portable {
         om: wipe::Secret<Vec<gf16::Masks>>,
         vt: wipe::Secret<Vec<gf16::Masks>>,
+        /// The lifetime of the matrices of `O` that the GFNI state borrows, for every target.
+        kept: core::marker::PhantomData<&'a [u64]>,
     },
 }
 
-impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProducts<K, O, KP, OP> {
-    /// The tables of `O` for the backend of this target and processor, or its masks.
-    #[allow(unreachable_code)]
-    fn new(p: &Params, o: &[u8]) -> Self {
+impl<'a, const K: usize, const O: usize, const KP: usize, const OP: usize>
+    SignProducts<'a, K, O, KP, OP>
+{
+    /// The tables of `O` for the backend of this target and processor, or its masks. `kept`: the
+    /// matrices of `O` of an expanded key on GFNI (`ExpandedSecretKey::o_mats`), if it has them.
+    #[allow(unreachable_code, unused_variables)]
+    fn new(p: &Params, o: &[u8], kept: Option<&'a [u64]>) -> Self {
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -1185,7 +1246,10 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         if let Some(simd) = gfni::detect() {
             return Self::Gfni {
                 simd,
-                state: gfni::SignState::new(simd, p, o),
+                state: match kept {
+                    Some(os) => gfni::SignState::with_matrices(simd, os),
+                    None => gfni::SignState::new(simd, p, o),
+                },
             };
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1199,6 +1263,7 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
         Self::Portable {
             om: wipe::Secret::new(matrix::masks(o)),
             vt: wipe::Secret::new(vec![gf16::Masks::default(); p.k() * p.v()]),
+            kept: core::marker::PhantomData,
         }
     }
 
@@ -1275,7 +1340,7 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
                 let p1 = avx2::P1::Limbs(p1);
                 self.m_and_vpv_gfni::<L, R4>(p, p1, p2_or_l, use_l, vdec, lambda, buf);
             }
-            Self::Portable { om, vt } => {
+            Self::Portable { om, vt, .. } => {
                 matrix::masks_transposed(vdec, K, vt);
                 matrix::m_and_vpv::<L, K, O>(p, p1, p2_or_l, use_l, om, vt, lambda, buf);
             }
@@ -1337,9 +1402,9 @@ impl<const K: usize, const O: usize, const KP: usize, const OP: usize> SignProdu
             let xi = &x[i * od..(i + 1) * od];
             let ox = wipe::Secret::new(matrix::o_times_x(&ocols, xi));
             let si = &mut s[i * n..(i + 1) * n];
-            for (row, (out, &vi)) in si[..v].iter_mut().zip(&vdec[i * v..][..v]).enumerate() {
-                *out = vi ^ gf16::element(&ox[..], row);
-            }
+            // the elements of O x_i, a vector at a time, then v_i added
+            gf16::decode_limbs(&ox[..], &mut si[..v]);
+            gf16::xor_bytes(&mut si[..v], &vdec[i * v..][..v]);
             si[v..].copy_from_slice(xi);
         }
     }
@@ -1387,6 +1452,7 @@ fn sign_core<
     p: &Params,
     seed: &[u8],
     o: &[u8],
+    o_mats: Option<&[u64]>,
     p1: P1View<'_>,
     p2_or_l: &[u64],
     use_l: bool,
@@ -1409,23 +1475,36 @@ fn sign_core<
     h.update(&salt);
     h.update(seed);
     // the tables of O and of V (vector backends), or their masks (portable)
-    let mut products = SignProducts::<K, O, KP, OP>::new(p, o);
-    // allocated here and not in side-channel-toolkit's `Scratch::zeroed`, which is not inlined:
-    // with its frame between this one and the allocator's, signing reached 128 to 176 bytes deeper
-    // into the stack on AArch64 macOS (2026-12-11)
-    let mut vbytes = wipe::Scratch::from_vec(vec![0u8; k * p.v_bytes() + p.r_bytes()]);
-    let mut vdec = wipe::Scratch::from_vec(vec![0u8; k * v]);
+    let mut products = SignProducts::<K, O, KP, OP>::new(p, o, o_mats);
     let mut buf = products.buffers(p, use_l);
     let cols = k * od + 1;
-    let mut a = wipe::Scratch::from_vec(vec![0u8; p.m() * cols]);
-    let mut y = wipe::Scratch::from_vec(vec![0u8; p.m()]);
-    let mut rand = wipe::Scratch::from_vec(vec![0u8; k * od]);
-    let mut x = wipe::Scratch::from_vec(vec![0u8; k * od + 1]);
+    // the secret bytes of the attempts in one buffer, one allocation and one wipe on drop in place
+    // of seven: the bytes of V and r, V decoded, the linear system, y, r, its solution and the
+    // vectors of the signature. Allocated here and not in side-channel-toolkit's
+    // `Scratch::zeroed`, which is not inlined: with its frame between this one and the
+    // allocator's, signing reached 128 to 176 bytes deeper into the stack on AArch64 macOS
+    // (2026-12-11).
+    let lens = [
+        k * p.v_bytes() + p.r_bytes(),
+        k * v,
+        p.m() * cols,
+        p.m(),
+        k * od,
+        k * od + 1,
+        k * n,
+    ];
+    let mut scratch = wipe::Scratch::from_vec(vec![0u8; lens.iter().sum()]);
+    let (vbytes, rest) = scratch.split_at_mut(lens[0]);
+    let (vdec, rest) = rest.split_at_mut(lens[1]);
+    let (a, rest) = rest.split_at_mut(lens[2]);
+    let (y, rest) = rest.split_at_mut(lens[3]);
+    let (rand, rest) = rest.split_at_mut(lens[4]);
+    let (x, s) = rest.split_at_mut(lens[5]);
     for ctr in 0..MAX_ATTEMPTS {
         let mut hv = h.clone();
         // MAX_ATTEMPTS = 256: the counter is one byte
         hv.update(&[ctr as u8]);
-        hv.finalize_xof().read(&mut vbytes);
+        hv.finalize_xof().read(vbytes);
         #[cfg(test)]
         ATTEMPTS.with(|a| a.set(a.get() + 1));
         for (i, vi) in vdec.chunks_exact_mut(v).enumerate() {
@@ -1433,17 +1512,16 @@ fn sign_core<
         }
         let p2_or_l = mvecs::<L>(p2_or_l);
         let lambda = mvecs::<L>(&lambda);
-        products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, &vdec, lambda, &mut buf);
-        matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, &mut y);
-        gf16::decode(&vbytes[k * p.v_bytes()..], &mut rand);
-        if !products.solve::<L, W>(p, &mut buf, &y, &rand, &mut a, &mut x) {
+        products.m_and_vpv::<L, MB, R, R4>(p, p1, p2_or_l, use_l, vdec, lambda, &mut buf);
+        matrix::compute_rhs(p, mvecs_mut::<L>(&mut buf.vpv), &t, y);
+        gf16::decode(&vbytes[k * p.v_bytes()..], rand);
+        if !products.solve::<L, W>(p, &mut buf, y, rand, a, x) {
             continue;
         }
         // s_i = (v_i + O x_i) ‖ x_i
-        let mut s = wipe::Scratch::from_vec(vec![0u8; k * n]);
-        products.vectors::<VL>(p, o, &x, &vdec, &mut s);
+        products.vectors::<VL>(p, o, x, vdec, s);
         let mut packed = vec![0u8; (k * n).div_ceil(2)];
-        gf16::encode(&s, &mut packed);
+        gf16::encode(s, &mut packed);
         return Ok(Signature { s: packed, salt });
     }
     Err(Error::SigningFailed)
@@ -1508,14 +1586,10 @@ impl PublicKey {
             let p12 = if packed_layout(p) {
                 P12::Packed(expand_p1_p2_packed::<L>(p, &self.pk_seed))
             } else {
-                let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
-                P12::Limbs { p1, p2 }
+                P12::limbs(expand_p12::<L, MB>(p, &self.pk_seed), triangle(p.v()) * L)
             };
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            let p12 = {
-                let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
-                P12::Limbs { p1, p2 }
-            };
+            let p12 = P12::limbs(expand_p12::<L, MB>(p, &self.pk_seed), triangle(p.v()) * L);
             let mut p3 = Vec::with_capacity(triangle(p.o()));
             gf16::unpack_m_vecs_into::<L, MB>(&self.p3, &mut p3);
             ExpandedPublicKey {
@@ -1544,14 +1618,32 @@ pub struct ExpandedPublicKey {
 /// `P1` and `P2` of an expanded public key, as the verification of this processor reads them.
 #[derive(Clone, PartialEq, Eq)]
 enum P12 {
-    /// Each m-vector in `L` whole limbs, its padding zero.
-    Limbs { p1: Vec<u64>, p2: Vec<u64> },
+    /// `P1 ‖ P2` in one buffer, as MAYO-C's expanded key holds them, each m-vector in `L` whole
+    /// limbs, its padding zero: `P2` from limb `p2_at` on.
+    Limbs { p12: Vec<u64>, p2_at: usize },
     /// The bytes of `P1 ‖ P2` as the stream of AES-128-CTR gives them, `MB` bytes an m-vector, then
     /// the zero bytes that the products read past the last one (`avx2::packed_slack`): where an
     /// m-vector has padding (MAYO_3 and MAYO_5) and the processor AVX2, whose products read the
     /// m-vectors in place, as MAYO-C's `PINV`. The expansion is then the stream alone.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Packed(Vec<u8>),
+}
+
+impl P12 {
+    /// `P1 ‖ P2` in whole limbs, `P2` from limb `p2_at` on.
+    fn limbs(p12: Vec<u64>, p2_at: usize) -> Self {
+        debug_assert!(p2_at <= p12.len());
+        Self::Limbs { p12, p2_at }
+    }
+
+    /// `P1` and `P2` in whole limbs, where the key keeps them so.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    fn as_limbs(&self) -> Option<(&[u64], &[u64])> {
+        match self {
+            Self::Limbs { p12, p2_at } => Some(p12.split_at(*p2_at)),
+            Self::Packed(_) => None,
+        }
+    }
 }
 
 /// `P1` of an expanded secret key, as the products of signing on this processor read it.
@@ -1650,6 +1742,13 @@ impl ExpandedPublicKey {
                 gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut vecs);
                 vecs.into_flattened()
             };
+            // P1 ‖ P2 in one buffer of whole limbs
+            let limbs = || {
+                let mut vecs = Vec::with_capacity((b1.len() + b2.len()) / MB);
+                gf16::unpack_m_vecs_into::<L, MB>(b1, &mut vecs);
+                gf16::unpack_m_vecs_into::<L, MB>(b2, &mut vecs);
+                P12::limbs(vecs.into_flattened(), b1.len() / MB * L)
+            };
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             let p12 = if packed_layout(p) {
                 let len = b1.len() + b2.len();
@@ -1659,10 +1758,10 @@ impl ExpandedPublicKey {
                 packed.resize(len + avx2::packed_slack::<L>(MB), 0);
                 P12::Packed(packed)
             } else {
-                P12::Limbs { p1: unpack(b1), p2: unpack(b2) }
+                limbs()
             };
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            let p12 = P12::Limbs { p1: unpack(b1), p2: unpack(b2) };
+            let p12 = limbs();
             Ok(Self {
                 params: *p,
                 p12,
@@ -1679,7 +1778,8 @@ impl ExpandedPublicKey {
         let (b2, b3) = rest.split_at_mut(p.p2_bytes());
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
             match &self.p12 {
-                P12::Limbs { p1, p2 } => {
+                P12::Limbs { p12, p2_at } => {
+                    let (p1, p2) = p12.split_at(*p2_at);
                     gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p1), b1);
                     gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p2), b2);
                 }
@@ -1742,7 +1842,7 @@ impl ExpandedPublicKey {
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if avx2::fixed_shape::<L, KP>()
             && MB == 8 * L
-            && let (P12::Limbs { p1, p2 }, Some(simd)) = (&self.p12, avx2::detect())
+            && let (Some((p1, p2)), Some(simd)) = (self.p12.as_limbs(), avx2::detect())
         {
             let mut t = [0u8; M_MAX];
             let mut lambda = [const { core::mem::MaybeUninit::<[u64; L]>::uninit() }; N];
@@ -1771,19 +1871,22 @@ impl ExpandedPublicKey {
             not(quadric_mayo_backend = "portable")
         ))]
         let mut sps = {
-            let P12::Limbs { p1, p2 } = &self.p12;
+            let P12::Limbs { p12, p2_at } = &self.p12;
+            let (p1, p2) = p12.split_at(*p2_at);
             neon::sps::<L, R, KP>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let mut sps = match (&self.p12, avx2::detect()) {
-            (P12::Limbs { p1, p2 }, Some(simd)) => {
+            (P12::Limbs { p12, p2_at }, Some(simd)) => {
+                let (p1, p2) = p12.split_at(*p2_at);
                 let p12 = avx2::P12::Limbs(mvecs::<L>(p1), mvecs::<L>(p2));
                 x86_sps::<L, R4, K, KP>(simd, p, p12, p3, s, lambda)
             }
             (P12::Packed(packed), Some(simd)) => {
                 x86_sps::<L, R4, K, KP>(simd, p, avx2::P12::Packed(packed), p3, s, lambda)
             }
-            (P12::Limbs { p1, p2 }, None) => {
+            (P12::Limbs { p12, p2_at }, None) => {
+                let (p1, p2) = p12.split_at(*p2_at);
                 matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
             }
             // not reached: a key is packed only where AVX2 was detected, as it is here
@@ -1804,7 +1907,8 @@ impl ExpandedPublicKey {
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
         let mut sps = {
-            let P12::Limbs { p1, p2 } = &self.p12;
+            let P12::Limbs { p12, p2_at } = &self.p12;
+            let (p1, p2) = p12.split_at(*p2_at);
             matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
         let mut y = [0u8; M_MAX];
@@ -1879,6 +1983,21 @@ mod tests {
             });
         }
     }
+    /// `P1 ‖ P2` of an expanded public key, in one buffer, are the vectors of `expand_p1_p2`.
+    #[test]
+    fn p12_is_p1_then_p2() {
+        let seed: [u8; PK_SEED_BYTES] = core::array::from_fn(|i| (17 * i + 3) as u8);
+        for &p in Params::ALL {
+            with_shape!(&p, [L = m_vec_limbs, MB = m_bytes] => {
+                let (p1, p2) = expand_p1_p2::<L, MB>(&p, &seed);
+                let p12 = expand_p12::<L, MB>(&p, &seed);
+                assert_eq!(p12.len(), p1.len() + p2.len(), "{}", p.name());
+                assert_eq!(p12[..p1.len()], p1[..], "{}", p.name());
+                assert_eq!(p12[p1.len()..], p2[..], "{}", p.name());
+            });
+        }
+    }
+
     use crate::kat_support as support;
 
     /// The systems of MAYO_1 are square (`k·o = m = 80`) and singular about one time in fifteen,
@@ -2058,9 +2177,9 @@ mod tests {
 
     /// The room that [`stack_wipe_covers_the_operations`] demands below [`STACK_WIPE`]: about a
     /// fifth of it, more than the 520 bytes by which the depth on AArch64 macOS has changed from
-    /// run to run. The deepest operation measured 5,608 bytes with GFNI and AVX-512, 5,592 on
-    /// x86-64 with AVX2 and 4,384 on AArch64 macOS (2026-12-13 and 2026-12-14, compact signing),
-    /// so a change that deepens it by about 1,048 bytes (1,064 with AVX2, 2,272 on AArch64 macOS)
-    /// fails the test while the wipe still covers the stack.
+    /// run to run. The deepest operation measured 5,688 bytes on x86-64 with AVX2, 5,480 with GFNI
+    /// and AVX-512 and 4,352 on AArch64 macOS (2026-12-15, compact signing), so a change that
+    /// deepens it by about 968 bytes (1,176 with GFNI, 2,304 on AArch64 macOS) fails the test while
+    /// the wipe still covers the stack.
     const STACK_MARGIN: usize = 1536;
 }

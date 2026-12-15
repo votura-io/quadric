@@ -529,13 +529,14 @@ fn compute_rhs_with<const L: usize, const SECRET: bool>(
             }
         }
     }
-    for (i, yi) in y.iter_mut().enumerate().take(m) {
-        let e = if SECRET {
-            gf16::element(&temp, i)
-        } else {
-            gf16::element_public(&temp, i)
-        };
-        *yi = t[i] ^ e;
+    if SECRET {
+        // the elements of the sum a vector at a time, then `t` added
+        gf16::decode_limbs(&temp, &mut y[..m]);
+        gf16::xor_bytes(&mut y[..m], &t[..m]);
+    } else {
+        for (i, yi) in y.iter_mut().enumerate().take(m) {
+            *yi = t[i] ^ gf16::element_public(&temp, i);
+        }
     }
 }
 

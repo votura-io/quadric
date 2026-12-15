@@ -2120,6 +2120,37 @@ pub(crate) fn pack_m_vecs<const L: usize, const MB: usize>(limbs: &[[u64; L]], o
     side_channel_toolkit::wipe::wipe(buf.as_flattened_mut());
 }
 
+/// The first `out.len()` elements of the limbs `limbs`, one a byte, as [`decode`] gives them from
+/// the limbs' bytes, which on a little-endian target are the elements two to a byte, the lower
+/// first: a whole vector at a time, where [`element`] takes a shift, a mask and a barrier each.
+pub(crate) fn decode_limbs(limbs: &[u64], out: &mut [u8]) {
+    debug_assert!(out.len() <= 16 * limbs.len());
+    if cfg!(target_endian = "little") {
+        // SAFETY: the `8 · len` bytes of the limbs, read as bytes (alignment 1, no invalid value).
+        let bytes =
+            unsafe { core::slice::from_raw_parts(limbs.as_ptr().cast::<u8>(), 8 * limbs.len()) };
+        decode(bytes, out);
+    } else {
+        for (j, e) in out.iter_mut().enumerate() {
+            *e = element(limbs, j);
+        }
+    }
+}
+
+/// `dst ^= src` for secret bytes: eight at a time in a general register through [`opaque`], so
+/// that on x86 LLVM makes no `XORPS` of the loop, and the last few one at a time.
+pub(crate) fn xor_bytes(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let (dw, dt) = dst.as_chunks_mut::<8>();
+    let (sw, st) = src.as_chunks::<8>();
+    for (d, s) in dw.iter_mut().zip(sw) {
+        *d = opaque(u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(*s)).to_ne_bytes();
+    }
+    for (d, &s) in dt.iter_mut().zip(st) {
+        *d = opaque(u64::from(*d ^ s)) as u8;
+    }
+}
+
 /// Element `j` of an m-vector or of a packed row.
 #[inline(always)]
 pub(crate) fn element(limbs: &[u64], j: usize) -> u8 {

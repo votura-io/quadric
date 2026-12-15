@@ -3,6 +3,62 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- AES-128-CTR (`prng`): the 256-bit VAES path keeps the counters of its blocks in a register, as
+  the 512-bit path does (`VPADDD`, put big-endian by `VPSHUFB`), where it built each counter block
+  in general registers, and the 512-bit path encrypts the blocks past its last whole group in as
+  many 512-bit registers as they need, where it passed them to the 256-bit path. An expanded public
+  key holds `P1 ‖ P2` in whole limbs in one buffer, which one pass of the stream fills as MAYO-C's
+  `expand_P1_P2` does, where it had two (and two passes for MAYO_1 and MAYO_2). The expansion of a
+  public key takes 0.978 to 0.994 times 0.2.5's time with GFNI and AVX-512 and 0.985 to 0.995 with
+  the AVX2 code (an AMD EPYC 9B14, the performance below).
+- Signing: the secret buffers of the attempts (the bytes of `V` and `r`, `V` decoded, the linear
+  system, `y`, `r`, the solution and the vectors of the signature) are one buffer, allocated and
+  wiped once, where they were seven. The elements of `O x_i` (the vectors of a signature) and of
+  the sum of `compute_rhs` are decoded a vector at a time (`gf16::decode_limbs`, the SSE2 blocks of
+  `decode` on x86) and added through `opaque` eight bytes at a time (`gf16::xor_bytes`), where each
+  element took a shift, a mask and a barrier of its own. With AVX2, signing executes 0.996 to
+  1.003 times 0.2.4's instructions per call (Callgrind on an AMD EPYC Milan, 10 calls of each
+  set, both forms of the key), where 0.2.5 executed 1.005 to 1.016 times them.
+- An expanded secret key keeps the matrix of each element of `O` where the GFNI backend signs
+  (`gfni::o_matrices`, `v·o` words: 5,120 to 13,632 bytes more, wiped with the rest of the key),
+  so that signing with it reads them, where each signature made them and wiped them. Signing with
+  an expanded key takes 0.980 (MAYO_2) to 0.993 times the time without them, and the expansion of
+  a secret key 1.000 to 1.017 times 0.2.5's time (MAYO_2 the most), on the AMD EPYC 9B14.
+- Performance on the AMD EPYC 9B14 (a Google Cloud c3d-standard-8, 2026-12-15, rustc 1.100.1, gcc
+  15.2, one program that links this version, 0.2.5, 0.2.4 and the round-3 package's GFNI build,
+  whose calls alternate on the same inputs and one key pair, the median over eight rounds of the
+  median of the 300 ratios of a cell's calls): against 0.2.5 with GFNI 0.969 to 1.017 (the median
+  of the 28 cells 0.993), signing with an expanded key 0.969 to 0.990 and with a compact one 0.989
+  to 0.996. Against the package's GFNI build 0.70 to 0.98, but for the expansion of a public key of
+  MAYO_1 and MAYO_2 (1.011 and 1.016, whose AES loops take the same time on both sides by perf's
+  samples: the rest is mostly the allocation of the expanded key and of its `P3`, which the
+  package's API leaves to its caller) and the signing of MAYO_2 with an expanded key (1.006 with
+  the default features, 1.001 with `constant-time`, 0.991 and 0.996 with every function aligned
+  to 64 bytes, and 0.985 timed in a process of its own). The AVX2 code there
+  (`--cfg quadric_mayo_backend="avx2"`, a quiet machine) takes 0.983 to 1.009 times 0.2.4's time
+  (median 0.999, the highest MAYO_3's key generation, which this version did not change) and 0.977
+  to 1.001 times 0.2.5's, where the shared AMD EPYC Milan of 0.2.5's measurements could not
+  resolve 1 to 3 %. On that AMD EPYC Milan (AVX2 and 256-bit VAES, the same program, six rounds, a
+  load average of about 120) this version takes 0.959 to 1.023 times 0.2.5's time (median 0.988),
+  0.959 to 0.968 to expand a public key, the SSE2 code of processors without AVX2 0.985 to 1.029
+  (median 0.999) and i686 0.988 to 1.014 (median 1.000): the cells above 1.01 there run 0.2.5's
+  instructions per call within 0.03 % (Callgrind), so the machine's spread. On an Apple M4 it takes
+  0.986 to 1.003 times 0.2.5's time (median 0.996) with the default features and 0.984 to 1.012
+  with `constant-time`, signing with an expanded key 0.987 to 0.998.
+- The deepest stack of the operations (signing with a compact key): 5,688 bytes with AVX2 (5,592
+  in 0.2.5), 5,480 with GFNI and AVX-512 (5,608), 5,320 with the SSE2 code of processors without
+  AVX2 (5,256), 3,908 on i686 (3,892) and 4,352 on AArch64 macOS in one run (4,384 the most of
+  eight in 0.2.5), within the 8 KiB that the operations wipe (2026-12-15).
+- `tools/doit/allowed.json`: 40 pinned counts of admitted classes follow the code: one more
+  indirect call in the expanded secret key's wipe (the kept matrices, through the GOT to the
+  toolkit's wipe), two more memory `movsd` in signing on i686 (the bookkeeping of the one buffer),
+  and fewer indirect calls in signing with fat LTO (fewer buffers to allocate and wipe). No finding
+  in any build.
+
 ## [0.2.5] - 2026-12-14
 
 ### Added

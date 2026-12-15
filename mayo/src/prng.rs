@@ -12,8 +12,8 @@
 //! are formed in registers and eight blocks are in flight, which the `aes` crate's batches of
 //! blocks prepared in memory do not reach. On x86-64 processors with VAES and AVX2 two blocks
 //! share a 256-bit register and fourteen are in flight (`vaes`), which halves the instructions,
-//! and with AVX-512 too four blocks share a 512-bit register (`vaes512`), the counters kept and
-//! counted in registers as in MAYO-C's GFNI build.
+//! and with AVX-512 too four blocks share a 512-bit register (`vaes512`), in both the counters
+//! kept and counted in registers as in MAYO-C's builds.
 //! Elsewhere the `aes` crate serves, and so it does with `--cfg quadric_mayo_backend="portable"`
 //! (`--cfg quadric_mayo_backend="aesni"` stops at AES-NI). Without the feature `std` the
 //! instructions are used only where the target enables them at compile time (`has_aes`,
@@ -590,14 +590,15 @@ mod aesni {
 
 /// AES-128-CTR with VAES of x86-64 (`VAESENC`, `VAESENCLAST` on 256-bit registers), two blocks a
 /// register, after MAYO-C's `aes_ctr_vaes_bulk`: the blocks `i` and `i + 1` in the low and the
-/// high 128-bit lane, the round keys of AES-NI's key schedule copied into both lanes. The groups
-/// of whole registers go here, the rest of the stream to `aesni::fill`.
+/// high 128-bit lane, the round keys of AES-NI's key schedule copied into both lanes, and the
+/// counters kept and counted in a register. The last blocks, fewer than a group, are encrypted as
+/// a whole group too.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod vaes {
     use core::arch::x86_64::{
-        __m256i, _mm_loadu_si128, _mm256_aesenc_epi128, _mm256_aesenclast_epi128,
-        _mm256_broadcastsi128_si256, _mm256_set_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
-        _mm256_xor_si256,
+        __m256i, _mm_loadu_si128, _mm256_add_epi32, _mm256_aesenc_epi128, _mm256_aesenclast_epi128,
+        _mm256_broadcastsi128_si256, _mm256_set_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8,
+        _mm256_storeu_si256, _mm256_xor_si256,
     };
 
     use super::aesni::RoundKeys;
@@ -610,6 +611,49 @@ mod vaes {
     /// interleaved, and seven registers took 5 % less time than MAYO-C's loop, while five and six
     /// came within 1 % of it and eight, which spilled, stayed 3 % slower (2026-12-11).
     const REGS: usize = 7;
+
+    /// The counters of a register's two blocks, kept and counted in a register as in
+    /// `vaes512`: each block's counter in the last word of its lane as a `u32`, put big-endian
+    /// by `VPSHUFB` (`swap`) before the IV is XORed in, so that no counter block passes through
+    /// a general register.
+    struct Counters {
+        next: __m256i,
+        swap: __m256i,
+        two: __m256i,
+    }
+
+    impl Counters {
+        /// The counters of the blocks `i` (low lane) and `i + 1` (high lane).
+        #[target_feature(enable = "aes,avx2,vaes")]
+        #[inline]
+        fn new(i: u32) -> Self {
+            Self {
+                next: _mm256_set_epi32(i.wrapping_add(1) as i32, 0, 0, 0, i as i32, 0, 0, 0),
+                // the bytes of each word reversed
+                swap: _mm256_set_epi32(
+                    0x0c0d_0e0f,
+                    0x0809_0a0b,
+                    0x0405_0607,
+                    0x0001_0203,
+                    0x0c0d_0e0f,
+                    0x0809_0a0b,
+                    0x0405_0607,
+                    0x0001_0203,
+                ),
+                two: _mm256_set_epi32(2, 0, 0, 0, 2, 0, 0, 0),
+            }
+        }
+
+        /// The next register of two counter blocks XORed with `iv_k0`, the IV XORed with the
+        /// first round key.
+        #[target_feature(enable = "aes,avx2,vaes")]
+        #[inline]
+        fn block(&mut self, iv_k0: __m256i) -> __m256i {
+            let b = _mm256_xor_si256(_mm256_shuffle_epi8(self.next, self.swap), iv_k0);
+            self.next = _mm256_add_epi32(self.next, self.two);
+            b
+        }
+    }
 
     /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
     /// `aesni::fill`.
@@ -630,22 +674,22 @@ mod vaes {
         let iv128 = unsafe { _mm_loadu_si128(iv.as_ptr().cast()) };
         // the counter block XORed with the first round key: the IV and the key fold into one
         let iv_k0 = _mm256_xor_si256(_mm256_broadcastsi128_si256(iv128), k[0]);
-        let mut i = next as u32;
+        // the caller keeps the counter below 2³², and the lanes count on from it as `u32`
+        let mut counters = Counters::new(next as u32);
         let mut at = 0;
         while at + 32 * REGS <= len {
             // the keys behind a barrier, so that LLVM reads each round's key where the round
             // needs it rather than keeping all eleven in registers (`REGS`)
-            let blocks = group(core::hint::black_box(&k), iv_k0, i);
+            let blocks = group(core::hint::black_box(&k), iv_k0, &mut counters);
             for (j, b) in blocks.into_iter().enumerate() {
                 // SAFETY: `at + 32 j + 32 ≤ len`, inside the caller's buffer.
                 unsafe { _mm256_storeu_si256(out.add(at + 32 * j).cast(), b) };
             }
-            i += 2 * REGS as u32;
             at += 32 * REGS;
         }
         if at < len {
             // the last blocks, fewer than a group, encrypted as a whole group too
-            let blocks = group(&k, iv_k0, i);
+            let blocks = group(&k, iv_k0, &mut counters);
             let mut bytes = [0u8; 32 * REGS];
             for (j, b) in blocks.into_iter().enumerate() {
                 // SAFETY: `bytes` has room for the `REGS` registers.
@@ -656,18 +700,14 @@ mod vaes {
         }
     }
 
-    /// The `2 · REGS` blocks of the stream from block `i` on, `iv_k0` the IV XORed with the first
-    /// round key.
+    /// The `2 · REGS` blocks of the stream that `counters` count from, `iv_k0` the IV XORed with
+    /// the first round key.
     #[target_feature(enable = "aes,avx2,vaes")]
     #[inline]
-    fn group(k: &[__m256i; 11], iv_k0: __m256i, i: u32) -> [__m256i; REGS] {
+    fn group(k: &[__m256i; 11], iv_k0: __m256i, counters: &mut Counters) -> [__m256i; REGS] {
         let mut blocks = [_mm256_setzero_si256(); REGS];
-        for (j, b) in (0u32..).zip(blocks.iter_mut()) {
-            // the counter big-endian in the last four bytes of each lane: element 3 for the block
-            // `i + 2 j`, element 7 for the block after it
-            let low = i.wrapping_add(2 * j).swap_bytes() as i32;
-            let high = i.wrapping_add(2 * j + 1).swap_bytes() as i32;
-            *b = _mm256_xor_si256(iv_k0, _mm256_set_epi32(high, 0, 0, 0, low, 0, 0, 0));
+        for b in blocks.iter_mut() {
+            *b = counters.block(iv_k0);
         }
         for &key in &k[1..10] {
             for b in blocks.iter_mut() {
@@ -684,8 +724,8 @@ mod vaes {
 /// AES-128-CTR with VAES on 512-bit registers, four blocks a register, after the GFNI build of
 /// MAYO-C's `aes_ctr_vaes_bulk`: the round keys in registers, and the counters of the blocks in
 /// the last word of each 128-bit lane, counted with `VPADDD` and put big-endian by `VPSHUFB`, so
-/// that no counter block passes through a general register. The groups of whole registers go
-/// here, the rest of the stream to `vaes::fill`.
+/// that no counter block passes through a general register. The blocks past the last whole group
+/// take as many registers as they need.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod vaes512 {
     use core::arch::x86_64::{
@@ -700,6 +740,50 @@ mod vaes512 {
     /// MAYO-C's loop has) for `P1 ‖ P2` and eight 0.5 to 1.7 % more than six, on an AMD EPYC 9B14
     /// (Zen 4) for MAYO_1, 2, 3 and 5 (2026-12-13).
     const REGS: usize = 6;
+
+    // the tail of `fill` names the counts of one to five registers and takes `REGS` for the
+    // rest, which holds only for six: another value needs other arms there
+    const _: () = assert!(REGS == 6);
+
+    /// The counters of the blocks of a register, one a lane, kept and counted in a register.
+    struct Counters {
+        next: __m512i,
+        /// The bytes of each word reversed: the counter, in the last word of a lane, big-endian.
+        swap: __m512i,
+        four: __m512i,
+    }
+
+    impl Counters {
+        /// The counters of the blocks `i` to `i + 3`.
+        #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+        #[inline]
+        fn new(i: u32) -> Self {
+            // the caller keeps the counter below 2³², and the lanes count on from it as `u32`
+            let lane = |d: u32| i.wrapping_add(d) as i32;
+            Self {
+                next: _mm512_set_epi32(
+                    lane(3),
+                    0,
+                    0,
+                    0,
+                    lane(2),
+                    0,
+                    0,
+                    0,
+                    lane(1),
+                    0,
+                    0,
+                    0,
+                    lane(0),
+                    0,
+                    0,
+                    0,
+                ),
+                swap: _mm512_set4_epi32(0x0c0d_0e0f, 0x0809_0a0b, 0x0405_0607, 0x0001_0203),
+                four: _mm512_set4_epi32(4, 0, 0, 0),
+            }
+        }
+    }
 
     /// The blocks `next, next + 1, …` of the stream into the `len` bytes at `out`, as
     /// `vaes::fill`.
@@ -720,55 +804,86 @@ mod vaes512 {
         let iv128 = unsafe { _mm_loadu_si128(iv.as_ptr().cast()) };
         // the IV XORed with the first round key: the counter block and the key fold into one
         let iv_k0 = _mm512_xor_si512(_mm512_broadcast_i32x4(iv128), k[0]);
-        // the bytes of each word reversed: the counter, in the last word of a lane, big-endian
-        let swap = _mm512_set4_epi32(0x0c0d_0e0f, 0x0809_0a0b, 0x0405_0607, 0x0001_0203);
-        let step = _mm512_set4_epi32(4, 0, 0, 0);
-        // the caller keeps the counter below 2³², and the lanes count on from it as `u32`
-        let lane = |d: u32| (next as u32).wrapping_add(d) as i32;
-        let mut counters = _mm512_set_epi32(
-            lane(3),
-            0,
-            0,
-            0,
-            lane(2),
-            0,
-            0,
-            0,
-            lane(1),
-            0,
-            0,
-            0,
-            lane(0),
-            0,
-            0,
-            0,
-        );
+        let mut counters = Counters::new(next as u32);
         let mut at = 0;
         while at + 64 * REGS <= len {
-            let mut blocks = [_mm512_setzero_si512(); REGS];
-            for b in &mut blocks {
-                *b = _mm512_xor_si512(_mm512_shuffle_epi8(counters, swap), iv_k0);
-                counters = _mm512_add_epi32(counters, step);
-            }
-            for &key in &k[1..10] {
-                for b in &mut blocks {
-                    *b = _mm512_aesenc_epi128(*b, key);
-                }
-            }
+            let blocks = group::<REGS>(&k, iv_k0, &mut counters);
             for (j, b) in blocks.into_iter().enumerate() {
                 // SAFETY: `at + 64 j + 64 ≤ len`, inside the caller's buffer.
-                unsafe {
-                    _mm512_storeu_si512(
-                        out.add(at + 64 * j).cast(),
-                        _mm512_aesenclast_epi128(b, k[10]),
-                    )
-                };
+                unsafe { _mm512_storeu_si512(out.add(at + 64 * j).cast(), b) };
             }
             at += 64 * REGS;
         }
-        if at < len {
-            // SAFETY: AES-NI, AVX2 and VAES, and the rest of the caller's buffer.
-            unsafe { super::vaes::fill(keys, iv, next + at / 16, out.add(at), len - at) };
+        // the rest in as many registers as it needs, each in flight with the others: one
+        // register's rounds take about the time of a whole group
+        let (out, rest) = (out.wrapping_add(at), len - at);
+        // SAFETY: the rest of the caller's buffer, `rest < 64 · REGS` bytes.
+        unsafe {
+            match rest.div_ceil(64) {
+                0 => {}
+                1 => tail::<1>(&k, iv_k0, &mut counters, out, rest),
+                2 => tail::<2>(&k, iv_k0, &mut counters, out, rest),
+                3 => tail::<3>(&k, iv_k0, &mut counters, out, rest),
+                4 => tail::<4>(&k, iv_k0, &mut counters, out, rest),
+                5 => tail::<5>(&k, iv_k0, &mut counters, out, rest),
+                _ => tail::<REGS>(&k, iv_k0, &mut counters, out, rest),
+            }
+        }
+    }
+
+    /// The `4 · N` blocks of the stream that `counters` count from, `iv_k0` the IV XORed with the
+    /// first round key.
+    #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+    #[inline]
+    fn group<const N: usize>(
+        k: &[__m512i; 11],
+        iv_k0: __m512i,
+        counters: &mut Counters,
+    ) -> [__m512i; N] {
+        let mut blocks = [_mm512_setzero_si512(); N];
+        for b in &mut blocks {
+            *b = _mm512_xor_si512(_mm512_shuffle_epi8(counters.next, counters.swap), iv_k0);
+            counters.next = _mm512_add_epi32(counters.next, counters.four);
+        }
+        for &key in &k[1..10] {
+            for b in &mut blocks {
+                *b = _mm512_aesenc_epi128(*b, key);
+            }
+        }
+        for b in &mut blocks {
+            *b = _mm512_aesenclast_epi128(*b, k[10]);
+        }
+        blocks
+    }
+
+    /// The last `len` bytes of the stream, `N = ⌈len / 64⌉` registers: the whole ones stored, the
+    /// last one through a copy if it is cut.
+    ///
+    /// # Safety
+    /// As [`fill`], `out` valid for writes of `len` bytes, `64 (N − 1) < len ≤ 64 N`.
+    #[target_feature(enable = "aes,avx2,vaes,avx512f,avx512bw")]
+    #[inline]
+    unsafe fn tail<const N: usize>(
+        k: &[__m512i; 11],
+        iv_k0: __m512i,
+        counters: &mut Counters,
+        out: *mut u8,
+        len: usize,
+    ) {
+        let blocks = group::<N>(k, iv_k0, counters);
+        for (j, b) in blocks.into_iter().enumerate() {
+            let at = 64 * j;
+            if at + 64 <= len {
+                // SAFETY: `at + 64 ≤ len`, inside the caller's buffer.
+                unsafe { _mm512_storeu_si512(out.add(at).cast(), b) };
+            } else {
+                let mut bytes = [0u8; 64];
+                // SAFETY: `bytes` is 64 bytes, and `len - at < 64` bytes are left at `out + at`.
+                unsafe {
+                    _mm512_storeu_si512(bytes.as_mut_ptr().cast(), b);
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(at), len - at);
+                }
+            }
         }
     }
 }
