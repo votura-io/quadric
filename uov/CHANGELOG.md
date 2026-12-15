@@ -47,6 +47,16 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.1 as in 0.2.0, the version of the
   repository's lock before, and the crate takes the same features of it.
 
+### Fixed
+
+- `tools/doit/doit.py` no longer reads the immediate that a function adds to the program counter it
+  has read, the offset of the global offset table on i686, as a code address. In this version's i686
+  build with `constant-time` that offset in `matrix::solve` (0x4ffd0) equalled the start of a
+  function of the standard library's backtrace code, which the audit then followed into atomic
+  decrements of reference counts, three findings in CI. Its docs also say that it resolves `[ebx+…]`
+  only where `ebx` comes from `__x86.get_pc_thunk.bx`, which LLVM's code on i686 mostly does not
+  use.
+
 ## [0.2.5] - 2026-12-14
 
 ### Added

@@ -8,8 +8,11 @@ functions through the whole binary: direct calls and tail calls, calls through t
 table (resolved with the dynamic relocations), and every code address that a checked function loads,
 which it may call: on x86-64 from the global offset table, by `LEA`, or as an immediate, on i686 the
 same but relative to the global offset table only in the functions that set `ebx` by
-`__x86.get_pc_thunk.bx`, and without the slots of R_386_RELATIVE, whose addend objdump does not
-show. The jump tables of LLVM's x86-64 form (`movsxd r, DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b`
+`__x86.get_pc_thunk.bx` (GCC's form: LLVM reads the program counter in most functions by a call of
+the next instruction and a `pop`, whose `[ebx+…]` this does not resolve), and without the slots of
+R_386_RELATIVE, whose addend objdump does not show. The immediate that a function adds to the
+program counter it has read, in either form, is the offset of the global offset table, not an
+address, though it may equal the start of a function (`pc_got`). The jump tables of LLVM's x86-64 form (`movsxd r, DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b`
 loaded by `lea b, [rip+T]`) are decoded from the read-only data (`decode_tables`), and their cases
 are jumps within the function. A call or a jump through a register or a stack slot goes where the
 function's own instructions put an address into it: followed back along every path of the function
@@ -607,7 +610,8 @@ def disassemble(binary, bits):
             if insn.mnemonic == "LEA" and code(where) is not None:
                 return where
             return None
-        if insn.mnemonic != "CALL" and not insn.mnemonic.startswith("J"):
+        if (insn.mnemonic != "CALL" and not insn.mnemonic.startswith("J")
+                and insn.address not in pc_got):
             bare = re.sub(r"\[[^\]]*\]", "", insn.operands.split("#", 1)[0])
             for immediate in re.findall(r"\b0x([0-9a-f]+)\b", bare):
                 if int(immediate, 16) in functions:
@@ -622,7 +626,29 @@ def disassemble(binary, bits):
     named = {int(a.group(1), 16) for _, body in functions.values() for i in body
              for a in [ANNOTATED.search(i.operands)] if a}
     loads = {}
+    # i686: the additions of the offset of the global offset table to the program counter that a
+    # function has read, `call 1f`, `1: pop r`, `add r, imm` (LLVM's form) or a call of a thunk
+    # `__x86.get_pc_thunk.*` and `add r, imm` (GCC's), each told by its sum, which is the table's
+    # address: their immediates are no code addresses (`loaded`)
+    pc_got = set()
     for start, (_, instructions) in functions.items():
+        for k, insn in enumerate(instructions):
+            if bits != 32 or got is None or k == 0 or insn.mnemonic != "ADD":
+                continue
+            ops = [o.strip() for o in insn.operands.split(",")]
+            value = immediate(ops[1]) if len(ops) == 2 else None
+            if value is None:
+                continue
+            prev = instructions[k - 1]
+            if (k >= 2 and prev.mnemonic == "POP" and prev.operands.strip() == ops[0]
+                    and instructions[k - 2].mnemonic == "CALL"
+                    and instructions[k - 2].target == prev.address
+                    and (prev.address + value) % (1 << 32) == got):
+                pc_got.add(insn.address)
+            elif (prev.mnemonic == "CALL" and isinstance(prev.target, int)
+                    and functions.get(prev.target, ("",))[0].startswith("__x86.get_pc_thunk.")
+                    and (insn.address + value) % (1 << 32) == got):
+                pc_got.add(insn.address)
         # i686: `ebx` holds the global offset table only where the function puts it there, by
         # the thunk that reads the program counter; elsewhere `[ebx+…]` is anything
         base = got if bits == 32 and got is not None and any(
