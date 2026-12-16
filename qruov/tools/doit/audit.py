@@ -10,7 +10,11 @@ LTO) or, in the builds marked `lto`, with one codegen unit and fat LTO, as many 
 is built is the driver (`driver/`), a crate of its own that calls every operation of quadric-qruov
 on secrets with concrete types, as a user's crate does, so that the generic and `#[inline]` code
 compiled into the caller is audited too, with quadric-qruov and the dependencies of the policy, at
-the versions of the repository's Cargo.lock (the driver's lock must agree with it).
+the versions of the repository's Cargo.lock. The driver is a member of the repository's workspace
+(not a default one), so that Cargo hashes the paths of both crates relative to the workspace's
+root and a build is the same in every directory: in a workspace of its own, Cargo hashed the
+absolute path of quadric-qruov into the metadata of both crates, and the compiler placed some
+functions by it, differently in CI and on another machine.
 
 What is read is the object code that cargo builds, never `--emit asm` (which compiles one codegen
 unit): every object of the rlibs that cargo reports for the build, which must come from one
@@ -70,8 +74,8 @@ of files) and runs with `--locked`, every crate it compiles must come from crate
 under `CARGO_HOME` but this crate and the driver from their paths in the repository, and every
 audited crate must report that profile. A build that lacks any name of an entry of the policy's
 `required` that concerns it, or any function that one of its patterns matches, or that audits no
-function, objects of more than one compilation, a lock of the driver whose packages (version,
-source, checksum) are not those of Cargo.lock, a host that is not x86-64 Linux for the x86 audit
+function, objects of more than one compilation, a driver that is not a member of the
+repository's workspace, a host that is not x86-64 Linux for the x86 audit
 (unless `--force-host`), a failed self-test, or any failure of the tool itself (a malformed data
 file, a failed write) exits with 2.
 
@@ -1056,32 +1060,18 @@ def build(b, features, target_dir, jobs, policy):
     return sorted(set(out)), profile
 
 
-def lock_packages(path):
-    """{name: {(version, source, checksum)}} of a Cargo.lock (None for a field it lacks)."""
-    out = collections.defaultdict(set)
-    with open(path) as f:
-        text = f.read()
-    for block in re.split(r"(?m)^\[\[package\]\]$", text)[1:]:
-        fields = dict(re.findall(r'(?m)^(name|version|source|checksum) = "(.*)"$', block))
-        if "name" not in fields or "version" not in fields:
-            raise Abort("{}: a package without a name or version".format(path))
-        out[fields["name"]].add((fields["version"], fields.get("source"), fields.get("checksum")))
-    if not out:
-        raise Abort("{}: no package".format(path))
-    return out
-
-
-def check_locks(root):
-    """The driver's lock must hold the packages of the repository's Cargo.lock: the same versions
-    from the same sources with the same checksums."""
-    main = lock_packages(os.path.join(root, "Cargo.lock"))
-    driver = lock_packages(os.path.join(HERE, "driver", "Cargo.lock"))
-    for name, packages in driver.items():
-        if name == "quadric-qruov-doit-driver":
-            continue
-        if not packages <= main.get(name, set()):
-            raise Abort("driver/Cargo.lock has {} {}, Cargo.lock {}".format(
-                name, sorted(packages, key=str), sorted(main.get(name, set()), key=str)))
+def check_workspace(root):
+    """The driver must be a member of the workspace whose root is `root`, the repository's: in a
+    workspace of its own its builds would depend on the directory of the repository."""
+    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--offline",
+                           "--manifest-path", os.path.join(HERE, "driver", "Cargo.toml")],
+                          "cargo metadata", scrubbed_env()))
+    driver = os.path.realpath(os.path.join(HERE, "driver", "Cargo.toml"))
+    ids = [p["id"] for p in meta["packages"] if os.path.realpath(p["manifest_path"]) == driver]
+    if (os.path.realpath(meta["workspace_root"]) != os.path.realpath(root) or len(ids) != 1
+            or ids[0] not in meta["workspace_members"]):
+        raise Abort("the driver is not a member of the workspace at {} (its root: {})".format(
+            root, meta["workspace_root"]))
 
 
 def llvm_objdump():
@@ -1581,7 +1571,7 @@ def main():
                 platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")):
             raise Abort("the host is {} {}, not x86-64 Linux (--force-host to run anyway)"
                         .format(platform.system(), platform.machine()))
-        check_locks(os.getcwd())
+        check_workspace(os.getcwd())
         if arch == "x86":
             tool = "objdump"
             listed = load_list(os.path.join(HERE, "intel-doit-list.txt"), 500, "Intel's 594")

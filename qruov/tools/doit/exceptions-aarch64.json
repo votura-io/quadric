@@ -107,9 +107,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division udiv": 2
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division udiv": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division udiv": 1
   },
@@ -123,7 +120,7 @@
    "fmov to vector": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division udiv": 2
+   "division udiv": 6
   },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
@@ -131,11 +128,8 @@
   "quadric_qruov::emi::neon::combine": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division udiv": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -292,9 +286,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division udiv": 2
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division udiv": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division udiv": 1
   },
@@ -308,7 +299,7 @@
    "fmov to vector": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division udiv": 2
+   "division udiv": 6
   },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
@@ -316,11 +307,8 @@
   "quadric_qruov::emi::neon::combine": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division udiv": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -477,9 +465,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division udiv": 2
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division udiv": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division udiv": 1
   },
@@ -493,7 +478,7 @@
    "fmov to vector": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division udiv": 2
+   "division udiv": 6
   },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
@@ -501,11 +486,8 @@
   "quadric_qruov::emi::neon::combine": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division udiv": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -656,9 +638,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division udiv": 2
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division udiv": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division udiv": 1
   },
@@ -672,7 +651,7 @@
    "fmov to vector": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division udiv": 2
+   "division udiv": 6
   },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
@@ -680,11 +659,8 @@
   "quadric_qruov::emi::neon::combine": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division udiv": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -768,11 +744,14 @@
   "quadric_qruov::canonicalize": {
    "fmov to vector": 1
   },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 6
+  },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -843,11 +822,14 @@
   "quadric_qruov::canonicalize": {
    "fmov to vector": 1
   },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 6
+  },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6
   },
   "quadric_qruov::expand_sk": {
    "division udiv": 2
@@ -928,11 +910,15 @@
   "quadric_qruov::canonicalize": {
    "fmov to vector": 1
   },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 6,
+   "fmov to general": 1
+  },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7,
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6,
    "fmov to general": 1
   },
   "quadric_qruov::expand_sk": {
@@ -1008,11 +994,15 @@
   "quadric_qruov::canonicalize": {
    "fmov to vector": 1
   },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division udiv": 6,
+   "fmov to general": 1
+  },
   "quadric_qruov::emi::interleave_planes": {
    "division udiv": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division udiv": 7,
+  "quadric_qruov::emi::public_p3_with": {
+   "division udiv": 6,
    "fmov to general": 1
   },
   "quadric_qruov::expand_sk": {

@@ -101,7 +101,7 @@ impl Backend {
             return Backend::Armv8(unsafe { armv8::expand_key(key) });
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if has_x86_feature!("aes") {
+        if has_x86_feature!("aes") && has_x86_feature!("ssse3") {
             // SAFETY: the processor has AES-NI, as just detected (SSE2 is in the target, as the
             // cfg requires).
             let keys = unsafe { aesni::expand_key(key) };
@@ -159,8 +159,8 @@ impl Backend {
                 );
             },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            // SAFETY: `Backend::AesNi` is made only where the processor has AES-NI, and `out` is
-            // valid for writes of `out.len()` bytes.
+            // SAFETY: `Backend::AesNi` is made only where the processor has AES-NI and SSSE3, and
+            // `out` is valid for writes of `out.len()` bytes.
             Backend::AesNi(keys) => unsafe {
                 aesni::blocks(
                     keys,
@@ -465,13 +465,14 @@ mod armv8 {
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod aesni {
     use core::arch::x86_64::{
-        __m128i, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,
-        _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_si128,
-        _mm_storeu_si128, _mm_xor_si128, _mm256_aesenc_epi128, _mm256_aesenclast_epi128,
-        _mm256_broadcastsi128_si256, _mm256_set_epi32, _mm256_setzero_si256, _mm256_storeu_si256,
-        _mm256_xor_si256, _mm512_add_epi32, _mm512_aesenc_epi128, _mm512_aesenclast_epi128,
-        _mm512_broadcast_i32x4, _mm512_set_epi32, _mm512_set4_epi32, _mm512_setzero_si512,
-        _mm512_shuffle_epi8, _mm512_storeu_si512, _mm512_xor_si512,
+        __m128i, _mm_add_epi32, _mm_aesenc_si128, _mm_aesenclast_si128, _mm_aeskeygenassist_si128,
+        _mm_loadu_si128, _mm_set_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
+        _mm_slli_si128, _mm_storeu_si128, _mm_xor_si128, _mm256_add_epi32, _mm256_aesenc_epi128,
+        _mm256_aesenclast_epi128, _mm256_broadcastsi128_si256, _mm256_set_epi32,
+        _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm512_add_epi32, _mm512_aesenc_epi128, _mm512_aesenclast_epi128, _mm512_broadcast_i32x4,
+        _mm512_set_epi32, _mm512_set4_epi32, _mm512_setzero_si512, _mm512_shuffle_epi8,
+        _mm512_storeu_si512, _mm512_xor_si512,
     };
 
     /// The eleven round keys of AES-128.
@@ -512,20 +513,35 @@ mod aesni {
         keys
     }
 
-    /// The counter block of stream `index` and block `i`, as `armv8::counter_block`.
-    #[target_feature(enable = "aes")]
+    /// The bytes of each 32-bit word reversed, for `PSHUFB`.
+    const SWAP: [i32; 4] = [0x0001_0203, 0x0405_0607, 0x0809_0a0b, 0x0c0d_0e0f];
+
+    /// The counter blocks of a stream, kept in a register: the block number of each block (`i`
+    /// in `armv8::counter_block`) in its last 32-bit word as a little-endian number, which
+    /// `PADDD` steps, `PSHUFB` makes big-endian (by [`SWAP`]), and one `PXOR` with the first round
+    /// key, the stream's index put in its word 1 (`key0`), turns into the state after the first
+    /// round's `AddRoundKey`. With each block built from its words, as up to 0.1.6, the AES-NI
+    /// loop took 21 instructions a block, and with the counters in a register 16 (Cachegrind of
+    /// the verification of qruov1q127l3v156m54aes, whose streams take 24,300 blocks).
+    #[target_feature(enable = "aes,ssse3")]
     #[inline]
-    fn counter_block(index: u32, i: u32) -> __m128i {
-        _mm_set_epi32(i.swap_bytes() as i32, 0, index.swap_bytes() as i32, 0)
+    fn first_round(counter: __m128i, swap: __m128i, key0: __m128i) -> __m128i {
+        _mm_xor_si128(_mm_shuffle_epi8(counter, swap), key0)
     }
 
-    /// AES-128 of each block in `blocks`.
+    /// The first round key with the big-endian stream index `index` in its word 1, for
+    /// [`first_round`].
     #[target_feature(enable = "aes")]
     #[inline]
-    fn encrypt<const N: usize>(keys: &RoundKeys, blocks: &mut [__m128i; N]) {
-        for b in blocks.iter_mut() {
-            *b = _mm_xor_si128(*b, keys[0]);
-        }
+    fn key0_of(keys: &RoundKeys, index: u32) -> __m128i {
+        _mm_xor_si128(keys[0], _mm_set_epi32(0, 0, index.swap_bytes() as i32, 0))
+    }
+
+    /// The rounds of AES-128 after the first `AddRoundKey` ([`first_round`]) of each block in
+    /// `blocks`.
+    #[target_feature(enable = "aes")]
+    #[inline]
+    fn rounds<const N: usize>(keys: &RoundKeys, blocks: &mut [__m128i; N]) {
         for &key in &keys[1..10] {
             for b in blocks.iter_mut() {
                 *b = _mm_aesenc_si128(*b, key);
@@ -537,12 +553,13 @@ mod aesni {
     }
 
     /// The `count` blocks `first, first + 1, …` of stream `index` into the `16 · count` bytes at
-    /// `out`, as `armv8::blocks`.
+    /// `out`, as `armv8::blocks`, [`LANES`] at a time, the counters in a register
+    /// ([`first_round`]).
     ///
     /// # Safety
-    /// The processor has AES-NI, and `out` is valid for writes of `16 · count` bytes, which need
-    /// not be initialized.
-    #[target_feature(enable = "aes")]
+    /// The processor has AES-NI and SSSE3, and `out` is valid for writes of `16 · count` bytes,
+    /// which need not be initialized.
+    #[target_feature(enable = "aes,ssse3")]
     pub(super) unsafe fn blocks(
         keys: &RoundKeys,
         index: u32,
@@ -550,27 +567,31 @@ mod aesni {
         out: *mut u8,
         count: usize,
     ) {
-        let mut i = first;
+        let key0 = key0_of(keys, index);
+        // SAFETY: `SWAP` is sixteen bytes.
+        let swap = unsafe { _mm_loadu_si128(SWAP.as_ptr().cast()) };
+        let step = |n: u32| _mm_set_epi32(n as i32, 0, 0, 0);
+        let mut counter = step(first);
         let mut at = 0;
         while at + LANES <= count {
             let mut blocks = [_mm_setzero_si128(); LANES];
             for (j, b) in (0u32..).zip(blocks.iter_mut()) {
-                *b = counter_block(index, i + j);
+                *b = first_round(_mm_add_epi32(counter, step(j)), swap, key0);
             }
-            encrypt(keys, &mut blocks);
+            rounds(keys, &mut blocks);
             for (j, b) in blocks.into_iter().enumerate() {
                 // SAFETY: `at + j < count`, inside the caller's buffer.
                 unsafe { _mm_storeu_si128(out.add(16 * (at + j)).cast(), b) };
             }
-            i += LANES as u32;
+            counter = _mm_add_epi32(counter, step(LANES as u32));
             at += LANES;
         }
         while at < count {
-            let mut block = [counter_block(index, i)];
-            encrypt(keys, &mut block);
+            let mut block = [first_round(counter, swap, key0)];
+            rounds(keys, &mut block);
             // SAFETY: `at < count`.
             unsafe { _mm_storeu_si128(out.add(16 * at).cast(), block[0]) };
-            i += 1;
+            counter = _mm_add_epi32(counter, step(1));
             at += 1;
         }
     }
@@ -581,7 +602,8 @@ mod aesni {
     const PAIRS: usize = 8;
 
     /// [`blocks`] with VAES: two counter blocks to a 256-bit register (blocks `i` and `i + 1` in
-    /// the low and the high lane), [`PAIRS`] registers at a time, the last blocks with AES-NI.
+    /// the low and the high lane), [`PAIRS`] registers at a time, the counters in a register as
+    /// in [`blocks`] (`VPADDD`, `VPSHUFB`, `VPXOR`), the last blocks with AES-NI.
     ///
     /// # Safety
     /// The processor has AES-NI, VAES and AVX2, and `out` is as for [`blocks`].
@@ -597,18 +619,19 @@ mod aesni {
         for (w, &k) in wide.iter_mut().zip(keys) {
             *w = _mm256_broadcastsi128_si256(k);
         }
+        let key0 = _mm256_broadcastsi128_si256(key0_of(keys, index));
+        // SAFETY: `SWAP` is sixteen bytes.
+        let swap = _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(SWAP.as_ptr().cast()) });
+        let step = |n: u32| _mm256_set_epi32(n as i32, 0, 0, 0, n as i32, 0, 0, 0);
+        let mut counters =
+            _mm256_set_epi32(first.wrapping_add(1) as i32, 0, 0, 0, first as i32, 0, 0, 0);
         let mut i = first;
         let mut at = 0;
         while at + 2 * PAIRS <= count {
             let mut pairs = [_mm256_setzero_si256(); PAIRS];
             for (j, p) in (0u32..).zip(pairs.iter_mut()) {
-                let low = (i + 2 * j).swap_bytes() as i32;
-                let high = (i + 2 * j + 1).swap_bytes() as i32;
-                let nonce = index.swap_bytes() as i32;
-                *p = _mm256_xor_si256(
-                    _mm256_set_epi32(high, 0, nonce, 0, low, 0, nonce, 0),
-                    wide[0],
-                );
+                let c = _mm256_add_epi32(counters, step(2 * j));
+                *p = _mm256_xor_si256(_mm256_shuffle_epi8(c, swap), key0);
             }
             for &key in &wide[1..10] {
                 for p in pairs.iter_mut() {
@@ -622,10 +645,11 @@ mod aesni {
                 // SAFETY: `at + 2j + 1 < count`, inside the caller's buffer.
                 unsafe { _mm256_storeu_si256(out.add(16 * (at + 2 * j)).cast(), p) };
             }
+            counters = _mm256_add_epi32(counters, step(2 * PAIRS as u32));
             i += 2 * PAIRS as u32;
             at += 2 * PAIRS;
         }
-        // SAFETY: AES-NI, and the rest of the caller's buffer.
+        // SAFETY: AES-NI and SSSE3 (which AVX2 implies), and the rest of the caller's buffer.
         unsafe { blocks(keys, index, i, out.add(16 * at), count - at) };
     }
 

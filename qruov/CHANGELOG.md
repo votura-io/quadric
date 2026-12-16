@@ -3,6 +3,84 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- Key generation computes P3 with fewer products. P1 being symmetric, it is `L' + L'ᵀ` for L' its
+  lower triangle with its diagonal halved (q is odd), so that `P3 = Z + Zᵀ` for `Z = S'ᵀ·(P2 − W')`
+  and `W' = L'ᵀ·S'`, entry by entry in the ring. The product `W'ᵀ = S'ᵀ·L'` takes each column from
+  the diagonal on, where 0.1.6 multiplied S'ᵀ by the whole P1, and each plane of P3 is the upper
+  triangle of `Zᵀ + Z` for `Zᵀ = Gᵀ·S'` and `Gᵀ = P2ᵀ − W'ᵀ`, where 0.1.6 took a dot product of two
+  rows of 2V elements for each of its entries. On AVX2 and AVX-512 both products are the kernel of
+  the product by P1 of the expansion (the rows of the left side broadcast four bytes at a time
+  against the right side laid out by groups of four rows), the tile of the columns from j starting
+  at row j of L', the diagonal of L' halved by its layout (`PAVGB`), and S' laid out once for all
+  the equations, as the package lays out its products by S'. Elsewhere both are tiles of dot
+  products, those of L'ᵀ from the diagonal on. With `constant-time` the instructions on secrets are
+  those of 0.1.6 (`VPMADDUBSW` and `VPMADDWD` on x86-64, no VNNI). The keys are the same bytes (the
+  known answers). Key generation takes 0.66 to 0.94 times 0.1.6's time on the AMD EPYC 9B14 with
+  AVX-512, 0.68 to 0.92 on the AMD EPYC Milan with AVX2, 0.86 to 0.97 on i686 and 0.84 to 0.95 on
+  the Apple M4, with and without `constant-time`. With `constant-time` key generation with AES takes
+  0.70 to 0.91 times the time of the package's AVX2 build at its best on the AMD EPYC 9B14, where
+  0.1.6 took 0.85 to 1.16 (README, Performance).
+- The expansion of the secret key, which needs the whole product by P1 for F2, is a function of its
+  own (`emi::expanded_matrices`) and no longer evaluates P2, which it never read: 0.92 to 0.99 times
+  0.1.6's time.
+- The audit's policies name the two functions that took the place of `emi::products_of_keygen`
+  (`emi::public_p3_with` and `emi::expanded_matrices`, never inlined so that every build holds them)
+  and, among the functions of their own in the LTO build, `vnni::gemm` and
+  `vnni::avx512::gemm::without`, which take the products of key generation on AVX2 there, in the
+  place of `emi::products_of::with_avx2` and `with_avx512` (and of `with_avx512_vnni` among the VNNI
+  kernels of that build). The layouts of P1 for the products by its lower triangle
+  (`layout::upper_rows`, whose masked merges compile to `ANDPS` and `ORPS`, and `vnni::lower_vnni`,
+  gathered by `VPGATHERQD` with AVX-512 as target features) join the functions on public values. The
+  records (`tools/doit/exceptions.json`, `tools/doit/exceptions-aarch64.json`) count the divisions
+  of public lengths of the new functions, the plain moves and zeroing idioms of
+  `layout::transpose_square`, which transposes the products Zᵀ (secret) by blocks of 16 × 16 bytes,
+  the `VPDPBUSD` and `VPDPWSSD` of the products in the builds without `constant-time`, one more
+  `FMOV` to a general register (the AES key schedule of the public seed) in the LTO builds for
+  macOS, and the moves, zeroing idioms and divisions that the compiler placed in other functions,
+  each reviewed.
+- Verification on x86-64 processors with AVX2 but without AVX-512 VBMI2 takes the rejection
+  sampling of P1 and P2 into its dot products (`sample::dot_public`): each block of 32 bytes of a
+  stream takes its replacements in registers and goes into `VPMADDUBSW` with the products of the
+  signature at its place, never stored and read again, and for q = 127 a pair of blocks with at
+  most one byte to reject (91 % of the pairs) takes that byte's replacement by one broadcast. The
+  in-place sampler of key generation and signing is 0.1.6's, and processors with VBMI2 keep their
+  sampler and VNNI dot products. AES-128-CTR keeps its counters in a register on AES-NI and on VAES
+  with 256-bit registers too (`PADDD`, `PSHUFB`, one `PXOR` with the first round key that holds the
+  stream's index), as on 512-bit ones, where 0.1.6 built each counter block from its words: 16
+  instructions a block on AES-NI where 0.1.6 took 21. On the AMD EPYC Milan verification of
+  qruov1q127l3v156m54aes takes 0.88 times the time of the package's AVX2 build, where 0.1.6 took
+  1.12 to 1.15 times, and verification takes 0.75 to 0.91 times 0.1.6's time with AES and 0.97 to
+  1.00 with SHAKE, signing 0.95 to 1.00 (README, Performance). On the Apple M4, whose functions of
+  verification compile to 0.1.6's instructions, verification of qruov1q127l10v540m60aes takes 1.011
+  to 1.018 times 0.1.6's time, most likely the placement of the code. The outputs are the same
+  bytes (the known answers, and the new unit tests against the sampler and the dot product over the
+  integers).
+- On x86-64 the products of key generation by tiles (`emi::products`) are the portable code's alone:
+  where the processor has AVX2 their callers take `vnni::gemm`, so the entry points of the AVX2 and
+  AVX-512 tiles and those tiles (`Dots::tile4` of the `Avx2`, `Avx512` and `Avx512Vnni` backends)
+  are gone. Their unit tests cover the paths that remain.
+- The audit's policies name the functions of the fused products of verification
+  (`sample::packed::dot_avx2` with the samplers of public bytes, `sample::dot_public`,
+  `sample::fuses`, the expansion's `dot`, `raw`, `dot_p1` and `dot_p2`) among the functions on
+  public values, and `Expander::hold`, which computes the groups of SHAKE streams of the public
+  seed, with PRG_pk.
+- The driver of the instruction audit (`tools/doit/driver`) is a member of the repository's
+  workspace, not a default one, and has no lock of its own. In a workspace of its own, Cargo hashed
+  the absolute path of this crate into the metadata of both crates, and the compiler's placement of
+  some functions followed the hash: on an AMD EPYC Milan (rustc 1.100.1) the x86 records of 0.1.6's
+  tree came out different in two directories, in the two copies of the aes crate's `map` that
+  0.1.6's records moved between builds, and one of the two directories gave CI's records entry for
+  entry. As a member, the x86 and AArch64 records are the same bytes in two directories with two
+  Cargo homes. The audit refuses a driver outside the workspace, CI's weekly job no longer updates a
+  lock of the driver, and the records (`tools/doit/exceptions.json`,
+  `tools/doit/exceptions-aarch64.json`) are made in this layout.
+- The README's figures against the package's AVX2 build on the AMD EPYC 9B14 and of the stack
+  (Performance) are this version's, measured on 2026-12-16.
+
 ## [0.1.6] - 2026-12-15
 
 ### Added

@@ -1,9 +1,10 @@
 //! The byte layouts of key generation: the coefficients of the public matrices P1 and P2 as they
 //! are expanded (ring elements of ℓ coefficients, one after the other) rearranged into planes, one
 //! coefficient of every element a plane ([`deinterleave`], [`transposed_planes`]), and a packed
-//! upper triangle of a symmetric matrix unfolded into its rows ([`symmetrize`]). They move public
-//! bytes only (P1, P2 and their evaluations), by 16 × 16 transposes of bytes: SSE2 on x86-64,
-//! NEON on AArch64, scalar code elsewhere.
+//! upper triangle of a symmetric matrix unfolded into its rows ([`symmetrize`], [`upper_rows`]).
+//! They move public bytes (P1, P2 and their evaluations), and [`transpose_square`] a secret
+//! product of key generation, by 16 × 16 transposes of bytes (SSE2 on x86-64, NEON on AArch64,
+//! scalar code elsewhere): moves and unpacks, whatever the values.
 
 use alloc::vec;
 
@@ -400,6 +401,56 @@ pub(crate) fn symmetrize_at(
     }
 }
 
+/// The rows of the upper triangular V × V matrix whose packed upper triangle `packed` holds (row
+/// by row, from the diagonal on), into `out`: V rows of `vp` bytes (vp a multiple of 16, at least
+/// V), row i from column i to V, 16 bytes at a time and the 16 ending at column V last, a row
+/// shorter than 16 merged by a mask ([`merge_from`]). The bytes before each row's diagonal and past
+/// column V are never written: the caller keeps them zero (the rows of L'ᵀ of key generation,
+/// whose products start at the diagonal, [`crate::emi`]).
+pub(crate) fn upper_rows(packed: &[u8], v: usize, vp: usize, out: &mut [u8]) {
+    assert!(vp.is_multiple_of(16) && vp >= v && v >= 16);
+    assert!(packed.len() >= v * (v + 1) / 2 && out.len() >= v * vp);
+    for i in 0..v {
+        let (start, len) = (row_start(v, i), v - i);
+        let row = &mut out[i * vp..(i + 1) * vp];
+        if len >= 16 {
+            copy16(&packed[start..start + len], &mut row[i..v]);
+        } else {
+            let t = packed[start + len - 16..start + len]
+                .first_chunk::<16>()
+                .expect("16 bytes");
+            // SAFETY: the 16 bytes of the row ending at column V ≥ 16, within it
+            unsafe { merge_from(row[v - 16..v].as_mut_ptr(), t, 16 - len) };
+        }
+    }
+}
+
+/// The transpose of the n × n matrix `a` (n rows of `stride` bytes, a multiple of 16, at least n)
+/// into `out`, of the same shape, by blocks of 16 × 16 ([`transpose_block`]): the rows of `a` past
+/// n read as zeros, so the bytes of `out` past column n in a block are zero, and those past the
+/// last block are not written. Moves and unpacks only, for the secret products of key generation
+/// too (`Zᵀ + Z`).
+pub(crate) fn transpose_square(a: &[u8], n: usize, stride: usize, out: &mut [u8]) {
+    assert!(stride.is_multiple_of(16) && stride >= n && n >= 1);
+    assert!(a.len() >= n * stride && out.len() >= n * stride);
+    let blocks = n.div_ceil(16);
+    let (s, o) = (a.as_ptr(), out.as_mut_ptr());
+    for bi in 0..blocks {
+        for bj in 0..blocks {
+            // SAFETY: rows below n of `a` read 16 bytes from column 16·bj < stride, and rows
+            // 16·bj + c < n of `out` written 16 bytes from column 16·bi < stride (stride a multiple
+            // of 16 at least n), within both slices (asserted)
+            unsafe {
+                transpose_block(
+                    |r| (16 * bi + r < n).then(|| s.add((16 * bi + r) * stride + 16 * bj)),
+                    (n - 16 * bj).min(16),
+                    |c| o.add((16 * bj + c) * stride + 16 * bi),
+                );
+            }
+        }
+    }
+}
+
 /// For row r of a block: the masks of the bytes below its diagonal, the first r.
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
@@ -451,6 +502,42 @@ unsafe fn merge_below(d: *mut u8, t: &[u8; 16], r: usize) {
         {
             let d = &mut *d.cast::<[u8; 16]>();
             d[..r].copy_from_slice(&t[..r]);
+        }
+    }
+}
+
+/// The 16 bytes at `d` with those from r on taken from `t`, the first r kept.
+///
+/// # Safety
+/// `d` is valid for reads and writes of 16 bytes.
+#[inline(always)]
+unsafe fn merge_from(d: *mut u8, t: &[u8; 16], r: usize) {
+    // SAFETY: the caller's, and the mask is a row of `BELOW`.
+    unsafe {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use core::arch::x86_64::{
+                _mm_and_si128, _mm_andnot_si128, _mm_loadu_si128, _mm_or_si128, _mm_storeu_si128,
+            };
+            let m = _mm_loadu_si128(BELOW[r].as_ptr().cast());
+            let x = _mm_loadu_si128(d.cast_const().cast());
+            let y = _mm_loadu_si128(t.as_ptr().cast());
+            let v = _mm_or_si128(_mm_and_si128(m, x), _mm_andnot_si128(m, y));
+            _mm_storeu_si128(d.cast(), v);
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            use core::arch::aarch64::{vbslq_u8, vld1q_u8, vst1q_u8};
+            let m = vld1q_u8(BELOW[r].as_ptr());
+            vst1q_u8(d, vbslq_u8(m, vld1q_u8(d), vld1q_u8(t.as_ptr())));
+        }
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            let d = &mut *d.cast::<[u8; 16]>();
+            d[r..].copy_from_slice(&t[r..]);
         }
     }
 }
@@ -629,6 +716,42 @@ mod tests {
                             assert_eq!(out[(t * cols + j) * width + i], want);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The rows of the upper triangle from the diagonal on, zero before it and past V (as the
+    /// zeros of the buffer, kept), for V around 16 and those of the instances, and the transpose
+    /// of a square matrix against the definition, zeros past n in its blocks and the bytes past
+    /// the last block untouched, for n around 16 and the M of the instances.
+    #[test]
+    fn upper_rows_and_transposes() {
+        for v in [16usize, 17, 31, 52, 55, 74, 76, 149] {
+            let vp = v.div_ceil(16) * 16;
+            let packed = bytes(v * (v + 1) / 2, v as u64 + 7);
+            let mut out = vec![0u8; v * vp];
+            upper_rows(&packed, v, vp, &mut out);
+            for i in 0..v {
+                for j in 0..vp {
+                    let want = if i <= j && j < v {
+                        packed[row_start(v, i) + j - i]
+                    } else {
+                        0
+                    };
+                    assert_eq!(out[i * vp + j], want, "v {v}, ({i}, {j})");
+                }
+            }
+        }
+        for n in [1usize, 6, 15, 16, 17, 18, 32, 35, 38] {
+            let stride = n.div_ceil(16) * 16;
+            let a = bytes(n * stride, n as u64 + 3);
+            let mut out = vec![0xaau8; n * stride];
+            transpose_square(&a, n, stride, &mut out);
+            for i in 0..n {
+                for j in 0..stride {
+                    let want = if j < n { a[j * stride + i] } else { 0 };
+                    assert_eq!(out[i * stride + j], want, "n {n}, ({i}, {j})");
                 }
             }
         }

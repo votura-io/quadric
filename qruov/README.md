@@ -98,8 +98,12 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   a known length against those, the dot products of every backend of the processor (NEON with and
   without `UDOT` on AArch64, AVX2 and AVX-512 on x86-64, with and without VNNI, and the VNNI dot
   product of verification, the portable code) against the integers for lengths around the vector
-  widths, the tiles of four rows by four of every backend against the portable ones and those
-  against the definition, the packing (round trips and the refusal of q and of padding bits), and
+  widths, the tiles of four rows by four of the portable code against the definition and those of
+  NEON with `UDOT` against them, the fused rejection sampling and dot products of verification on
+  AVX2 against the sampler and the dot product over the integers (every q, from no byte to reject
+  to every byte rejected, tails that run out) and the evaluation of verification from the streams
+  against the same from sampled coefficients, the packing (round trips and the refusal of q and of
+  padding bits), and
   the key and signature sizes of every instance (Tables 4 and 17 of the specification).
 * **The constant-time pieces** (unit tests): the sampler of secret bytes against the branching
   one on streams that draw the rejected value often, and the linear solver against a Gaussian
@@ -273,14 +277,23 @@ feature `constant-time`, nothing else that is secret decides a branch or a memor
   of q where it does not wrap (`VPMINUB`), with the first row of the interpolation in 16-bit lanes,
   and the products of the planes go by tiles of four rows by four, whose sums are reduced modulo q
   by folds in the vector registers (`UDOT`, `ADDP`, `AND`, `USHL`, `UMIN`, `UZP1` on AArch64) or end
-  with side-channel-toolkit's constant-time selection. On AVX2 the products of the symmetric P1 take
-  each plane, public, laid out by groups of four rows (with ℓ = 3 the three coefficient planes at
-  once from the expanded triangle, the layout then evaluated, with ℓ = 10 each evaluated plane from
-  its triangle), and the secret rows of S'ᵀ broadcast four bytes at a time against it, by tiles of
-  four rows and 16 columns. The planes of P1 and P2 are laid out by transposes of bytes, on public
-  values only, and each plane of P3 is one product on its upper triangle, of rows that join S'ᵀ with
-  `P2ᵀ − A` (a subtraction modulo q by `ADD`, `SUB` and `UMIN` on NEON, `PADDB`, `PSUBB` and
-  `PMINUB` on x86-64).
+  with side-channel-toolkit's constant-time selection. P1 being symmetric, it is `L' + L'ᵀ` for L'
+  its lower triangle with its diagonal halved (q is odd), so that `S'ᵀ·P1·S' = Y + Yᵀ` for
+  `Y = S'ᵀ·L'ᵀ·S'`, and `P3 = Z + Zᵀ` for `Z = S'ᵀ·(P2 − W')` and `W' = L'ᵀ·S'`, entry by entry in
+  the ring (commutative, its blocks symmetric). Each plane of `W'ᵀ = S'ᵀ·L'` takes column j from row
+  j on, leaving out the products by the zeros above the diagonal but those of the tiles across it,
+  and each plane of Zᵀ is the product of the rows of `Gᵀ = P2ᵀ − W'ᵀ` (a subtraction modulo q by
+  `ADD`, `SUB` and `UMIN` on NEON, `PADDB`, `PSUBB` and `PMINUB` on x86-64) by S'. On AVX2 both
+  products take their right side laid out by groups of four rows: L', public, zero above its
+  diagonal and its diagonal halved by `PAVGB` in the layout (with ℓ = 3 the three coefficient planes
+  at once from the expanded triangle, the layout then evaluated, with ℓ = 10 each evaluated plane
+  from its triangle), a tile of the columns from j starting at row j, and S', secret, laid out once
+  for all the equations. The rows of the left side, secret, are broadcast four bytes at a time
+  against it, by tiles of four rows and 16 columns (32 with AVX-512). Elsewhere both are the tiles
+  of dot products above, those of L'ᵀ from the diagonal on. Each plane of P3 is the upper triangle
+  of Zᵀ plus its transpose (by 16 × 16 transposes of bytes, then `ADD` and `UMIN` on NEON, `PADDB`
+  and `PMINUB` on x86-64). The planes of P1 and P2 are laid out by transposes of bytes, on public
+  values only.
 * **The signature** s is brought to its canonical sign (the smaller of s and −s) without a branch,
   then published.
 * **The public matrices** P1 and P2 are public, and so are their streams, so the AES instances
@@ -390,8 +403,8 @@ crate neither sets nor checks that mode. The feature `constant-time` plays the p
 * With it, every instruction that the code applies to secrets is on the list, or a move or zeroing
   idiom of the exceptions below, in the AVX2 and in the AVX-512 paths: the products (`VPMADDUBSW`,
   `VPMADDWD`, `VPADDD`, `VPADDW`), the reductions (`VPAND`, `VPSRLD`, `VPSUBD`, `VPMINUD`,
-  `VPHADDD`, `VPMOVDB`, `VPACKUSDW`, `VPACKUSWB`), the broadcasts and the masked loads of the
-  lengths (`VPBROADCASTD`, `VMOVDQU8`, `KMOVQ`), and the scalar code.
+  `VPMOVDB`, `VPACKUSDW`, `VPACKUSWB`), the broadcasts and the masked loads of the lengths
+  (`VPBROADCASTD`, `VMOVDQU8`, `KMOVQ`), and the scalar code.
 * Without it the code on secrets still has no branch and no address that depends on them, but
   where the processor has AVX-512 VNNI it takes `VPDPBUSD` for the products of bytes on secrets
   (the products by S' in key generation, by the vinegar variables in signing, the dot products of
@@ -419,10 +432,12 @@ caller is audited too. It disassembles the object code that cargo builds, never 
 compiles one codegen unit): every object of the rlibs of the driver, of this crate and of the
 dependencies whose code it compiles in (`keccak`, `shake`, `side-channel-toolkit`, `subtle`,
 `zeroize`), which must come from one compilation each, at the versions of the repository's
-`Cargo.lock` (the driver's lock must agree). With LTO the Rust code is one object of a static
-library of the driver, and the audit reads every function that the driver's functions reach through
-the symbols that relocations name, up to the panics, the formatting and the detection of the
-processor of the standard library, as the builds without LTO stop at their calls into it. The
+`Cargo.lock`. The driver is a member of the repository's workspace, not a default one, so that it
+builds with that lock and Cargo hashes its path and this crate's relative to the workspace's root:
+the same builds in every directory. With LTO the Rust code is one object of a static library of
+the driver, and the audit reads every function that the driver's functions reach through the
+symbols that relocations name, up to the panics, the formatting and the detection of the processor
+of the standard library, as the builds without LTO stop at their calls into it. The
 functions known to see public values only are named in `tools/doit/policy.json`, each group with its
 reason, by their whole names, and a function that the compiler merged with others (one body, several
 symbols) is public only if all its names are. Every instruction of every other function must be on
@@ -497,9 +512,9 @@ whose version the audit prints), with `build.rustc`, the rustc wrappers, the rel
 overrides for every package pinned by `--config`, the flags by `CARGO_ENCODED_RUSTFLAGS` (which
 outranks every configuration file) and v0 symbol names, each in an empty target directory (no
 freshness by the times of files) and with `--locked`, every crate it compiles must come from
-crates.io's registry but this crate and the driver, from the repository, the driver's lock must hold
-`Cargo.lock`'s versions, sources and checksums, every crate it reads must report that profile, each
-build must contain every function on secrets that the policy names for it (every name of each
+crates.io's registry but this crate and the driver, from the repository, the driver must be a member
+of the repository's workspace, every crate it reads must report that profile, each build must
+contain every function on secrets that the policy names for it (every name of each
 entry and a match for each pattern, the generic instances that matter by their own names, the LTO
 builds with entries of their own for the functions that stay functions there), and any failure of
 the tool (a failed self-test, a malformed file of data, a failed write), or a host other than
@@ -721,46 +736,52 @@ default build takes 0.67 to 0.87 times its time for key generation with AES, 0.7
 signing and 0.64 to 0.77 for verification, and with SHAKE 0.58 to 0.75, 0.48 to 0.70 and 0.42 to
 0.57. With `constant-time` it takes 0.92 to 0.97 for key generation with AES, 0.80 to 0.90 for
 signing and 0.64 to 0.79 for verification, and with SHAKE 0.69 to 0.85, 0.49 to 0.70 and 0.42 to
-0.57. Against the package's AVX2 build at its best, with its own flags or with `-march=native`
-(which turns on its VNNI code: `VPDPBUSD` on its secret values too), the median of 11 runs before
-and after, the default build takes 0.22 to 0.51 times its time for the SHAKE instances, and with AES
-0.76 to 0.94 for key generation, 0.67 to 0.96 for signing and 0.46 to 0.82 for verification. With
-`constant-time`, key generation with AES and ℓ = 3 takes 1.08 to 1.17 times the package's time (its
-`VPDPBUSD` against `VPMADDUBSW` and `VPMADDWD` here), with ℓ = 10 0.86 to 1.02, the rest 0.22 to
-0.99.
+0.57.
+
+Against the package's AVX2 build at its best, with its own flags or with `-march=native` (which
+turns on its VNNI code: `VPDPBUSD` on its secret values too), the median of 11 runs before and
+after, this version (on another instance of the same type, 2026-12-16, rustc 1.100.1, gcc 15.2, the
+crate's time the median over five layouts of the heap of its medians) takes 0.23 to 0.45 times the
+package's time for the SHAKE instances in its default build and 0.23 to 0.47 with `constant-time`.
+With AES the default build takes 0.58 to 0.79 times its time for key generation, 0.67 to 0.89 for
+signing and 0.44 to 0.85 for verification. With `constant-time`, which keeps VNNI off secrets
+(`VPMADDUBSW` and `VPMADDWD` against the package's `VPDPBUSD`), key generation with AES takes 0.75
+to 0.91 times the package's time with ℓ = 3 and 0.70 to 0.84 with ℓ = 10, where 0.1.6, measured in
+the same runs, took 1.07 to 1.16 and 0.85 to 1.01: this version's key generation takes fewer
+products (below). Signing with AES takes 0.71 to 0.89 and verification 0.44 to 0.84.
 
 | instance | default build ÷ the package: keygen, sign, verify | with `constant-time` ÷ the package: keygen, sign, verify |
 |---|---|---|
-| qruov1q127l3v156m54aes | 0.94, 0.82, 0.82 | 1.17, 0.88, 0.84 |
-| qruov1q127l3v156m54shake | 0.49, 0.31, 0.24 | 0.58, 0.32, 0.24 |
-| qruov1q127l10v540m60aes | 0.85, 0.91, 0.65 | 0.95, 0.94, 0.65 |
-| qruov1q127l10v540m60shake | 0.48, 0.39, 0.24 | 0.52, 0.39, 0.23 |
-| qruov1q31l3v165m60aes | 0.92, 0.71, 0.68 | 1.08, 0.74, 0.69 |
-| qruov1q31l3v165m60shake | 0.46, 0.29, 0.23 | 0.52, 0.29, 0.23 |
-| qruov1q31l10v600m70aes | 0.84, 0.96, 0.67 | 0.94, 0.99, 0.67 |
-| qruov1q31l10v600m70shake | 0.45, 0.39, 0.24 | 0.48, 0.40, 0.24 |
-| qruov1q7l10v740m100aes | 0.91, 0.87, 0.57 | 1.02, 0.88, 0.57 |
-| qruov1q7l10v740m100shake | 0.50, 0.36, 0.23 | 0.55, 0.36, 0.23 |
-| qruov3q127l3v228m78aes | 0.79, 0.73, 0.65 | 1.09, 0.80, 0.65 |
-| qruov3q127l3v228m78shake | 0.45, 0.29, 0.23 | 0.59, 0.30, 0.23 |
-| qruov3q127l10v820m90aes | 0.78, 0.89, 0.49 | 0.94, 0.89, 0.49 |
-| qruov3q127l10v820m90shake | 0.46, 0.38, 0.23 | 0.53, 0.38, 0.23 |
-| qruov3q31l3v246m87aes | 0.90, 0.67, 0.65 | 1.14, 0.71, 0.65 |
-| qruov3q31l3v246m87shake | 0.51, 0.28, 0.23 | 0.61, 0.29, 0.23 |
-| qruov3q31l10v890m100aes | 0.76, 0.90, 0.62 | 0.87, 0.90, 0.62 |
-| qruov3q31l10v890m100shake | 0.43, 0.37, 0.23 | 0.47, 0.37, 0.23 |
-| qruov3q7l10v1100m140aes | 0.86, 0.86, 0.54 | 0.98, 0.87, 0.54 |
-| qruov3q7l10v1100m140shake | 0.49, 0.35, 0.22 | 0.54, 0.35, 0.22 |
-| qruov5q127l3v306m105aes | 0.77, 0.68, 0.53 | 1.10, 0.73, 0.54 |
-| qruov5q127l3v306m105shake | 0.47, 0.28, 0.23 | 0.62, 0.29, 0.23 |
-| qruov5q127l10v1040m110aes | 0.76, 0.89, 0.46 | 0.91, 0.91, 0.46 |
-| qruov5q127l10v1040m110shake | 0.44, 0.36, 0.23 | 0.51, 0.37, 0.23 |
-| qruov5q31l3v324m114aes | 0.86, 0.69, 0.65 | 1.13, 0.73, 0.65 |
-| qruov5q31l3v324m114shake | 0.49, 0.27, 0.24 | 0.61, 0.28, 0.24 |
-| qruov5q31l10v1120m120aes | 0.76, 0.90, 0.63 | 0.86, 0.91, 0.64 |
-| qruov5q31l10v1120m120shake | 0.42, 0.34, 0.23 | 0.46, 0.36, 0.23 |
-| qruov5q7l10v1490m190aes | 0.83, 0.89, 0.53 | 0.96, 0.89, 0.53 |
-| qruov5q7l10v1490m190shake | 0.49, 0.35, 0.23 | 0.55, 0.36, 0.23 |
+| qruov1q127l3v156m54aes | 0.78, 0.83, 0.85 | 0.91, 0.88, 0.84 |
+| qruov1q127l3v156m54shake | 0.42, 0.31, 0.24 | 0.47, 0.32, 0.24 |
+| qruov1q127l10v540m60aes | 0.78, 0.81, 0.68 | 0.82, 0.83, 0.68 |
+| qruov1q127l10v540m60shake | 0.45, 0.36, 0.23 | 0.47, 0.37, 0.23 |
+| qruov1q31l3v165m60aes | 0.79, 0.70, 0.68 | 0.85, 0.73, 0.71 |
+| qruov1q31l3v165m60shake | 0.41, 0.29, 0.23 | 0.44, 0.29, 0.23 |
+| qruov1q31l10v600m70aes | 0.78, 0.86, 0.68 | 0.81, 0.89, 0.68 |
+| qruov1q31l10v600m70shake | 0.43, 0.36, 0.24 | 0.43, 0.37, 0.24 |
+| qruov1q7l10v740m100aes | 0.79, 0.77, 0.54 | 0.84, 0.79, 0.54 |
+| qruov1q7l10v740m100shake | 0.45, 0.33, 0.23 | 0.47, 0.33, 0.23 |
+| qruov3q127l3v228m78aes | 0.59, 0.73, 0.66 | 0.76, 0.80, 0.66 |
+| qruov3q127l3v228m78shake | 0.37, 0.29, 0.23 | 0.45, 0.30, 0.23 |
+| qruov3q127l10v820m90aes | 0.67, 0.89, 0.51 | 0.76, 0.89, 0.51 |
+| qruov3q127l10v820m90shake | 0.41, 0.35, 0.23 | 0.45, 0.36, 0.23 |
+| qruov3q31l3v246m87aes | 0.65, 0.67, 0.61 | 0.76, 0.71, 0.61 |
+| qruov3q31l3v246m87shake | 0.39, 0.28, 0.23 | 0.44, 0.29, 0.23 |
+| qruov3q31l10v890m100aes | 0.67, 0.80, 0.65 | 0.72, 0.80, 0.65 |
+| qruov3q31l10v890m100shake | 0.39, 0.34, 0.23 | 0.41, 0.34, 0.23 |
+| qruov3q7l10v1100m140aes | 0.73, 0.77, 0.57 | 0.80, 0.77, 0.57 |
+| qruov3q7l10v1100m140shake | 0.43, 0.33, 0.23 | 0.45, 0.33, 0.23 |
+| qruov5q127l3v306m105aes | 0.58, 0.67, 0.54 | 0.77, 0.73, 0.53 |
+| qruov5q127l3v306m105shake | 0.38, 0.28, 0.23 | 0.46, 0.29, 0.23 |
+| qruov5q127l10v1040m110aes | 0.66, 0.77, 0.44 | 0.74, 0.79, 0.44 |
+| qruov5q127l10v1040m110shake | 0.40, 0.34, 0.23 | 0.44, 0.34, 0.23 |
+| qruov5q31l3v324m114aes | 0.65, 0.69, 0.65 | 0.75, 0.73, 0.65 |
+| qruov5q31l3v324m114shake | 0.39, 0.27, 0.24 | 0.44, 0.28, 0.24 |
+| qruov5q31l10v1120m120aes | 0.66, 0.75, 0.63 | 0.70, 0.78, 0.63 |
+| qruov5q31l10v1120m120shake | 0.38, 0.32, 0.23 | 0.40, 0.33, 0.23 |
+| qruov5q7l10v1490m190aes | 0.70, 0.79, 0.53 | 0.76, 0.80, 0.53 |
+| qruov5q7l10v1490m190shake | 0.43, 0.33, 0.23 | 0.45, 0.33, 0.23 |
 
 On the other paths, against 0.1.4 from crates.io with the same driver (the twelve instances of the
 earlier tables, each side's medians, final ÷ 0.1.4): on the Apple M4 (rustc 1.100.1, two layouts of
@@ -786,7 +807,7 @@ the dispatch and the forms of loops that LLVM chose, the most in verification an
 (0.07 to 0.32 % and 0.09 to 0.22 %), and signing with ℓ = 10 executes 0.03 to 0.11 % more (0.02 to
 0.07 % fewer the day before: `qr::sign_system` itself takes more, by one instruction an element of
 the transpose of P2 inlined into it, a reload that the register allocator placed in that loop, which
-this version takes out of it, below). On i686 (the EPYC, through a 32-bit glibc of its own, each
+0.1.6 takes out of it, below). On i686 (the EPYC, through a 32-bit glibc of its own, each
 side at the best of four layouts) 0.1.5 takes 0.744 to 0.998 times 0.1.4's time, every cell below
 1.000: key generation 0.74 to 0.83 with AES and 0.87 to 0.91 with SHAKE, signing 0.79 to 0.92 and
 0.95 to 0.98, verification 0.94 to 0.97 and 1.00 (0.996 to 0.998), with the dot products on the even
@@ -795,7 +816,7 @@ code, which `--cfg quadric_qruov_backend="portable"` forces on both sides for th
 0.80 to 1.02 times 0.1.4's (two layouts), with and without `constant-time`: that is not the code of
 any processor in a build without that cfg.
 
-This version signs with ℓ = 10 in less time than 0.1.5: the loops that lay out P1 and P2 of each
+Version 0.1.6 signs with ℓ = 10 in less time than 0.1.5: the loops that lay out P1 and P2 of each
 equation for it are functions of their own, never inlined, whose copies of whole elements check no
 bound in their loops. In 0.1.5 the transpose of P2, inlined into `qr::sign_system`, took one
 instruction an element more than the code before its last change, a reload that the register
@@ -803,7 +824,7 @@ allocator had placed in that loop. Against 0.1.5 from crates.io, with the driver
 one program, alternated call by call, every function and block not reached by fallthrough aligned to
 64 bytes on both sides, the twelve instances of the earlier tables, the default features and
 `constant-time`, each side at the best of its medians over the layouts of the heap, rustc 1.100.1,
-2026-12-14), this version takes these times of 0.1.5's, the two builds alike:
+2026-12-14), 0.1.6 takes these times of 0.1.5's, the two builds alike:
 
 | machine and path | signing, ℓ = 10, AES | signing, ℓ = 10, SHAKE | key generation, verification, signing with ℓ = 3 |
 |---|---|---|---|
@@ -823,16 +844,66 @@ AES-NI, and run natively the `aes` crate takes AES-NI where the processor has it
 side's codegen units compile apart: 0.953 to 0.981 of 0.1.5's instructions in every operation, at
 the same times.
 
+Version 0.1.7 generates keys with fewer products than 0.1.6 (Side channels, above): the product by
+P1 takes its lower triangle only, and the planes of P3 come from `Zᵀ = Gᵀ·S'` and its transpose,
+where 0.1.6 multiplied S'ᵀ by the whole P1 and took a dot product of two rows of 2V elements for
+each entry of P3. The expansion of the secret key no longer evaluates P2, which it never read. On
+x86-64 processors with AVX2 but without AVX-512 VBMI2 verification takes the rejection sampling of
+P1 and P2 into its dot products: each block of 32 bytes of a stream goes into `VPMADDUBSW` with its
+replacements in registers, never stored and read again, and for q = 127 a pair of blocks with at
+most one byte to reject (91 % of the pairs) takes that byte's replacement by one broadcast.
+AES-128-CTR keeps its counters in a register on AES-NI and on VAES with 256-bit registers too, as
+on 512-bit ones. The keys and the signatures are the same bytes. Against 0.1.6 from crates.io, with
+the driver above (the two in one program, alternated call by call, every function and block not
+reached by fallthrough aligned to 64 bytes on both sides, the default features and
+`constant-time`, each side at the best of its medians over the layouts of the heap, rustc 1.100.1,
+2026-12-16), 0.1.7 takes these times of 0.1.6's, the two builds together:
+
+| machine and path | key generation, AES | key generation, SHAKE | expansion of the secret key | signing | verification |
+|---|---|---|---|---|---|
+| Apple M4 (the twelve instances, two layouts, the geometric mean of two runs, load average 5.0 to 8.1) | 0.841 to 0.933 | 0.925 to 0.946 | 0.920 to 0.955 | 0.991 to 1.009 | 0.991 to 1.014 |
+| AMD EPYC Milan with AVX2 (the twelve instances, four layouts with AES, sixteen with SHAKE) | 0.675 to 0.857 | 0.794 to 0.919 | 0.927 to 0.994 | 0.947 to 1.003 | 0.753 to 1.002 |
+| AMD EPYC Milan, i686 with SSE2 (the twelve instances, four layouts) | 0.859 to 0.942 | 0.928 to 0.969 | 0.935 to 0.979 | 0.996 to 1.001 | 0.992 to 1.007 |
+| AMD EPYC 9B14 with AVX-512 (all 30 instances, five layouts, nothing else running) | 0.663 to 0.922 | 0.722 to 0.943 | 0.928 to 0.974 | 0.985 to 1.014 | 0.988 to 1.013 |
+
+On the AMD EPYC Milan with AVX2 verification takes 0.753 to 0.905 times 0.1.6's time with AES and
+0.967 to 1.002 with SHAKE, whose time Keccak takes, and signing, which expands P1 and P2 too, 0.947
+to 0.974 with AES. There verification of qruov1q127l3v156m54aes takes 61.7 to 62.4 µs, 0.88 times
+the 70.3 to 70.4 µs of the package's AVX2 build with its own flags, where 0.1.6's code took 78.8 to
+80.5 µs, 1.12 to 1.15 times (the medians of 2,001 calls, three runs alternated on one core at a load
+average of 87 to 97 from other users). Cachegrind counts 909,239 instructions for one verification,
+where the package takes 791,222 and 0.1.6 1,136,285 (on the AES-NI path, as Valgrind hides VAES).
+The other paths verify with 0.1.6's code (VBMI2's sampler and VNNI's dot products on the AMD EPYC
+9B14), and their cells above 1.000, as SHAKE's on the EPYC Milan, are the spread of runs of the same
+code: verification of qruov1q127l10v540m60aes in the default build on the AMD EPYC 9B14 read 1.013
+(1.014 in the run of 0.1.7's key generation alone), signing of qruov3q127l10v820m90aes there 1.014
+in the default build and 0.985 with `constant-time`, verification of qruov1q31l10v600m70aes on the
+Apple M4 1.014 in the default build and 0.991 with `constant-time`, the same code. One cell is not
+spread: on the Apple M4 at rest (four layouts of the heap, a load average of 1.95 to 2.59,
+2026-12-16) verification of qruov1q127l10v540m60aes takes 1.018 times 0.1.6's time in the default
+build and 1.011 with `constant-time`, each side at the best of its medians, and 1.006 to 1.009 by
+the fastest calls of each layout, where qruov1q31l10v600m70aes reads 0.998 to 1.018 and 0.984 to
+1.000 over the layouts and qruov1q31l3v165m60aes 0.995 to 1.003. The M4's functions of verification
+are 0.1.6's instructions (the dot products, the sampler and AES-128-CTR byte for byte), with a call
+of a few instructions more for each equation, so the difference is most likely the placement of the
+code, accepted. On the AMD EPYC 9B14 key generation takes 0.663 to 0.902 of 0.1.6's time with
+`constant-time` and 0.716 to 0.943 in the default build, whose products take VNNI on secrets there.
+On the EPYC Milan, a shared machine at a load average of 86 to 107 from other users, each run had a
+core to itself, and the SHAKE instances move there with the layout of the heap (a process runs one
+side or the other about 1.3 times slower, at random), hence sixteen layouts for them. Cachegrind
+counts 0.742 to 0.937 times 0.1.6's instructions for key generation on the AVX2 path (0.742 to 0.909
+with AES, 0.809 to 0.937 with SHAKE, all 30 instances, both builds, before the AES counters, which
+take off another 1.5 % for qruov1q127l3v156m54aes) and 0.940 to 0.995 for the expansion.
+
 The unit test `stack_wipe_covers_the_frames` (side-channel-toolkit's `stack_depth`, in a release
-build without `zeroize`) measured this version's stack on 2026-12-14, the most over all instances,
-the matrices being on the heap. On the Apple M4 key generation writes at most 4,176 bytes, signing
-4,672, the expansion of the secret key 3,984 and signing with it 2,512. On the AMD EPYC Milan of the
-tables above, with AVX2, key generation writes at most 13,536 bytes, the expansion, which shares its
-products, 13,344, signing 4,792 and signing with an expanded key 4,840. On the AMD EPYC 9B14, with
-AVX-512, they write 13,520, 13,328, 4,776 and 4,784. On both, key generation holds on its stack the
-table of weights of the transform's AVX2 code, 8,832 bytes as declared (23 rows of 12 pairs of
-256-bit registers). The test fails if a figure comes within 8 KiB of the 32 KiB wipe, which is 2.4
-times the largest.
+build without `zeroize`) measured this version's stack on 2026-12-16, the most over all instances,
+the matrices being on the heap. On the Apple M4 key generation writes at most 4,080 bytes, signing
+4,688, the expansion of the secret key 3,696 and signing with it 2,512. On the AMD EPYC Milan of the
+tables above, with AVX2, key generation writes at most 13,504 bytes, the expansion 13,120, signing
+4,936 and signing with an expanded key 4,808. On the AMD EPYC 9B14, with AVX-512, they write 13,488,
+13,104, 4,920 and 4,752. On both, key generation holds on its stack the table of weights of the
+transform's AVX2 code, 8,832 bytes as declared (23 rows of 12 pairs of 256-bit registers). The test
+fails if a figure comes within 8 KiB of the 32 KiB wipe, which is 2.4 times the largest.
 
 ## License
 

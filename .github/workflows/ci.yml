@@ -566,14 +566,9 @@ jobs:
           components: llvm-tools
       - if: matrix.arch == 'x86'
         run: sudo apt-get update && sudo apt-get install -y gcc-multilib
-      # qruov's driver has a lock of its own, whose versions its audit checks against Cargo.lock.
       - name: cargo update
         if: matrix.toolchain == 'stable'
-        run: |
-          cargo update
-          if [ ${{ matrix.crate }} = qruov ]; then
-            cargo update --manifest-path qruov/tools/doit/driver/Cargo.toml
-          fi
+        run: cargo update
       # Every package of the lock into Cargo's cache, for every platform: quadric-mqom's audit
       # checks the sources with `cargo metadata --frozen`, which reads them all and downloads
       # nothing, where a build fetches only those of its target.

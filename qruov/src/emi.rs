@@ -26,7 +26,9 @@ use crate::field::Field;
 use crate::layout;
 use crate::params::{Params, SEED_PK_BYTES};
 use crate::qr::Expander;
-use crate::simd::{Dots, Folds, Simd, dispatched};
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+use crate::simd::dispatched;
+use crate::simd::{Dots, Folds, Simd};
 
 /// The matrices of one (q, ℓ): `eval` (LL × ℓ), `interp` (ℓ × LL), `reeval = eval·interp`
 /// (LL × LL), row by row.
@@ -1335,37 +1337,27 @@ mod avx2 {
         }
     }
 
-    /// The rows of one plane of the product of key generation ([`super::products_of_keygen`]):
-    /// row i of `left` takes `p2e_i − are_i mod q` from byte v on, row i of `right` takes `p2e_i`
-    /// at its start, V bytes each (v ≥ 32), 32 at a time and the last 32 ending at V, so that the
-    /// halves of S'ᵀ beside them stay as they are. `p2e` and `are` have rows of `vp` bytes (below
-    /// q), `left` and `right` of `w2`. Secret bytes (`are`): no branch or address depends on them.
+    /// `out = p2e − wre mod q` on the first V elements of each of the m rows of one plane (rows
+    /// of `vp` bytes, below q), 32 at a time and the last 32 ending at V (v ≥ 32): the rows of
+    /// `Gᵀ = P2ᵀ − W'ᵀ` of key generation ([`super::public_p3`]), whose bytes past V are left as
+    /// they are. Secret bytes (`wre`): no branch or address depends on them.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn product_rows(
+    pub(super) fn difference_rows(
         _token: Avx2Token,
         q: u8,
         v: usize,
         m: usize,
         vp: usize,
-        w2: usize,
         p2e: &[u8],
-        are: &[u8],
-        left: &mut [u8],
-        right: &mut [u8],
+        wre: &[u8],
+        out: &mut [u8],
     ) {
-        assert!(v >= 32 && vp >= v && w2 >= 2 * v && q < 128);
-        assert!(p2e.len() >= m * vp && are.len() >= m * vp);
-        assert!(left.len() >= m * w2 && right.len() >= m * w2);
-        let (p, a, l, r) = (
-            p2e.as_ptr(),
-            are.as_ptr(),
-            left.as_mut_ptr(),
-            right.as_mut_ptr(),
-        );
-        // SAFETY: AVX2 (this function's feature). The loads are of 32 bytes of row i < m from a
-        // column below v − 32 ≤ vp − 32, the stores of 32 bytes of row i at a column below
-        // 2v − 32 ≤ w2 − 32 (asserted).
+        assert!(v >= 32 && vp >= v && q < 128);
+        assert!(p2e.len() >= m * vp && wre.len() >= m * vp && out.len() >= m * vp);
+        let (p, w, o) = (p2e.as_ptr(), wre.as_ptr(), out.as_mut_ptr());
+        // SAFETY: AVX2 (this function's feature). Every load and store is of 32 bytes of row i < m
+        // from a column below v − 32 ≤ vp − 32 (asserted).
         unsafe {
             let bq = _mm256_set1_epi8(q as i8);
             for i in 0..m {
@@ -1373,10 +1365,9 @@ mod avx2 {
                 loop {
                     let at = k.min(v - 32);
                     let x = load32(p.add(i * vp + at));
-                    let y = load32(a.add(i * vp + at));
+                    let y = load32(w.add(i * vp + at));
                     let d = below_q8(_mm256_add_epi8(x, _mm256_sub_epi8(bq, y)), bq);
-                    _mm256_storeu_si256(l.add(i * w2 + v + at).cast(), d);
-                    _mm256_storeu_si256(r.add(i * w2 + at).cast(), x);
+                    _mm256_storeu_si256(o.add(i * vp + at).cast(), d);
                     if at + 32 >= v {
                         break;
                     }
@@ -1865,12 +1856,27 @@ pub(crate) const fn padded(n: usize) -> usize {
     n.div_ceil(16) * 16
 }
 
+/// The entries of a plane that [`products`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entries {
+    /// All of them.
+    All,
+    /// All of them, row j of b zero before column j (the rows of an upper triangular matrix, the
+    /// products of a by its transpose): the tile of rows j to j + 3 of b takes its dot products from
+    /// column j rounded down to 16, past the zeros of its rows before it.
+    FromDiagonal,
+}
+
 /// `out[i·out_stride + j] = Σ_e a_i[e]·b_j[e] mod q` for the rows a_i (i < `a_rows`) and b_j
-/// (`j < b_rows`, and `j ≥ i` with `upper`) of `width` bytes, a multiple of 16, elements of F_q
-/// (below q): one plane of a product of matrices, by tiles of four rows of each
-/// ([`Dots::tile4`]). With `upper`, some entries below the diagonal are written too.
+/// (j < `b_rows`) of `width` bytes, a multiple of 16, elements of F_q (below q): one plane of a
+/// product of matrices, by tiles of four rows of each ([`Dots::tile4`]), with the backend `simd`,
+/// the `entries` asked. Which tiles and columns are taken depends on the dimensions alone. On
+/// x86-64 `simd` is the portable backend (SSE2): where the processor has AVX2 the callers take
+/// the products of `vnni::gemm` instead, so no code of the AVX2 or AVX-512 backends is compiled
+/// here.
 #[allow(clippy::too_many_arguments)]
 fn products(
+    simd: Simd,
     field: &Field,
     a: &[u8],
     a_rows: usize,
@@ -1879,22 +1885,33 @@ fn products(
     width: usize,
     out: &mut [u8],
     out_stride: usize,
-    upper: bool,
+    entries: Entries,
 ) {
-    products_of(
-        field.simd(),
-        field,
-        a,
-        a_rows,
-        b,
-        b_rows,
-        width,
-        out,
-        out_stride,
-        upper,
-    );
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        debug_assert!(matches!(simd, Simd::Portable), "{simd:?}");
+        products_with(
+            crate::simd::Portable,
+            field,
+            a,
+            a_rows,
+            b,
+            b_rows,
+            width,
+            out,
+            out_stride,
+            entries,
+        );
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        products_of(
+            simd, field, a, a_rows, b, b_rows, width, out, out_stride, entries,
+        );
+    }
 }
 
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
 dispatched! {
     /// [`products`] with the backend `simd`.
     #[allow(clippy::too_many_arguments)]
@@ -1907,7 +1924,7 @@ dispatched! {
         width: usize,
         out: &mut [u8],
         out_stride: usize,
-        upper: bool,
+        entries: Entries,
     ) => products_with
 }
 
@@ -1923,29 +1940,34 @@ fn products_with<D: Dots>(
     width: usize,
     out: &mut [u8],
     out_stride: usize,
-    upper: bool,
+    entries: Entries,
 ) {
     assert_eq!(width % 16, 0);
     assert!(a.len() >= a_rows * width && b.len() >= b_rows * width);
     assert!(a_rows == 0 || b_rows == 0 || out.len() >= (a_rows - 1) * out_stride + b_rows);
     let folds = Folds::new(field, width);
     // tiles of four rows of a by four of b, the last ones of each padded by repeating a row, the
-    // products of the repeated rows computed and not stored. With `upper`, the tiles that reach
-    // the diagonal also fill some entries below it, which the caller does not read.
+    // products of the repeated rows computed and not stored
     let mut j = 0;
     while j < b_rows {
         let jn = (b_rows - j).min(4);
+        // with `FromDiagonal`, the columns before j rounded down to 16 meet zeros of b only
+        let from = if entries == Entries::FromDiagonal {
+            j / 16 * 16
+        } else {
+            0
+        };
         // SAFETY (of the pointers and the tile): every row index is below `b_rows` (`a_rows`), so
-        // the row lies within the slice, as checked above
+        // the row lies within the slice, as checked above, and `from` is below `width`
         let bj: [*const u8; 4] =
-            core::array::from_fn(|k| unsafe { b.as_ptr().add((j + k.min(jn - 1)) * width) });
-        let end = if upper { a_rows.min(j + jn) } else { a_rows };
+            core::array::from_fn(|k| unsafe { b.as_ptr().add((j + k.min(jn - 1)) * width + from) });
         let mut i = 0;
-        while i < end {
-            let i_n = (end - i).min(4);
-            let ai: [*const u8; 4] =
-                core::array::from_fn(|k| unsafe { a.as_ptr().add((i + k.min(i_n - 1)) * width) });
-            let tile = unsafe { dots.tile4(field, ai, bj, width, folds) };
+        while i < a_rows {
+            let i_n = (a_rows - i).min(4);
+            let ai: [*const u8; 4] = core::array::from_fn(|k| unsafe {
+                a.as_ptr().add((i + k.min(i_n - 1)) * width + from)
+            });
+            let tile = unsafe { dots.tile4(field, ai, bj, width - from, folds) };
             for (k, t) in tile.iter().enumerate().take(i_n) {
                 let o = &mut out[(i + k) * out_stride + j..];
                 if jn == 4 {
@@ -2034,58 +2056,436 @@ fn sub_mod16(q: u8, a: &[u8; 16], b: &[u8; 16], out: &mut [u8; 16]) {
     }
 }
 
+/// `out = a + b mod q` elementwise for 16 bytes below q: the sum (below 2q − 1 < 256) less q where
+/// that does not wrap, by the instructions of [`sub_mod16`].
+#[inline(always)]
+fn add_mod16(q: u8, a: &[u8; 16], b: &[u8; 16], out: &mut [u8; 16]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: NEON is in the target, and the loads and the store are of the 16 bytes of each array.
+    unsafe {
+        use core::arch::aarch64::{vaddq_u8, vdupq_n_u8, vld1q_u8, vminq_u8, vst1q_u8, vsubq_u8};
+        let qv = vdupq_n_u8(q);
+        let x = vaddq_u8(vld1q_u8(a.as_ptr()), vld1q_u8(b.as_ptr()));
+        vst1q_u8(out.as_mut_ptr(), vminq_u8(x, vsubq_u8(x, qv)));
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    // SAFETY: SSE2 is in the target, and the loads and the store are of the 16 bytes of each array.
+    unsafe {
+        use core::arch::x86_64::{
+            _mm_add_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_set1_epi8, _mm_storeu_si128,
+            _mm_sub_epi8,
+        };
+        let qv = _mm_set1_epi8(q as i8);
+        let x = _mm_add_epi8(
+            _mm_loadu_si128(a.as_ptr().cast()),
+            _mm_loadu_si128(b.as_ptr().cast()),
+        );
+        _mm_storeu_si128(
+            out.as_mut_ptr().cast(),
+            _mm_min_epu8(x, _mm_sub_epi8(x, qv)),
+        );
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
+        let d = x + y;
+        *o = d.min(d.wrapping_sub(q));
+    }
+}
+
+/// The diagonal of P1's upper triangle halved modulo q in each of its `ell` coefficient planes
+/// (`stride` apart, the triangle row by row from the diagonal on, [`layout::row_start`]): of the
+/// lower triangle of P1 with its diagonal halved, L', `P1 = L' + L'ᵀ`. Public values (P1): `x/2`
+/// is `(x + q)/2` for odd x, q being odd.
+fn halve_diagonals(q: u8, planes: &mut [u8], ell: usize, stride: usize, v: usize) {
+    for t in 0..ell {
+        for i in 0..v {
+            let x = &mut planes[t * stride + layout::row_start(v, i)];
+            *x = (*x + (*x & 1) * q) / 2;
+        }
+    }
+}
+
 /// The upper triangles of `P_i,3 = −S'ᵀ·P_i,1·S' + P_i,2ᵀ·S' + S'ᵀ·P_i,2` for every equation, as
-/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2), by the transform. Per equation:
+/// the coefficients that the public key packs (m·ℓ·M(M + 1)/2), by the transform. P1 being
+/// symmetric, `P1 = L' + L'ᵀ` for L' its lower triangle with its diagonal halved (q is odd), so
+/// `S'ᵀ·P1·S' = Y + Yᵀ` with `Y = S'ᵀ·L'ᵀ·S'`, and `P3 = Z + Zᵀ` with `Z = S'ᵀ·(P2 − W')` and
+/// `W' = L'ᵀ·S'`, entry by entry in the ring (commutative, its blocks symmetric). Per equation:
 ///
-/// * the upper triangle of P1 in ℓ planes ([`layout::deinterleave`]), evaluated (LL planes of
-///   V(V + 1)/2 elements, half those of the whole matrix), each unfolded into the rows of the
-///   symmetric matrix ([`layout::symmetrize`]), and in each plane `A = S'ᵀ·P1`.
-/// * the planes of P2ᵀ ([`layout::transposed_planes`]), evaluated.
-/// * A reduced modulo f and evaluated again (R), and in each plane the upper triangle of
-///   `−A·S' + S'ᵀ·P2 + P2ᵀ·S'` as one product: its entry (i, j) is
-///   `Σ_e S'ᵀ_ie·P2ᵀ_je + Σ_e (P2ᵀ_ie − A_ie)·S'ᵀ_je`, the dot product of row i of
-///   `[S'ᵀ | P2ᵀ − A]` with row j of `[P2ᵀ | S'ᵀ]`.
-/// * interpolated.
+/// * L' in each plane: on AVX2 laid out for the products by a lower triangular matrix, its
+///   diagonal halved by the layout (`vnni::lower_vnni3` from the coefficients for ℓ = 3, then
+///   evaluated, else `vnni::lower_vnni` from each evaluated plane of the triangle), elsewhere the
+///   rows of L'ᵀ ([`layout::upper_rows`]), the diagonal halved before the evaluation.
+/// * `W'ᵀ = S'ᵀ·L'` in each plane, column j from row j on (half the multiply-adds of `S'ᵀ·P1`,
+///   but for the tiles across the diagonal), reduced modulo f and evaluated again.
+/// * `Gᵀ = P2ᵀ − W'ᵀ` and `Zᵀ = Gᵀ·S'` in each plane: on AVX2 by `vnni::gemm` against S' laid
+///   out once for all the equations (`vnni::columns_vnni`), as the package's products by S'
+///   (`sdvnni`), elsewhere by the dot products of the rows of Gᵀ and of S'ᵀ.
+/// * the upper triangle of `Zᵀ + Z` in each plane (Z by 16 × 16 transposes), interpolated.
 pub(crate) fn public_p3(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(params.m() * params.p3_eq_coeffs());
-    products_of_keygen(params, seed_pk, s, Some(&mut out), None);
-    out
+    public_p3_with(params, seed_pk, s, Simd::detect())
 }
 
-/// The matrices of the expanded secret key (Appendix C) besides S': P1 of every equation (the
-/// coefficients of its upper triangle as the seed expands them, n1 each), and
-/// `F2 = −P1·S' + P2` (V × M, n2 coefficients each, column by column: its transpose row by
-/// row). P1 being symmetric, P1·S' is the transpose of `A = S'ᵀ·P1` of key generation,
-/// interpolated rather than evaluated again.
-pub(crate) fn expanded_matrices(
-    params: &Params,
-    seed_pk: &[u8; SEED_PK_BYTES],
-    s: &[u8],
-) -> (Vec<u8>, wipe::SecretVec<u8>) {
-    let mut p1 = Vec::with_capacity(params.m() * params.n1());
-    let mut f2 = wipe::SecretVec::from_vec(vec![0u8; params.m() * params.n2()]);
-    products_of_keygen(params, seed_pk, s, None, Some((&mut p1, &mut f2)));
-    (p1, f2)
-}
-
-/// The products of key generation ([`public_p3`]): the upper triangles of the P3 into `p3_out`,
-/// and P1 and F2 into `expanded` ([`expanded_matrices`]), each if asked for.
-fn products_of_keygen(
-    params: &Params,
-    seed_pk: &[u8; SEED_PK_BYTES],
-    s: &[u8],
-    mut p3_out: Option<&mut Vec<u8>>,
-    mut expanded: Option<(&mut Vec<u8>, &mut [u8])>,
-) {
+/// [`public_p3`] with the backend `simd` for the products, for the tests of each backend. Never
+/// inlined, as [`expanded_matrices`]: the instruction audit (`tools/doit`) requires both among the
+/// functions it reads, in every build.
+#[inline(never)]
+fn public_p3_with(params: &Params, seed_pk: &[u8; SEED_PK_BYTES], s: &[u8], simd: Simd) -> Vec<u8> {
     let field = Field::new(params);
     let emi = Emi::new(params);
     let (ell, v, m, ll) = (params.ell(), params.big_v(), params.big_m(), emi.planes());
+    let q = field.q() as u8;
     let vp = padded(v);
     let pairs = m * (m + 1) / 2;
     let pp = padded(pairs);
     let tri = v * (v + 1) / 2;
     let tp = tri.div_ceil(32) * 32;
     let groups = emi.eval_groups();
+    let mut out = Vec::with_capacity(params.m() * params.p3_eq_coeffs());
+    // S'ᵀ: M rows of V elements, evaluated once (LL planes of M × vp)
+    let mut coeffs = wipe::SecretVec::from_vec(vec![0u8; ell * m * vp]);
+    with_ell!(ell, transposed_planes(s, v, m, vp, &mut coeffs));
+    let mut sdt = wipe::SecretVec::from_vec(vec![0u8; ll * m * vp]);
+    emi.evaluate(&groups, &coeffs, m * vp, &mut sdt, m * vp, m * vp);
+    drop(coeffs);
+
+    let mut expander = Expander::new(params, seed_pk, field.simd());
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let avx2 = if let Simd::Avx2(token) = simd {
+        Some(token)
+    } else {
+        None
+    };
+    // AVX2: the rows of S'ᵀ and the layouts to V rounded up to 4 (k4/4 groups of four rows), the
+    // columns of W'ᵀ to V rounded up to 8, those of Zᵀ to zc (below), and S' laid out once per
+    // plane (k4/4 groups of zc columns, zero past M and in rows from V on, as S'ᵀ is past V)
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let (k4, n1) = (v.next_multiple_of(4), v.next_multiple_of(8));
+    // Zᵀ's columns to M rounded up to 16 where the AVX-512 kernel takes VNNI (the default build on
+    // a processor with it), whose tiles of 16 and 32 columns take `VPDPBUSD` where the AVX2 tile of
+    // the last eight does not, else to 8
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let zc = if avx2
+        .and_then(|t| t.avx512())
+        .is_some_and(|t| t.vnni_on_secrets())
+    {
+        m.next_multiple_of(16)
+    } else {
+        m.next_multiple_of(8)
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let sv = {
+        let splane = if avx2.is_some() { k4 * zc } else { 0 };
+        let mut sv = wipe::SecretVec::from_vec(vec![0u8; ll * splane]);
+        if avx2.is_some() {
+            for p in 0..ll {
+                crate::vnni::columns_vnni(
+                    &sdt[p * m * vp..][..m * vp],
+                    vp,
+                    m,
+                    k4,
+                    zc,
+                    &mut sv[p * splane..][..splane],
+                );
+            }
+        }
+        sv
+    };
+    // AVX2 and ℓ = 3: L' laid out from the coefficients of P1 and the layout evaluated, as the
+    // package lays out P1 (three layouts rather than five, the evaluation by byte additions). The
+    // layout's columns go to V rounded up to 8, and the blocks above the diagonal and the columns
+    // from V on stay zero (never written), as their evaluations do.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let lay3 = avx2.is_some() && ell == 3;
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let lay3 = false;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let lplane = if lay3 { k4 * n1 } else { 0 };
+    // P1's triangle as expanded, padded with zeros (the layout reads up to 16 bytes past it), its
+    // three planes laid out, and evaluated
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let (mut p1a, mut p1v, mut p1ve) = (
+        vec![0u8; if lay3 { 3 * tri + 32 } else { 0 }],
+        vec![0u8; if lay3 { ell * lplane } else { 0 }],
+        vec![0u8; if lay3 { ll * lplane } else { 0 }],
+    );
+    // Otherwise the coefficient planes of the triangle, its diagonal halved (on AVX2 by the
+    // layout), evaluated, 16 bytes past the last plane (the layout of a plane reads four bytes past
+    // its triangle), and per plane on AVX2 the layout of L' (k4 rows, vp columns), elsewhere the
+    // rows of L'ᵀ
+    let mut p1c = vec![0u8; if lay3 { 0 } else { ell * tp + 16 }];
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let halved_by_layout = avx2.is_some();
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let halved_by_layout = false;
+    let mut p1e = vec![0u8; if lay3 { 0 } else { ll * tp + 16 }];
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let lowplane = if avx2.is_some() { k4 * vp } else { v * vp };
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    let lowplane = v * vp;
+    let mut p1low = vec![0u8; if lay3 { 0 } else { lowplane }];
+    let mut p2c = vec![0u8; ell * m * vp];
+    let mut p2e = vec![0u8; ll * m * vp];
+    // W'ᵀ and its reevaluation, Gᵀ of a plane (zero past V), Zᵀ of a plane and its transpose Z
+    // (rows of zs bytes, zero past M), their sum
+    let mut w = wipe::SecretVec::from_vec(vec![0u8; ll * m * vp]);
+    let mut wre = wipe::SecretVec::from_vec(vec![0u8; ll * m * vp]);
+    let mut gt = wipe::SecretVec::from_vec(vec![0u8; m * vp]);
+    let zs = padded(m);
+    let mut zt = wipe::SecretVec::from_vec(vec![0u8; m * zs]);
+    let mut z = wipe::SecretVec::from_vec(vec![0u8; m * zs]);
+    let mut sum = wipe::SecretVec::from_vec(vec![0u8; m * zs]);
+    let mut p3e = wipe::SecretVec::from_vec(vec![0u8; ll * pp]);
+    let mut p3c = wipe::SecretVec::from_vec(vec![0u8; ell * pp]);
+    for eq in 0..params.m() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if lay3 && let Some(token) = avx2 {
+            // the coefficients of P1 and the bytes after them in the buffer of the expansion: in
+            // place where those cover the 19 bytes the layout reads past the triangle (bytes of no
+            // meaning, in rows from V on), else from the padded copy
+            let p1_buffer = expander.p1_buffer(eq);
+            let source = if p1_buffer.len() >= 3 * tri + 19 {
+                p1_buffer
+            } else {
+                p1a[..3 * tri].copy_from_slice(&p1_buffer[..3 * tri]);
+                &p1a[..]
+            };
+            // SAFETY: the token proves AVX2
+            unsafe {
+                crate::vnni::lower_vnni3(token, source, v, k4, n1, &mut p1v, lplane, q);
+            }
+            emi.evaluate(&groups, &p1v, lplane, &mut p1ve, lplane, lplane);
+        }
+        if !lay3 {
+            let p1 = expander.p1_coeffs(eq);
+            layout::deinterleave(ell, p1, tri, &mut p1c, tp);
+            // the diagonal halved here, or on AVX2 in the layout of each evaluated plane
+            // (`lower_vnni`), the evaluation being linear
+            if !halved_by_layout {
+                halve_diagonals(q, &mut p1c, ell, tp, v);
+            }
+            emi.evaluate(&groups, &p1c, tp, &mut p1e, tp, tp);
+        }
+        let p2 = expander.p2_coeffs(eq);
+        layout::transposed_planes(ell, p2, v, m, vp, &mut p2c);
+        emi.evaluate(&groups, &p2c, m * vp, &mut p2e, m * vp, m * vp);
+        // W'ᵀ = S'ᵀ·L' in each plane
+        for p in 0..ll {
+            let sp = &sdt[p * m * vp..][..m * vp];
+            let wp = &mut w[p * m * vp..][..m * vp];
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if let Some(token) = avx2 {
+                let folds = Folds::new(&field, k4);
+                // the layout of plane p: evaluated already (ℓ = 3), or made here from the plane's
+                // evaluated triangle, which has 16 bytes after it (`p1e`)
+                let (layout, cols) = if lay3 {
+                    (&p1ve[p * lplane..][..lplane], n1)
+                } else {
+                    // SAFETY: the token proves AVX2
+                    unsafe {
+                        crate::vnni::lower_vnni(token, &p1e[p * tp..], v, k4, vp, &mut p1low, q)
+                    };
+                    (&p1low[..], vp)
+                };
+                // SAFETY: the token proves AVX2 (and AVX-512 F, BW and VL where its own token is
+                // given). The rows of S'ᵀ and of W'ᵀ are vp ≥ n1 ≥ k4 bytes, the layout k4/4
+                // groups of `cols` ≥ n1 columns, zero above the diagonal. The columns of W'ᵀ from
+                // V on are of no meaning: they meet the zeros of S' past V below.
+                unsafe {
+                    gemm_with(
+                        token,
+                        folds,
+                        sp.as_ptr(),
+                        vp,
+                        m,
+                        layout.as_ptr(),
+                        k4 / 4,
+                        cols,
+                        n1,
+                        wp.as_mut_ptr(),
+                        vp,
+                        true,
+                    );
+                }
+                continue;
+            }
+            layout::upper_rows(&p1e[p * tp..][..tri], v, vp, &mut p1low);
+            products(
+                simd,
+                &field,
+                sp,
+                m,
+                &p1low,
+                v,
+                vp,
+                wp,
+                vp,
+                Entries::FromDiagonal,
+            );
+        }
+        emi.reevaluate(&w, m * vp, &mut wre, m * vp, m * vp);
+        for p in 0..ll {
+            let at = p * m * vp;
+            // Gᵀ = P2ᵀ − W'ᵀ, V elements a row (zero past them, as S' is)
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if let Some(token) = avx2 {
+                // SAFETY: the token proves AVX2
+                unsafe {
+                    avx2::difference_rows(
+                        token,
+                        q,
+                        v,
+                        m,
+                        vp,
+                        &p2e[at..][..m * vp],
+                        &wre[at..][..m * vp],
+                        &mut gt,
+                    );
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let rows_by_sse2 = avx2.is_none();
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let rows_by_sse2 = true;
+            if rows_by_sse2 {
+                for i in 0..m {
+                    sub_mod_row(
+                        q,
+                        &p2e[at + i * vp..][..v],
+                        &wre[at + i * vp..][..v],
+                        &mut gt[i * vp..][..v],
+                    );
+                }
+            }
+            // Zᵀ = Gᵀ·S', row i of Zᵀ the products of row i of Gᵀ with the columns of S'
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            if let Some(token) = avx2 {
+                let splane = k4 * zc;
+                // SAFETY: the token proves AVX2 (and AVX-512 where its own token is given). The rows
+                // of Gᵀ are vp ≥ k4 bytes (zero from V on, as S' is), S' is laid out in k4/4
+                // groups of zc ≥ M columns, and the rows of Zᵀ are zs ≥ zc bytes.
+                unsafe {
+                    gemm_with(
+                        token,
+                        Folds::new(&field, k4),
+                        gt.as_ptr(),
+                        vp,
+                        m,
+                        sv[p * splane..][..splane].as_ptr(),
+                        k4 / 4,
+                        zc,
+                        zc,
+                        zt.as_mut_ptr(),
+                        zs,
+                        false,
+                    );
+                }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            let by_dots = avx2.is_none();
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+            let by_dots = true;
+            if by_dots {
+                products(
+                    simd,
+                    &field,
+                    &gt,
+                    m,
+                    &sdt[at..][..m * vp],
+                    m,
+                    vp,
+                    &mut zt,
+                    zs,
+                    Entries::All,
+                );
+            }
+            // Z, and the upper triangle of Zᵀ + Z into the plane's evaluations of P3
+            layout::transpose_square(&zt, m, zs, &mut z);
+            for i in 0..m {
+                for c in (0..zs).step_by(16) {
+                    let x = zt[i * zs + c..][..16]
+                        .first_chunk::<16>()
+                        .expect("16 bytes");
+                    let y = z[i * zs + c..][..16].first_chunk::<16>().expect("16 bytes");
+                    let o = sum[i * zs + c..][..16]
+                        .first_chunk_mut::<16>()
+                        .expect("16 bytes");
+                    add_mod16(q, x, y, o);
+                }
+            }
+            let mut u = p * pp;
+            for i in 0..m {
+                p3e[u..u + m - i].copy_from_slice(&sum[i * zs + i..i * zs + m]);
+                u += m - i;
+            }
+        }
+        emi.interpolate(&p3e, pp, &mut p3c, pp, pp);
+        let start = out.len();
+        out.resize(start + params.p3_eq_coeffs(), 0);
+        interleave_planes(ell, &p3c, pp, pairs, &mut out[start..]);
+    }
+    out
+}
+
+/// [`crate::vnni::gemm`] with the backend of `token`: its AVX-512 kernels where the token holds
+/// the proof of AVX-512 F, BW and VL (with VNNI where it allows VNNI on secrets).
+///
+/// # Safety
+/// Those of [`crate::vnni::gemm`].
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_with(
+    token: crate::simd::Avx2Token,
+    folds: Folds,
+    a: *const u8,
+    a_stride: usize,
+    rows: usize,
+    b: *const u8,
+    groups: usize,
+    cols: usize,
+    n: usize,
+    out: *mut u8,
+    out_stride: usize,
+    lower: bool,
+) {
+    // SAFETY: the caller's, and the tokens prove the features
+    unsafe {
+        if let Some(avx512) = token.avx512() {
+            crate::vnni::avx512::gemm(
+                avx512, folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
+            );
+        } else {
+            crate::vnni::gemm(
+                folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
+            );
+        }
+    }
+}
+
+/// The matrices of the expanded secret key (Appendix C) besides S': P1 of every equation (the
+/// coefficients of its upper triangle as the seed expands them, n1 each), and
+/// `F2 = −P1·S' + P2` (V × M, n2 coefficients each, column by column: its transpose row by
+/// row). P1 being symmetric, P1·S' is the transpose of `A = S'ᵀ·P1`, computed whole in each plane
+/// (by `vnni::gemm` against P1's symmetric layout on AVX2, by the dot products of the
+/// rows of S'ᵀ and of P1 elsewhere) and interpolated.
+#[inline(never)]
+pub(crate) fn expanded_matrices(
+    params: &Params,
+    seed_pk: &[u8; SEED_PK_BYTES],
+    s: &[u8],
+) -> (Vec<u8>, wipe::SecretVec<u8>) {
+    let field = Field::new(params);
+    let emi = Emi::new(params);
+    let (ell, v, m, ll) = (params.ell(), params.big_v(), params.big_m(), emi.planes());
+    let vp = padded(v);
+    let tri = v * (v + 1) / 2;
+    let tp = tri.div_ceil(32) * 32;
+    let groups = emi.eval_groups();
+    let n2 = params.n2();
+    let mut p1_out = Vec::with_capacity(params.m() * params.n1());
+    let mut f2 = wipe::SecretVec::from_vec(vec![0u8; params.m() * n2]);
     // S'ᵀ: M rows of V elements, evaluated once (LL planes of M × vp)
     let mut coeffs = wipe::SecretVec::from_vec(vec![0u8; ell * m * vp]);
     with_ell!(ell, transposed_planes(s, v, m, vp, &mut coeffs));
@@ -2117,8 +2517,6 @@ fn products_of_keygen(
     // 16 bytes past the last plane: the VNNI layout of a plane reads four bytes past its triangle
     let mut p1c = vec![0u8; if lay3 { 0 } else { ell * tp + 16 }];
     let mut p1e = vec![0u8; if lay3 { 0 } else { ll * tp + 16 }];
-    let mut p2c = vec![0u8; ell * m * vp];
-    let mut p2e = vec![0u8; ll * m * vp];
     // Otherwise on AVX2 a plane of P1 in the VNNI layout (rows to V rounded up to 4, columns to
     // vp), which the products take straight from its evaluated triangle. Elsewhere: the plane's
     // symmetric matrix
@@ -2131,39 +2529,16 @@ fn products_of_keygen(
         }
     ];
     let mut a = wipe::SecretVec::from_vec(vec![0u8; ll * m * vp]);
-    let mut are = wipe::SecretVec::from_vec(vec![0u8; ll * m * vp]);
-    // per plane the rows of [S'ᵀ | P2ᵀ − A] and of [P2ᵀ | S'ᵀ], V elements each half, padded
-    // with zeros once to w2 bytes (not each half to vp), the halves of S'ᵀ copied once
-    assert!(v >= 16, "the rows are filled 16 bytes at a time");
-    let w2 = padded(2 * v);
-    let rows2 = m * w2;
-    let mut left =
-        wipe::SecretVec::from_vec(vec![0u8; if p3_out.is_some() { ll * rows2 } else { 0 }]);
-    let mut right =
-        wipe::SecretVec::from_vec(vec![0u8; if p3_out.is_some() { ll * rows2 } else { 0 }]);
-    if p3_out.is_some() {
-        for p in 0..ll {
-            for i in 0..m {
-                let row = &sdt[(p * m + i) * vp..][..v];
-                copy_row(row, &mut left[p * rows2 + i * w2..][..v]);
-                copy_row(row, &mut right[p * rows2 + i * w2 + v..][..v]);
-            }
-        }
-    }
-    let mut b = wipe::SecretVec::from_vec(vec![0u8; m * m]);
-    let mut p3e = wipe::SecretVec::from_vec(vec![0u8; ll * pp]);
-    let mut p3c = wipe::SecretVec::from_vec(vec![0u8; ell * pp]);
-    // the coefficient planes of A (for F2)
-    let mut ac =
-        wipe::SecretVec::from_vec(vec![0u8; if expanded.is_some() { ell * m * vp } else { 0 }]);
-    let n2 = params.n2();
+    // the coefficient planes of A
+    let mut ac = wipe::SecretVec::from_vec(vec![0u8; ell * m * vp]);
     for eq in 0..params.m() {
         // the coefficients of P1 and the bytes after them in the buffer of the expansion
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let p1_buffer = expander.p1_buffer(eq);
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let p1_buffer = expander.p1_coeffs(eq);
         let p1 = &p1_buffer[..params.n1()];
-        if let Some((p1_out, _)) = expanded.as_mut() {
-            p1_out.extend_from_slice(p1);
-        }
+        p1_out.extend_from_slice(p1);
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if lay3 && let Simd::Avx2(token) = field.simd() {
             // in place where the bytes after the triangle cover the 19 its layout reads past it
@@ -2184,16 +2559,13 @@ fn products_of_keygen(
             layout::deinterleave(ell, p1, tri, &mut p1c, tp);
             emi.evaluate(&groups, &p1c, tp, &mut p1e, tp, tp);
         }
-        let p2 = expander.p2_coeffs(eq);
-        layout::transposed_planes(ell, p2, v, m, vp, &mut p2c);
-        emi.evaluate(&groups, &p2c, m * vp, &mut p2e, m * vp, m * vp);
         for p in 0..ll {
             let sp = &sdt[p * m * vp..][..m * vp];
             let ap = &mut a[p * m * vp..][..m * vp];
             match field.simd() {
                 // A = S'ᵀ·P1 by rows of S'ᵀ against P1 in the VNNI layout, its rows and columns
                 // from V on of no meaning, met by the zeros of S'ᵀ there (and the columns of A
-                // from V on by the zeros of the planes they meet in the products below)
+                // from V on are not read)
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 Simd::Avx2(token) => {
                     let folds = Folds::new(&field, k4);
@@ -2219,131 +2591,56 @@ fn products_of_keygen(
                     // is given). The rows of S'ᵀ and of A are vp ≥ k4 bytes, and the layout k4/4
                     // groups of `cols` columns, at least V rounded up to 8.
                     unsafe {
-                        // the columns of A to V rounded up to 8: the rest stays zero
-                        if let Some(avx512) = token.avx512() {
-                            crate::vnni::avx512::gemm(
-                                avx512,
-                                folds,
-                                sp.as_ptr(),
-                                vp,
-                                m,
-                                layout.as_ptr(),
-                                k4 / 4,
-                                cols,
-                                v.next_multiple_of(8),
-                                ap.as_mut_ptr(),
-                                vp,
-                            );
-                        } else {
-                            crate::vnni::gemm(
-                                folds,
-                                sp.as_ptr(),
-                                vp,
-                                m,
-                                layout.as_ptr(),
-                                k4 / 4,
-                                cols,
-                                v.next_multiple_of(8),
-                                ap.as_mut_ptr(),
-                                vp,
-                            );
-                        }
+                        gemm_with(
+                            token,
+                            folds,
+                            sp.as_ptr(),
+                            vp,
+                            m,
+                            layout.as_ptr(),
+                            k4 / 4,
+                            cols,
+                            v.next_multiple_of(8),
+                            ap.as_mut_ptr(),
+                            vp,
+                            false,
+                        );
                     }
                 }
                 // P1 is symmetric: its rows are its columns
                 _ => {
                     layout::symmetrize(&p1e[p * tp..][..tri], v, vp, &mut p1sym);
-                    products(&field, sp, m, &p1sym, v, vp, ap, vp, false);
+                    products(
+                        field.simd(),
+                        &field,
+                        sp,
+                        m,
+                        &p1sym,
+                        v,
+                        vp,
+                        ap,
+                        vp,
+                        Entries::All,
+                    );
                 }
             }
         }
-        if let Some((_, f2_out)) = expanded.as_mut() {
-            // F2[e][k] = P2[e][k] − A[k][e], coefficient by coefficient, stored column by
-            // column (the rows of F2ᵀ, which signing multiplies)
-            emi.interpolate(&a, m * vp, &mut ac, m * vp, m * vp);
-            let f2t = &mut f2_out[eq * n2..][..n2];
-            for k in 0..m {
-                for e in 0..v {
-                    for t in 0..ell {
-                        let p2_ek = u32::from(p2[(e * m + k) * ell + t]);
-                        let a_ke = u32::from(ac[(t * m + k) * vp + e]);
-                        f2t[(k * v + e) * ell + t] =
-                            field.reduce16_opaque(p2_ek + field.q() - a_ke);
-                    }
+        // F2[e][k] = P2[e][k] − A[k][e], coefficient by coefficient, stored column by column (the
+        // rows of F2ᵀ, which signing multiplies)
+        emi.interpolate(&a, m * vp, &mut ac, m * vp, m * vp);
+        let p2 = expander.p2_coeffs(eq);
+        let f2t = &mut f2[eq * n2..][..n2];
+        for k in 0..m {
+            for e in 0..v {
+                for t in 0..ell {
+                    let p2_ek = u32::from(p2[(e * m + k) * ell + t]);
+                    let a_ke = u32::from(ac[(t * m + k) * vp + e]);
+                    f2t[(k * v + e) * ell + t] = field.reduce16_opaque(p2_ek + field.q() - a_ke);
                 }
             }
         }
-        let Some(out) = p3_out.as_mut() else {
-            continue;
-        };
-        emi.reevaluate(&a, m * vp, &mut are, m * vp, m * vp);
-        let q = field.q() as u8;
-        for p in 0..ll {
-            fn plane(x: &[u8], p: usize, m: usize, vp: usize, i: usize) -> &[u8] {
-                &x[(p * m + i) * vp..][..vp]
-            }
-            let plane = |x, i| plane(x, p, m, vp, i);
-            let left = &mut left[p * rows2..][..rows2];
-            let right = &mut right[p * rows2..][..rows2];
-            match field.simd() {
-                #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                Simd::Avx2(token) if v >= 32 => {
-                    // SAFETY: the token proves AVX2
-                    unsafe {
-                        avx2::product_rows(
-                            token,
-                            q,
-                            v,
-                            m,
-                            vp,
-                            w2,
-                            &p2e[p * m * vp..][..m * vp],
-                            &are[p * m * vp..][..m * vp],
-                            left,
-                            right,
-                        );
-                    }
-                }
-                _ => {
-                    for i in 0..m {
-                        sub_mod_row(
-                            q,
-                            &plane(&p2e, i)[..v],
-                            &plane(&are, i)[..v],
-                            &mut left[i * w2 + v..][..v],
-                        );
-                        copy_row(&plane(&p2e, i)[..v], &mut right[i * w2..][..v]);
-                    }
-                }
-            }
-            products(&field, left, m, right, m, w2, &mut b, m, true);
-            let mut u = p * pp;
-            for i in 0..m {
-                p3e[u..u + m - i].copy_from_slice(&b[i * m + i..(i + 1) * m]);
-                u += m - i;
-            }
-        }
-        emi.interpolate(&p3e, pp, &mut p3c, pp, pp);
-        let start = out.len();
-        out.resize(start + params.p3_eq_coeffs(), 0);
-        interleave_planes(ell, &p3c, pp, pairs, &mut out[start..]);
     }
-}
-
-/// `dst = src` for rows of at least 16 bytes, 16 at a time, the last 16 ending at the end (some
-/// copied twice): copies of a known size, rather than a call of `memcpy` for each row.
-fn copy_row(src: &[u8], dst: &mut [u8]) {
-    let n = dst.len();
-    assert!(n >= 16 && src.len() == n);
-    let mut k = 0;
-    loop {
-        let at = k.min(n - 16);
-        dst[at..at + 16].copy_from_slice(&src[at..at + 16]);
-        if at + 16 >= n {
-            break;
-        }
-        k += 16;
-    }
+    (p1_out, f2)
 }
 
 /// `out = a − b mod q` ([`sub_mod16`]) for rows of at least 16 elements: 16 at a time, the last 16
@@ -2693,33 +2990,87 @@ mod tests {
         }
     }
 
-    /// One plane of a product against the dot products computed directly, whole and on and above
-    /// the diagonal, for counts of rows around the groups of four.
+    /// Every backend of this build on this processor: the detected one, on x86-64 with AVX2 its
+    /// variants without VNNI and without AVX-512 and the portable code, on AArch64 NEON without
+    /// `UDOT`.
+    fn backends() -> Vec<Simd> {
+        let found = Simd::detect();
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = found {
+            return vec![
+                found,
+                Simd::Avx2(token.without_vnni()),
+                Simd::Avx2(token.without_avx512()),
+                Simd::Portable,
+            ];
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if let Simd::NeonDot(_) = found {
+            return vec![found, Simd::Neon];
+        }
+        vec![found]
+    }
+
+    /// The backends that [`products`] takes on this processor: on x86-64 the portable code alone
+    /// (the callers take `vnni::gemm` where the processor has AVX2), elsewhere every backend.
+    fn product_backends() -> Vec<Simd> {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            vec![Simd::Portable]
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            backends()
+        }
+    }
+
+    /// One plane of a product against the dot products computed directly, with every backend
+    /// of [`products`]: whole, and with b the rows of an upper triangular matrix (`FromDiagonal`,
+    /// zero before the diagonal), for counts of rows around the groups of four and of the
+    /// instances.
     #[test]
     fn products_of_planes() {
         let mut next = stream(0x7072_6f64);
         let params = Params::QRUOV1_Q127_L3_AES;
         let field = Field::new(&params);
-        for (a_rows, b_rows, width) in
-            [(1, 1, 16), (3, 5, 32), (4, 4, 64), (7, 9, 48), (18, 52, 64)]
-        {
-            let a: Vec<u8> = (0..a_rows * width).map(|_| (next() % 127) as u8).collect();
-            let b: Vec<u8> = (0..b_rows * width).map(|_| (next() % 127) as u8).collect();
-            for upper in [false, true] {
-                let mut out = vec![0xaau8; a_rows * b_rows];
-                products(
-                    &field, &a, a_rows, &b, b_rows, width, &mut out, b_rows, upper,
-                );
-                for i in 0..a_rows {
-                    for j in 0..b_rows {
-                        if upper && j < i {
-                            // below the diagonal: not read, and possibly written by a tile
-                            continue;
+        for simd in product_backends() {
+            for (a_rows, b_rows, width) in [
+                (1, 1, 16),
+                (3, 5, 32),
+                (4, 4, 64),
+                (7, 9, 48),
+                (6, 6, 112),
+                (7, 7, 128),
+                (18, 52, 64),
+                (10, 74, 80),
+                (35, 102, 112),
+            ] {
+                for entries in [Entries::All, Entries::FromDiagonal] {
+                    let a: Vec<u8> = (0..a_rows * width).map(|_| (next() % 127) as u8).collect();
+                    let b: Vec<u8> = (0..b_rows * width)
+                        .map(|x| {
+                            if entries == Entries::FromDiagonal && x % width < x / width {
+                                0
+                            } else {
+                                (next() % 127) as u8
+                            }
+                        })
+                        .collect();
+                    let mut out = vec![0xaau8; a_rows * b_rows];
+                    products(
+                        simd, &field, &a, a_rows, &b, b_rows, width, &mut out, b_rows, entries,
+                    );
+                    for i in 0..a_rows {
+                        for j in 0..b_rows {
+                            let sum: u32 = (0..width)
+                                .map(|e| u32::from(a[i * width + e]) * u32::from(b[j * width + e]))
+                                .sum();
+                            assert_eq!(
+                                u32::from(out[i * b_rows + j]),
+                                sum % 127,
+                                "{simd:?} {a_rows} × {b_rows} × {width} {entries:?}"
+                            );
                         }
-                        let sum: u32 = (0..width)
-                            .map(|e| u32::from(a[i * width + e]) * u32::from(b[j * width + e]))
-                            .sum();
-                        assert_eq!(u32::from(out[i * b_rows + j]), sum % 127);
                     }
                 }
             }
@@ -2737,12 +3088,15 @@ mod tests {
                 .map(|_| (next() % u64::from(q)) as u8)
                 .collect();
             let seed_pk = [7u8; SEED_PK_BYTES];
-            assert_eq!(
-                public_p3(&params, &seed_pk, &s),
-                crate::qr::public_p3(&params, &seed_pk, &s),
-                "{}",
-                params.name()
-            );
+            let want = crate::qr::public_p3(&params, &seed_pk, &s);
+            for simd in backends() {
+                assert_eq!(
+                    public_p3_with(&params, &seed_pk, &s, simd),
+                    want,
+                    "{} {simd:?}",
+                    params.name()
+                );
+            }
         }
     }
 }

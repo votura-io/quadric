@@ -28,9 +28,9 @@
 //!
 //! On x86-64, with the feature `constant-time`, every instruction that the products apply to
 //! secrets is on Intel's list of data-operand-independent-timing instructions (`VPMADDUBSW`,
-//! `VPMADDWD`, `VPADDD`, `VPHADDD`, `VPMINUD`, `VPMOVDB`, `VMOVDQU8` with a mask of the length,
-//! ...) or a move or zeroing idiom that the audit admits as the listed ones (`VMOVUPS`, `VMOVAPS`,
-//! the zeroing `VXORPS`). Intel describes that timing on Ice Lake and later only with DOIT mode
+//! `VPMADDWD`, `VPADDD`, `VPMINUD`, `VPMOVDB`, `VMOVDQU8` with a mask of the length, ...) or a
+//! move or zeroing idiom that the audit admits as the listed ones (`VMOVUPS`, `VMOVAPS`, the
+//! zeroing `VXORPS`). Intel describes that timing on Ice Lake and later only with DOIT mode
 //! enabled (on the processors before, Skylake-SP and Cascade Lake with AVX-512 among them, software
 //! may assume it), and the list says nothing of AMD's. With the feature, where VNNI is a target
 //! feature, the sums of `VPMADDWD` and the products of the last bytes pass through optimization
@@ -739,38 +739,16 @@ pub(crate) use x86::{Avx2, Avx512, dot_vnni};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::{
-        __m128i, __m256i, __m512i, __mmask64, _mm_add_epi32, _mm_and_si128, _mm_cvtsi32_si128,
-        _mm_cvtsi128_si32, _mm_loadl_epi64, _mm_loadu_si128, _mm_maddubs_epi16, _mm_min_epu32,
-        _mm_packus_epi16, _mm_packus_epi32, _mm_set1_epi16, _mm_set1_epi32, _mm_shuffle_epi32,
-        _mm_srl_epi32, _mm_sub_epi32, _mm256_add_epi32, _mm256_castsi256_si128,
-        _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_inserti128_si256, _mm256_loadu_si256,
-        _mm256_maddubs_epi16, _mm256_set1_epi16, _mm256_setzero_si256, _mm512_add_epi32,
-        _mm512_castsi512_si256, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
-        _mm512_maddubs_epi16, _mm512_maskz_loadu_epi8, _mm512_set1_epi16, _mm512_setzero_si512,
+        __m128i, __m256i, __m512i, __mmask64, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadl_epi64,
+        _mm_loadu_si128, _mm_maddubs_epi16, _mm_set1_epi16, _mm_shuffle_epi32, _mm256_add_epi32,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_maddubs_epi16,
+        _mm256_set1_epi16, _mm256_setzero_si256, _mm512_add_epi32, _mm512_castsi512_si256,
+        _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_maddubs_epi16,
+        _mm512_maskz_loadu_epi8, _mm512_set1_epi16, _mm512_setzero_si512,
     };
 
-    use super::{Avx2Token, Avx512Token, Dots, Folds, nofuse};
+    use super::{Avx2Token, Avx512Token, Dots, nofuse};
     use crate::barrier::{madd128, madd256, madd512};
-    use crate::field::Field;
-
-    /// 32 bytes of `row` from `at`, or the 16 there with zeros above when `half`.
-    ///
-    /// # Safety
-    /// AVX2, and `row` valid for reads up to `at + 32` (or `at + 16` with `half`).
-    #[inline(always)]
-    unsafe fn load(row: *const u8, at: usize, half: bool) -> __m256i {
-        // SAFETY: the caller's.
-        unsafe {
-            if half {
-                _mm256_inserti128_si256::<0>(
-                    _mm256_setzero_si256(),
-                    _mm_loadu_si128(row.add(at).cast()),
-                )
-            } else {
-                _mm256_loadu_si256(row.add(at).cast())
-            }
-        }
-    }
 
     /// AVX2: `VPMADDUBSW` (two products of bytes summed into a 16-bit lane, below 2·127² < 2^15
     /// for bytes below 128, so never saturated) and `VPMADDWD` by ones (pairs of those into 32-bit
@@ -840,75 +818,6 @@ mod x86 {
                 })
             }
         }
-
-        /// Two rows of `a` at a time against the four of `b`, eight accumulators, the sums of a
-        /// row gathered by `VPHADDD`, folded and reduced in 32-bit lanes, packed to bytes.
-        #[inline(always)]
-        unsafe fn tile4(
-            self,
-            _field: &Field,
-            a: [*const u8; 4],
-            b: [*const u8; 4],
-            len: usize,
-            folds: Folds,
-        ) -> [[u8; 4]; 4] {
-            debug_assert_eq!(len % 16, 0);
-            // SAFETY: the token proves AVX2 (and so SSE4.1), and every load reads 32 bytes, or 16
-            // at the end, below `len` (a multiple of 16) of rows valid for `len` bytes (the
-            // caller's).
-            unsafe {
-                let ones = _mm256_set1_epi16(1);
-                let q = _mm_set1_epi32(folds.q as i32);
-                let shift = _mm_cvtsi32_si128(folds.bits as i32);
-                let mut out = [[0u8; 4]; 4];
-                for (pair, out2) in a.as_chunks::<2>().0.iter().zip(out.as_chunks_mut::<2>().0) {
-                    let mut acc = [[_mm256_setzero_si256(); 4]; 2];
-                    let mut at = 0;
-                    while at < len {
-                        let half = at + 32 > len;
-                        let x = [load(pair[0], at, half), load(pair[1], at, half)];
-                        for (j, &bj) in b.iter().enumerate() {
-                            let y = load(bj, at, half);
-                            for (acc_r, &xr) in acc.iter_mut().zip(&x) {
-                                let p = madd256(_mm256_maddubs_epi16(xr, y), ones);
-                                acc_r[j] = _mm256_add_epi32(acc_r[j], p);
-                            }
-                        }
-                        at += if half { 16 } else { 32 };
-                    }
-                    for (acc_r, o) in acc.iter().zip(out2.iter_mut()) {
-                        let h01 = _mm256_hadd_epi32(acc_r[0], acc_r[1]);
-                        let h23 = _mm256_hadd_epi32(acc_r[2], acc_r[3]);
-                        let h = _mm256_hadd_epi32(h01, h23);
-                        let mut s = _mm_add_epi32(
-                            _mm256_castsi256_si128(h),
-                            _mm256_extracti128_si256::<1>(h),
-                        );
-                        for _ in 0..folds.count {
-                            s = _mm_add_epi32(_mm_and_si128(s, q), _mm_srl_epi32(s, shift));
-                        }
-                        s = _mm_min_epu32(s, _mm_sub_epi32(s, q));
-                        let s = _mm_packus_epi16(_mm_packus_epi32(s, s), _mm_packus_epi32(s, s));
-                        *o = (_mm_cvtsi128_si32(s) as u32).to_le_bytes();
-                    }
-                }
-                out
-            }
-        }
-    }
-
-    /// Four sums of eight 32-bit lanes each, `[Σ x0, Σ x1, Σ x2, Σ x3]` (`VPHADDD` twice, then
-    /// the two halves added).
-    ///
-    /// # Safety
-    /// AVX2.
-    #[inline(always)]
-    unsafe fn sums4(x: [__m256i; 4]) -> __m128i {
-        // SAFETY: the caller's.
-        unsafe {
-            let h = _mm256_hadd_epi32(_mm256_hadd_epi32(x[0], x[1]), _mm256_hadd_epi32(x[2], x[3]));
-            _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256::<1>(h))
-        }
     }
 
     /// The sixteen 32-bit lanes of `x` added into eight.
@@ -971,7 +880,7 @@ mod x86 {
     /// tail one by one. Both instructions are on Intel's list of data-independent-timing
     /// instructions, and the masks depend on the lengths only. On processors that split a 512-bit
     /// operation in two (AMD Zen 4) this does the products at the speed of AVX2 with half the
-    /// instructions, and `tile4` keeps its sixteen accumulators in registers (32 of them).
+    /// instructions.
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Avx512(
         /// The proof of AVX-512 F, BW and VL that makes this backend, held for its type only.
@@ -997,19 +906,6 @@ mod x86 {
             // SAFETY: the token proves AVX-512 F and BW
             unsafe { dot_n512::<N, false>(a, b) }
         }
-
-        #[inline(always)]
-        unsafe fn tile4(
-            self,
-            _field: &Field,
-            a: [*const u8; 4],
-            b: [*const u8; 4],
-            len: usize,
-            folds: Folds,
-        ) -> [[u8; 4]; 4] {
-            // SAFETY: the token proves AVX-512 F, BW and VL, the rows are the caller's
-            unsafe { tile4_512::<false>(a, b, len, folds) }
-        }
     }
 
     #[cfg(not(feature = "constant-time"))]
@@ -1018,19 +914,6 @@ mod x86 {
         fn dot_n<const N: usize>(self, a: &[u8], b: [&[u8]; N]) -> [u32; N] {
             // SAFETY: the token proves AVX-512 F, BW and VNNI
             unsafe { dot_n512::<N, true>(a, b) }
-        }
-
-        #[inline(always)]
-        unsafe fn tile4(
-            self,
-            _field: &Field,
-            a: [*const u8; 4],
-            b: [*const u8; 4],
-            len: usize,
-            folds: Folds,
-        ) -> [[u8; 4]; 4] {
-            // SAFETY: the token proves AVX-512 F, BW, VL and VNNI, the rows are the caller's
-            unsafe { tile4_512::<true>(a, b, len, folds) }
         }
     }
 
@@ -1103,68 +986,6 @@ mod x86 {
             sums
         }
     }
-
-    /// [`Dots::tile4`] of the AVX-512 backends: the four rows of `a` against the four of `b` at
-    /// once, sixteen accumulators of 512 bits, 64 bytes at a time and the last 16, 32 or 48 by
-    /// masked loads, the sums of a row gathered by `VPHADDD`, folded and reduced in 32-bit lanes,
-    /// packed to bytes.
-    ///
-    /// # Safety
-    /// AVX-512 F, BW and VL (and AVX2), VNNI with `VNNI`, and rows valid for `len` bytes, a
-    /// multiple of 16.
-    #[inline(always)]
-    unsafe fn tile4_512<const VNNI: bool>(
-        a: [*const u8; 4],
-        b: [*const u8; 4],
-        len: usize,
-        folds: Folds,
-    ) -> [[u8; 4]; 4] {
-        debug_assert_eq!(len % 16, 0);
-        // SAFETY: the caller's features, every load reads 64 bytes below `len`, or by a mask the
-        // bytes left below it, of rows valid for `len` bytes (the caller's).
-        unsafe {
-            let ones = _mm512_set1_epi16(1);
-            let mut acc = [[_mm512_setzero_si512(); 4]; 4];
-            let mut at = 0;
-            while at < len {
-                let mask: __mmask64 = if len - at >= 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << (len - at)) - 1
-                };
-                let mut x = [_mm512_setzero_si512(); 4];
-                let mut y = [_mm512_setzero_si512(); 4];
-                for k in 0..4 {
-                    x[k] = _mm512_maskz_loadu_epi8(mask, a[k].add(at).cast());
-                    y[k] = _mm512_maskz_loadu_epi8(mask, b[k].add(at).cast());
-                }
-                for (acc_i, &xi) in acc.iter_mut().zip(&x) {
-                    for (s, &yj) in acc_i.iter_mut().zip(&y) {
-                        *s = mac512::<VNNI>(*s, xi, yj, ones);
-                    }
-                }
-                at += 64;
-            }
-            let q = _mm_set1_epi32(folds.q as i32);
-            let shift = _mm_cvtsi32_si128(folds.bits as i32);
-            let mut out = [[0u8; 4]; 4];
-            for (acc_i, o) in acc.iter().zip(out.iter_mut()) {
-                let mut s = sums4([
-                    half(acc_i[0]),
-                    half(acc_i[1]),
-                    half(acc_i[2]),
-                    half(acc_i[3]),
-                ]);
-                for _ in 0..folds.count {
-                    s = _mm_add_epi32(_mm_and_si128(s, q), _mm_srl_epi32(s, shift));
-                }
-                s = _mm_min_epu32(s, _mm_sub_epi32(s, q));
-                let s = _mm_packus_epi16(_mm_packus_epi32(s, s), _mm_packus_epi32(s, s));
-                *o = (_mm_cvtsi128_si32(s) as u32).to_le_bytes();
-            }
-            out
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1172,10 +993,10 @@ mod tests {
     use super::*;
     use crate::params::Params;
 
-    /// The tiles of four rows by four of every backend of this processor against the portable
-    /// ones, and the portable ones against the definition (dot products reduced modulo q), for each
-    /// q, at lengths around the blocks of 16, 32 and 64 bytes, on pseudorandom elements and on
-    /// q − 1 everywhere.
+    /// The tiles of four rows by four of the portable code against the definition (dot products
+    /// reduced modulo q), and on AArch64 with `UDOT` those of `NeonDot` (the one backend with
+    /// tiles of its own) against the portable ones, for each q, at lengths around the blocks of
+    /// 16, 32 and 64 bytes, on pseudorandom elements and on q − 1 everywhere.
     #[test]
     fn tiles_of_every_backend() {
         let mut state = 0x7469_6c65_7334_7834u64;
@@ -1226,33 +1047,12 @@ mod tests {
                         assert_eq!(u64::from(got), sum % q, "portable, len {len}");
                     }
                 }
-                match Simd::detect() {
-                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                if let Simd::NeonDot(t) = Simd::detect() {
                     // SAFETY: as above
-                    Simd::NeonDot(t) => unsafe {
+                    unsafe {
                         assert_eq!(NeonDot(t).tile4(&field, a, b, len, folds), want);
-                    },
-                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                    // SAFETY: as above
-                    Simd::Avx2(t) => unsafe {
-                        assert_eq!(Avx2(t).tile4(&field, a, b, len, folds), want, "len {len}");
-                        if let Some(t512) = t.avx512() {
-                            assert_eq!(
-                                Avx512(t512).tile4(&field, a, b, len, folds),
-                                want,
-                                "AVX-512, len {len}"
-                            );
-                            #[cfg(not(feature = "constant-time"))]
-                            if t512.vnni() {
-                                assert_eq!(
-                                    Avx512Vnni(t512).tile4(&field, a, b, len, folds),
-                                    want,
-                                    "AVX-512 VNNI, len {len}"
-                                );
-                            }
-                        }
-                    },
-                    _ => {}
+                    }
                 }
             }
         }

@@ -551,6 +551,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadric-qruov-doit-driver"
+version = "0.0.0"
+dependencies = [
+ "quadric-qruov",
+ "zeroize",
+]
+
+[[package]]
 name = "quadric-uov"
 version = "0.2.6"
 dependencies = [

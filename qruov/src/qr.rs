@@ -39,6 +39,8 @@ pub(crate) struct Expander {
     groups: [Group; 2],
     /// The code of the rejection sampling on this processor, chosen once.
     sampler: sample::PublicCode,
+    /// The packed tail of a stream, for the dot products of verification ([`sample::dot_public`]).
+    scratch: Vec<u8>,
 }
 
 /// A group of streams of the SHAKE instances ([`Expander`]).
@@ -70,6 +72,7 @@ impl Expander {
             width,
             groups: [group(), group()],
             sampler: sample::PublicCode::of(simd),
+            scratch: Vec::new(),
         }
     }
 
@@ -120,6 +123,21 @@ impl Expander {
             sample::public(buf, n, q, self.sampler);
             return &self.buf;
         }
+        self.hold(kind, eq, tau);
+        let g = &mut self.groups[kind];
+        let k = eq - g.first;
+        let stream = &mut g.raw[k * tau..(k + 1) * tau];
+        if g.sampled & (1 << k) == 0 {
+            sample::public(stream, n, q, self.sampler);
+            g.sampled |= 1 << k;
+        }
+        &g.raw[k * tau..]
+    }
+
+    /// The group of `width` streams of `kind` that holds equation `eq` computed, unsampled, unless
+    /// it is held already (the SHAKE instances).
+    fn hold(&mut self, kind: usize, eq: usize, tau: usize) {
+        let w = self.width;
         let seed = *self.prg.shake_seed().expect("the SHAKE option");
         let m = self.params.m();
         let g = &mut self.groups[kind];
@@ -135,13 +153,48 @@ impl Expander {
             g.first = first;
             g.sampled = 0;
         }
-        let k = eq - g.first;
-        let stream = &mut g.raw[k * tau..(k + 1) * tau];
-        if g.sampled & (1 << k) == 0 {
-            sample::public(stream, n, q, self.sampler);
-            g.sampled |= 1 << k;
+    }
+
+    /// The τ bytes of stream `2·eq + kind` as the PRG gives them, if they are to be had: always
+    /// for the AES instances, which compute the stream into the buffer, and for the SHAKE ones
+    /// unless the stream was sampled in place already (its group computed if it is not held).
+    fn raw(&mut self, kind: usize, eq: usize, tau: usize) -> Option<&[u8]> {
+        if self.width == 1 {
+            let buf = &mut self.buf[..tau];
+            self.prg.fill((2 * eq + kind) as u16, buf);
+            return Some(buf);
         }
-        &g.raw[k * tau..]
+        self.hold(kind, eq, tau);
+        let g = &self.groups[kind];
+        let k = eq - g.first;
+        (g.sampled & (1 << k) == 0).then(|| &g.raw[k * tau..(k + 1) * tau])
+    }
+
+    /// `Σ c_i·s_i` over the integers for the n coefficients c of stream `2·eq + kind` and the
+    /// first n bytes of `s` (each below 128): where the sampler fuses rejection and products
+    /// ([`sample::dot_public`]) from the stream's bytes, never writing the coefficients, else
+    /// [`Field::dot_public`] of [`Expander::coeffs`].
+    fn dot(
+        &mut self,
+        field: &Field,
+        kind: usize,
+        eq: usize,
+        tau: usize,
+        n: usize,
+        s: &[u8],
+    ) -> u32 {
+        let (q, code) = (self.params.q() as u8, self.sampler);
+        if sample::fuses(code) {
+            let mut scratch = core::mem::take(&mut self.scratch);
+            let sum = self
+                .raw(kind, eq, tau)
+                .and_then(|raw| sample::dot_public(raw, n, q, s, code, &mut scratch));
+            self.scratch = scratch;
+            if let Some(sum) = sum {
+                return sum;
+            }
+        }
+        field.dot_public(&self.coeffs(kind, eq, tau, n)[..n], s)
     }
 
     /// P1 of equation `eq` as the whole symmetric V × V matrix, into `out` (V·V·ℓ bytes).
@@ -678,6 +731,17 @@ pub(crate) trait Matrices {
     fn p1(&mut self, eq: usize) -> &[u8];
     /// The n2 coefficients of P2 of equation `eq`, row by row.
     fn p2(&mut self, eq: usize) -> &[u8];
+
+    /// `Σ c_i·s_i` over the integers for the coefficients c of [`Matrices::p1`] and the n1 bytes
+    /// of `s`, each below 128.
+    fn dot_p1(&mut self, field: &Field, eq: usize, s: &[u8]) -> u32 {
+        field.dot_public(self.p1(eq), s)
+    }
+
+    /// [`Matrices::dot_p1`] for the coefficients of [`Matrices::p2`] and the n2 bytes of `s`.
+    fn dot_p2(&mut self, field: &Field, eq: usize, s: &[u8]) -> u32 {
+        field.dot_public(self.p2(eq), s)
+    }
 }
 
 impl Matrices for Expander {
@@ -687,6 +751,16 @@ impl Matrices for Expander {
 
     fn p2(&mut self, eq: usize) -> &[u8] {
         self.p2_coeffs(eq)
+    }
+
+    fn dot_p1(&mut self, field: &Field, eq: usize, s: &[u8]) -> u32 {
+        let (tau, n1) = (self.params.tau_n1(), self.params.n1());
+        self.dot(field, 0, eq, tau, n1, s)
+    }
+
+    fn dot_p2(&mut self, field: &Field, eq: usize, s: &[u8]) -> u32 {
+        let (tau, n2) = (self.params.tau_n2(), self.params.n2());
+        self.dot(field, 1, eq, tau, n2, s)
     }
 }
 
@@ -739,8 +813,8 @@ pub(crate) fn evaluate_with(
     (0..params.m())
         .map(|eq| {
             // public values: the matrices, the signature and its products
-            let a = field.reduce(field.dot_public(matrices.p1(eq), &s11));
-            let b = field.reduce(field.dot_public(matrices.p2(eq), &s12));
+            let a = field.reduce(matrices.dot_p1(&field, eq, &s11));
+            let b = field.reduce(matrices.dot_p2(&field, eq, &s12));
             let c = field.reduce(field.dot_public(&p3[eq * s22.len()..][..s22.len()], &s22));
             field.reduce16(u32::from(a) + 2 * u32::from(b) + u32::from(c))
         })
@@ -782,6 +856,61 @@ pub(crate) fn sign_system_expanded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The evaluation of verification through the expansion (where the sampler fuses rejection and
+    /// dot products, from the streams) against the same evaluation from the sampled coefficients,
+    /// stored as an expanded key holds them, for an instance of each q, ℓ and PRG, random public
+    /// seeds and signatures (s any vector), and for SHAKE equations in and across the groups of
+    /// streams.
+    #[test]
+    fn evaluation_from_the_streams_agrees_with_the_coefficients() {
+        let mut state = 0x6576_616c_7561_7465u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for params in [
+            Params::QRUOV1_Q127_L3_AES,
+            Params::QRUOV1_Q127_L3_SHAKE,
+            Params::QRUOV1_Q127_L10_AES,
+            Params::QRUOV1_Q31_L3_AES,
+            Params::QRUOV1_Q31_L10_SHAKE,
+            Params::QRUOV1_Q7_L10_AES,
+            Params::QRUOV1_Q7_L10_SHAKE,
+        ] {
+            let q = u64::from(params.q());
+            let seed_pk: [u8; SEED_PK_BYTES] = core::array::from_fn(|_| next() as u8);
+            let s: Vec<u8> = (0..(params.big_v() + params.big_m()) * params.ell())
+                .map(|_| (next() % q) as u8)
+                .collect();
+            let p3: Vec<u8> = (0..params.m() * params.p3_eq_coeffs())
+                .map(|_| (next() % q) as u8)
+                .collect();
+            let mut expander = Expander::new(&params, &seed_pk, Simd::detect());
+            let (mut p1, mut p2) = (Vec::new(), Vec::new());
+            for eq in 0..params.m() {
+                p1.extend_from_slice(expander.p1_coeffs(eq));
+            }
+            for eq in 0..params.m() {
+                p2.extend_from_slice(expander.p2_coeffs(eq));
+            }
+            let mut stored = Stored {
+                p1: &p1,
+                p2: &p2,
+                n1: params.n1(),
+                n2: params.n2(),
+            };
+            let want = evaluate_with(&params, &mut stored, &p3, &s);
+            assert_eq!(
+                evaluate(&params, &seed_pk, &p3, &s),
+                want,
+                "{}",
+                params.name()
+            );
+        }
+    }
 
     /// The products of pairs of the backend of this processor (AVX2 on x86-64) against the scalar
     /// ones, with and without the opaque reductions, upper and full, for every q and ℓ, at the

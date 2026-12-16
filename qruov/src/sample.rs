@@ -72,6 +72,41 @@ pub(crate) fn public(buf: &mut [u8], n: usize, q: u8, code: PublicCode) {
     }
 }
 
+/// Whether the code `code` fuses the sampling with the dot products ([`dot_public`]).
+pub(crate) fn fuses(code: PublicCode) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Code::Avx2(_) = code.0 {
+        return true;
+    }
+    let _ = code;
+    false
+}
+
+/// `Σ x_i·s_i` over the integers, for the `n` elements x that [`public`] makes of `raw` (the τ
+/// bytes of a stream) and the first n bytes of `s` (each below 128), where the code of this
+/// processor fuses the two (AVX2 with `POPCNT`, `packed::dot_avx2`): each block of elements goes
+/// into the products as it is made, never written, and `raw` is left as it is, its tail packed in
+/// `scratch`. `None` with the other codes, which sample with [`public`] before a dot product. On
+/// public bytes, for verification.
+pub(crate) fn dot_public(
+    raw: &[u8],
+    n: usize,
+    q: u8,
+    s: &[u8],
+    code: PublicCode,
+    scratch: &mut alloc::vec::Vec<u8>,
+) -> Option<u32> {
+    debug_assert!(q < 128, "the products of `VPMADDUBSW` need bytes below 128");
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if let Code::Avx2(token) = code.0 {
+        // SAFETY: the token proves AVX2, and `PublicCode::of`, the only maker of this variant,
+        // detected POPCNT
+        return Some(unsafe { packed::dot_avx2(token, raw, n, q, s, scratch) });
+    }
+    let _ = (raw, n, q, s, code, scratch);
+    None
+}
+
 /// The code of [`public`] on this processor, chosen once per expansion by [`PublicCode::of`] for
 /// the backend that the caller holds. Its variants are private, so that no other code can claim
 /// the instructions that they need.
@@ -200,6 +235,68 @@ mod packed {
                 }
                 tail.read += 1;
             }
+        }
+    }
+
+    /// [`fill_block`]'s replacement into a register, for [`dot_avx2`]: `v` with its rejected bytes
+    /// (`reject`, `c0` of them in its low 128-bit lane) replaced by the packed replacements from
+    /// the k-th: in each lane the rank of every rejected byte among
+    /// those of the lane, by a prefix sum of the flags in four shifts (`VPSLLDQ`, `VPADDB`),
+    /// indexes the next packed bytes (`PSHUFB`, the high lane's from past the low lane's), and
+    /// `VPBLENDVB` takes them over the rejected bytes.
+    ///
+    /// # Safety
+    /// AVX2, and `aux` valid for reads of 16 bytes from k and from k + c0.
+    #[inline(always)]
+    unsafe fn spread(
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        c0: usize,
+        k: usize,
+        aux: &[u8],
+        one: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{
+            _mm256_add_epi8, _mm256_blendv_epi8, _mm256_loadu2_m128i, _mm256_setzero_si256,
+            _mm256_shuffle_epi8, _mm256_slli_si256, _mm256_sub_epi8,
+        };
+        // SAFETY: AVX2 and the reads, the caller's.
+        unsafe {
+            // 1 at the rejected bytes, then the sums of the flags up to each byte
+            let s = _mm256_sub_epi8(_mm256_setzero_si256(), reject);
+            let s = _mm256_add_epi8(s, _mm256_slli_si256::<1>(s));
+            let s = _mm256_add_epi8(s, _mm256_slli_si256::<2>(s));
+            let s = _mm256_add_epi8(s, _mm256_slli_si256::<4>(s));
+            let s = _mm256_add_epi8(s, _mm256_slli_si256::<8>(s));
+            let rank = _mm256_sub_epi8(s, one);
+            let next =
+                _mm256_loadu2_m128i(aux.as_ptr().add(k + c0).cast(), aux.as_ptr().add(k).cast());
+            _mm256_blendv_epi8(v, _mm256_shuffle_epi8(next, rank), reject)
+        }
+    }
+
+    /// [`block127`]'s replacement into a register, for [`dot_avx2`]: `v` with its rejected bytes,
+    /// at most one in each 128-bit lane (`c0` in the low one), replaced by the packed replacements
+    /// from the k-th: the next one broadcast into each lane (`PSHUFB` by `zero`) and blended in
+    /// over the rejected byte.
+    ///
+    /// # Safety
+    /// AVX2, and `aux` valid for reads of 16 bytes from k and from k + c0.
+    #[inline(always)]
+    unsafe fn next_one(
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        c0: usize,
+        k: usize,
+        aux: &[u8],
+        zero: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{_mm256_blendv_epi8, _mm256_loadu2_m128i, _mm256_shuffle_epi8};
+        // SAFETY: AVX2 and the reads, the caller's.
+        unsafe {
+            let next =
+                _mm256_loadu2_m128i(aux.as_ptr().add(k + c0).cast(), aux.as_ptr().add(k).cast());
+            _mm256_blendv_epi8(v, _mm256_shuffle_epi8(next, zero), reject)
         }
     }
 
@@ -418,6 +515,227 @@ mod packed {
                     v
                 };
             }
+        }
+    }
+
+    /// [`fill_block`] into a register: the block `v` (its bytes masked, those equal to q in
+    /// `reject` and as the bits of `m`) with its rejected bytes replaced by the next replacements,
+    /// from the k-th, by [`spread`] when they are all packed and the reads stay within the tail,
+    /// one by one in a copy of the block otherwise.
+    ///
+    /// # Safety
+    /// AVX2 and POPCNT.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filled(
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        m: u32,
+        k: &mut usize,
+        aux: &[u8],
+        tail: &Tail,
+        q: u8,
+        one: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256};
+        let count = m.count_ones() as usize;
+        // SAFETY: AVX2, the caller's. The replacements are read from k and from k + c0 (c0 ≤ 16),
+        // 16 bytes each, below k + 32 ≤ the length of the tail, and the copy is the 32 bytes of
+        // `b`.
+        unsafe {
+            if *k + count <= tail.filled && *k + 32 <= aux.len() {
+                let c0 = (m & 0xffff).count_ones() as usize;
+                let x = spread(v, reject, c0, *k, aux, one);
+                *k += count;
+                x
+            } else {
+                let mut b = [0u8; 32];
+                _mm256_storeu_si256(b.as_mut_ptr().cast(), v);
+                for x in b.iter_mut() {
+                    if *x == q {
+                        *x = replacement(aux, tail, *k);
+                        *k += 1;
+                    }
+                }
+                _mm256_loadu_si256(b.as_ptr().cast())
+            }
+        }
+    }
+
+    /// [`block127`] into a register: where each 128-bit lane holds at most one byte to reject and
+    /// k is below `bound`, [`next_one`], else [`filled`].
+    ///
+    /// # Safety
+    /// AVX2 and POPCNT, and `bound` as [`avx2`] computes it.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filled127(
+        v: core::arch::x86_64::__m256i,
+        reject: core::arch::x86_64::__m256i,
+        m: u32,
+        k: &mut usize,
+        bound: usize,
+        aux: &[u8],
+        tail: &Tail,
+        one: core::arch::x86_64::__m256i,
+        zero: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        let c0 = (m & 0xffff).count_ones() as usize;
+        let c1 = (m >> 16).count_ones() as usize;
+        // SAFETY: AVX2 and POPCNT, the caller's. Below `bound` the reads are of 16 bytes from k and
+        // from k + c0 (c0 ≤ 1), below k + 32 ≤ the length of the tail.
+        unsafe {
+            if ((c0 | c1) < 2) & (*k < bound) {
+                let x = next_one(v, reject, c0, *k, aux, zero);
+                *k += c0 + c1;
+                x
+            } else {
+                filled(v, reject, m, k, aux, tail, 127, one)
+            }
+        }
+    }
+
+    /// `acc` plus the products of the 32 bytes of `x` with the 32 at `s` (all below 128), summed
+    /// four by four into its 32-bit lanes: `VPMADDUBSW` (two products in each 16-bit lane, below
+    /// 2·127² < 2^15, never saturated) and `VPMADDWD` by `ones`.
+    ///
+    /// # Safety
+    /// AVX2, and `s` valid for reads of 32 bytes.
+    #[inline(always)]
+    unsafe fn mac(
+        acc: core::arch::x86_64::__m256i,
+        x: core::arch::x86_64::__m256i,
+        s: *const u8,
+        ones: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::{
+            _mm256_add_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        };
+        // SAFETY: AVX2 and the read, the caller's.
+        unsafe {
+            let y = _mm256_loadu_si256(s.cast());
+            _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(x, y), ones))
+        }
+    }
+
+    /// `Σ x_i·s_i` over the integers, x the `n` elements that [`avx2`] makes of `raw` (τ bytes),
+    /// s the first n bytes of `s`: the tail of `raw` copied into `scratch` and packed there as
+    /// [`avx2`] packs it in place, then the head by blocks of 32 bytes, each with its replacements
+    /// in a register and into the products with the 32 bytes of s at its place ([`mac`]) rather
+    /// than stored. For q = 127 a pair of blocks with at most one byte to reject takes the next
+    /// packed byte by one broadcast and blends, the others go as in [`avx2`] ([`filled127`]), and
+    /// for q = 31 and 7 each block goes by [`filled`]. `raw` is not written, and no pass stores
+    /// the elements and reads them again: in verification, where nothing but these sums needs P1
+    /// and P2, that pass and the dot products' loads of the elements took about a third of the
+    /// instructions (qruov1q127l3v156m54aes).
+    #[target_feature(enable = "avx2,popcnt")]
+    pub(super) fn dot_avx2(
+        _token: crate::simd::Avx2Token,
+        raw: &[u8],
+        n: usize,
+        q: u8,
+        s: &[u8],
+        scratch: &mut alloc::vec::Vec<u8>,
+    ) -> u32 {
+        use core::arch::x86_64::{
+            _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_and_si256,
+            _mm256_blendv_epi8, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+            _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+            _mm256_set1_epi16, _mm256_setzero_si256,
+        };
+        let (head, rest_of_raw) = raw.split_at(n);
+        let s = &s[..n];
+        scratch.clear();
+        scratch.extend_from_slice(rest_of_raw);
+        let mut tail = Tail { read: 0, filled: 0 };
+        let mut k = 0;
+        // SAFETY: AVX2 and POPCNT (this function's features). The loads of 32 bytes are those of a
+        // block of the head and of s at the same place (s holds n bytes), the broadcast reads a
+        // byte of `packed` (at most its last), and `filled127` and `filled` read within the tail
+        // (their own conditions).
+        unsafe {
+            pack_avx2(scratch, &mut tail, usize::MAX, q);
+            let aux = &scratch[..];
+            let qv = _mm256_set1_epi8(q as i8);
+            let one = _mm256_set1_epi8(1);
+            let ones = _mm256_set1_epi16(1);
+            let mut acc = _mm256_setzero_si256();
+            let (blocks, rest) = head.as_chunks::<32>();
+            let sp = s.as_ptr();
+            if q == 127 {
+                // A pair of blocks holds at most one byte to reject 91 % of the time (64 bytes,
+                // each rejected with probability 1/128): that byte, wherever it is, takes the
+                // next packed byte, broadcast (`VPBROADCASTB`) and blended into both blocks, with
+                // one count of the pair's mask. The other pairs go block by block as in `avx2`.
+                let zero = _mm256_setzero_si256();
+                let bound = if aux.len() >= 32 && tail.filled >= 2 {
+                    (aux.len() - 32).min(tail.filled - 2) + 1
+                } else {
+                    0
+                };
+                // the packed bytes, or one zero byte for a tail of none, so that the broadcast
+                // below always reads a byte of the slice (its value unused when c is 0)
+                let pad = [0u8; 1];
+                let packed = if aux.is_empty() { &pad[..] } else { aux };
+                let last_packed = packed.len() - 1;
+                let (pairs, last) = blocks.as_chunks::<2>();
+                for (p, [b0, b1]) in pairs.iter().enumerate() {
+                    let v0 = _mm256_and_si256(_mm256_loadu_si256(b0.as_ptr().cast()), qv);
+                    let r0 = _mm256_cmpeq_epi8(v0, qv);
+                    let m0 = _mm256_movemask_epi8(r0) as u32;
+                    let v1 = _mm256_and_si256(_mm256_loadu_si256(b1.as_ptr().cast()), qv);
+                    let r1 = _mm256_cmpeq_epi8(v1, qv);
+                    let m1 = _mm256_movemask_epi8(r1) as u32;
+                    let c = (u64::from(m0) | u64::from(m1) << 32).count_ones() as usize;
+                    let (x0, x1) = if (c < 2) & (k + c <= tail.filled) {
+                        // the replacement of the byte (none if c is 0: then the blends keep v)
+                        let r = _mm256_set1_epi8(*packed.get_unchecked(k.min(last_packed)) as i8);
+                        k += c;
+                        (_mm256_blendv_epi8(v0, r, r0), _mm256_blendv_epi8(v1, r, r1))
+                    } else {
+                        let x0 = filled127(v0, r0, m0, &mut k, bound, aux, &tail, one, zero);
+                        let x1 = filled127(v1, r1, m1, &mut k, bound, aux, &tail, one, zero);
+                        (x0, x1)
+                    };
+                    acc = mac(acc, x0, sp.add(64 * p), ones);
+                    acc = mac(acc, x1, sp.add(64 * p + 32), ones);
+                }
+                for b in last {
+                    let v = _mm256_and_si256(_mm256_loadu_si256(b.as_ptr().cast()), qv);
+                    let reject = _mm256_cmpeq_epi8(v, qv);
+                    let m = _mm256_movemask_epi8(reject) as u32;
+                    let x = filled127(v, reject, m, &mut k, bound, aux, &tail, one, zero);
+                    acc = mac(acc, x, sp.add(64 * pairs.len()), ones);
+                }
+            } else {
+                for (i, b) in blocks.iter().enumerate() {
+                    let v = _mm256_and_si256(_mm256_loadu_si256(b.as_ptr().cast()), qv);
+                    let reject = _mm256_cmpeq_epi8(v, qv);
+                    let m = _mm256_movemask_epi8(reject) as u32;
+                    let x = filled(v, reject, m, &mut k, aux, &tail, q, one);
+                    acc = mac(acc, x, sp.add(32 * i), ones);
+                }
+            }
+            let v = _mm_add_epi32(
+                _mm256_castsi256_si128(acc),
+                _mm256_extracti128_si256::<1>(acc),
+            );
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+            let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+            let mut sum = _mm_cvtsi128_si32(v) as u32;
+            let at = 32 * blocks.len();
+            for (&x, &y) in rest.iter().zip(&s[at..]) {
+                let v = x & q;
+                let e = if v == q {
+                    let r = replacement(aux, &tail, k);
+                    k += 1;
+                    r
+                } else {
+                    v
+                };
+                sum += u32::from(e) * u32::from(y);
+            }
+            sum
         }
     }
 
@@ -1039,6 +1357,83 @@ mod tests {
                             &want[..],
                             "q {q}, n {n}, extra {extra}, {code:?}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The fused sampling and dot products of verification ([`dot_public`]) against the rule and
+    /// the dot product over the integers, where this processor has them, for the three q: no
+    /// rejected value up to every byte rejected (tails that run out), heads around the blocks of
+    /// 32 and of two blocks, the factors pseudorandom or all 127, and `raw` left as it was.
+    #[test]
+    fn fused_dot_products_follow_the_rule() {
+        // the scan samples before a dot product: no sum of its own
+        assert!(dot_public(&[1], 1, 7, &[1], PublicCode(Code::Scan), &mut Vec::new()).is_none());
+        let codes: Vec<PublicCode> = codes().into_iter().filter(|&c| fuses(c)).collect();
+        let mut state = 0x6675_7365_6464_6f74u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scratch = Vec::new();
+        for q in [7u8, 31, 127] {
+            for (n, extra) in [
+                (0, 0),
+                (0, 70),
+                (1, 0),
+                (1, 1),
+                (31, 2),
+                (32, 0),
+                (32, 1),
+                (33, 40),
+                (63, 64),
+                (64, 0),
+                (64, 63),
+                (65, 200),
+                (95, 33),
+                (96, 31),
+                (128, 1),
+                (191, 300),
+                (300, 30),
+                (2808, 108),
+                (4134, 133),
+                (27_750, 4_879),
+            ] {
+                for density in [0u64, 1, 2, 8, 32, 63, 64] {
+                    let raw: Vec<u8> = (0..n + extra)
+                        .map(|_| {
+                            let r = next();
+                            if r % 64 < density {
+                                q | (r >> 8) as u8 & !q
+                            } else {
+                                (r >> 8) as u8
+                            }
+                        })
+                        .collect();
+                    let elements = reference(&raw, n, q);
+                    for largest in [false, true] {
+                        let s: Vec<u8> = (0..n)
+                            .map(|_| if largest { 127 } else { (next() % 128) as u8 })
+                            .collect();
+                        let want: u32 = elements
+                            .iter()
+                            .zip(&s)
+                            .map(|(&x, &y)| u32::from(x) * u32::from(y))
+                            .sum();
+                        for &code in &codes {
+                            let copy = raw.clone();
+                            let got = dot_public(&copy, n, q, &s, code, &mut scratch);
+                            assert_eq!(
+                                got,
+                                Some(want),
+                                "q {q}, n {n}, extra {extra}, density {density}, {code:?}"
+                            );
+                            assert_eq!(copy, raw);
+                        }
                     }
                 }
             }

@@ -1,15 +1,17 @@
 # The driver of the instruction audit (`../audit.py`): a crate of its own, as a user's crate is,
 # whose functions call every operation of quadric-qruov on secrets with concrete types, so that
 # the generic and `#[inline]` code that compiles into the caller's crate is audited too. Never
-# run, only compiled. Its own workspace, so its own lock, whose versions the audit checks against
-# the repository's Cargo.lock.
+# run, only compiled. A member of the repository's workspace (not a default one), so that it
+# builds with the repository's Cargo.lock and Cargo hashes the paths of the driver and of
+# quadric-qruov relative to the workspace's root: the same builds in every directory. In a
+# workspace of its own, Cargo hashed the absolute path of quadric-qruov, outside it, into the
+# metadata of both crates, which the compiler's placement of some functions followed.
 [package]
 name = "quadric-qruov-doit-driver"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
-[workspace]
 
 [dependencies]
 quadric-qruov = { path = "../../..", default-features = false, features = ["std", "zeroize"] }

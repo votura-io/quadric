@@ -274,9 +274,15 @@
     "<[u8; 10]>::map::<quadric_qruov::qr::features_x86::features<10, false, alloc::vec::Vec<u8>>::{closure#1}, u8>",
     "<[u8; 10]>::try_map::<core::ops::try_trait::NeverShortCircuit<u8>, <core::ops::try_trait::NeverShortCircuit<u8>>::wrap_mut_1<u8, quadric_qruov::qr::features_by<10, false, alloc::vec::Vec<u8>>::{closure#1}>::{closure#0}>",
     "<quadric_qruov::field::Field>::dot_public",
+    "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::dot_p1",
+    "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::dot_p2",
+    "<quadric_qruov::qr::Expander>::dot",
+    "<quadric_qruov::qr::Expander>::raw",
     "quadric_qruov::qr::features",
     "quadric_qruov::qr::features_x86::features::<10, false, alloc::vec::Vec<u8>>",
-    "quadric_qruov::qr::features_x86::features::<3, false, alloc::vec::Vec<u8>>"
+    "quadric_qruov::qr::features_x86::features::<3, false, alloc::vec::Vec<u8>>",
+    "quadric_qruov::sample::dot_public",
+    "quadric_qruov::sample::fuses"
    ],
    "reason": "Verification and the public key: the signature, the public key (P3 unpacked, P1 and P2 expanded), the message's hash and the products of the public map at the signature (features without OPAQUE) are public."
   },
@@ -292,6 +298,8 @@
     "quadric_qruov::emi::interleave_planes",
     "quadric_qruov::layout::deinterleave",
     "quadric_qruov::layout::symmetrize_at",
+    "quadric_qruov::layout::upper_rows",
+    "quadric_qruov::vnni::lower_vnni",
     "quadric_qruov::vnni::symmetric_vnni"
    ],
    "reason": "P1 and P2 as the public seed expands them, laid out, and P3 (the public key) put in its order."
@@ -316,18 +324,20 @@
     "<aes::backends::x86_vaes256::Aes<11>>::encrypt::<cipher::block::ctx::BlocksCtx<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>",
     "<quadric_qruov::prg::PublicPrg>::fill",
     "aes::backends::soft::fixslice::aes128::encrypt::<u32>",
-    "<quadric_qruov::qr::Expander>::new"
+    "<quadric_qruov::qr::Expander>::new",
+    "<quadric_qruov::qr::Expander>::hold"
    ],
-   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere) and SHAKE128 (this crate's four-way Keccak, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
+   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere) and SHAKE128 (this crate's four-way Keccak, the groups of streams that the expansion holds, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
   },
   {
    "names": [
     "<quadric_qruov::sample::Accepted>::scan",
     "quadric_qruov::sample::packed::avx2",
+    "quadric_qruov::sample::packed::dot_avx2",
     "quadric_qruov::sample::packed::vbmi2",
     "quadric_qruov::sample::public"
    ],
-   "reason": "The sampler of public bytes (the hash of verification, P1 and P2), which uses POPCNT, VPCOMPRESSB and VPEXPANDB on them. The secret bytes go through sample::secret, audited."
+   "reason": "The sampler of public bytes (the hash of verification, P1 and P2) and its fusion with the dot products of verification (sample::dot_public, packed::dot_avx2), which use POPCNT, VPCOMPRESSB and VPEXPANDB on them. The secret bytes go through sample::secret, audited."
   },
   {
    "names": [
@@ -412,7 +422,8 @@
     "quadric_qruov::prg::shake256",
     "quadric_qruov::prg::shake256_reader",
     "<quadric_qruov::prg::Shake256>::read",
-    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::emi::public_p3_with",
+    "quadric_qruov::emi::expanded_matrices",
     "quadric_qruov::qr::sign_system",
     "quadric_qruov::qr::sign_system_expanded",
     "quadric_qruov::qr::vinegar_part",
@@ -518,9 +529,10 @@
     "<quadric_qruov::prg::Shake256>::read",
     "quadric_qruov::keccak::f1600_bmi",
     "quadric_qruov::keccak::f1600_plain",
-    "quadric_qruov::emi::products_of_keygen",
-    "quadric_qruov::emi::products_of::with_avx2",
-    "quadric_qruov::emi::products_of::with_avx512",
+    "quadric_qruov::emi::public_p3_with",
+    "quadric_qruov::emi::expanded_matrices",
+    "quadric_qruov::vnni::gemm",
+    "quadric_qruov::vnni::avx512::gemm::without",
     "quadric_qruov::layout::transposed_planes_at",
     "quadric_qruov::qr::vinegar_part",
     "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>",
@@ -543,7 +555,6 @@
   {
    "what": "the VNNI kernels of the LTO build without constant-time",
    "names": [
-    "quadric_qruov::emi::products_of::with_avx512_vnni",
     "quadric_qruov::field::dot_of::with_avx512_vnni",
     "quadric_qruov::field::mul_rows_of::with_avx512_vnni",
     "quadric_qruov::solve::echelon_of::with_avx512_vnni",

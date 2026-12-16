@@ -1164,9 +1164,10 @@ pub fn keygen_from_randomness(params: &Params, seed_sk: &[u8]) -> Result<KeyPair
 /// The bytes of stack that key generation and signing overwrite below their frames once they
 /// return, with the feature `zeroize` ([`wipe::wipe_stack`]): 2.4 times the deepest that
 /// side-channel-toolkit's `stack_depth` measures (the test `stack_wipe_covers_the_frames`, which
-/// fails within 8 KiB of it): for 0.1.6, 13,536 bytes for key generation of
-/// qruov1q127l10v540m60aes on x86-64 with AVX2 (an AMD EPYC Milan, the transform's table of weights
-/// taking 8.8 KB) and 4,672 for signing of qruov1q127l10v540m60shake on AArch64 (an Apple M4).
+/// fails within 8 KiB of it): for 0.1.7, 13,504 bytes for key generation of
+/// qruov1q127l10v540m60aes on x86-64 with AVX2 (an AMD EPYC Milan, 13,488 with AVX-512 on an AMD
+/// EPYC 9B14, the transform's table of weights taking 8.8 KB) and 4,688 for signing of
+/// qruov1q127l10v540m60shake on AArch64 (an Apple M4).
 const STACK_WIPE: usize = 32 * 1024;
 
 #[inline(never)]

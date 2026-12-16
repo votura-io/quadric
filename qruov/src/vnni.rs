@@ -17,16 +17,17 @@
 
 use alloc::vec;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi8, _mm_loadu_si128, _mm_min_epu8, _mm_set1_epi8, _mm_setr_epi32,
-    _mm_shuffle_epi8, _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
-    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi16, _mm256_add_epi32,
-    _mm256_and_si256, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256,
-    _mm256_maddubs_epi16, _mm256_min_epu32, _mm256_mullo_epi32, _mm256_packus_epi16,
-    _mm256_packus_epi32, _mm256_permutevar8x32_epi32, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setr_epi32, _mm256_setzero_si256, _mm256_srli_epi32, _mm256_sub_epi32,
-    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
-    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_avg_epu8, _mm_cmpeq_epi8,
+    _mm_loadu_si128, _mm_min_epu8, _mm_or_si128, _mm_set1_epi8, _mm_setr_epi32, _mm_shuffle_epi8,
+    _mm_storel_epi64, _mm_storeu_si128, _mm_sub_epi8, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
+    _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_maddubs_epi16,
+    _mm256_min_epu32, _mm256_mullo_epi32, _mm256_packus_epi16, _mm256_packus_epi32,
+    _mm256_permutevar8x32_epi32, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32,
+    _mm256_setzero_si256, _mm256_srli_epi32, _mm256_sub_epi32, _mm256_unpackhi_epi8,
+    _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi8,
+    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
 };
 
 use side_channel_toolkit::wipe;
@@ -243,6 +244,224 @@ pub(crate) fn symmetric_vnni(
                 );
                 j += 4;
             }
+        }
+    }
+}
+
+/// The block on the diagonal of a lower triangular matrix from the rows of the upper triangle of
+/// the symmetric one, as [`SYMMETRIC4`], with zeros above the diagonal (`0x80`): entry (a, b) at
+/// byte 4b + a, kept where a ≥ b.
+const LOWER4: [u8; 16] = [
+    0, 1, 2, 3, 0x80, 4, 5, 6, 0x80, 0x80, 8, 9, 0x80, 0x80, 0x80, 12,
+];
+
+/// The diagonal of a block of [`LOWER4`]: bytes 0, 5, 10 and 15.
+const DIAGONAL4: [u8; 16] = [0xff, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0xff, 0, 0, 0, 0, 0xff];
+
+/// [`transpose4x4`] of four rows of 32 bytes, on both 128-bit lanes at once: register w holds
+/// word w of each row, columns 4w to 4w + 3 in its low lane and 16 + 4w to 16 + 4w + 3 in its
+/// high lane (the mirrors of [`interleave_and_transpose_4x32`]).
+///
+/// # Safety
+/// AVX2.
+#[inline(always)]
+unsafe fn transpose_4x32(r: [__m256i; 4]) -> [__m256i; 4] {
+    // SAFETY: the caller's.
+    unsafe {
+        let a = _mm256_unpacklo_epi32(r[0], r[1]);
+        let b = _mm256_unpackhi_epi32(r[0], r[1]);
+        let c = _mm256_unpacklo_epi32(r[2], r[3]);
+        let d = _mm256_unpackhi_epi32(r[2], r[3]);
+        [
+            _mm256_unpacklo_epi64(a, c),
+            _mm256_unpackhi_epi64(a, c),
+            _mm256_unpacklo_epi64(b, d),
+            _mm256_unpackhi_epi64(b, d),
+        ]
+    }
+}
+
+/// The VNNI layout (see the module) of L', the lower triangle of the symmetric V × V matrix whose
+/// upper triangle `tri` holds ([`symmetric_vnni`]) with its diagonal halved modulo q (`x/2` is
+/// `(x + q)/2` for odd x, by `PAVGB`, as [`lower_vnni3`]), for the products by a lower triangular
+/// matrix ([`gemm`] with `lower`): each block of 4 × 4 below the diagonal from its mirror above it
+/// (its rows as they are, [`transpose4x4`]), the blocks on the diagonal by [`LOWER4`], zero above
+/// their diagonal. The blocks above the diagonal are not written: the caller keeps them zero.
+/// Entries in rows from V on are bytes of no meaning (those of `tri`), and columns from k on are
+/// left as they are.
+#[target_feature(enable = "avx2")]
+pub(crate) fn lower_vnni(
+    _token: Avx2Token,
+    tri: &[u8],
+    v: usize,
+    k: usize,
+    cols: usize,
+    out: &mut [u8],
+    q: u8,
+) {
+    assert!(k.is_multiple_of(4) && k >= v && k < v + 4 && cols >= k);
+    assert!(q < 128 && q % 2 == 1);
+    // the furthest read, as in `symmetric_vnni`
+    assert!(tri.len() >= v * (v + 1) / 2 + 4);
+    assert!(out.len() >= k * cols);
+    let src = tri.as_ptr();
+    let o = out.as_mut_ptr();
+    // SAFETY: AVX2 (this function's feature, and so SSE4.1). The reads are those of
+    // `symmetric_vnni` (four bytes from the start of rows below k for the diagonal blocks, the
+    // others within the triangle), and every store is of 16 bytes at a group below k/4 and a
+    // column below k ≤ cols, within `out` (asserted).
+    unsafe {
+        let l4 = _mm_loadu_si128(LOWER4.as_ptr().cast());
+        let on_diagonal = _mm_loadu_si128(DIAGONAL4.as_ptr().cast());
+        let qv = _mm_set1_epi8(q as i8);
+        let one = _mm_set1_epi8(1);
+        let group = cols * 4;
+        for bi in 0..k / 4 {
+            let i = 4 * bi;
+            let starts = [
+                layout::row_start(v, i),
+                layout::row_start(v, i + 1),
+                layout::row_start(v, i + 2),
+                layout::row_start(v, i + 3),
+            ];
+            // the block on the diagonal, its diagonal halved
+            let x = _mm_shuffle_epi8(rows4(src, starts), l4);
+            let odd = _mm_cmpeq_epi8(_mm_and_si128(x, one), one);
+            let half = _mm_avg_epu8(x, _mm_and_si128(odd, qv));
+            let x = _mm_or_si128(
+                _mm_and_si128(on_diagonal, half),
+                _mm_andnot_si128(on_diagonal, x),
+            );
+            _mm_storeu_si128(o.add(bi * group + i * 4).cast(), x);
+            let at = |j: usize| {
+                [
+                    starts[0] + j - i,
+                    starts[1] + j - (i + 1),
+                    starts[2] + j - (i + 2),
+                    starts[3] + j - (i + 3),
+                ]
+            };
+            // rows i to i + 3 from column j to the mirror blocks: group j/4 + w, columns i to i + 3
+            let mut j = i + 4;
+            while j + 32 <= k {
+                let p = at(j);
+                let mirrors = transpose_4x32([
+                    _mm256_loadu_si256(src.add(p[0]).cast()),
+                    _mm256_loadu_si256(src.add(p[1]).cast()),
+                    _mm256_loadu_si256(src.add(p[2]).cast()),
+                    _mm256_loadu_si256(src.add(p[3]).cast()),
+                ]);
+                for (w, &x) in mirrors.iter().enumerate() {
+                    let lo = _mm256_castsi256_si128(x);
+                    let hi = _mm256_extracti128_si256::<1>(x);
+                    _mm_storeu_si128(o.add((j / 4 + w) * group + i * 4).cast(), lo);
+                    _mm_storeu_si128(o.add((j / 4 + 4 + w) * group + i * 4).cast(), hi);
+                }
+                j += 32;
+            }
+            while j + 16 <= k {
+                let mirrors = transpose4x4(rows16(src, at(j)));
+                for (w, &x) in mirrors.iter().enumerate() {
+                    _mm_storeu_si128(o.add((j / 4 + w) * group + i * 4).cast(), x);
+                }
+                j += 16;
+            }
+            while j < k {
+                let block = rows4(src, at(j));
+                _mm_storeu_si128(o.add((j / 4) * group + i * 4).cast(), block);
+                j += 4;
+            }
+        }
+    }
+}
+
+/// [`lower_vnni`] of the three coefficient planes at once (ℓ = 3), straight from the upper
+/// triangle as the expansion gives it, as [`symmetric_vnni3`] reads it, each block below the
+/// diagonal written to its place only, and the diagonal of each block on it halved modulo q
+/// (`x/2` is `(x + q)/2` for odd x, by `PAVGB`): the layout of L', the lower triangle of P1 with
+/// its diagonal halved, P1 = L' + L'ᵀ. The blocks above the diagonal are not written: the caller
+/// keeps them zero. `aos` holds 16 bytes after the triangle, as there.
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_vnni3(
+    _token: Avx2Token,
+    aos: &[u8],
+    v: usize,
+    k: usize,
+    cols: usize,
+    out: &mut [u8],
+    plane: usize,
+    q: u8,
+) {
+    assert!(k.is_multiple_of(4) && k >= v && k < v + 4 && cols >= k && plane >= k * cols);
+    assert!(aos.len() >= 3 * (v * (v + 1) / 2) + 19);
+    assert!(out.len() >= 2 * plane + k * cols && q < 128 && q % 2 == 1);
+    let src = aos.as_ptr();
+    let o = out.as_mut_ptr();
+    // SAFETY: AVX2 (this function's feature, and so SSSE3). The reads are those of
+    // `symmetric_vnni3` (asserted), and every store is of 16 bytes of a plane below 3, at a group
+    // below k/4 and a column below k ≤ cols, within `out` (asserted).
+    unsafe {
+        let deint = _mm_loadu_si128(DEINTERLEAVE3.as_ptr().cast());
+        let l4 = _mm_loadu_si128(LOWER4.as_ptr().cast());
+        let diagonal = _mm_loadu_si128(DIAGONAL4.as_ptr().cast());
+        let qv = _mm_set1_epi8(q as i8);
+        let one = _mm_set1_epi8(1);
+        let group = cols * 4;
+        for bi in 0..k / 4 {
+            let i = 4 * bi;
+            let starts = [
+                3 * layout::row_start(v, i),
+                3 * layout::row_start(v, i + 1),
+                3 * layout::row_start(v, i + 2),
+                3 * layout::row_start(v, i + 3),
+            ];
+            let d = blocks3(src, starts, deint);
+            for (t, &x) in d.iter().enumerate() {
+                let x = _mm_shuffle_epi8(x, l4);
+                let odd = _mm_cmpeq_epi8(_mm_and_si128(x, one), one);
+                let half = _mm_avg_epu8(x, _mm_and_si128(odd, qv));
+                let x = _mm_or_si128(_mm_and_si128(diagonal, half), _mm_andnot_si128(diagonal, x));
+                _mm_storeu_si128(o.add(t * plane + bi * group + i * 4).cast(), x);
+            }
+            let mut j = i + 4;
+            while j < k {
+                let e = 3 * (j - i);
+                let at = [
+                    starts[0] + e,
+                    starts[1] + e - 3,
+                    starts[2] + e - 6,
+                    starts[3] + e - 9,
+                ];
+                let b = blocks3(src, at, deint);
+                for (t, &x) in b.iter().enumerate() {
+                    _mm_storeu_si128(o.add(t * plane + (j / 4) * group + i * 4).cast(), x);
+                }
+                j += 4;
+            }
+        }
+    }
+}
+
+/// The VNNI layout of a matrix given by its columns: `rows` rows of `stride` bytes at `src`, row
+/// i the column i of the matrix, whose first k bytes (k a multiple of 4) are taken: group g,
+/// column i holds bytes 4g to 4g + 3 of row i, `cols` ≥ `rows` columns a group. For S' (V × M),
+/// whose columns are the rows of S'ᵀ, the right side of [`gemm`] in the products by S'. Copies of
+/// four bytes, at addresses of the dimensions only. Columns from `rows` on are left as they are.
+pub(crate) fn columns_vnni(
+    src: &[u8],
+    stride: usize,
+    rows: usize,
+    k: usize,
+    cols: usize,
+    out: &mut [u8],
+) {
+    assert!(k.is_multiple_of(4) && stride >= k && cols >= rows && rows >= 1);
+    assert!(src.len() >= (rows - 1) * stride + k && out.len() >= k * cols);
+    for g in 0..k / 4 {
+        let (from, to) = (&src[4 * g..], &mut out[g * cols * 4..][..rows * 4]);
+        for (i, word) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            word.copy_from_slice(&from[i * stride..][..4]);
         }
     }
 }
@@ -570,9 +789,14 @@ unsafe fn ring_cols8<const SMALL: bool>(
 /// `VPMADDUBSW` is at most 2(q − 1)²: 16 groups stay below 2^15 for q = 31, 64 for q = 7). The
 /// last tile of rows may overlap the one before, writing its rows again with the same values.
 ///
+/// With `lower`, B is lower triangular (zero above its diagonal, as [`lower_vnni`] lays it out):
+/// the tile of the columns from j starts at group j/4, the rows above it meeting zeros only, and
+/// its first two groups (rows below j + 8) multiply its first eight columns only. Which groups a
+/// tile takes depends on j alone.
+///
 /// # Safety
 /// AVX2. Row i of a is valid for reads of `4·groups` bytes, b for `groups·cols·4` bytes, and
-/// row i of out for writes of n bytes.
+/// row i of out for writes of n bytes. With `lower`, B is zero above its diagonal.
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn gemm(
@@ -586,6 +810,7 @@ pub(crate) unsafe fn gemm(
     n: usize,
     out: *mut u8,
     out_stride: usize,
+    lower: bool,
 ) {
     assert!(rows >= 4 && n.is_multiple_of(8) && cols >= n);
     let mut i0 = 0;
@@ -603,6 +828,7 @@ pub(crate) unsafe fn gemm(
             b,
             groups,
             cols,
+            lower,
         };
         let mut j = 0;
         while j < n {
@@ -635,6 +861,22 @@ struct Tile {
     b: *const u8,
     groups: usize,
     cols: usize,
+    /// B lower triangular ([`gemm`]).
+    lower: bool,
+}
+
+impl Tile {
+    /// The groups of the tile of the `width` columns from j, and where the groups that meet all
+    /// of them begin: all and from the first without `lower`, else from group j/4 (the rows from
+    /// j), and the first `width/8` of those (rows below j + `width/2`) meet the low half only.
+    #[inline(always)]
+    fn spans(&self, j: usize, width: usize) -> (usize, usize) {
+        if !self.lower {
+            return (0, 0);
+        }
+        let first = (j / 4).min(self.groups);
+        (first, (first + width / 8).min(self.groups))
+    }
 }
 
 /// A tile of [`gemm`]: its four rows by the columns from j, `8·H` of them, into `out` (row r at
@@ -651,39 +893,13 @@ unsafe fn gemm_tile<const H: usize, const BURST: usize>(
 ) {
     // SAFETY: the caller's.
     unsafe {
-        let ones = _mm256_set1_epi16(1);
         let mut c = [[_mm256_setzero_si256(); H]; 4];
-        let mut g0 = 0;
-        while g0 < t.groups {
-            let end = (g0 + BURST).min(t.groups);
-            let mut s = [[_mm256_setzero_si256(); H]; 4];
-            for g in g0..end {
-                let at = t.b.add(g * t.cols * 4 + j * 4);
-                let mut bv = [_mm256_setzero_si256(); H];
-                for (h, x) in bv.iter_mut().enumerate() {
-                    *x = _mm256_loadu_si256(at.add(32 * h).cast());
-                }
-                for r in 0..4 {
-                    let w = broadcast4(t.a[r].add(4 * g));
-                    for h in 0..H {
-                        let p = _mm256_maddubs_epi16(w, bv[h]);
-                        if BURST == 1 {
-                            c[r][h] = _mm256_add_epi32(c[r][h], madd256(p, ones));
-                        } else {
-                            s[r][h] = _mm256_add_epi16(s[r][h], p);
-                        }
-                    }
-                }
-            }
-            if BURST != 1 {
-                for r in 0..4 {
-                    for h in 0..H {
-                        c[r][h] = _mm256_add_epi32(c[r][h], madd256(s[r][h], ones));
-                    }
-                }
-            }
-            g0 = end;
+        let (first, all) = t.spans(j, 8 * H);
+        // with `lower` the first groups' rows lie above the high half's columns: its zeros
+        if H == 2 {
+            gemm_groups::<H, BURST, 1>(t, j, first, all, &mut c);
         }
+        gemm_groups::<H, BURST, H>(t, j, if H == 2 { all } else { first }, t.groups, &mut c);
         let qv = _mm256_set1_epi32(t.folds.q as i32);
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
         for (r, cr) in c.iter().enumerate() {
@@ -705,6 +921,57 @@ unsafe fn gemm_tile<const H: usize, const BURST: usize>(
             } else {
                 _mm_storel_epi64(out.add(r * out_stride).cast(), _mm256_castsi256_si128(p8));
             }
+        }
+    }
+}
+
+/// The groups `from..to` of a tile of [`gemm_tile`] added into its sums `c`, for the first `HH`
+/// of its `H` registers of columns: the products of `BURST` groups summed in 16-bit lanes, then
+/// into the 32-bit lanes by `VPMADDWD`.
+///
+/// # Safety
+/// AVX2, and the extents of [`gemm`].
+#[inline(always)]
+unsafe fn gemm_groups<const H: usize, const BURST: usize, const HH: usize>(
+    t: &Tile,
+    j: usize,
+    from: usize,
+    to: usize,
+    c: &mut [[__m256i; H]; 4],
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        let ones = _mm256_set1_epi16(1);
+        let mut g0 = from;
+        while g0 < to {
+            let end = (g0 + BURST).min(to);
+            let mut s = [[_mm256_setzero_si256(); HH]; 4];
+            for g in g0..end {
+                let at = t.b.add(g * t.cols * 4 + j * 4);
+                let mut bv = [_mm256_setzero_si256(); HH];
+                for (h, x) in bv.iter_mut().enumerate() {
+                    *x = _mm256_loadu_si256(at.add(32 * h).cast());
+                }
+                for r in 0..4 {
+                    let w = broadcast4(t.a[r].add(4 * g));
+                    for h in 0..HH {
+                        let p = _mm256_maddubs_epi16(w, bv[h]);
+                        if BURST == 1 {
+                            c[r][h] = _mm256_add_epi32(c[r][h], madd256(p, ones));
+                        } else {
+                            s[r][h] = _mm256_add_epi16(s[r][h], p);
+                        }
+                    }
+                }
+            }
+            if BURST != 1 {
+                for r in 0..4 {
+                    for h in 0..HH {
+                        c[r][h] = _mm256_add_epi32(c[r][h], madd256(s[r][h], ones));
+                    }
+                }
+            }
+            g0 = end;
         }
     }
 }
@@ -1184,7 +1451,8 @@ pub(crate) mod avx512 {
 
     /// [`super::gemm`] by tiles of four rows and 32 columns, then 16, the last eight by its AVX2
     /// tile: with `VPDPBUSD` where the token allows VNNI on secrets
-    /// ([`Avx512Token::vnni_on_secrets`]).
+    /// ([`Avx512Token::vnni_on_secrets`]). With `lower`, as there, a tile of 32 columns from j
+    /// takes the groups from j/4, its first four (rows below j + 16) for its low half only.
     ///
     /// # Safety
     /// As [`super::gemm`], and the processor has AVX-512 F, BW and VL (the token).
@@ -1201,6 +1469,7 @@ pub(crate) mod avx512 {
         n: usize,
         out: *mut u8,
         out_stride: usize,
+        lower: bool,
     ) {
         #[cfg(not(feature = "constant-time"))]
         if token.vnni_on_secrets() {
@@ -1217,18 +1486,19 @@ pub(crate) mod avx512 {
                 n: usize,
                 out: *mut u8,
                 out_stride: usize,
+                lower: bool,
             ) {
                 // SAFETY: the caller's, VNNI this function's feature
                 unsafe {
                     gemm_with::<true>(
-                        folds, a, a_stride, rows, b, groups, cols, n, out, out_stride,
+                        folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
                     )
                 }
             }
             // SAFETY: the caller's, and the token proves VNNI
             unsafe {
                 with_vnni(
-                    folds, a, a_stride, rows, b, groups, cols, n, out, out_stride,
+                    folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
                 )
             };
             return;
@@ -1246,11 +1516,12 @@ pub(crate) mod avx512 {
             n: usize,
             out: *mut u8,
             out_stride: usize,
+            lower: bool,
         ) {
             // SAFETY: the caller's
             unsafe {
                 gemm_with::<false>(
-                    folds, a, a_stride, rows, b, groups, cols, n, out, out_stride,
+                    folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
                 )
             }
         }
@@ -1258,7 +1529,7 @@ pub(crate) mod avx512 {
         // SAFETY: the caller's, and the token proves AVX-512 F, BW and VL
         unsafe {
             without(
-                folds, a, a_stride, rows, b, groups, cols, n, out, out_stride,
+                folds, a, a_stride, rows, b, groups, cols, n, out, out_stride, lower,
             )
         }
     }
@@ -1280,6 +1551,7 @@ pub(crate) mod avx512 {
         n: usize,
         out: *mut u8,
         out_stride: usize,
+        lower: bool,
     ) {
         assert!(rows >= 4 && n.is_multiple_of(8) && cols >= n);
         let mut i0 = 0;
@@ -1297,6 +1569,7 @@ pub(crate) mod avx512 {
                 b,
                 groups,
                 cols,
+                lower,
             };
             let mut j = 0;
             while j < n {
@@ -1359,21 +1632,63 @@ pub(crate) mod avx512 {
     ) {
         // SAFETY: the caller's.
         unsafe {
-            let ones = _mm512_set1_epi16(1);
             let mut c = [[_mm512_setzero_si512(); H]; 4];
-            let mut g0 = 0;
-            while g0 < t.groups {
-                let end = (g0 + BURST).min(t.groups);
-                let mut s = [[_mm512_setzero_si512(); H]; 4];
+            let (first, all) = t.spans(j, 16 * H);
+            // with `lower` the first groups' rows lie above the high half's columns: its zeros
+            if H == 2 {
+                groups512::<H, BURST, VNNI, 1>(t, j, first, all, &mut c);
+            }
+            groups512::<H, BURST, VNNI, H>(
+                t,
+                j,
+                if H == 2 { all } else { first },
+                t.groups,
+                &mut c,
+            );
+            let qv = _mm512_set1_epi32(t.folds.q as i32);
+            for (r, cr) in c.iter().enumerate() {
+                for (h, &x) in cr.iter().enumerate() {
+                    store_reduced(
+                        x,
+                        qv,
+                        t.folds.bits as i32,
+                        t.folds.count,
+                        out.add(r * out_stride + 16 * h),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The groups `from..to` of a tile of [`tile512`] added into its sums `c`, for the first `HH`
+    /// of its `H` registers of columns (see [`super::gemm_groups`]).
+    ///
+    /// # Safety
+    /// AVX-512 F and BW, VNNI with `VNNI`, and the extents of [`gemm`].
+    #[inline(always)]
+    unsafe fn groups512<const H: usize, const BURST: usize, const VNNI: bool, const HH: usize>(
+        t: &Tile,
+        j: usize,
+        from: usize,
+        to: usize,
+        c: &mut [[__m512i; H]; 4],
+    ) {
+        // SAFETY: the caller's.
+        unsafe {
+            let ones = _mm512_set1_epi16(1);
+            let mut g0 = from;
+            while g0 < to {
+                let end = (g0 + BURST).min(to);
+                let mut s = [[_mm512_setzero_si512(); HH]; 4];
                 for g in g0..end {
                     let at = t.b.add(g * t.cols * 4 + j * 4);
-                    let mut bv = [_mm512_setzero_si512(); H];
+                    let mut bv = [_mm512_setzero_si512(); HH];
                     for (h, x) in bv.iter_mut().enumerate() {
                         *x = _mm512_loadu_si512(at.add(64 * h).cast());
                     }
                     for r in 0..4 {
                         let w = broadcast4(t.a[r].add(4 * g));
-                        for h in 0..H {
+                        for h in 0..HH {
                             if VNNI {
                                 c[r][h] = _mm512_dpbusd_epi32(c[r][h], w, bv[h]);
                                 continue;
@@ -1389,24 +1704,12 @@ pub(crate) mod avx512 {
                 }
                 if BURST != 1 {
                     for r in 0..4 {
-                        for h in 0..H {
+                        for h in 0..HH {
                             c[r][h] = _mm512_add_epi32(c[r][h], madd512(s[r][h], ones));
                         }
                     }
                 }
                 g0 = end;
-            }
-            let qv = _mm512_set1_epi32(t.folds.q as i32);
-            for (r, cr) in c.iter().enumerate() {
-                for (h, &x) in cr.iter().enumerate() {
-                    store_reduced(
-                        x,
-                        qv,
-                        t.folds.bits as i32,
-                        t.folds.count,
-                        out.add(r * out_stride + 16 * h),
-                    );
-                }
             }
         }
     }
@@ -1509,6 +1812,7 @@ mod tests {
                                 n,
                                 out.as_mut_ptr(),
                                 width,
+                                false,
                             ),
                             _ => gemm(
                                 folds,
@@ -1521,6 +1825,7 @@ mod tests {
                                 n,
                                 out.as_mut_ptr(),
                                 width,
+                                false,
                             ),
                         }
                     }
@@ -1541,6 +1846,201 @@ mod tests {
                                 .all(|&x| x == 0xaa),
                             "q {q} v {v} rows {rows} n {n}: columns from n written"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`gemm`] and [`avx512::gemm`] with `lower`, by the layout of [`lower_vnni`], against the
+    /// sums of products by the lower triangle (column j from row j on), for the three q, the V and
+    /// M of the instances and edges, random and largest elements, n both V rounded up to 8 and to
+    /// 16, with and without VNNI where the processor has it, the layout's blocks above the diagonal
+    /// zero as key generation keeps them, and the columns from n on untouched.
+    #[test]
+    fn products_by_the_lower_layout() {
+        let Simd::Avx2(token) = Simd::detect() else {
+            return;
+        };
+        let mut state = 0x6c6f_7765u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for q in [7u32, 31, 127] {
+            let bits = 32 - q.leading_zeros();
+            for (rows, v) in [
+                (4usize, 5usize),
+                (4, 37),
+                (5, 120),
+                (6, 54),
+                (18, 52),
+                (19, 149),
+                (35, 102),
+                (10, 74),
+                (38, 108),
+            ] {
+                for (extreme, round, wide, vnni) in [false, true].into_iter().flat_map(|e| {
+                    [
+                        (e, 8, false, false),
+                        (e, 16, false, false),
+                        (e, 8, true, false),
+                        (e, 16, true, false),
+                        (e, 8, true, true),
+                        (e, 16, true, true),
+                    ]
+                }) {
+                    if wide && token.avx512().is_none()
+                        || vnni && !token.avx512().is_some_and(|t| t.vnni_on_secrets())
+                    {
+                        continue;
+                    }
+                    let n = v.next_multiple_of(round);
+                    let mut elem = || {
+                        if extreme {
+                            (q - 1) as u8
+                        } else {
+                            (next() % u64::from(q)) as u8
+                        }
+                    };
+                    let k = v.next_multiple_of(4);
+                    let width = v.next_multiple_of(16);
+                    let tri: Vec<u8> = (0..v * (v + 1) / 2 + 16).map(|_| elem()).collect();
+                    // L': entry (r, c) of the symmetric matrix where r ≥ c, its diagonal
+                    // halved modulo q, zero above
+                    let lower = |r: usize, c: usize| {
+                        if r < c {
+                            0
+                        } else {
+                            let x = u32::from(tri[layout::row_start(v, c) + r - c]);
+                            if r == c { (x + (x & 1) * q) / 2 } else { x }
+                        }
+                    };
+                    let a: Vec<u8> = (0..rows * width)
+                        .map(|x| if x % width < v { elem() } else { 0 })
+                        .collect();
+                    let mut layout_buf = vec![0u8; k * width];
+                    let mut out = vec![0xaau8; rows * width];
+                    let mut count = 0;
+                    let mut bound = k as u64 * u64::from(q - 1) * u64::from(q - 1);
+                    while bound >= 2 * u64::from(q) {
+                        bound = u64::from(q) + (bound >> bits);
+                        count += 1;
+                    }
+                    let folds = crate::simd::Folds { q, bits, count };
+                    // SAFETY: AVX2 (the token) and AVX-512 F, BW and VL where its token is given,
+                    // the triangle padded, the rows `width` ≥ n ≥ k bytes, the layout zero above
+                    // its diagonal
+                    unsafe {
+                        lower_vnni(token, &tri, v, k, width, &mut layout_buf, q as u8);
+                        match token.avx512() {
+                            Some(t) if wide => avx512::gemm(
+                                if vnni { t } else { t.without_vnni() },
+                                folds,
+                                a.as_ptr(),
+                                width,
+                                rows,
+                                layout_buf.as_ptr(),
+                                k / 4,
+                                width,
+                                n,
+                                out.as_mut_ptr(),
+                                width,
+                                true,
+                            ),
+                            _ => gemm(
+                                folds,
+                                a.as_ptr(),
+                                width,
+                                rows,
+                                layout_buf.as_ptr(),
+                                k / 4,
+                                width,
+                                n,
+                                out.as_mut_ptr(),
+                                width,
+                                true,
+                            ),
+                        }
+                    }
+                    for i in 0..rows {
+                        for j in 0..v {
+                            let sum: u32 = (0..v)
+                                .map(|e| u32::from(a[i * width + e]) * lower(e, j))
+                                .sum();
+                            assert_eq!(
+                                u32::from(out[i * width + j]),
+                                sum % q,
+                                "q {q} v {v} rows {rows} n {n} AVX-512 {wide} VNNI {vnni}"
+                            );
+                        }
+                        assert!(
+                            out[i * width + n..(i + 1) * width]
+                                .iter()
+                                .all(|&x| x == 0xaa),
+                            "q {q} v {v} rows {rows} n {n}: columns from n written"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`lower_vnni3`] of a triangle of ring elements against [`lower_vnni`] of each of its
+    /// coefficient planes (both halving the diagonal modulo q), at every entry in rows and columns
+    /// below V, zero above the diagonal (the blocks there never written), and the columns from k on
+    /// untouched, for the V of the ℓ = 3 instances and edges, both q. Only where the processor has
+    /// AVX2.
+    #[test]
+    fn lower_three_planes_at_once() {
+        let Simd::Avx2(token) = Simd::detect() else {
+            return;
+        };
+        let mut state = 0x6c33_7061u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for q in [31u8, 127] {
+            for v in [5usize, 6, 7, 8, 52, 55, 66, 74, 76, 82, 102, 108] {
+                let k = v.next_multiple_of(4);
+                let cols = v.next_multiple_of(8);
+                let tri = v * (v + 1) / 2;
+                let mut aos: Vec<u8> = (0..3 * tri)
+                    .map(|_| (next() % u64::from(q)) as u8)
+                    .collect();
+                aos.resize(3 * tri + 32, 0);
+                let plane = k * cols;
+                let mut three = vec![0u8; 3 * plane];
+                // SAFETY: AVX2 (the token), the triangle padded by 32 bytes
+                unsafe { lower_vnni3(token, &aos, v, k, cols, &mut three, plane, q) };
+                for t in 0..3 {
+                    let mut coeffs: Vec<u8> =
+                        aos[..3 * tri].iter().skip(t).step_by(3).copied().collect();
+                    coeffs.resize(tri + 16, 0);
+                    let mut one = vec![0u8; plane];
+                    // SAFETY: AVX2 (the token), the plane's triangle padded by 16 bytes
+                    unsafe { lower_vnni(token, &coeffs, v, k, cols, &mut one, q) };
+                    for r in 0..k {
+                        for c in 0..cols {
+                            let at = (r / 4) * cols * 4 + c * 4 + r % 4;
+                            if r < v && c < v {
+                                assert_eq!(
+                                    three[t * plane + at],
+                                    one[at],
+                                    "v {v} q {q} plane {t} ({r}, {c})"
+                                );
+                            }
+                            // above the diagonal, and the columns from k on: never written
+                            if r < c {
+                                assert_eq!(three[t * plane + at], 0, "v {v} q {q} ({r}, {c})");
+                                assert_eq!(one[at], 0, "v {v} q {q} one ({r}, {c})");
+                            }
+                        }
                     }
                 }
             }

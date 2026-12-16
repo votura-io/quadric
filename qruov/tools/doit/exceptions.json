@@ -102,9 +102,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -131,19 +128,13 @@
    "zeroing vxorps": 4
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 16
-  },
-  "quadric_qruov::emi::products_of_keygen": {
+  "quadric_qruov::emi::public_p3_with": {
    "division div": 16
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4
@@ -212,7 +203,7 @@
   },
   "quadric_qruov::vnni::avx512::gemm::with_vnni": {
    "move vmovaps": 8,
-   "vnni vpdpbusd": 12,
+   "vnni vpdpbusd": 16,
    "vnni vpdpwssd": 12,
    "zeroing vxorps": 1
   },
@@ -332,9 +323,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -361,16 +349,13 @@
    "zeroing vxorps": 4
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
+  "quadric_qruov::emi::public_p3_with": {
    "division div": 16
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4
@@ -442,8 +427,22 @@
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
   },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
+   "move vmovaps": 11
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
+   "move vmovaps": 115
+  },
+  "<[u16; 8] as core::default::Default>::default": {
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
   "<[u64; 25] as core::default::Default>::default": {
    "move vmovups": 6,
+   "zeroing vxorps": 1
+  },
+  "<[u64; 8] as core::default::Default>::default": {
+   "move vmovups": 2,
    "zeroing vxorps": 1
   },
   "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
@@ -635,9 +634,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -652,7 +648,7 @@
   },
   "<quadric_qruov::solve::Echelon>::new": {
    "division div": 2,
-   "move vmovups": 4
+   "move vmovups": 8
   },
   "<quadric_qruov::solve::Echelon>::solve": {
    "move vmovups": 4
@@ -668,22 +664,13 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 16
-  },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -785,7 +772,7 @@
   },
   "quadric_qruov::vnni::avx512::gemm::with_vnni": {
    "move vmovaps": 8,
-   "vnni vpdpbusd": 36,
+   "vnni vpdpbusd": 48,
    "vnni vpdpwssd": 12,
    "zeroing vxorps": 1
   },
@@ -842,12 +829,6 @@
   },
   "quadric_qruov_doit_driver::sign_rng": {
    "move vmovups": 8
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
-   "move vmovaps": 11
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
-   "move vmovaps": 115
   }
  },
  "x86-64-v3/constant-time": {
@@ -1058,9 +1039,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -1091,19 +1069,13 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -1113,6 +1085,9 @@
   },
   "quadric_qruov::field::mul_rows_of::with_avx512": {
    "division div": 6
+  },
+  "quadric_qruov::keccak::absorbed": {
+   "move vmovups": 2
   },
   "quadric_qruov::keccak::streams": {
    "division div": 2
@@ -1247,8 +1222,16 @@
   }
  },
  "x86-64-v4/default": {
+  "<[u16; 8] as core::default::Default>::default": {
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
   "<[u64; 25] as core::default::Default>::default": {
    "move vmovups": 6,
+   "zeroing vxorps": 1
+  },
+  "<[u64; 8] as core::default::Default>::default": {
+   "move vmovups": 2,
    "zeroing vxorps": 1
   },
   "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
@@ -1439,9 +1422,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -1456,7 +1436,7 @@
   },
   "<quadric_qruov::solve::Echelon>::new": {
    "division div": 2,
-   "move vmovups": 4
+   "move vmovups": 8
   },
   "<quadric_qruov::solve::Echelon>::solve": {
    "move vmovups": 4
@@ -1469,22 +1449,13 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 16
-  },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -1588,7 +1559,7 @@
   },
   "quadric_qruov::vnni::avx512::gemm::with_vnni": {
    "move vmovaps": 16,
-   "vnni vpdpbusd": 36,
+   "vnni vpdpbusd": 48,
    "vnni vpdpwssd": 12,
    "zeroing vxorps": 1
   },
@@ -1678,10 +1649,13 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
    "move vmovups": 4
   },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
+   "move vmovups": 4
+  },
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -1709,11 +1683,19 @@
    "division div": 4,
    "move vmovups": 4
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
@@ -1837,9 +1819,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -1867,19 +1846,13 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -2056,9 +2029,6 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
-   "move vmovups": 4
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
@@ -2080,10 +2050,6 @@
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -2223,16 +2189,13 @@
   },
   "<quadric_qruov::prg::PublicPrg>::new": {
    "move vmovaps": 1,
-   "move vmovups": 13
+   "move vmovups": 1
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
   },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
@@ -2265,22 +2228,13 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 16
-  },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -2382,8 +2336,8 @@
   },
   "quadric_qruov::vnni::avx512::gemm::with_vnni": {
    "move vmovaps": 8,
-   "vnni vpdpbusd": 60,
-   "vnni vpdpwssd": 13,
+   "vnni vpdpbusd": 80,
+   "vnni vpdpwssd": 12,
    "zeroing vxorps": 1
   },
   "quadric_qruov::vnni::avx512::gemm::without": {
@@ -2476,7 +2430,7 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
    "move vmovups": 4
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
@@ -2500,10 +2454,6 @@
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -2643,16 +2593,13 @@
   },
   "<quadric_qruov::prg::PublicPrg>::new": {
    "move vmovaps": 1,
-   "move vmovups": 13
+   "move vmovups": 1
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
   },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
@@ -2685,19 +2632,13 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -2872,7 +2813,7 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -2900,19 +2841,11 @@
    "division div": 4,
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
@@ -3044,9 +2977,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -3071,23 +3001,16 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
   "quadric_qruov::emi::products": {
-   "vnni vpdpbusd": 16,
-   "vnni vpdpwssd": 89
+   "vnni vpdpwssd": 72
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -3184,8 +3107,8 @@
   },
   "quadric_qruov::vnni::avx512::gemm": {
    "move vmovaps": 32,
-   "vnni vpdpbusd": 60,
-   "vnni vpdpwssd": 124,
+   "vnni vpdpbusd": 80,
+   "vnni vpdpwssd": 152,
    "zeroing vxorps": 2
   },
   "quadric_qruov::vnni::avx512::ring_row_mat::<false>": {
@@ -3197,7 +3120,7 @@
    "vnni vpdpwssd": 45
   },
   "quadric_qruov::vnni::gemm": {
-   "vnni vpdpwssd": 68
+   "vnni vpdpwssd": 96
   },
   "quadric_qruov::vnni::sign_system": {
    "division div": 10
@@ -3273,9 +3196,6 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
-   "move vmovups": 4
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
@@ -3297,10 +3217,6 @@
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -3442,9 +3358,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -3469,19 +3382,13 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -3653,7 +3560,7 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -3681,19 +3588,11 @@
    "division div": 4,
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 2,
    "move vmovups": 2
   },
@@ -3822,14 +3721,14 @@
    "move vmovaps": 1,
    "move vmovups": 13
   },
+  "<quadric_qruov::prg::Shake256>::permute": {
+   "zeroing vxorps": 1
+  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
   },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
@@ -3855,23 +3754,16 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
   "quadric_qruov::emi::products": {
-   "vnni vpdpbusd": 16,
-   "vnni vpdpwssd": 27
+   "vnni vpdpwssd": 10
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -3964,8 +3856,8 @@
   },
   "quadric_qruov::vnni::avx512::gemm": {
    "move vmovaps": 64,
-   "vnni vpdpbusd": 36,
-   "vnni vpdpwssd": 63,
+   "vnni vpdpbusd": 48,
+   "vnni vpdpwssd": 72,
    "zeroing vxorps": 2
   },
   "quadric_qruov::vnni::avx512::ring_row_mat::<false>": {
@@ -3977,7 +3869,10 @@
    "vnni vpdpwssd": 3
   },
   "quadric_qruov::vnni::gemm": {
-   "vnni vpdpwssd": 37
+   "vnni vpdpwssd": 48
+  },
+  "quadric_qruov::vnni::lower_vnni3": {
+   "zeroing vxorps": 1
   },
   "quadric_qruov::vnni::sign_system": {
    "division div": 10
@@ -4056,9 +3951,6 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
-   "move vmovups": 4
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
@@ -4080,10 +3972,6 @@
    "move vmovups": 2
   },
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
    "division div": 4,
    "move vmovups": 4
   },
@@ -4228,9 +4116,6 @@
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
    "division div": 4
   },
-  "<quadric_qruov::qr::Expander>::coeffs": {
-   "division div": 2
-  },
   "<quadric_qruov::qr::Expander>::p1_buffer": {
    "division div": 2
   },
@@ -4255,19 +4140,13 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 4,
-   "move vmovups": 4
+   "division div": 12
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 2
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 16,
-   "move vmovups": 6
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 2,
-   "move vmovups": 2
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
@@ -4357,6 +4236,9 @@
   },
   "quadric_qruov::vnni::avx512::gemm": {
    "move vmovaps": 48,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::vnni::lower_vnni3": {
    "zeroing vxorps": 1
   },
   "quadric_qruov::vnni::sign_system": {
@@ -4575,9 +4457,6 @@
    "division div": 2,
    "move movsd": 4
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -4600,18 +4479,14 @@
    "move vmovups": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2,
-   "move movsd": 4
+   "division div": 6,
+   "move movsd": 2
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
-   "move movsd": 32
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1,
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6,
    "move movsd": 2
   },
   "quadric_qruov::expand_sk": {
@@ -4627,6 +4502,9 @@
   "quadric_qruov::keygen_inner": {
    "division div": 1,
    "move movsd": 46
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move movsd": 64
   },
   "quadric_qruov::layout::transposed_planes_at": {
    "move movsd": 64
@@ -4859,9 +4737,6 @@
    "division div": 2,
    "move movsd": 4
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -4884,18 +4759,14 @@
    "move vmovups": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2,
-   "move movsd": 4
+   "division div": 6,
+   "move movsd": 2
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
-   "move movsd": 32
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1,
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6,
    "move movsd": 2
   },
   "quadric_qruov::expand_sk": {
@@ -4911,6 +4782,9 @@
   "quadric_qruov::keygen_inner": {
    "division div": 1,
    "move movsd": 46
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move movsd": 64
   },
   "quadric_qruov::layout::transposed_planes_at": {
    "move movsd": 64
@@ -5167,9 +5041,6 @@
    "move vmovaps": 1,
    "move vmovups": 1
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -5185,18 +5056,17 @@
    "move vmovups": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2
+   "division div": 6,
+   "move vmovaps": 2,
+   "move vmovups": 5
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6,
    "move vmovaps": 2,
-   "move vmovups": 21
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1
+   "move vmovups": 5
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
@@ -5217,6 +5087,11 @@
    "division div": 1,
    "move vmovaps": 1,
    "move vmovups": 17
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move vmovaps": 1,
+   "move vmovups": 39,
+   "zeroing vxorps": 1
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -5501,9 +5376,6 @@
    "move vmovaps": 1,
    "move vmovups": 1
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -5519,18 +5391,17 @@
    "move vmovups": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2
+   "division div": 6,
+   "move vmovaps": 2,
+   "move vmovups": 5
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6,
    "move vmovaps": 2,
-   "move vmovups": 21
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1
+   "move vmovups": 5
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
@@ -5551,6 +5422,11 @@
    "division div": 1,
    "move vmovaps": 1,
    "move vmovups": 17
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move vmovaps": 1,
+   "move vmovups": 39,
+   "zeroing vxorps": 1
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -5859,9 +5735,6 @@
    "move vmovaps": 1,
    "move vmovups": 1
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -5880,17 +5753,13 @@
    "move vmovaps": 2
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2
+   "division div": 6
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
-   "move vmovups": 16
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
@@ -5911,6 +5780,11 @@
    "division div": 1,
    "move vmovaps": 1,
    "move vmovups": 17
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move vmovaps": 1,
+   "move vmovups": 39,
+   "zeroing vxorps": 1
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -6219,9 +6093,6 @@
    "move vmovaps": 1,
    "move vmovups": 1
   },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 1
-  },
   "<quadric_qruov::qr::Expander>::p1_coeffs": {
    "division div": 1
   },
@@ -6240,17 +6111,13 @@
    "move vmovaps": 2
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 2
+   "division div": 6
   },
   "quadric_qruov::emi::portable::combine": {
    "division div": 1
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 7,
-   "move vmovups": 16
-  },
-  "quadric_qruov::emi::public_p3": {
-   "division div": 1
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 6
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
@@ -6271,6 +6138,11 @@
    "division div": 1,
    "move vmovaps": 1,
    "move vmovups": 17
+  },
+  "quadric_qruov::layout::transpose_square": {
+   "move vmovaps": 1,
+   "move vmovups": 39,
+   "zeroing vxorps": 1
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -6406,11 +6278,11 @@
    "move vmovups": 17,
    "zeroing vxorps": 5
   },
-  "quadric_qruov::emi::products_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 16
+  "quadric_qruov::emi::expanded_matrices": {
+   "division div": 12
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 13
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4
@@ -6455,7 +6327,7 @@
   },
   "quadric_qruov::vnni::avx512::gemm::with_vnni": {
    "move vmovaps": 8,
-   "vnni vpdpbusd": 12,
+   "vnni vpdpbusd": 16,
    "vnni vpdpwssd": 12,
    "zeroing vxorps": 1
   },
@@ -6519,8 +6391,11 @@
    "move vmovups": 17,
    "zeroing vxorps": 5
   },
-  "quadric_qruov::emi::products_of_keygen": {
-   "division div": 13
+  "quadric_qruov::emi::expanded_matrices": {
+   "division div": 12
+  },
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16
   },
   "quadric_qruov::expand_sk": {
    "division div": 4

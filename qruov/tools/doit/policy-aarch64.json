@@ -227,7 +227,12 @@
  "public_functions": [
   {
    "names": [
-    "<[u8; 3]>::try_map::<core::ops::try_trait::NeverShortCircuit<u8>, <core::ops::try_trait::NeverShortCircuit<u8>>::wrap_mut_1<u8, quadric_qruov::qr::features_by<3, false, alloc::vec::Vec<u8>>::{closure#1}>::{closure#0}>"
+    "<[u8; 3]>::try_map::<core::ops::try_trait::NeverShortCircuit<u8>, <core::ops::try_trait::NeverShortCircuit<u8>>::wrap_mut_1<u8, quadric_qruov::qr::features_by<3, false, alloc::vec::Vec<u8>>::{closure#1}>::{closure#0}>",
+    "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::dot_p1",
+    "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::dot_p2",
+    "<quadric_qruov::qr::Expander>::dot",
+    "quadric_qruov::sample::dot_public",
+    "quadric_qruov::sample::fuses"
    ],
    "reason": "Verification and the public key: the signature, the public key (P3 unpacked, P1 and P2 expanded), the message's hash and the products of the public map at the signature (features without OPAQUE) are public."
   },
@@ -236,6 +241,8 @@
     "<aes::backends::aarch64_aes::Aes<11>>::new",
     "<quadric_qruov::prg::Backend>::blocks",
     "<quadric_qruov::qr::Expander>::coeffs",
+    "<quadric_qruov::qr::Expander>::hold",
+    "<quadric_qruov::qr::Expander>::raw",
     "<u16 as aes::backends::soft::fixslice::word::Word>::bitslice",
     "aes::backends::soft::fixslice::aes128::encrypt::<u16>",
     "quadric_qruov::keccak::x2::streams",
@@ -321,7 +328,8 @@
     "quadric_qruov::prg::shake256",
     "quadric_qruov::prg::shake256_reader",
     "<quadric_qruov::prg::Shake256>::read",
-    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::emi::public_p3_with",
+    "quadric_qruov::emi::expanded_matrices",
     "quadric_qruov::qr::sign_system",
     "quadric_qruov::qr::sign_system_expanded",
     "quadric_qruov::qr::vinegar_part",
@@ -378,7 +386,8 @@
     "quadric_qruov::prg::shake256_reader",
     "<quadric_qruov::prg::Shake256>::read",
     "<quadric_qruov::prg::Shake256>::permute",
-    "quadric_qruov::emi::products_of_keygen",
+    "quadric_qruov::emi::public_p3_with",
+    "quadric_qruov::emi::expanded_matrices",
     "quadric_qruov::layout::transposed_planes_at",
     "quadric_qruov::qr::vinegar_part",
     "<quadric_qruov::field::Field>::mul_rows",
