@@ -3,7 +3,7 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.7] - 2026-12-16
 
 ### Changed
 
@@ -77,7 +77,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   entry. As a member, the x86 and AArch64 records are the same bytes in two directories with two
   Cargo homes. The audit refuses a driver outside the workspace, CI's weekly job no longer updates a
   lock of the driver, and the records (`tools/doit/exceptions.json`,
-  `tools/doit/exceptions-aarch64.json`) are made in this layout.
+  `tools/doit/exceptions-aarch64.json`) are made in this layout. Cargo's hash covers the crate's
+  version too: with 0.1.7 the compiler places those two copies, with their 11 and 115 moves
+  (`vmovaps`), in the x86-64-v3 build with `constant-time` as well as in the default one, where the
+  same tree at 0.1.6 had them in the default build alone, and the x86 records count them in both.
 - The README's figures against the package's AVX2 build on the AMD EPYC 9B14 and of the stack
   (Performance) are this version's, measured on 2026-12-16.
 
