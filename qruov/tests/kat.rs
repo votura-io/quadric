@@ -1,7 +1,8 @@
 //! Known-answer tests against the QR-UOV round-3 package: for each of the 100 vectors of an
 //! instance, the NIST DRBG of the package's generator is replayed, and the digests of the public
 //! key, the secret key and the signature are compared with the package's (`tests/kat/`, written
-//! by `tools/kat/gen_kats.sh`). Each signature also verifies.
+//! by `tools/kat/gen_kats.sh`). Each signature also verifies. `QUADRIC_KAT_VECTORS` in the
+//! environment limits each file to its first vectors, for the emulated targets of `tools/qemu`.
 
 mod support;
 
@@ -9,12 +10,21 @@ use quadric_qruov::{Params, Signature, keygen};
 use sha2::{Digest, Sha256};
 use support::{NistDrbg, kat_seeds_and_messages, parse_kat};
 
+/// The vectors of each file to check: all 100, or the first `QUADRIC_KAT_VECTORS` (1 to 100).
+fn count() -> usize {
+    std::env::var("QUADRIC_KAT_VECTORS").ok().map_or(100, |n| {
+        n.parse::<usize>()
+            .expect("QUADRIC_KAT_VECTORS")
+            .clamp(1, 100)
+    })
+}
+
 fn run(params: Params, file: &str) {
     let (name, vectors) = parse_kat(file);
     assert_eq!(name, params.name());
     assert_eq!(vectors.len(), 100);
     let drawn = kat_seeds_and_messages();
-    for (vector, (seed, msg)) in vectors.iter().zip(&drawn) {
+    for (vector, (seed, msg)) in vectors.iter().zip(&drawn).take(count()) {
         let count = vector.count;
         assert_eq!(vector.seed, seed, "seed of vector {count}");
         assert_eq!(

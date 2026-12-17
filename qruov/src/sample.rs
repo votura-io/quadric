@@ -999,11 +999,13 @@ fn tuned_u32(x: u32) -> u32 {
 /// The element and the bit of its shift unknown to the compiler in the builds that need it
 /// ([`TUNED`]): otherwise it vectorizes the loops on secrets with compares of its own choosing
 /// (`VPCMPD`, `VPMINSD`), and `(e >> k) & 1` becomes `BEXTR`, none on Intel's list.
+/// The mask passes [`crate::barrier::opaque_u32_other`] off x86 and AArch64, where Thumb-1 made
+/// the selects of [`compact`] and [`expand`] branches on it.
 #[inline(always)]
 fn moves(e: u32, bit: u32) -> u32 {
     let e = tuned_u32(e);
     let b = tuned_u32(e >> (SHIFT + bit));
-    0u32.wrapping_sub((e >> 31) & b & 1)
+    crate::barrier::opaque_u32_other(0u32.wrapping_sub((e >> 31) & b & 1))
 }
 
 /// [`moves`] with the barriers in every build, for the tails of the AVX2 kernels, which are
@@ -1016,7 +1018,9 @@ fn moves_opaque(e: u32, bit: u32) -> u32 {
     0u32.wrapping_sub((e >> 31) & b & 1)
 }
 
-/// All ones if `x == q`, `x` unknown to the compiler as in [`moves`].
+/// 1 if `x == q`, 0 otherwise, `x` unknown to the compiler as in [`moves`], and the bit off x86
+/// and AArch64 ([`crate::barrier::opaque_u32_other`]), where Thumb-1 branched on it in the masks
+/// and the counts of [`secret`].
 #[inline(always)]
 fn is_q(x: u8, q: u8) -> u32 {
     let x = if TUNED {
@@ -1024,7 +1028,7 @@ fn is_q(x: u8, q: u8) -> u32 {
     } else {
         x
     };
-    (u32::from(x ^ q).wrapping_sub(1)) >> 31
+    crate::barrier::opaque_u32_other((u32::from(x ^ q).wrapping_sub(1)) >> 31)
 }
 
 /// The rounds of an order-preserving compaction: each valid element moves down by its shift, the
@@ -1225,8 +1229,10 @@ fn rounds_for(len: usize) -> u32 {
 /// r-th rejected place. Expanding `aux` by those distances puts every replacement in place, and a
 /// masked selection writes them over the rejected bytes.
 pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
+    // scalar where AVX's floating-point `VANDPS` would take the bytes 32 at a time
+    // (`barrier::KEEP_SCALAR`), as the merge of the replacements below
     for b in buf.iter_mut() {
-        *b &= q;
+        *b = crate::barrier::keep_scalar_u8(*b & q);
     }
     let (head, aux) = buf.split_at_mut(n);
     let len = n.max(aux.len());
@@ -1262,7 +1268,7 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
     compact(simd, &mut a[..n], &mut tmp[..n], rounds_for(n));
     // the r-th replacement, to move up to the r-th rejected place
     for (e, &v) in a[..n].iter_mut().zip(replacements.iter()) {
-        *e = (*e & !VALUE) | v;
+        *e = crate::barrier::keep_scalar_u32((*e & !VALUE) | v);
     }
     expand(simd, &mut a[..n], &mut tmp[..n], rounds_for(n));
     for (x, &e) in head.iter_mut().zip(a.iter()) {

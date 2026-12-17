@@ -5,18 +5,77 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ## [Unreleased]
 
+### Added
+
+- The tests and the known answers on targets other than x86 and AArch64, under QEMU (CI's job
+  `qemu`): `cargo test --release` on riscv64 and 32-bit Arm Linux (`riscv64gc-unknown-linux-musl`,
+  `armv7-unknown-linux-musleabihf`) in QEMU's user mode, the first 20 vectors of each file of
+  known answers among them, and on bare-metal 32-bit Arm (`thumbv6m-none-eabi` and
+  `thumbv7m-none-eabi` on QEMU's MPS2 board with a Cortex-M3, `thumbv7em-none-eabihf` on the one
+  with a Cortex-M4) the program of `tools/qemu` (not in the package), which checks the first 2
+  vectors of each of the thirty files, the second of `qruov1q7l10v740m100shake` signing with L of
+  rank below m, with the expanded keys of category 1. `QUADRIC_KAT_VECTORS` in the environment
+  limits `tests/kat.rs` to the first vectors of each file, and sets the program's count when it is
+  built.
+- The audit builds x86-64 for `core2`, `amdfam10`, `bdver2` and `sandybridge` too: 28 builds of x86
+  with and without `constant-time`. The builds for `amdfam10` and `sandybridge` keep to Intel's list
+  as the others do. Those for `core2` copy values of 80 to 136 bytes (the instance, keys and
+  signatures by value, signing's result) with `REP MOVSQ`, which the list does not hold, and those
+  for `bdver2` take XOP's compares, multiply-adds, shifts, `VPCMOV` and `VPPERM`, instructions of
+  AMD's Bulldozer family alone: the policy's new `processors` pins them in those builds alone,
+  counted per function with the other exceptions and not judged, and the README leaves the two
+  processors out of its claim.
+- The audit's self-test classifies the pins in their builds and out of them, and follows an i686
+  function that reads the program counter inline (`call` to the next instruction, `pop`, two
+  instructions, then the `add` of the table's offset into `esi`): its calls through a `lea` off the
+  table (R_386_GOTOFF) and through the table's entries (R_386_GOT32X) are allowed, and those through
+  an immediate that may equal a function's start and through an absolute one (R_386_32) are
+  findings. The audit reads relocatable objects, where an operand that names a symbol carries its
+  relocation whatever register holds the table, so it takes no immediate for a code address and
+  never meets R_386_RELATIVE, a relocation of linked files (quadric-uov's audit, which reads linked
+  executables, had to learn both, 2d0f828).
+
 ### Changed
 
-- The repository's lock takes side-channel-toolkit 0.2.3 (0.2.1 before), which quadric-uov and
-  quadric-mayo require and this crate's `^0.2.1` admits. The modules of it that this crate uses,
-  `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for `wipe`, which
-  now clears with `memset` and then an empty block of inline assembly that the compiler must take as
-  reading the bytes, where it made volatile writes of eight bytes (the optimization barriers behind
-  `ct` gained two items and changed no line). Cargo's hash of this crate covers its dependencies'
-  versions, and with 0.2.3 the compiler places the two copies of the aes crate's `map` (11 and 115
-  `vmovaps`) in neither x86-64-v3 build, so the x86 records (`tools/doit/exceptions.json`) no longer
-  count them. The records made in two directories, the second with its own Cargo home, are the same
-  bytes, and the AArch64 records did not change.
+- The requirement of side-channel-toolkit is 0.2.3 (0.2.1 before), the version of the repository's
+  lock, which quadric-uov 0.2.7 and quadric-mayo 0.2.7 require too. The modules of it that this
+  crate uses, `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for
+  `wipe`, which now clears with `memset` and then an empty block of inline assembly that the
+  compiler must take as reading the bytes, where it made volatile writes of eight bytes (the
+  optimization barriers behind `ct` gained two items and changed no line). Cargo's hash of this
+  crate covers its dependencies' versions, so the audit's records follow the lock with this
+  release's code (below).
+- On the targets other than x86, x86-64 and AArch64, `Field::reduce` and `Field::reduce_opaque`
+  take no product of 64 bits: they fold a value of 32 bits twice at c bits, c the largest multiple
+  of k up to 15 (2^c ≡ 1 modulo q = 2^k − 1), which leaves at most 32,771 (c = 15) or 16,399
+  (c = 14), then reduce as `reduce16` does, with a product of 32 bits. On 32-bit Arm the product of
+  64 bits was a long multiplication on secrets: `UMULL`, which ends early by the size of its
+  operands on the Cortex-M3 (table 3-1 of its technical reference manual, ARM 100165_0201), and
+  a call of `__aeabi_lmul` on ARMv6-M. x86, x86-64 and AArch64 compile as before. A unit test
+  checks the folds against the remainder on every target, and an ignored one on every input of 32
+  bits (`cargo test --release --lib fold_and_reduce16_on_every_input -- --ignored`).
+- The sums of the evaluation of key generation (`Emi::combine`) on x86 and x86-64 without AVX2 (and
+  on 32-bit x86, which has no AVX2 path) are SSE2 code of this crate's (`emi::sse2::combine`, as
+  `combine_pair` was in 0.1.5), where the vectorizer chose the instructions of the portable code:
+  `EXTRQ` (SSE4a) for the count of a shift with `-C target-cpu=amdfam10`, and AVX's floating-point
+  `VANDPS` with `sandybridge` and `bdver2`. The portable module is no longer compiled for x86 with
+  SSE2, but with `--cfg quadric_qruov_backend="portable"`. On an AMD EPYC Milan against 0.1.7
+  (README, Performance) key generation takes 0.967 to 0.994 times its time on that path and 0.956 to
+  0.997 on i686, the expansion of the secret key 0.976 to 0.998, and the AVX2 path, whose code is
+  the same but for the placement of generic code, 0.988 to 1.013 in every operation, where
+  Cachegrind counts the same instructions as 0.1.7 for the key generation of qruov1q127l3v156m54,
+  the cells of 1.013 and 1.010.
+- `criterion`, the benchmark's, is a dev-dependency on x86, x86-64 and AArch64 only: its `alloca`
+  compiles C for the target, which the tests under QEMU (above) build without.
+- The x86 records (`tools/doit/exceptions.json`) take the eight builds of the four processors
+  (above), and in the twenty others lose `emi::portable::combine` and its divisions of lengths,
+  which no longer compile there. With this release's code the compiler places some generic code of
+  the standard library and of the `aes` and `hybrid-array` crates in other functions: the x86-64-v3
+  builds count the two copies of the aes crate's `map` (11 and 115 `vmovaps`) as 0.1.7's records
+  did, and core's constructors of `Zip` with their divisions of lengths move in the builds for
+  znver3, znver4, sapphirerapids and i686. Every count is of a class the README admits (moves,
+  zeroing idioms, divisions of public lengths). The records made in two directories, the second with
+  a Cargo home of another length, are the same bytes, and the AArch64 records did not change.
 
 ### Fixed
 
@@ -26,6 +85,25 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   into a register once in a landing pad of `emi::public_p3_with` and call it twice through that
   register, two findings (`indirect call`) that the audit now resolves. The code that the entry
   reaches is judged as before, and the self-test covers both cases.
+- On targets without a conditional select, the masks on secrets became branches: on
+  `thumbv6m-none-eabi` (Thumb-1) LLVM made the masked subtraction of q in `Field`'s reductions a
+  `BMI` or `BPL` on the sign of `r − q` (87 sites with `constant-time`, signing's differences and
+  canonical sign among them, and 12 in the echelon form), the selections of the sampler of secret
+  bytes branches on its masks and its counts (45 sites), and the last reduction of the portable
+  evaluation of key generation branches on the sign (64), and on `riscv64gc-unknown-linux-musl`
+  (no Zicond) that reduction a `BLTZ` (46 sites), rustc 1.100.1. The masks now pass optimization
+  barriers on the targets other than x86, x86-64 and AArch64 (`barrier::opaque_u32_other`, an empty
+  `asm!` on 32-bit Arm and RISC-V, `core::hint::black_box` elsewhere), and no branch, `IT` block or
+  conditional instruction on a secret is left in the builds of CI's job `qemu` (the README). x86,
+  x86-64 and AArch64 compile as before.
+- With `-C target-cpu` set to a processor with AVX but not AVX2 (`sandybridge`, `bdver2`) or with
+  SSE4a but not SSSE3 (`amdfam10`), LLVM vectorized loops on secrets with AVX's floating-point
+  logic (`VANDPS`, `VORPS`, `VSHUFPS`, a `VXORPS` that zeroes nothing) or with `EXTRQ`: the mask
+  and merge of the sampler of secret bytes, the check of an expanded secret key's coefficients and
+  the reduction of the echelon form. Barriers keep these loops scalar in those builds alone
+  (`barrier::KEEP_SCALAR`), and the comparisons of instances in the keys' `eq` and in
+  verification go through `Params::same`, out of line there and named in the audit's policy as a
+  function on public values. Every other build compiles as before.
 
 ## [0.1.7] - 2026-12-16
 

@@ -86,25 +86,29 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   instances, 3,000 in all. Every vector checks the SHA-256 of the public key, of the secret key
   and of the signature, the decoding of the signature and its verification. The tests replay the
   NIST AES-256 CTR DRBG (`tests/support/mod.rs`). The digests come from the package's KAT files
-  (`tools/kat/gen_kats.sh`, below).
+  (`tools/kat/gen_kats.sh`, below). `QUADRIC_KAT_VECTORS=n` in the environment checks the first n
+  vectors of each file only (the runs under QEMU, below).
 * **Refusals and round trips** (`tests/negative.rs`): every instance signs and verifies, every
   byte of a signature flipped three ways (for q = 127, 31 and 7), the negated signature −s (which
   satisfies the equations, so that only the check of the canonical form refuses it), a public key
   holding the value q or a set padding bit, another message, key or instance, encodings and random
   inputs of the wrong length, the round trips of the encodings, deterministic signing.
 * **The arithmetic** (unit tests): the reductions modulo q against the remainder for every input
-  below 2^16 and the inverses, products in F_q\[x\]/(f) against schoolbook multiplication and
-  division by f, the matrix Φ and the trace-like coefficient, the products in the ring with loops of
-  a known length against those, the dot products of every backend of the processor (NEON with and
-  without `UDOT` on AArch64, AVX2 and AVX-512 on x86-64, with and without VNNI, and the VNNI dot
-  product of verification, the portable code) against the integers for lengths around the vector
-  widths, the tiles of four rows by four of the portable code against the definition and those of
-  NEON with `UDOT` against them, the fused rejection sampling and dot products of verification on
-  AVX2 against the sampler and the dot product over the integers (every q, from no byte to reject
-  to every byte rejected, tails that run out) and the evaluation of verification from the streams
-  against the same from sampled coefficients, the packing (round trips and the refusal of q and of
-  padding bits), and
-  the key and signature sizes of every instance (Tables 4 and 17 of the specification).
+  below 2^16 and the inverses, the folds that the reduction of 32 bits takes on the targets other
+  than x86 and AArch64 (Side channels), on every target, for the 2^16 smallest and largest inputs,
+  each power of two and its neighbours and a stream of others (and on every input of 32 bits in an
+  ignored test, `cargo test --release --lib fold_and_reduce16_on_every_input -- --ignored`),
+  products in F_q\[x\]/(f) against schoolbook multiplication and division by f, the matrix Φ and the
+  trace-like coefficient, the products in the ring with loops of a known length against those, the
+  dot products of every backend of the processor (NEON with and without `UDOT` on AArch64, AVX2 and
+  AVX-512 on x86-64, with and without VNNI, and the VNNI dot product of verification, the portable
+  code) against the integers for lengths around the vector widths, the tiles of four rows by four of
+  the portable code against the definition and those of NEON with `UDOT` against them, the fused
+  rejection sampling and dot products of verification on AVX2 against the sampler and the dot
+  product over the integers (every q, from no byte to reject to every byte rejected, tails that run
+  out) and the evaluation of verification from the streams against the same from sampled
+  coefficients, the packing (round trips and the refusal of q and of padding bits), and the key and
+  signature sizes of every instance (Tables 4 and 17 of the specification).
 * **The constant-time pieces** (unit tests): the sampler of secret bytes against the branching
   one on streams that draw the rejected value often, and the linear solver against a Gaussian
   elimination with branches, on random systems of every rank from m down to m − ∆ − 2, consistent
@@ -187,7 +191,7 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   with AVX2: CI runs the tests with each, with and without `constant-time`, and the check under
   Memcheck.
 * **The instructions on secrets** (`tools/doit/audit.py`, Python's standard library, binutils'
-  `objdump`): the release builds of x86-64 for six target processors and of i686 for three, and of
+  `objdump`): the release builds of x86-64 for ten target processors and of i686 for three, and of
   x86-64 with one codegen unit and fat LTO, each with the default features and with
   `constant-time`, of a driver that calls every operation on secrets, disassembled, and every
   instruction of every function that is not known to see public values only checked against
@@ -212,6 +216,16 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   q = 7, and two tests of the expanded keys), and every week the unit tests, that program, the
   negative tests and the tests of the expanded keys in full, and the known answers but those of
   qruov5q7l10v1490m190shake, which take hours under the emulator.
+* **Targets other than x86 and AArch64, under QEMU** (`tools/qemu`): the unit tests, the
+  refusals, the expanded keys, the doctests and the first 20 vectors of each file of known answers
+  on riscv64 and 32-bit Arm Linux (`riscv64gc-unknown-linux-musl`,
+  `armv7-unknown-linux-musleabihf`) in QEMU's user mode, and the first two vectors of each of the
+  thirty files on bare-metal 32-bit Arm (`thumbv6m-none-eabi` and `thumbv7m-none-eabi` on QEMU's
+  MPS2 board with a Cortex-M3, `thumbv7em-none-eabihf` on the one with a Cortex-M4), signing with
+  the expanded keys of category 1 too, with and without `constant-time`, in CI: the folds, the
+  masks and the barriers that these targets take (Side channels), which run nowhere else. The
+  second vector of `qruov1q7l10v740m100shake` signs with L of rank below m (the kernel's path), and
+  17 signatures of the first 20 vectors of the six files of q = 7 do.
 * **The backend** (unit test): `Backend::selected` against the dispatch of the products,
   recomputed from the processor's features and the build's cfg, with each
   `--cfg quadric_qruov_backend` in CI, and against the standard library's detection where the
@@ -254,7 +268,10 @@ feature `constant-time`, nothing else that is secret decides a branch or a memor
   at a time on AVX2: `VPAND`, `VPCMPEQD` and masked selections), with the output of the sampler of
   the specification (checked against it).
 * **The arithmetic** reduces modulo q by multiplication (Barrett) or by folding the high bits (q =
-  2^k − 1), never by division. Products of the public matrices by secret vectors are F_q dot
+  2^k − 1), never by division. On the targets other than x86, x86-64 and AArch64 a value of 32 bits
+  is folded twice at c bits, c the largest multiple of k up to 15 (2^c ≡ 1 modulo q), before the
+  Barrett reduction of 16 bits, so that no product of 64 bits remains: on 32-bit Arm it would be a
+  long multiplication (below). Products of the public matrices by secret vectors are F_q dot
   products of the public rows with matrices formed from the secrets: `UDOT` on AArch64 processors
   with the dot-product instructions and `UMULL` with `UADALP` on the others, `VPMADDUBSW` with
   `VPMADDWD` on x86-64 processors with AVX2, the same on 512-bit registers with AVX-512 (or
@@ -418,26 +435,26 @@ rejection sampling of P1, P2 and verification's hash t, `VPERMB` and `PDEP` in t
 public key and the signature, and `BEXTR`, `BSR` and `LZCNT` in the detection of the processor's
 features and the constants of the field.
 
-The audit `tools/doit/audit.py` checks this in twenty release builds: x86-64 for six target
-processors (`-C target-cpu=x86-64`, the default, `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4` and
-`sapphirerapids`), i686 (`i686-unknown-linux-gnu`, which CI tests) for three (the default, `znver3`
-and `haswell`), and x86-64 for the default processor with one codegen unit and fat LTO, as many
-users build, each with the default features and with `constant-time` (Python's standard library and
-binutils' `objdump`, compile only, so any x86-64 Linux host with those two targets installed
-serves). What it builds is a driver, a crate of its own in `tools/doit/driver` that calls every
-operation of this crate on secrets with concrete types as a user's crate does (key generation and
-signing with a generator and with given randomness, expansion, encodings, clones, comparisons,
-wiping and drops of secret keys), so that the generic and `#[inline]` code that compiles into the
-caller is audited too. It disassembles the object code that cargo builds, never `--emit asm` (which
-compiles one codegen unit): every object of the rlibs of the driver, of this crate and of the
-dependencies whose code it compiles in (`keccak`, `shake`, `side-channel-toolkit`, `subtle`,
-`zeroize`), which must come from one compilation each, at the versions of the repository's
-`Cargo.lock`. The driver is a member of the repository's workspace, not a default one, so that it
-builds with that lock and Cargo hashes its path and this crate's relative to the workspace's root:
-the same builds in every directory. With LTO the Rust code is one object of a static library of
-the driver, and the audit reads every function that the driver's functions reach through the
-symbols that relocations name, up to the panics, the formatting and the detection of the processor
-of the standard library, as the builds without LTO stop at their calls into it. The
+The audit `tools/doit/audit.py` checks this in twenty-eight release builds: x86-64 for ten target
+processors (`-C target-cpu=x86-64`, the default, `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4`,
+`sapphirerapids`, `core2`, `amdfam10`, `bdver2` and `sandybridge`), i686 (`i686-unknown-linux-gnu`,
+which CI tests) for three (the default, `znver3` and `haswell`), and x86-64 for the default
+processor with one codegen unit and fat LTO, as many users build, each with the default features and
+with `constant-time` (Python's standard library and binutils' `objdump`, compile only, so any x86-64
+Linux host with those two targets installed serves). What it builds is a driver, a crate of its own
+in `tools/doit/driver` that calls every operation of this crate on secrets with concrete types as a
+user's crate does (key generation and signing with a generator and with given randomness, expansion,
+encodings, clones, comparisons, wiping and drops of secret keys), so that the generic and
+`#[inline]` code that compiles into the caller is audited too. It disassembles the object code that
+cargo builds, never `--emit asm` (which compiles one codegen unit): every object of the rlibs of the
+driver, of this crate and of the dependencies whose code it compiles in (`keccak`, `shake`,
+`side-channel-toolkit`, `subtle`, `zeroize`), which must come from one compilation each, at the
+versions of the repository's `Cargo.lock`. The driver is a member of the repository's workspace, not
+a default one, so that it builds with that lock and Cargo hashes its path and this crate's relative
+to the workspace's root: the same builds in every directory. With LTO the Rust code is one object of
+a static library of the driver, and the audit reads every function that the driver's functions reach
+through the symbols that relocations name, up to the panics, the formatting and the detection of the
+processor of the standard library, as the builds without LTO stop at their calls into it. The
 functions known to see public values only are named in `tools/doit/policy.json`, each group with its
 reason, by their whole names, and a function that the compiler merged with others (one body, several
 symbols) is public only if all its names are. Every instruction of every other function must be on
@@ -445,9 +462,9 @@ the list, a direct branch or call, a call or jump through the GOT's entry of a s
 register that holds the address of one (by the type of the relocation that put it there: a `mov`
 from the GOT or a `lea` of the symbol, not a load of its contents, the registers followed along the
 paths of the function, through moves and the slots of the stack, and in code that no known path
-reaches, a landing pad, along the paths from its start), a no-op (the check under Valgrind
-covers the conditions of the branches for the paths it can run, not those of AVX-512, whose loops
-are those of the AVX2 kernels), or one of these exceptions, counted per build and function:
+reaches, a landing pad, along the paths from its start), a no-op (the check under Valgrind covers
+the conditions of the branches for the paths it can run, not those of AVX-512, whose loops are those
+of the AVX2 kernels), or one of these exceptions, counted per build and function:
 
 * `DIV` on public lengths (the chunks of slices, V = v/ℓ and M = m/ℓ, the sizes of the transform's
   tables), each division read at its source line, and a call or tail call of compiler_builtins'
@@ -479,8 +496,8 @@ or jump to another function of the build checks that function again from a dirty
 conditional jump too, which LLVM can make of a tail call), and a call or jump out of the build in
 that state is a finding, but to the panics of the standard library, which never return, and to the C
 library's `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp`, counted with the exceptions (glibc
-chooses their code at run time). None is found or counted in the twenty builds. The barriers' `asm!`
-blocks are empty, so none of them puts legacy SSE into AVX code.
+chooses their code at run time). None is found or counted in the twenty-eight builds. The barriers'
+`asm!` blocks are empty, so none of them puts legacy SSE into AVX code.
 
 The list's names are XED's: its `MOVSD` is the string move, which objdump prints as `movs`, so the
 `movsd` of a listing is SSE2's scalar move of double precision (XED's `MOVSD_XMM`, which the list
@@ -491,7 +508,8 @@ of each instruction, which the audit reads, tell EVEX's `VPCMPB`, `VPCMPW`, `VPC
 with an immediate (map 0F3A, opcodes 3F and 1F), which objdump prints by their predicate as
 `vpcmpeqd` and its kin, from the listed `VPCMPEQB`, `VPCMPEQW`, `VPCMPEQD` (0F 74, 75, 76) and
 `VPCMPEQQ` (0F38 29): `VPCMPD` is not on the list, and bytes of none of these are a finding. None of
-these occurs in the twenty builds. In the two builds of i686 for its
+these occurs in the twenty-eight builds, but `REP_MOVSQ` in those for `core2` (below). In the two
+builds of i686 for its
 default processor (SSE2 without AVX) LLVM copies and zeroes memory 8 bytes at a time through an XMM
 register with `MOVSD`, in this crate's code and in the standard library's that compiles into it (the
 iterators' constructors, `Default` of arrays, `from_iter`), 564 loads and stores in 50 of the
@@ -541,7 +559,28 @@ the compiler vectorized the reductions of side-channel-toolkit's portable select
 the trace map's permutation (`VBLENDVPS`, `VMOVMSKPS`): the reductions on secrets pass the barriers
 too, which work on x86 as on x86-64, and the permutation is a table.
 
-So the twenty audited builds of x86 and the eight of AArch64 are clean, which says nothing of the
+Two of the ten processors take instructions of their own that the list does not hold, which the
+policy's `processors` pins in their builds alone: counted per function with the other exceptions and
+not judged, so that the audit still checks the rest of those builds and fails when these change, and
+the claims of this section leave `core2` and `bdver2` out. For `core2` (SSSE3 without SSE4.1) LLVM
+copies values of 80 to 136 bytes (the instance, keys and signatures by value with the pointers,
+lengths and capacities of their vectors, signing's result, the expander's state) by `REP MOVSQ` of a
+constant count, 41 copies in 29 functions in each build: the list holds `REP MOVSB`, `REP MOVSD` and
+`REP MOVSW`, and admitting it as a move would be a judgment of its own. For `bdver2` (AMD's
+processors with XOP, `bdver1` to `bdver4`) LLVM takes XOP's `VPPERM`, `VPMADCSWD`, `VPMACSDD`,
+`VPMACSWW`, `VPCOM`, `VPCMOV` and `VPSHL` for the compares, products and sums of the SSE2 and AVX2
+code and of the vectorized scalar code, 123 in 17 functions in each build, instructions of AMD
+alone. The builds for `amdfam10` (SSE4a without SSSE3) and `sandybridge` (AVX without AVX2) keep to
+the list as the others do: there LLVM took SSE4a's `EXTRQ` for the count of a vectorized shift and
+AVX's floating-point `VANDPS`, `VORPS`, `VSHUFPS` and a `VXORPS` that zeroes nothing for the
+vectorized logic on secrets, which barriers now keep scalar in those builds alone
+(`barrier::KEEP_SCALAR`, the identity elsewhere, where the builds compile as without it), with the
+evaluation of key generation in SSE2 code of this crate's, and the comparison of two instances out
+of line there (`Params::same`, a function on public values in the policy). The same barriers clear
+`bdver2`'s floating-point logic.
+
+So the twenty-eight audited builds of x86, but the pinned instructions of `core2` and `bdver2`, and
+the eight of AArch64 are clean, which says nothing of the
 builds the audit does not make: other feature sets (without `std` or `zeroize`, with `signature`),
 the builds without `std` with target features, the backends that `--cfg quadric_qruov_backend`
 forces (`portable`, whose products and transform on x86 are the compiler's choice), other profiles
@@ -550,12 +589,7 @@ the release profile with debug info or line tables: the audited builds have none
 default, and the builds with line tables that served to read the source lines of divisions and of
 `FMOV` were not audited), other target processors and target features (on AArch64 any `-C
 target-cpu`: the audit builds each target's default, the generic one of Linux and the M1 of macOS,
-and on x86-64 those of the list above: builds for `amdfam10` (SSE4a), `bdver2` (XOP, AVX without
-AVX2), `sandybridge` (AVX without AVX2) and `core2` (SSSE3 without SSE4.1), tried once, take
-instructions off the list on secrets, for `amdfam10` SSE4a's `EXTRQ` in 3 functions, for `bdver2`
-XOP's `VPMADCSWD`, `VPMACSDD`, `VPMACSWW`, `VPPERM`, `VPCMOV`, `VPCOM` and `VPSHL` and AVX's
-`VANDPS`, `VORPS`, `VSHUFPS` and a `VXORPS` that zeroes nothing in 23, for `sandybridge` those of
-AVX in 8, and for `core2` `rep movsq` (XED's REP_MOVSQ) in 29, and are not in the audit), the code
+and on x86-64 those of the list above), the code
 of the standard library that the crates call (the LTO builds read what the driver reaches, up to
 panics, formatting and the detection of the processor), other versions of rustc, other versions of
 the dependencies than `Cargo.lock`'s (a user's build resolves the newest compatible ones: `keccak`
@@ -564,6 +598,34 @@ this crate's own permutation and no secret reaches that crate), any operation on
 driver does not call (the traits of `signature` among them), the generator that a caller passes, and
 the code of the C library (`memcpy`, `memset`, `bcmp`), which the crate calls with secrets to move,
 wipe or compare them.
+
+The targets that run the tests under QEMU (`tools/qemu`) have no audit of their instructions, but
+the instructions whose time may depend on their operands were read in the builds that CI runs, with
+and without `constant-time`: the bare-metal programs for `thumbv6m-none-eabi`, `thumbv7m-none-eabi`
+and `thumbv7em-none-eabihf` and the known answers for `riscv64gc-unknown-linux-musl` and
+`armv7-unknown-linux-musleabihf` (rustc 1.100.1, built again with line tables, 2026-12-17), each
+instruction by its source line. Where the instruction set has no conditional select (Thumb-1 for
+ARMv6-M, RISC-V without Zicond) LLVM makes a select a branch, and on Thumb-2 an `IT` block, whose
+instructions the technical reference manuals of the Cortex-M3 and M4 give no timing for when their
+condition fails: it made the masked subtractions of q in the reductions, the selections of the
+sampler of secret bytes and the last reduction of the portable evaluation of key generation branches
+on `thumbv6m-none-eabi`, and the latter on riscv64 too. So the masks pass optimization barriers on
+these targets (`barrier::opaque_u32_other`), and no branch, `IT` block or conditional instruction of
+the library depends on a secret since: those left test lengths, indices, the round of the sampler,
+the dimensions of the instance and the declassified rank. No load takes its address from a secret. A
+`UDIV` takes 2 to 12 cycles by its operands on Cortex-M3 and Cortex-M4, and a `UMULL` 3 to 5 on
+Cortex-M3, which ends it early by the size of its operands, where `MUL` takes one cycle and `MLA`
+and `MLS` two (every multiplication one on Cortex-M4: table 3-1 of their technical reference
+manuals, ARM 100165_0201 and 100166_0001), a Cortex-M0 takes 1 or 32 cycles for every `MULS`, as the
+chip implements it (DDI 0432C, 1.4.1), and ARMv6-M has no division instruction: a division calls
+compiler-builtins' `__aeabi_uidiv` or `__aeabi_uidivmod`, which branch on their operands. RISC-V's
+Zkt includes multiplication but not division or remainder (Scalar Cryptography 1.0.1, 31.1.5.5.2).
+The library divides only the dimensions of the instance and lengths (V = v/ℓ and M = m/ℓ, the chunks
+of slices, the planes of the transform), its long multiplications on ARMv7-M multiply lengths and
+indices by the reciprocals of 3, 5, 7 and 10 (ℓ and the bits of a coefficient) and of 168 (the rate
+of SHAKE128, for the public seed), or compute sizes and bounds, `__aeabi_lmul` on ARMv6-M serves the
+sampler of public bytes and the bounds of lengths only, and riscv64's `divu` and `remu` divide the
+same lengths.
 
 The secrets are wiped on drop, the buffers of secret values being side-channel-toolkit's
 `SecretVec`, which also wipes the allocation a vector moves out of when it grows, and key generation
@@ -896,15 +958,42 @@ counts 0.742 to 0.937 times 0.1.6's instructions for key generation on the AVX2 
 with AES, 0.809 to 0.937 with SHAKE, all 30 instances, both builds, before the AES counters, which
 take off another 1.5 % for qruov1q127l3v156m54aes) and 0.940 to 0.995 for the expansion.
 
+Version 0.1.8 changes the code that x86 and x86-64 run in one place: the sums of the evaluation of
+key generation on processors without AVX2 and on i686 are SSE2 code of this crate's (Side channels).
+Elsewhere the change of the crate's code moves generic code between codegen units (a few
+instructions of the Keccak permutations, and the aes crate's VAES code, which never runs here, this
+crate's own AES code taking every processor with AES-NI), the AArch64 builds compile as 0.1.7's, and
+the other targets change only the forms of their reductions and masks. Against 0.1.7 from crates.io,
+with the driver above (the two in one program, alternated call by call, every function and block not
+reached by fallthrough aligned to 64 bytes on both sides, eight of the twelve instances of the
+earlier tables, the default features and `constant-time`, each side at the best of its medians over
+four layouts of the heap, rustc 1.100.1, 2026-12-17), and an A/A run of the same tree against a copy
+of itself under another name, 0.1.8 takes these times of 0.1.7's on the AMD EPYC Milan, the two
+builds together:
+
+| path | key generation | expansion of the secret key | signing | verification | A/A, every cell |
+|---|---|---|---|---|---|
+| AVX2 | 0.988 to 1.013 | 0.993 to 1.002 | 0.996 to 1.004 | 0.997 to 1.003 | 0.998 to 1.023 |
+| SSE2 (`--cfg quadric_qruov_backend="sse2"`) | 0.967 to 0.994 | 0.984 to 0.998 | 0.997 to 1.005 | 0.995 to 1.003 | 0.995 to 1.006 |
+| i686 with SSE2 | 0.956 to 0.997 | 0.976 to 0.997 | 0.997 to 1.001 | 0.993 to 1.005 | 0.995 to 1.007 |
+
+The machine was shared at a load average of 110 to 127 from other users, the runs on one core. The
+1.013 and 1.010 of AVX2 are key generation of qruov1q127l3v156m54aes and its SHAKE twin without
+`constant-time` (0.991 and 0.994 with it): Cachegrind counts the same instructions there, 31,775,051
+for a run of three key generations of the AES instance after one key generation and one signature
+against 0.1.7's 31,775,234 (the SHAKE instance and `constant-time` alike, and slightly fewer for
+signing and verification), so the difference is the placement of the code.
+
 The unit test `stack_wipe_covers_the_frames` (side-channel-toolkit's `stack_depth`, in a release
 build without `zeroize`) measured this version's stack on 2026-12-16, the most over all instances,
 the matrices being on the heap. On the Apple M4 key generation writes at most 4,080 bytes, signing
 4,688, the expansion of the secret key 3,696 and signing with it 2,512. On the AMD EPYC Milan of the
 tables above, with AVX2, key generation writes at most 13,504 bytes, the expansion 13,120, signing
-4,936 and signing with an expanded key 4,808. On the AMD EPYC 9B14, with AVX-512, they write 13,488,
-13,104, 4,920 and 4,752. On both, key generation holds on its stack the table of weights of the
-transform's AVX2 code, 8,832 bytes as declared (23 rows of 12 pairs of 256-bit registers). The test
-fails if a figure comes within 8 KiB of the 32 KiB wipe, which is 2.4 times the largest.
+4,936 and signing with an expanded key 4,808 (0.1.8: 13,408, 13,024, 4,936 and 4,808, 2026-12-17).
+On the AMD EPYC 9B14, with AVX-512, they write 13,488, 13,104, 4,920 and 4,752. On both, key
+generation holds on its stack the table of weights of the transform's AVX2 code, 8,832 bytes as
+declared (23 rows of 12 pairs of 256-bit registers). The test fails if a figure comes within 8 KiB
+of the 32 KiB wipe, which is 2.4 times the largest.
 
 ## License
 

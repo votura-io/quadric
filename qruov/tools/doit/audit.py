@@ -64,7 +64,10 @@ DIT's system register, any other being a finding) are counted per build and func
 match the exceptions file (`exceptions.json`, `exceptions-aarch64.json`) exactly: a change of any
 count, to zero included, is a finding, reviewed, then recorded again with `--record`. A masked form
 of those moves (`{k1}`, `{z}`) is a blend, not a plain move: a finding, unless the policy admits it
-for the function by name with its reason.
+for the function by name with its reason. The policy's `processors` pin, in the builds they name
+alone, instructions of those processors that the list does not hold (on x86 `core2`'s `REP MOVSQ`
+and `bdver2`'s XOP): counted as exceptions as the others, not judged, and the README leaves those
+processors out of its claim.
 
 Fails closed: the builds run in an environment without `CARGO_*` (but `CARGO_HOME`), `__CARGO*`,
 `RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC`, `RUSTDOC`, a rustc wrapper, `RUSTC_BOOTSTRAP` or
@@ -146,11 +149,26 @@ class Names:
 def load_policy(path):
     with open(path) as f:
         policy = json.load(f)
+    names = {b["name"] for b in policy["builds"]}
+    for e in policy.get("processors", {}).get("entries", []):
+        if not e["builds"] or not set(e["builds"]) <= names:
+            raise Abort("{}: processors: {} are not builds of the policy".format(
+                path, sorted(set(e["builds"]) - names) or "no builds"))
     for entry in (policy["public_functions"] + policy["required"] + policy["lto"]["boundary"] +
                   policy["counted"].get("moves", {}).get("masked", []) +
                   [e for k, e in policy.get("transitions", {}).items() if k != "about"]):
         entry["m"] = Names(entry)
     return policy
+
+
+def pinned_for(policy, build):
+    """The instructions that the policy's `processors` pin in `build` alone, as a `Names` of
+    mnemonics (exact and patterns), or None."""
+    entries = [e for e in policy.get("processors", {}).get("entries", []) if build in e["builds"]]
+    if not entries:
+        return None
+    return Names({"names": [m for e in entries for m in e.get("mnemonics", [])],
+                  "patterns": [r for e in entries for r in e.get("patterns", [])]})
 
 
 def scrubbed_env():
@@ -576,9 +594,10 @@ def track_x86(mn, ops, sym, rtype, regsym):
             regsym.pop(reg, None)
 
 
-def classify_x86(mn, ops, sym, rtype, regsym, listed, policy, ct, names):
+def classify_x86(mn, ops, sym, rtype, regsym, listed, policy, ct, names, pinned=None):
     """(kind, label): kind None for an allowed instruction, "count" for an exception that is
-    counted, "finding" for one that is not allowed."""
+    counted, "finding" for one that is not allowed. `pinned`: the instructions that the policy's
+    `processors` pin in this build (`pinned_for`)."""
     if mn in ("(bad)", "(unparsed)"):
         return "finding", mn
     base = ALIASES.get(mn, mn)
@@ -609,6 +628,8 @@ def classify_x86(mn, ops, sym, rtype, regsym, listed, policy, ct, names):
         return "count", "division {} {}".format(base, sym)  # a call or a tail call
     if base in listed:
         return None, None
+    if pinned is not None and pinned.match(base):
+        return "count", "processor " + base  # pinned in this build alone
     m = VPCMP_PSEUDO.match(base)
     if m:
         if ("vpcmp" + m.group(1)) in listed:
@@ -704,7 +725,7 @@ def track_a64(mn, ops, sym, rtype, regsym):
         regsym.pop("x" + r, None)
 
 
-def classify_a64(mn, ops, sym, rtype, regsym, listed, policy, ct, names):
+def classify_a64(mn, ops, sym, rtype, regsym, listed, policy, ct, names, pinned=None):
     if mn in ("(bad)", "(unparsed)"):
         return "finding", mn
     if A64_SVE.search(re.sub(r"<[^<>]*>", "", ops)):
@@ -1189,6 +1210,7 @@ def audit(args, arch, tool, listed, policy, exceptions):
         for features in feature_sets:
             label = b["name"] + ("/" + features if features else "/default")
             ct = "constant-time" in features.split(",")
+            pinned = pinned_for(policy, b["name"])
             lto = bool(b.get("lto"))
             tdir = os.path.join(args.target_dir, arch, label.replace("/", "-"))
             t0 = time.time()
@@ -1220,7 +1242,7 @@ def audit(args, arch, tool, listed, policy, exceptions):
                 states = register_states(f, arch, track)
                 for (mn, ops, sym, _, rtype), regsym in zip(f.insns, states):
                     kind, what = classify(mn, ops, sym, rtype, regsym, listed, policy, ct,
-                                          f.names)
+                                          f.names, pinned)
                     if kind == "finding":
                         bad[f.name][what] += 1
                         if len(seen[f.name]) < 3:
@@ -1401,6 +1423,38 @@ SELF_TEST_TRACK = """
  30a:\t31 c0 \txor    eax,eax
  30c:\teb f9 \tjmp    307 <v+0x7>
 """
+# i686 (position-independent): `w` reads the program counter inline (`call` to the next
+# instruction, `pop`) and adds the table's offset two instructions later, in `esi`, then calls
+# through a `lea` of a symbol off the table (R_386_GOTOFF, allowed), through the table's entry of a
+# symbol in memory and in a register (R_386_GOT32X, allowed), through an immediate that may equal a
+# function's start (a finding: no relocation names a symbol) and through an absolute immediate of
+# a symbol (R_386_32 on a `mov`, a finding: no position-independent build has one). The tool reads
+# relocatable objects, where every operand that names a symbol carries its relocation whatever
+# register holds the table: it needs no search for that register, never takes an immediate for an
+# address, and never sees R_386_RELATIVE, a relocation of linked files.
+SELF_TEST_TRACK_I686 = """
+00000100 <w>:
+ 100:\te8 00 00 00 00 \tcall   105 <w+0x5>
+ 105:\t5e \tpop    esi
+ 106:\t89 c1 \tmov    ecx,eax
+ 108:\t31 d2 \txor    edx,edx
+ 10a:\t81 c6 03 00 00 00 \tadd    esi,0x3
+\t\t\t10c: R_386_GOTPC\t_GLOBAL_OFFSET_TABLE_
+ 110:\t8d 86 00 00 00 00 \tlea    eax,[esi+0x0]
+\t\t\t112: R_386_GOTOFF\tfoo
+ 116:\tff d0 \tcall   eax
+ 118:\tff 96 00 00 00 00 \tcall   DWORD PTR [esi+0x0]
+\t\t\t11a: R_386_GOT32X\tbar
+ 11e:\t8b 86 00 00 00 00 \tmov    eax,DWORD PTR [esi+0x0]
+\t\t\t120: R_386_GOT32X\tbaz
+ 124:\tff d0 \tcall   eax
+ 126:\tb8 0d 5f 04 00 \tmov    eax,0x45f0d
+ 12b:\tff d0 \tcall   eax
+ 12d:\tb8 00 00 00 00 \tmov    eax,0x0
+\t\t\t12e: R_386_32\tqux
+ 132:\tff d0 \tcall   eax
+ 134:\tc3 \tret
+"""
 SELF_TEST_TRACK_A64 = """
 0000000000000000 <a>:
        0: \tadrp\tx8, 0x0 <a>
@@ -1475,6 +1529,27 @@ CLASSES_A64 = [
     ("bl", "0x0 <ltmp0>", "foo", "R_AARCH64_CALL26", (None, None)),
     ("fmov", "s1, w10", None, None, ("count", "fmov to vector")),
 ]
+# the pins of the policy's processors: each instruction in the build named, its class there
+CLASSES_X86_PINNED = [
+    ("core2", "rep_movsq", "", ("count", "processor rep_movsq")),
+    ("core2", "rep_stosq", "", ("finding", "rep_stosq")),
+    ("core2", "vpcomltw", "xmm0,xmm1,xmm2", ("finding", "vpcomltw")),
+    ("bdver2", "vpcomltw", "xmm0,xmm1,xmm2", ("count", "processor vpcomltw")),
+    ("bdver2", "vpcomnequb", "xmm0,xmm1,xmm2", ("count", "processor vpcomnequb")),
+    ("bdver2", "vpmacsdd", "xmm0,xmm1,xmm2,xmm0", ("count", "processor vpmacsdd")),
+    ("bdver2", "vpmadcswd", "xmm0,xmm1,xmm2,xmm0", ("count", "processor vpmadcswd")),
+    ("bdver2", "vpperm", "xmm0,xmm1,xmm2,xmm3", ("count", "processor vpperm")),
+    ("bdver2", "vpcmov", "xmm0,xmm1,xmm2,xmm3", ("count", "processor vpcmov")),
+    ("bdver2", "vpshlq", "xmm0,xmm1,xmm2", ("count", "processor vpshlq")),
+    ("bdver2", "rep_movsq", "", ("finding", "rep_movsq")),
+    ("bdver2", "extrq", "xmm0,0x10,0x0", ("finding", "extrq")),
+    ("bdver2", "vandps", "ymm0,ymm1,ymm2", ("finding", "vandps")),
+    ("bdver2", "vpaddw", "xmm0,xmm1,xmm2", (None, None)),
+    ("amdfam10", "extrq", "xmm0,0x10,0x0", ("finding", "extrq")),
+    ("sandybridge", "vorps", "ymm0,ymm1,ymm2", ("finding", "vorps")),
+    ("x86-64", "rep_movsq", "", ("finding", "rep_movsq")),
+    ("x86-64", "vpcomltw", "xmm0,xmm1,xmm2", ("finding", "vpcomltw")),
+]
 
 
 def classes_test():
@@ -1493,10 +1568,18 @@ def classes_test():
             got = classify(mn, ops, sym, rtype, {}, listed, policy, False, ["t"])
             if got != want:
                 wrong.append(("{} {} {}".format(mn, ops, sym or "").strip(), got, want))
+        if arch == "x86":
+            for build, mn, ops, want in CLASSES_X86_PINNED:
+                for ct in (False, True):
+                    got = classify(mn, ops, None, None, {}, listed, policy, ct, ["t"],
+                                   pinned_for(policy, build))
+                    if got != want:
+                        wrong.append(("{}: {} {}".format(build, mn, ops).strip(), got, want))
     # the registers along a function, with the types of the relocations
     for arch, listing, want in (
             ("x86", SELF_TEST_TRACK, ["indirect call", "indirect jmp through a table",
                                       "indirect call"]),
+            ("x86", SELF_TEST_TRACK_I686, ["indirect call", "indirect call"]),
             ("aarch64", SELF_TEST_TRACK_A64, ["indirect blr"])):
         listed = load_list(os.path.join(HERE, "intel-doit-list.txt" if arch == "x86"
                                         else "arm-dit-list.txt"), 500, "the list")

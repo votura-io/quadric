@@ -1,26 +1,39 @@
 //! Optimization barriers that keep the compiler from choosing, on secrets, instructions that are
 //! not on Intel's list of data-operand-independent-timing instructions: an empty `asm!` with the
 //! value in a register, which emits no instruction and touches no memory, but hides where the value
-//! came from. Most of them stand in every build. Two kinds stand only where the target's features
+//! came from. Most of them stand in every build. Three kinds stand only where the target's features
 //! (`-C target-cpu` included) call for them: those of the sampler of secret bytes, where the
-//! features go beyond the baseline of the target (`sample::TUNED`), and those of the sums of
+//! features go beyond the baseline of the target (`sample::TUNED`), those of the sums of
 //! `VPMADDWD` and of the products of the last bytes of the dot products, with the feature
-//! `constant-time` where VNNI is a target feature ([`FUSES`]).
+//! `constant-time` where VNNI is a target feature ([`FUSES`]), and those that keep loops scalar
+//! where the target's vector instructions of its own leave the list ([`KEEP_SCALAR`]).
 //!
 //! * [`opaque_u64`], [`opaque_u32`] and [`opaque_u8`] on the scalars of loops on secrets, which
 //!   LLVM would otherwise vectorize with instructions of its own choosing (`VPMINSD`, `VPERMT2B`,
 //!   `VXORPS`, or with VNNI among the target features `VPDPWSSD` from a multiplication and an
 //!   addition), and [`load_u8`] for loads that stay loads of one byte.
+//! * [`keep_scalar_u8`], [`keep_scalar_u16`] and [`keep_scalar_u32`], [`opaque_u8`] and
+//!   [`opaque_u32`] where [`KEEP_SCALAR`] holds and the identity elsewhere.
 //! * `madd128` (x86 and x86-64), `madd256` and `madd512` (x86-64), `VPMADDWD` with its sums
 //!   hidden, with the feature `constant-time` where VNNI is a target feature: LLVM fuses
 //!   `VPMADDWD` and the addition that follows into `VPDPWSSD` there. Without the feature the build
 //!   may use VNNI on secrets (see the crate's side channels).
 //! * `opaque256` on the masks of compares, which LLVM with AVX-512 VL among the target features
 //!   turns into compares into mask registers with other predicates (`VPCMPD`, not on the list).
+//! * [`opaque_u32_other`] and [`opaque_u16_other`] on the masks of selects on secrets (all ones or
+//!   zero, or a bit 0 or 1) on the targets other than x86, x86-64 and AArch64. Knowing a mask to
+//!   be one of two values, LLVM makes `x & mask` a select, and where the target has no conditional
+//!   select a branch on the mask: Thumb-1 (`thumbv6m-none-eabi`, `BMI` and `BPL` on the sign of
+//!   `r − q` in [`crate::field`]'s reductions) and RISC-V without Zicond
+//!   (`riscv64gc-unknown-linux-musl`, `BLTZ` in the portable evaluation of key generation), rustc
+//!   1.100.1. On Thumb-2 it makes it an `IT` block, whose timing Arm's technical reference manuals
+//!   of the Cortex-M3 and M4 do not give.
 //!
 //! The scalar ones work on x86 and x86-64 (on 32-bit x86 a 64-bit value passes as its two halves),
-//! and are the identity elsewhere, but [`opaque_u32_a64`], which works on AArch64 only. The vector
-//! ones exist on x86-64, the only target whose vector code uses them.
+//! and are the identity elsewhere, but [`opaque_u32_a64`], which works on AArch64 only, and the
+//! `_other` ones, an empty `asm!` on 32-bit Arm and RISC-V, `core::hint::black_box` on the other
+//! targets and the identity on x86, x86-64 and AArch64, whose builds compile as without them. The
+//! vector ones exist on x86-64, the only target whose vector code uses them.
 
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
@@ -40,6 +53,45 @@ pub(crate) const FUSES: bool = cfg!(feature = "constant-time")
         target_feature = "avx512vnni",
         target_feature = "avxvnni"
     ));
+
+/// Whether the loops of portable code keep scalar by the barriers [`keep_scalar_u8`],
+/// [`keep_scalar_u16`] and [`keep_scalar_u32`]: where the target has AVX but not AVX2
+/// (`-C target-cpu` set to Sandy Bridge, Ivy Bridge or AMD's Bulldozer family, `bdver1` to
+/// `bdver4`), whose 256-bit logic LLVM takes from AVX's floating-point instructions (`VANDPS`,
+/// `VORPS`, `VXORPS`, `VSHUFPS`), and where it has SSE4a but not SSSE3 (AMD's K10, `amdfam10`),
+/// whose `EXTRQ` LLVM takes to zero-extend the count of a shift or to pick bytes out of a vector.
+/// Intel's list holds none of them. Elsewhere the barriers are the identity, and the builds
+/// compile as without them: the audit's other builds find none of these instructions at their
+/// places.
+pub(crate) const KEEP_SCALAR: bool = cfg!(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    any(
+        all(target_feature = "avx", not(target_feature = "avx2")),
+        all(target_feature = "sse4a", not(target_feature = "ssse3"))
+    )
+));
+
+/// `x`, unknown to the compiler where [`KEEP_SCALAR`] holds.
+#[inline(always)]
+pub(crate) fn keep_scalar_u8(x: u8) -> u8 {
+    if KEEP_SCALAR { opaque_u8(x) } else { x }
+}
+
+/// `x`, unknown to the compiler where [`KEEP_SCALAR`] holds (in a register of 32 bits).
+#[inline(always)]
+pub(crate) fn keep_scalar_u16(x: u16) -> u16 {
+    if KEEP_SCALAR {
+        opaque_u32(u32::from(x)) as u16
+    } else {
+        x
+    }
+}
+
+/// `x`, unknown to the compiler where [`KEEP_SCALAR`] holds.
+#[inline(always)]
+pub(crate) fn keep_scalar_u32(x: u32) -> u32 {
+    if KEEP_SCALAR { opaque_u32(x) } else { x }
+}
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) use x86::{madd256, madd512, opaque256};
@@ -133,6 +185,47 @@ pub(crate) fn opaque_u32_a64(x: u32) -> u32 {
     {
         x
     }
+}
+
+/// `x` as is, unknown to the compiler on the targets other than x86, x86-64 and AArch64 (in a
+/// general-purpose register on 32-bit Arm and RISC-V, through `core::hint::black_box` on the
+/// others), the identity on these: for the masks of selects on secrets (module docs).
+#[inline(always)]
+pub(crate) fn opaque_u32_other(x: u32) -> u32 {
+    #[cfg(any(target_arch = "arm", target_arch = "riscv32", target_arch = "riscv64"))]
+    {
+        let mut x = x;
+        // SAFETY: an empty assembly block, the value in a register, no memory, no flags
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        x
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )))]
+    {
+        core::hint::black_box(x)
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    {
+        x
+    }
+}
+
+/// [`opaque_u32_other`] of a 16-bit value.
+#[inline(always)]
+pub(crate) fn opaque_u16_other(x: u16) -> u16 {
+    opaque_u32_other(u32::from(x)) as u16
 }
 
 /// `x` as is, unknown to the compiler.

@@ -553,7 +553,20 @@ impl Emi {
                 }
                 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
                 _ => neon::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full),
-                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+                #[cfg(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2",
+                    not(quadric_qruov_backend = "portable")
+                ))]
+                _ => sse2::combine(self, wr, batch, input, in_stride, o, full),
+                #[cfg(not(any(
+                    all(target_arch = "aarch64", target_feature = "neon"),
+                    all(
+                        any(target_arch = "x86_64", target_arch = "x86"),
+                        target_feature = "sse2",
+                        not(quadric_qruov_backend = "portable")
+                    )
+                )))]
                 _ => portable::combine(self, wr, cols, batch, input, in_stride, o, 0, n, full),
             }
         }
@@ -739,7 +752,14 @@ impl Emi {
     fn eval_groups(&self) -> Vec<EvalGroup> {
         let (ell, q) = (self.eval.len() / self.planes, self.q);
         let row = |p: usize| &self.eval[p * ell..][..ell];
-        let unit = |r: &[u8]| r.iter().filter(|&&x| x != 0).count() == 1;
+        // scalar where the count's vector code takes AVX's `VANDPS` or SSE4a's `EXTRQ`
+        // (`barrier::KEEP_SCALAR`)
+        let unit = |r: &[u8]| {
+            r.iter()
+                .filter(|&&x| crate::barrier::keep_scalar_u8(x) != 0)
+                .count()
+                == 1
+        };
         let mut groups = Vec::new();
         let mut p = 0;
         while p < self.planes {
@@ -974,9 +994,20 @@ mod neon {
     }
 }
 
-/// [`Emi::combine`] in portable code: the same sums and folds on 16 lanes, left to the compiler's
-/// vectorizer.
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+/// [`Emi::combine`] and [`Emi::combine_pair`] in portable code: the same sums and folds on 16
+/// lanes, left to the compiler's vectorizer. Not on x86 and x86-64 with SSE2, where the vectorizer
+/// chose instructions not on Intel's list for them on some processors (`INSERTQ`, `SHUFPS`,
+/// `VMOVW`, and for [`Emi::combine`] SSE4a's `EXTRQ` with `-C target-cpu=amdfam10` and AVX's
+/// floating-point `VANDPS` with `sandybridge` and `bdver2`): the module `sse2` there, but with
+/// `--cfg quadric_qruov_backend="portable"`, which the audit does not cover.
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2",
+        not(quadric_qruov_backend = "portable")
+    )
+)))]
 mod portable {
     use super::Emi;
 
@@ -1021,9 +1052,12 @@ mod portable {
                 if full {
                     fold(&mut acc);
                     for a in acc.iter_mut() {
-                        // q where the difference is negative (its top bit), then added back
+                        // q where the difference is negative (its top bit), then added back, the
+                        // mask unknown to the compiler (`barrier::opaque_u16_other`: RISC-V
+                        // without Zicond and Thumb-1 made the select a branch on the sign)
                         let d = a.wrapping_sub(q);
-                        *a = d.wrapping_add(q & 0u16.wrapping_sub(d >> 15));
+                        let negative = crate::barrier::opaque_u16_other(0u16.wrapping_sub(d >> 15));
+                        *a = d.wrapping_add(q & negative);
                     }
                 }
                 for (oe, &a) in oc.iter_mut().zip(&acc) {
@@ -1034,14 +1068,6 @@ mod portable {
     }
 
     /// [`super::Emi::combine_pair`] in portable code, the even and the odd sums on 16 lanes each.
-    /// Not on x86 and x86-64, where the vectorizer chose instructions not on Intel's list for it
-    /// (`INSERTQ`, `SHUFPS`, `VMOVW`): `super::sse2::combine_pair` there, but with
-    /// `--cfg quadric_qruov_backend="portable"`, which the audit does not cover.
-    #[cfg(not(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse2",
-        not(quadric_qruov_backend = "portable")
-    )))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine_pair(
         emi: &Emi,
@@ -1058,10 +1084,11 @@ mod portable {
                 *a = (*a & q) + (*a >> bits);
             }
         };
-        // q where the difference is negative (its top bit), then added back
+        // q where the difference is negative (its top bit), then added back, the mask unknown to
+        // the compiler as in `combine`
         let below_q = |a: u16| {
             let d = a.wrapping_sub(q);
-            d.wrapping_add(q & 0u16.wrapping_sub(d >> 15))
+            d.wrapping_add(q & crate::barrier::opaque_u16_other(0u16.wrapping_sub(d >> 15)))
         };
         for (k, (pc, mc)) in plus
             .as_chunks_mut::<16>()
@@ -1102,10 +1129,11 @@ mod portable {
     }
 }
 
-/// [`Emi::combine_pair`] on x86-64 without AVX2 and on 32-bit x86 with SSE2 (but with
-/// `--cfg quadric_qruov_backend="portable"`): the sums and the folds of the portable code on two
-/// registers of eight 16-bit lanes, by the SSE2 instructions named (`PUNPCKLBW`, `PUNPCKHBW`,
-/// `PMULLW`, `PADDW`, `PAND`, `PSRLW`, `PSUBW`, `PCMPGTW`, `PACKUSWB`), all on Intel's list.
+/// [`Emi::combine`] and [`Emi::combine_pair`] on x86-64 without AVX2 and on 32-bit x86 with SSE2
+/// (but with `--cfg quadric_qruov_backend="portable"`): the sums and the folds of the portable
+/// code on two registers of eight 16-bit lanes, by the SSE2 instructions named (`PUNPCKLBW`,
+/// `PUNPCKHBW`, `PMULLW`, `PADDW`, `PAND`, `PSRLW`, `PSUBW`, `PCMPGTW`, `PACKUSWB`), all on
+/// Intel's list, the count of the shifts put in a register by `MOVD`.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse2",
@@ -1126,6 +1154,64 @@ mod sse2 {
     };
 
     use super::Emi;
+
+    /// [`super::Emi::combine`] of one row `w` into `out` (its assertions made, n elements, a
+    /// multiple of 16): the sums in two registers, folded before each batch of products but the
+    /// first, then twice, and with `full` once more and reduced below q.
+    pub(super) fn combine(
+        emi: &Emi,
+        w: &[u8],
+        batch: usize,
+        input: &[u8],
+        in_stride: usize,
+        out: &mut [u8],
+        full: bool,
+    ) {
+        let n = out.len();
+        // SAFETY: SSE2, which the target has. Each load reads 16 bytes at c·in_stride + 16k with
+        // c below w.len() and 16k + 16 ≤ n, within `input` (the caller asserts its length), each
+        // store 16 bytes at 16k of `out` (n bytes, a multiple of 16).
+        unsafe {
+            let q = _mm_set1_epi16(emi.q as i16);
+            let shift = _mm_cvtsi32_si128(emi.bits as i32);
+            let zero = _mm_setzero_si128();
+            let fold = |a: __m128i| _mm_add_epi16(_mm_and_si128(a, q), _mm_srl_epi16(a, shift));
+            // q added back where the difference is negative (its top bit)
+            let below_q = |a: __m128i| {
+                let d = _mm_sub_epi16(a, q);
+                _mm_add_epi16(d, _mm_and_si128(q, _mm_cmpgt_epi16(zero, d)))
+            };
+            for k in 0..n / 16 {
+                let mut acc = [zero; 2];
+                let mut count = 0;
+                for (c, &wc) in w.iter().enumerate() {
+                    if count == batch {
+                        for a in acc.iter_mut() {
+                            *a = fold(*a);
+                        }
+                        count = 0;
+                    }
+                    let x = _mm_loadu_si128(input.as_ptr().add(c * in_stride + 16 * k).cast());
+                    let wv = _mm_set1_epi16(i16::from(wc));
+                    let lo = _mm_mullo_epi16(_mm_unpacklo_epi8(x, zero), wv);
+                    let hi = _mm_mullo_epi16(_mm_unpackhi_epi8(x, zero), wv);
+                    acc[0] = _mm_add_epi16(acc[0], lo);
+                    acc[1] = _mm_add_epi16(acc[1], hi);
+                    count += 1;
+                }
+                for a in acc.iter_mut() {
+                    *a = fold(fold(*a));
+                    if full {
+                        *a = below_q(fold(*a));
+                    }
+                }
+                _mm_storeu_si128(
+                    out.as_mut_ptr().add(16 * k).cast(),
+                    _mm_packus_epi16(acc[0], acc[1]),
+                );
+            }
+        }
+    }
 
     /// [`super::Emi::combine_pair`] (its assertions made): the even and the odd sums in two
     /// registers each.

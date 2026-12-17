@@ -554,7 +554,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [uov, mayo]
+        crate: [uov, mayo, qruov]
         target: [riscv64gc-unknown-linux-musl, armv7-unknown-linux-musleabihf, thumbv6m-none-eabi, thumbv7m-none-eabi, thumbv7em-none-eabihf]
         variant: [default, constant-time]
     env:
@@ -583,8 +583,9 @@ jobs:
       - name: the known answers under qemu-system-arm
         if: startsWith(matrix.target, 'thumb')
         env:
-          # the first 5 vectors of each file, read when the program is built
-          QUADRIC_KAT_VECTORS: "5"
+          # the first 5 vectors of each file (2 of quadric-qruov's thirty, within the timeout on
+          # thumbv6m-none-eabi), read when the program is built
+          QUADRIC_KAT_VECTORS: ${{ matrix.crate == 'qruov' && '2' || '5' }}
         run: |
           cargo clippy --locked -p quadric-${{ matrix.crate }}-qemu --target ${{ matrix.target }} ${{ matrix.variant == 'constant-time' && '--features constant-time,zeroize' || '' }} -- -D warnings
           cargo build --locked --release -p quadric-${{ matrix.crate }}-qemu --target ${{ matrix.target }} ${{ matrix.variant == 'constant-time' && '--features constant-time,zeroize' || '' }}

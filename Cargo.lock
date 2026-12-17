@@ -606,6 +606,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadric-qruov-qemu"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "cortex-m-rt",
+ "linked_list_allocator",
+ "quadric-qruov",
+ "rand_core",
+ "sha2",
+]
+
+[[package]]
 name = "quadric-uov"
 version = "0.2.7"
 dependencies = [

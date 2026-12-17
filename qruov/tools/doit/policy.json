@@ -32,6 +32,26 @@
    "cpu": "sapphirerapids"
   },
   {
+   "name": "core2",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "core2"
+  },
+  {
+   "name": "amdfam10",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "amdfam10"
+  },
+  {
+   "name": "bdver2",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "bdver2"
+  },
+  {
+   "name": "sandybridge",
+   "target": "x86_64-unknown-linux-gnu",
+   "cpu": "sandybridge"
+  },
+  {
    "name": "i686",
    "target": "i686-unknown-linux-gnu",
    "cpu": null
@@ -167,6 +187,36 @@
    ],
    "reason": "VNNI is not on the list. Builds without the feature constant-time use it on secrets by design (the user's decision of 2026-12-13): run-time selected kernels, and LLVM's fusion of VPMADDWD and an addition. With constant-time it is a finding anywhere."
   }
+ },
+ "processors": {
+  "about": "Instructions that the list does not hold, pinned in the builds named alone: counted per function as the exceptions above (a change of a count fails), not judged, and the README leaves those processors out of its claim (2026-12-17, as quadric-mayo's and quadric-uov's audits do). Every other instruction of these builds is audited as in the others.",
+  "entries": [
+   {
+    "builds": [
+     "core2"
+    ],
+    "mnemonics": [
+     "rep_movsq"
+    ],
+    "reason": "REP MOVSQ, which the list does not hold (it holds REP MOVSB, REP MOVSD and REP MOVSW): LLVM's copies of values of 80 bytes or more with -C target-cpu=core2, each by a constant count of quadwords (10 to 16 on 2026-12-17, 41 copies in 29 functions with the driver's in each build): the instance (Params, 104 bytes), keys and signatures by value with the pointers, lengths and capacities of their vectors, signing's result, the expander's state and iterators. Public values, but not one of the moves that the README admits."
+   },
+   {
+    "builds": [
+     "bdver2"
+    ],
+    "patterns": [
+     "vpcom(?:lt|le|gt|ge|eq|neq|false|true)?(?:b|w|d|q|ub|uw|ud|uq)",
+     "vpmacss?(?:ww|wd|dd|dql|dqh)",
+     "vpmadcss?wd",
+     "vpcmov",
+     "vpperm",
+     "vpsh[la][bwdq]",
+     "vprot[bwdq]",
+     "vph(?:add|sub)u?(?:bw|bd|bq|wd|wq|dq)"
+    ],
+    "reason": "XOP's compares (VPCOM), multiply-adds (VPMACS, VPMADCS), shifts and rotates by vectors (VPSHL, VPSHA, VPROT), select (VPCMOV), permute (VPPERM) and horizontal sums (VPHADD, VPHSUB), instructions of AMD's Bulldozer family alone, which the list does not hold: LLVM takes them with -C target-cpu=bdver2 for the compares, the products and their sums of the SSE2 and AVX2 code and of the vectorized scalar code, on secrets."
+   }
+  ]
  },
  "jump_tables": {
   "names": [
@@ -325,9 +375,10 @@
     "<quadric_qruov::prg::PublicPrg>::fill",
     "aes::backends::soft::fixslice::aes128::encrypt::<u32>",
     "<quadric_qruov::qr::Expander>::new",
-    "<quadric_qruov::qr::Expander>::hold"
+    "<quadric_qruov::qr::Expander>::hold",
+    "<[u16; 88]>::try_map::<core::ops::try_trait::NeverShortCircuit<u64>, <core::ops::try_trait::NeverShortCircuit<u64>>::wrap_mut_1<u16, <u64 as aes::backends::soft::fixslice::word::Word>::broadcast>::{closure#0}>"
    ],
-   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere) and SHAKE128 (this crate's four-way Keccak, the groups of streams that the expansion holds, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
+   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere, whose fixsliced code holds a closure of its own with -C target-cpu=sandybridge) and SHAKE128 (this crate's four-way Keccak, the groups of streams that the expansion holds, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
   },
   {
    "names": [
@@ -357,6 +408,12 @@
     "quadric_qruov::sample::rounds_for"
    ],
    "reason": "The processor's features (BEXTR on the bits that std detected), the constants of the field and of the parameters (DIV, BSR, LZCNT on q and the dimensions), the rounds of the sampler's compaction (BSR, LZCNT on a length), the groups of the public EMI tables. Each is a function of its own, never inlined, so that this code stays out of the functions on secrets."
+  },
+  {
+   "names": [
+    "<quadric_qruov::params::Params>::same"
+   ],
+   "reason": "The comparison of two instances (Params::same, public constants) in the comparisons of keys and in verification: a function of its own in the builds with AVX but not AVX2 or with SSE4a but not SSSE3 (barrier::KEEP_SCALAR), sandybridge, bdver2 and amdfam10 here, where LLVM compares the fields with AVX's VXORPS, not on the list, and inlined in every other build, which finds no such instruction there."
   },
   {
    "names": [

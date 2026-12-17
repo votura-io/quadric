@@ -15,8 +15,12 @@ pub(crate) struct Field {
     q: u32,
     /// k with q = 2^k − 1.
     bits: u32,
-    /// ⌊2^32/q⌋, for [`Field::reduce`].
+    /// ⌊2^32/q⌋, for [`Field::reduce`] on x86, x86-64 and AArch64.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
     m32: u64,
+    /// c, the width of the folds of [`Field::reduce`] on the other targets ([`fold_width`]).
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    fold: u32,
     /// ⌊2^16/q⌋, for [`Field::reduce16`].
     m16: u32,
     ell: usize,
@@ -40,7 +44,14 @@ impl Field {
         Self {
             q,
             bits: params.q_bits(),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
             m32: (1u64 << 32) / q as u64,
+            #[cfg(not(any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "aarch64"
+            )))]
+            fold: fold_width(params.q_bits()),
             m16: (1 << 16) / q,
             ell: params.ell(),
             fc: params.fc(),
@@ -115,26 +126,45 @@ impl Field {
         self.bits
     }
 
-    /// `x mod q` for any `x`. The quotient estimate `⌊x·⌊2^32/q⌋/2^32⌋` is ⌊x/q⌋ or one less, so
-    /// one masked subtraction ends below q.
+    /// `x mod q` for any `x`. On x86, x86-64 and AArch64 the quotient estimate
+    /// `⌊x·⌊2^32/q⌋/2^32⌋` is ⌊x/q⌋ or one less, so one masked subtraction ends below q: a
+    /// product into 64 bits, whose instructions the audits of `tools/doit` read there. Elsewhere
+    /// `fold_at`, then [`Field::reduce16`], with products of 32 bits alone: on 32-bit Arm the
+    /// 64-bit product is a long multiplication, `UMULL` (which ends early on the Cortex-M3) or a
+    /// call of `__aeabi_lmul` (ARMv6-M), whose time may depend on the operands.
     #[inline(always)]
     pub(crate) fn reduce(&self, x: u32) -> u8 {
-        let t = ((u64::from(x) * self.m32) >> 32) as u32;
-        Self::below_q(x - t * self.q, self.q)
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let t = ((u64::from(x) * self.m32) >> 32) as u32;
+            Self::below_q(x - t * self.q, self.q)
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            self.reduce16(fold_at(x, self.fold))
+        }
     }
 
     /// [`Field::reduce`] with its last step as side-channel-toolkit's constant-time comparison and
     /// selection, for scalar code on secrets (see [`Field::reduce16_opaque`]). Its input and its
     /// output pass optimization barriers ([`crate::barrier`], nothing off x86): on i686, where
     /// side-channel-toolkit's selection is portable code, the compiler vectorized four of these
-    /// with `SHUFPS`, not on Intel's list.
+    /// with `SHUFPS`, not on Intel's list. Off x86, x86-64 and AArch64 it folds as
+    /// [`Field::reduce`] does there, then reduces by [`Field::reduce16_opaque`].
     #[inline(always)]
     pub(crate) fn reduce_opaque(&self, x: u32) -> u8 {
-        let x = crate::barrier::opaque_u32(x);
-        let t = ((u64::from(x) * self.m32) >> 32) as u32;
-        let r = x - t * self.q;
-        let s = side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q));
-        crate::barrier::opaque_u8(s as u8)
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let x = crate::barrier::opaque_u32(x);
+            let t = ((u64::from(x) * self.m32) >> 32) as u32;
+            let r = x - t * self.q;
+            let s = side_channel_toolkit::ct::Mask::lt(r, self.q).select(r, r.wrapping_sub(self.q));
+            crate::barrier::opaque_u8(s as u8)
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            self.reduce16_opaque(fold_at(x, self.fold))
+        }
     }
 
     /// `x mod q` for `x < 2^16`, in 32-bit arithmetic (vectorizable).
@@ -164,23 +194,28 @@ impl Field {
 
     /// `x mod q` for `x < q²`, in 16-bit arithmetic that vectorizes eight lanes wide: q is the
     /// Mersenne number 2^k − 1, so two folds of the high bits onto the low ones leave at most
-    /// q + 1, and a masked subtraction ends below q.
+    /// q + 1, and a masked subtraction ends below q. Scalar where [`crate::barrier::KEEP_SCALAR`]
+    /// holds: the vectorized shifts by k took its count by SSE4a's `EXTRQ` with
+    /// `-C target-cpu=amdfam10` (in the elimination of signing). The mask passes
+    /// [`crate::barrier::opaque_u16_other`]: Thumb-1 made the subtraction a branch on its sign.
     #[inline(always)]
     pub(crate) fn reduce_small(&self, x: u16) -> u8 {
+        let x = crate::barrier::keep_scalar_u16(x);
         let (q, k) = (self.q as u16, self.bits);
         let y = (x & q) + (x >> k);
         let y = (y & q) + (y >> k);
         let d = y.wrapping_sub(q);
-        let keep = 0u16.wrapping_sub(d >> 15);
+        let keep = crate::barrier::opaque_u16_other(0u16.wrapping_sub(d >> 15));
         d.wrapping_add(q & keep) as u8
     }
 
-    /// `r mod q` for `r < 2q`, without a branch.
+    /// `r mod q` for `r < 2q`, without a branch: the mask passes
+    /// [`crate::barrier::opaque_u32_other`], without which Thumb-1 branched on the sign of `r − q`.
     #[inline(always)]
     fn below_q(r: u32, q: u32) -> u8 {
         let d = r.wrapping_sub(q);
         // all ones if r < q (d wrapped), zero otherwise
-        let keep = 0u32.wrapping_sub(d >> 31);
+        let keep = crate::barrier::opaque_u32_other(0u32.wrapping_sub(d >> 31));
         (d.wrapping_add(q & keep)) as u8
     }
 
@@ -411,6 +446,32 @@ pub(crate) fn splat<T: Copy, const N: usize>(x: T) -> [T; N] {
     core::hint::black_box([x; N])
 }
 
+/// c, the width of the folds of [`Field::reduce`] off x86, x86-64 and AArch64: the largest
+/// multiple of k up to 15, 15 for q = 7 and q = 31 (k = 3 and 5), 14 for q = 127 (k = 7).
+#[cfg(any(
+    test,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+const fn fold_width(k: u32) -> u32 {
+    k * (15 / k)
+}
+
+/// `x` folded twice at c bits, c a multiple of k ([`fold_width`]): q = 2^k − 1 divides 2^c − 1,
+/// so `(x >> c) + (x mod 2^c)` is congruent to x modulo q. The first fold leaves less than
+/// 2^(32−c) + 2^c, the second at most ⌊(2^(32−c) + 2^c − 1)/2^c⌋ + 2^c − 1, that is 32,771 for
+/// c = 15 and 16,399 for c = 14, below 2^16 as [`Field::reduce16`] takes it. Shifts, masks and
+/// additions on 32 bits.
+#[cfg(any(
+    test,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[inline(always)]
+fn fold_at(x: u32, c: u32) -> u32 {
+    let mask = (1 << c) - 1;
+    let y = (x >> c) + (x & mask);
+    (y >> c) + (y & mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +501,64 @@ mod tests {
                 } else {
                     assert_eq!(f.mul(a, inv), 1, "{a}⁻¹ mod {q}");
                 }
+            }
+        }
+    }
+
+    /// The inputs of [`fold_and_reduce16_are_reduce`]: the 2^16 smallest and the 2^16 largest,
+    /// each power of two and its neighbours, and 2^16 of a xorshift stream.
+    fn wide_inputs() -> impl Iterator<Item = u32> {
+        let mut state = 0x9e37_79b9u32;
+        let stream = core::iter::repeat_with(move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        });
+        (0..1u32 << 16)
+            .chain((0..1u32 << 16).map(|i| u32::MAX - i))
+            .chain((0..32).flat_map(|b| [(1u32 << b) - 1, 1 << b, (1u32 << b) + 1]))
+            .chain(stream.take(1 << 16))
+    }
+
+    /// The folds of [`Field::reduce`] off x86, x86-64 and AArch64 ([`fold_at`]), checked on every
+    /// target: below 2^16 and congruent to x, so that [`Field::reduce16`] then gives x mod q, as
+    /// `reduce` and `reduce_opaque` of this target do.
+    #[test]
+    fn fold_and_reduce16_are_reduce() {
+        for (_, f) in fields() {
+            let (q, k) = (f.q(), f.bits());
+            let c = fold_width(k);
+            assert!(
+                c.is_multiple_of(k) && c + k > 15 && c <= 15,
+                "c = {c} for q = {q}"
+            );
+            for x in wide_inputs() {
+                let y = fold_at(x, c);
+                assert!(y < 1 << 16, "fold of {x} at {c}: {y}");
+                assert_eq!(u32::from(f.reduce16(y)), x % q, "{x} mod {q}");
+                assert_eq!(u32::from(f.reduce(x)), x % q, "{x} mod {q}");
+                assert_eq!(u32::from(f.reduce_opaque(x)), x % q, "{x} mod {q}");
+            }
+        }
+    }
+
+    /// [`fold_and_reduce16_are_reduce`] on every input of 32 bits, for each q (about 13 billion
+    /// folds): `cargo test --release --lib fold_and_reduce16_on_every_input -- --ignored`.
+    #[test]
+    #[ignore = "every u32 for each q, a minute in release"]
+    fn fold_and_reduce16_on_every_input() {
+        for params in [
+            Params::QRUOV1_Q7_L10_AES,
+            Params::QRUOV1_Q31_L3_AES,
+            Params::QRUOV1_Q127_L3_AES,
+        ] {
+            let f = Field::new(&params);
+            let (q, c) = (f.q(), fold_width(f.bits()));
+            for x in 0..=u32::MAX {
+                let y = fold_at(x, c);
+                assert!(y < 1 << 16 && y % q == x % q, "{x} mod {q}: {y}");
+                assert_eq!(u32::from(f.reduce16(y)), x % q, "{x} mod {q}");
             }
         }
     }

@@ -1,9 +1,9 @@
 [workspace]
 # One crate per signature scheme, published as quadric-<scheme>, the drivers of quadric-mayo's and
 # quadric-qruov's instruction audits, members so that Cargo hashes their paths and their crates'
-# relative to this root (the same builds in every directory), and the programs of quadric-mayo's
-# and quadric-uov's known answers on bare-metal 32-bit Arm under QEMU, for the lock: members, but
-# not default ones.
+# relative to this root (the same builds in every directory), and the programs of quadric-mayo's,
+# quadric-qruov's and quadric-uov's known answers on bare-metal 32-bit Arm under QEMU, for the
+# lock: members, but not default ones.
 members = [
     "mayo",
     "mayo/tools/doit/driver",
@@ -11,6 +11,7 @@ members = [
     "mqom",
     "qruov",
     "qruov/tools/doit/driver",
+    "qruov/tools/qemu",
     "uov",
     "uov/tools/qemu",
 ]

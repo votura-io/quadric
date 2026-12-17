@@ -578,6 +578,35 @@ impl Params {
         self.salt_bytes() + packed_bytes(self.q_bits(), self.v + self.m)
     }
 
+    /// `self == other`, the comparison of two instances (public constants) in the comparisons of
+    /// keys and in verification. Never inlined where [`crate::barrier::KEEP_SCALAR`] holds, whose
+    /// builds compare the fields with AVX's floating-point `VXORPS`, not on Intel's list: there it
+    /// is a function of its own, which the policy of the instruction audit names as one on public
+    /// values. Always inlined elsewhere, as the `==` it stands for.
+    #[cfg_attr(
+        all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            any(
+                all(target_feature = "avx", not(target_feature = "avx2")),
+                all(target_feature = "sse4a", not(target_feature = "ssse3"))
+            )
+        ),
+        inline(never)
+    )]
+    #[cfg_attr(
+        not(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            any(
+                all(target_feature = "avx", not(target_feature = "avx2")),
+                all(target_feature = "sse4a", not(target_feature = "ssse3"))
+            )
+        )),
+        inline(always)
+    )]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self == other
+    }
+
     /// The bits of an element of F_q in the encodings, ⌈log2 q⌉. Never inlined, as
     /// [`crate::field::Field::new`].
     #[inline(never)]

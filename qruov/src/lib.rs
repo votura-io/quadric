@@ -466,7 +466,7 @@ impl PublicKey {
     /// s canonical and encoded without the value q, and `P(s)` equal to the hash of the message
     /// and the salt.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        sig.params == self.params && self.verify_encoding(msg, &sig.bytes)
+        sig.params.same(&self.params) && self.verify_encoding(msg, &sig.bytes)
     }
 
     /// [`PublicKey::verify`] of the encoding `ρ ‖ s` of a signature, read as one of this key's
@@ -599,7 +599,7 @@ impl ExpandedPublicKey {
 
     /// Verifies a signature of `msg` as [`PublicKey::verify`] does, with the stored matrices.
     pub fn verify(&self, msg: &[u8], sig: &Signature) -> bool {
-        sig.params == self.params && self.verify_encoding(msg, &sig.bytes)
+        sig.params.same(&self.params) && self.verify_encoding(msg, &sig.bytes)
     }
 
     /// [`ExpandedPublicKey::verify`] of the encoding `ρ ‖ s` of a signature.
@@ -764,7 +764,7 @@ impl PartialEq for SecretKey {
     /// Compares the instances, then the seeds without an early exit with the feature
     /// `constant-time`.
     fn eq(&self, other: &Self) -> bool {
-        if self.params != other.params {
+        if !self.params.same(&other.params) {
             return false;
         }
         #[cfg(feature = "constant-time")]
@@ -1013,7 +1013,7 @@ impl PartialEq for ExpandedSecretKey {
     /// Compares the instances, then the encodings without an early exit with the feature
     /// `constant-time`.
     fn eq(&self, other: &Self) -> bool {
-        if self.params != other.params {
+        if !self.params.same(&other.params) {
             return false;
         }
         #[cfg(feature = "constant-time")]
@@ -1049,8 +1049,10 @@ impl ExpandedSecretKey {
         check_length(bytes, params.expanded_sk_bytes())?;
         let q = params.q() as u8;
         let mut large = 0u8;
+        // scalar where AVX's floating-point logic would take the bytes 32 at a time
+        // (`barrier::KEEP_SCALAR`)
         for &x in &bytes[SEED_SK_BYTES + SEED_PK_BYTES..] {
-            large |= u8::from(x >= q);
+            large |= u8::from(barrier::keep_scalar_u8(x) >= q);
         }
         if large != 0 {
             return Err(Error::InvalidEncoding);
