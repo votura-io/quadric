@@ -11,13 +11,15 @@ explicit wipes of both forms of the secret key, its expansion, signing with each
 signer's randomness and from a generator, verification), once for each build, all with the
 dependencies of the workspace's `Cargo.lock`:
 
-- x86 (twenty builds): the target `x86_64-unknown-linux-gnu` with `-C target-cpu` set to `x86-64`,
-  `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4` and `sapphirerapids`, the target
-  `i686-unknown-linux-gnu` for its own CPU and with `-C target-cpu` set to `znver3` and `haswell`,
-  all in the release profile as cargo's default (16 codegen units, no LTO), and `x86-64-lto`: the
-  x86-64 target at its default CPU with one codegen unit and fat LTO, the configuration that many
-  users choose for speed, whose inlining across crates gives other code. Each with the default
-  features and with `constant-time`. Each build starts from an empty directory, as on AArch64.
+- x86 (28 builds): the target `x86_64-unknown-linux-gnu` with `-C target-cpu` set to `x86-64`,
+  `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4`, `sapphirerapids`, `amdfam10`, `sandybridge`, `core2`
+  and `bdver2` (the last two with instructions of their own pinned and not judged, below), the
+  target `i686-unknown-linux-gnu` for its own CPU and with `-C target-cpu` set to `znver3` and
+  `haswell`, all in the release profile as cargo's default (16 codegen units, no LTO), and
+  `x86-64-lto`: the x86-64 target at its default CPU with one codegen unit and fat LTO, the
+  configuration that many users choose for speed, whose inlining across crates gives other code.
+  Each with the default features and with `constant-time`. Each build starts from an empty
+  directory, as on AArch64.
 - AArch64 (`--aarch64`, eight builds): the targets `aarch64-unknown-linux-gnu` and
   `aarch64-apple-darwin` at their default CPUs, each in the release profile and with one codegen
   unit and fat LTO (`aarch64-linux-lto`, `aarch64-apple-lto`), each with the default features and
@@ -42,7 +44,7 @@ aarch64-apple-darwin`) and binutils' `c++filt` for Rust's v0 names.
 
 From the repository's root:
 
-    python3 mayo/tools/doit/doit.py                  # the twenty x86 builds, one at a time
+    python3 mayo/tools/doit/doit.py                  # the 28 x86 builds, one at a time
     python3 mayo/tools/doit/doit.py --jobs 4         # four builds at a time
     python3 mayo/tools/doit/doit.py --builds znver4 znver4+constant-time --lines
     python3 mayo/tools/doit/doit.py --list           # and the functions it reads and leaves out
@@ -55,9 +57,9 @@ included), and with 2 if a build or a tool fails, if the rustc is not a stable r
 dependency does not come from the source that `Cargo.lock` names, if a build lacks one of the
 functions that it must read (`REQUIRED`, `A64_REQUIRED_ALL`, `A64_REQUIRED`), if it read none, if a
 label of an audited crate cannot be read (below), or if `allowed.json` cannot be read or written.
-From an empty target directory the twenty x86 builds took 117 s on cores 64 to 127 of a shared AMD
-EPYC Milan (load about 140, `--jobs 8`, the crates already downloaded, 2026-12-14), and the eight
-AArch64 builds 53 s there (cross-compiled: CI's `ubuntu-latest` can run them as they are, as can
+From an empty target directory the 28 x86 builds took 196 s on 16 cores of a shared AMD EPYC Milan
+(load about 110, `--jobs 4`, the crates already downloaded, 2026-12-16), and the eight AArch64
+builds 75 s there (cross-compiled: CI's `ubuntu-latest` can run them as they are, as can
 `ubuntu-24.04-arm`) and 59 s on a Google Cloud c4a (Neoverse V2, 8 vCPUs, `--jobs 4`, an earlier
 version).
 
@@ -75,12 +77,16 @@ wrappers), with `RUSTC` set to that `rustc` and no compiler wrapper, both over a
 `opt-level` 3, `codegen-units` 16, or 1 for the LTO builds, no LTO, or fat LTO for those, `panic`
 unwind, no debug information but with `--lines`, `strip` none, no debug assertions and overflow
 checks, not incremental), for the profile and for each crate that the audit reads, so that no config
-file and no override for a package changes it. The driver's copy of the workspace's `Cargo.lock` is
-pruned by `cargo metadata` to the packages that the driver uses, the one step without `--locked`:
-every entry left must be the workspace's (name, version, source and checksum), and every package of
-the driver's graph must come from the source that the lock names, the path packages being
-quadric-mayo and the driver only, so that a `[patch]` or a version from a config file stops the
-audit.
+file and no override for a package changes it. The driver is a member of the repository's workspace
+(not a default one) and is built where it is: `cargo metadata --locked` of its manifest must name
+the repository's root as the workspace's and the driver among its members, every package with a
+source must be the lock's (name, version, source and checksum) and every path package a member, so
+that a `[patch]` or a version from a config file stops the audit. Cargo hashes a member's path
+relative to the workspace's root, so the builds, and the records of `allowed.json`, are the same in
+every directory: until 0.2.6 the script built a copy of the driver as a workspace of its own, whose
+dependency on quadric-mayo by an absolute path went into the crate's metadata, the mechanism that
+made quadric-qruov's records follow the checkout's directory (mayo's happened to agree in two
+directories).
 
 ## What it reads
 
@@ -89,34 +95,46 @@ instantiated in it), those of the driver that the crate's code inlines into, and
 `side-channel-toolkit` and `zeroize`, which handle secrets for it, and of `shake`, `keccak` and
 `sponge-cursor`, which hash the secret seed on AArch64 (with the SHA-3 instructions where the target
 or the processor has them). Functions that hold public data only are left out by name, each with its
-reason (`PUBLIC` in the script): verification, public keys and signatures, the expansion of `P1` and
-`P2` from the public seed, `t` and `Λ` from the hash of the message and the salt, AES-128-CTR (whose
-keys and IVs are public), CPUID and the features of AArch64, and the driver's `main`, which reads
-its arguments and prints what `run` returns (`run`, never inlined, holds the operations). Every
-pattern matches a whole name, each alternative from its start to its end. Each build must read the
-functions that compute on secrets, each instance by its name (`REQUIRED`, `A64_REQUIRED_ALL`,
-`A64_REQUIRED`): signing for the four parameter sets, key generation, the expansion of a secret key,
-the portable products, right-hand side and linear system, the Keccak permutation, on x86-64 the GFNI
-and AVX2 products (those of key generation and of the expansion where a build for a CPU without GFNI
-keeps them), the AVX2 sums of the linear system, echelon form and solution, and on AArch64 the NEON
-products (with `EOR3`, and on Linux with two `EOR` too), echelon form and back substitution, as far
-as each is a function of its own in the build. With LTO the portable products, the right-hand side,
-the linear system's blocks and the columns of `O` are inlined into signing and key generation
-(`LTO_INLINED`), which the audit reads with them. On x86 (x86-64 and i686) SHAKE256 runs on the
-crate's own Keccak: the `shake` and `keccak` crates are not in those builds, so no secret reaches
-them there.
+reason (`PUBLIC` in the script): verification (its sums of bins included), public keys and
+signatures (the encoding of the public key from `P3` included), the expansion of `P1` and `P2` from
+the public seed (whole, and a piece at a time by key generation's reader of their rows of MAYO_1 and
+MAYO_2, `StreamRows`, whose methods are not inlined into the products, and the rows of a pass of
+`W`, `matrix::w_pass_rows`, these functions kept out of line so that no function on secrets holds
+them), `t` and `Λ` from the hash of the message and the salt, AES-128-CTR (whose keys and IVs are
+public, and the `aes` crate's key schedule, which it instantiates in core's `try_map`), CPUID and
+the features of AArch64, and the driver's `main`, which reads its arguments and prints what `run`
+returns (`run`, never inlined, holds the operations). Every pattern matches a whole name, each
+alternative from its start to its end. Each build must read the functions that compute on secrets,
+each instance by its name (`REQUIRED`, `A64_REQUIRED_ALL`, `A64_REQUIRED`): signing for the four
+parameter sets, key generation, the expansion of a secret key, the portable products, right-hand
+side and linear system, the Keccak permutation, on x86-64 the GFNI and AVX2 products (those of key
+generation and of the expansion where a build for a CPU without GFNI keeps them), the AVX2 sums of
+the linear system, echelon form and solution, and on AArch64 the NEON products (with `EOR3`, and on
+Linux with two `EOR` too), echelon form and back substitution, as far as each is a function of its
+own in the build. With LTO the portable products, the right-hand side, the linear system's blocks
+and the columns of `O` are inlined into signing and key generation (`LTO_INLINED`), which the audit
+reads with them. On x86 (x86-64 and i686) SHAKE256 runs on the crate's own Keccak: the `shake` and
+`keccak` crates are not in those builds, so no secret reaches them there.
 
 ## What it allows that the lists do not name
 
 On x86:
 
 - Control flow (`J*`, `JMP`, `CALL`, `RET`, `UD2`, `INT3`): its conditions are public by the crate's
-  design, which branches on no secret. A call through the GOT has a fixed target, which `objdump -R`
-  names. A jump or a call through a register or a table is allowed only in the functions of
-  `INDIRECT_ALLOWED`, pinned as `DIV` is (below): the jump tables of the matches on the parameter
-  set and on public dimensions, `memset`, `memcpy`, the comparison of bytes and the toolkit's wipe,
-  whose address LLVM holds in a register, and with LTO the calls through the formatter's `dyn Write`
-  in the `Debug` output, which names the parameter set and public data only. Anywhere else it is a
+  design, which branches on no secret. On x86-64 a call through the GOT has a fixed target, which
+  `objdump -R` names (`got_slots` resolves the RIP-relative form). On i686 no call through memory
+  is resolved (`call DWORD PTR [ebx+…]` is an indirect call, below), the C library is reached
+  through the PLT, direct calls that are not followed, and since every function is read by its name
+  and no address is followed, a function reached through an address relative to the GOT (or an
+  R_386_RELATIVE slot) is read if it belongs to an audited crate. A jump or a call through a
+  register or a table is allowed only in the functions of `INDIRECT_ALLOWED`, pinned as `DIV` is
+  (below): the jump tables of the matches on the parameter set and on public dimensions, key
+  generation's calls of the source of the rows of `P1` and `P2` through its table of methods
+  (`matrix::KeygenRows`, of which each parameter set has one kind, `StreamRows` for MAYO_1 and
+  MAYO_2 and `matrix::WholeRows` for MAYO_3 and MAYO_5), `memset`, `memcpy`, `subtle`'s
+  `black_box::<u8>` in the comparisons of secret keys and the toolkit's wipe, whose address LLVM
+  holds in a register, and with LTO the calls through the formatter's `dyn Write` in the `Debug`
+  output, which names the parameter set and public data only. Anywhere else it is a
   finding, and so is a byte that objdump cannot decode (`(bad)`), and any line of an audited
   function that the script does not read as an instruction (`unparsed`): a line of prefixes only, a
   pseudo-prefix other than those that name an encoding (objdump writes `{vex} vpdpwssd` for AVX-VNNI
@@ -128,7 +146,7 @@ On x86:
   encoding that LLVM picks by its execution domain (the list names `VMOVDQU` and `VMOVDQA`, their
   integer twins). A masked form (`{k1}` to `{k7}`, with or without `{z}`), which copies the lanes
   that a mask selects, is a finding unless its function is in `MASKED_ALLOWED` with a reason and its
-  sites are pinned in `allowed.json` as `DIV` is (none of the twenty builds has one, and the list is
+  sites are pinned in `allowed.json` as `DIV` is (none of the 28 builds has one, and the list is
   empty). The double-precision moves `MOVUPD`, `MOVAPD`, `VMOVUPD` and `VMOVAPD` are not on the list
   and are findings.
 - The memory forms of SSE2's scalar move `MOVSD` with an `XMM` operand (XED's `MOVSD_XMM`: the
@@ -137,7 +155,7 @@ On x86:
   lists: the same judgment as for `VMOVUPS`. LLVM loads and stores the 8-byte pieces of memory
   copies with them on i686 with SSE2 (and with `VMOVSD` where AVX is on), which no barrier or listed
   instruction can replace there. Each site is pinned per build and function in `allowed.json` as
-  `DIV` is (`movsd memory`): 1,119 in 45 functions of each i686 build for the target's own CPU, none
+  `DIV` is (`movsd memory`): 944 in 43 functions of each i686 build for the target's own CPU, none
   in the other builds. The register form `movsd xmm, xmm`, which merges the low half of one register
   into another, and SSE2's compare `CMPSD` (`CMPSD_XMM`) are findings. `--moves` counts all of these
   in each build.
@@ -146,7 +164,10 @@ On x86:
 - `DIV` (not `IDIV`), and the calls and tail calls (`JMP`) of compiler-builtins' divisions
   (`__udivdi3` and the like), and `BZHI`, in the functions of `DIV_ALLOWED` and `BZHI_ALLOWED` only:
   LLVM's arithmetic on lengths and iteration counts (chunks of rows, `32 / (m − row)`, the bounds of
-  slice iterators), each site read in the disassembly with `--lines` (2026-12-13).
+  slice iterators, the offsets of the rows of a piece of `P1`), each site read in the disassembly
+  with `--lines` (2026-12-13, the offsets 2026-12-16). TBM's `BEXTR` with an immediate, with which
+  `bdver2`'s builds mask the same counts (BMI2 is off there), is allowed in `BZHI_ALLOWED`'s
+  functions as `BZHI` is (2026-12-16).
   [`allowed.json`](allowed.json) pins how many of each the functions of each build hold, and any
   change, one site more or one fewer, a count that drops to zero included, fails until the sites are
   read again and the file is written anew (`--update-allowed`).
@@ -157,6 +178,16 @@ On x86:
   the upper halves from Skylake on. The same pattern cost time on AMD's Zen 3 too: the
   legacy-encoded SSE2 sums inlined into the AVX2 functions made key generation take up to 1.39 times
   as long on an EPYC Milan (the mechanism there not identified), and this rule finds it.
+- In the builds for `core2` and `bdver2` alone (`PROCESSOR_ALLOWED`), in any audited function,
+  pinned per function in `allowed.json` as `DIV` is and not judged: `REP MOVSQ` in `core2`'s, the
+  copies of values of 72 bytes or more (keys' seeds and encodings, the m-vectors of MAYO_5), which
+  Intel's list does not hold (it holds `REP MOVSB`, `REP MOVSD` and `REP MOVSW`), and in `bdver2`'s
+  XOP's compares, shifts by vectors, select and permute (`VPCOM*`, `VPSHL*`, `VPSHA*`, `VPCMOV`,
+  `VPPERM`) and SSE4a's `INSERTQ` and `EXTRQ`, instructions of AMD alone, in the AVX2 elimination
+  and the portable products (`INSERTQ`, which has no VEX form, is not counted as legacy SSE beside
+  256-bit code). The rest of these builds is audited as any other, so that a new kind of instruction
+  still fails, and the README leaves the two processors out of its claim. Admitting `REP MOVSQ` as
+  a move, or these instructions as data-independent, would be a judgment of its own.
 - The spellings of listed instructions under other names: `MOVABS` (`MOV` with a 64-bit immediate),
   `CMOVA`, `CMOVAE`, `CMOVE`, `CMOVNE` and the same `SET` forms (`CMOVNBE`, `CMOVNB`, `CMOVZ`,
   `CMOVNZ`), objdump's `VPCMPLTUB` and similar for `VPCMPUB` with an immediate, and its string
@@ -170,8 +201,8 @@ predicate 0 (`0F3A 3F` and `0F3A 1F`, `EVEX.W` choosing the wider) as `vpcmpeqb`
 names of `VPCMPEQB` to `VPCMPEQQ` (`0F 74` to `76` and `0F38 29`), and the list names `VPCMPEQD` but
 not `VPCMPD`: for these four mnemonics with a mask register as destination the script reads the
 opcode map, the opcode and `EVEX.W` in objdump's bytes and checks the instruction under the name of
-its encoding, and one whose bytes are none of these encodings is a finding. None of the twenty
-builds has a `LOCK` or such a compare in a function that the script reads (2026-12-14).
+its encoding, and one whose bytes are none of these encodings is a finding. None of the 28 builds
+has a `LOCK` or such a compare in a function that the script reads (2026-12-16).
 
 On AArch64 ([`arm-dit.txt`](arm-dit.txt) lists the instructions whose operational information in DDI
 0487 M.d, chapters C6 and C7, calls them data-independent-time instructions (B1.5.6, About
@@ -194,10 +225,14 @@ PSTATE.DIT), and their aliases, made from the manual's text):
   function's code (`.inst`, `.word` and the like) are findings (`unparsed`). The allowed sites:
   `FMOV (general)` of a pass index or a loop count into a vector register in the NEON kernels, of
   the rank test's flags (public, a retry shows it) and of the parameter set's `k` for the schedule
-  of the whip, `UDIV` of lengths, and with LTO `BR` and `BLR` in the `Debug` output as on x86. No
-  generic function of another crate is named for `FMOV`, as a pin there could not tell a new caller
-  with a secret: the NEON backend allocates its zeroed buffers with `neon::zeroed` (`alloc_zeroed`)
-  rather than `vec![e; n]`, whose `alloc::vec::from_elem` tests the element for zero through `FMOV`.
+  of the whip, `UDIV` of lengths, `BLR` of key generation's calls of the source of the rows of `P1`
+  and `P2` through its table of methods, and with LTO `BR` and `BLR` in the `Debug` output as on
+  x86. No generic function of another crate is named for `FMOV`, as a pin there could not tell a
+  new caller with a secret: the crate allocates its zeroed buffers of m-vectors with
+  `matrix::zeroed` (`alloc_zeroed`) rather than `vec![e; n]`, whose `alloc::vec::from_elem` tests
+  the element for zero through `FMOV`, and AES's key schedule (`prng::armv8::expand_key`, public
+  keys, whose `SubWord` takes `FMOV`) is not inlined, so that with LTO it stays among the public
+  functions.
 - The functions are read from their labels: a label may carry any suffix that LLVM appends
   (`.llvm.N`, `.cold.N`, `.specialized.N`), and a symbol's label before `.cfi_startproc` that the
   script cannot read as a v0 name stops the audit (exit 2) if it names an audited crate or stands in
@@ -209,10 +244,12 @@ PSTATE.DIT), and their aliases, made from the manual's text):
 Each finding names the function, the instruction and an example, and `--lines` builds with line
 tables and adds the source line of each (and of each allowed site). Change the code so that the
 secret takes listed instructions (`gf16::opaque` holds a value in a general register, where LLVM had
-vectorized a loop or fused a shift and a mask, the SSE2 kernels of `gf16::sse2` and the NEON kernels
-of `gf16::a64` are assembly, and on i686 without SSE2 the functions of `gf16::halves` work on 32-bit
-halves), or, for an instruction on public data only, add the function to `PUBLIC` or to the
-exceptions of its kind with the reason, after reading its disassembly.
+vectorized a loop or fused a shift and a mask, `gf16::opaque_avx1` does so where the target has AVX
+but not AVX2 and `gf16::opaque_tbm` where it has TBM, the identity elsewhere, the SSE2 kernels of
+`gf16::sse2` and the NEON kernels of `gf16::a64` are assembly, and on i686 without SSE2 the
+functions of `gf16::halves` work on 32-bit halves), or, for an instruction on public data only, add
+the function to `PUBLIC` or to the exceptions of its kind with the reason, after reading its
+disassembly.
 
 ## What it does not show
 
@@ -251,3 +288,12 @@ Valgrind (`tests/ctgrind.rs`). It does not read:
 
 A build of one's own needs its entry in `BUILDS` or `A64_BUILDS`, its functions in `REQUIRED` or
 `A64_REQUIRED`, and its sites in `allowed.json`.
+
+## At a release
+
+Cargo hashes the crate's version into its symbols' metadata, so a release's version moves the
+records of `allowed.json` (the sites of LLVM's choices can move with the names of the codegen
+units). On the release commit's own tree, before the tag: `--update-allowed` for x86 and for
+`--aarch64` in two checkouts in different directories with two Cargo homes, the two files compared
+byte for byte with each other and with the committed one, the sites of any change read with
+`--lines`, the file committed if it changed, then the plain audits, which must pass.

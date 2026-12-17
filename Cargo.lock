@@ -545,6 +545,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "quadric-mayo-doit-driver"
+version = "0.0.0"
+dependencies = [
+ "quadric-mayo",
+ "rand_core",
+ "zeroize",
+]
+
+[[package]]
+name = "quadric-mayo-qemu"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "cortex-m-rt",
+ "linked_list_allocator",
+ "quadric-mayo",
+ "rand_core",
+ "sha2",
+]
+
+[[package]]
 name = "quadric-mqom"
 version = "0.1.7"
 dependencies = [

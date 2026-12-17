@@ -7,7 +7,8 @@
 //! the NIST DRBG: the master generator gives the seeds and messages, and a generator seeded with
 //! the vector's seed gives the secret seed (one request of `sk_seed_bytes`) and the randomizer `R`
 //! (one request of `salt_bytes`). Every byte of every key and signature must agree, for the
-//! compact signer of the NIST API and for the expanded one.
+//! compact signer of the NIST API and for the expanded one. `QUADRIC_KAT_VECTORS` in the
+//! environment limits each file to its first vectors, for the emulated targets of `tools/qemu`.
 
 mod support;
 
@@ -17,12 +18,21 @@ use quadric_mayo::{
 use sha2::{Digest, Sha256};
 use support::{NistDrbg, kat_seeds_and_messages, parse_kat};
 
+/// The vectors of each file to check: all 100, or the first `QUADRIC_KAT_VECTORS` (1 to 100).
+fn count() -> usize {
+    std::env::var("QUADRIC_KAT_VECTORS").ok().map_or(100, |n| {
+        n.parse::<usize>()
+            .expect("QUADRIC_KAT_VECTORS")
+            .clamp(1, 100)
+    })
+}
+
 fn run(params: Params, file: &str, header: &str) {
     let (name, vectors) = parse_kat(file);
     assert_eq!(name, header);
     assert_eq!(vectors.len(), 100);
     let drawn = kat_seeds_and_messages();
-    for (vector, (seed, msg)) in vectors.iter().zip(&drawn) {
+    for (vector, (seed, msg)) in vectors.iter().zip(&drawn).take(count()) {
         let count = vector.count;
         assert_eq!(vector.seed, seed, "seed of vector {count}");
         assert_eq!(vector.mlen, msg.len());

@@ -145,6 +145,13 @@ impl Ctr {
         }
     }
 
+    /// Moves to block `block` of the stream: the next piece starts there, so that a reader of the
+    /// stream in pieces of its own (key generation's rows of `P1` and `P2`) need not read it in
+    /// order or in whole blocks.
+    pub(crate) fn seek(&mut self, block: usize) {
+        self.next = block;
+    }
+
     /// The next `out.len()` bytes of the stream.
     pub(crate) fn fill(&mut self, out: &mut [u8]) {
         // SAFETY: `fill_uninit` writes only initialized bytes, so `out` stays initialized.
@@ -356,8 +363,12 @@ mod armv8 {
 
     /// The key schedule of AES-128 (FIPS 197, section 5.2). `SubWord` is `AESE` with a zero round
     /// key on the word copied into the four columns, which `ShiftRows` then leaves in place, and
-    /// `RotWord` follows it, the two commuting.
+    /// `RotWord` follows it, the two commuting. Not inlined: it moves each word from a vector
+    /// register to a general one with `FMOV`, which DIT does not cover, on the key, the public
+    /// seed, and `tools/doit` reads this module as code of public data, which it could not tell
+    /// in key generation's own code, where fat LTO inlined it.
     #[target_feature(enable = "aes")]
+    #[inline(never)]
     pub(super) fn expand_key(key: &[u8; 16]) -> RoundKeys {
         const RCON: [u32; 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
         let mut w = [0u32; 44];

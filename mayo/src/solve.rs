@@ -201,7 +201,7 @@ not_sse2_ef! {
 )]
 pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: usize) {
     debug_assert_eq!(ncols.div_ceil(16), W);
-    let mut packed = wipe::Secret::new(vec![[0u64; W]; nrows]);
+    let mut packed = wipe::SecretVec::from_vec(crate::matrix::zeroed::<[u64; W]>(nrows));
     for (row, out) in a.chunks_exact(ncols).zip(packed.iter_mut()) {
         pack_row(row, out);
     }
@@ -210,7 +210,7 @@ pub(crate) fn echelon_form<const W: usize>(a: &mut [u8], nrows: usize, ncols: us
     // the pivot row times x, x² and x³, for its scaling
     let mut powers = [[0u64; W]; 4];
     // the masks of the elements of the rows in the pivot column, for the elimination
-    let mut factors = wipe::Secret::new(vec![Masks::default(); nrows]);
+    let mut factors = wipe::SecretVec::from_vec(vec![Masks::default(); nrows]);
     // the number of pivots found so far, secret
     let mut current = 0usize;
     for pivot_col in 0..ncols {
@@ -286,9 +286,11 @@ pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
     for (w, mask) in masks.iter_mut().enumerate().take(words) {
         let rw = gf16::opaque_x86(word_of_bytes(r, w));
         for (b, m) in mask.iter_mut().enumerate() {
-            // 0 or 1 a byte, times 255 without a multiplication: no carry crosses a byte
+            // 0 or 1 a byte, times 255 without a multiplication: no carry crosses a byte (the
+            // shifted bits through `gf16::opaque_other`, where LLVM made the two one
+            // multiplication by 255, on ARMv6-M a call of `__aeabi_lmul`)
             let bits = (rw >> b) & LOW_BITS;
-            *m = gf16::opaque_x86((bits << 8).wrapping_sub(bits));
+            *m = gf16::opaque_x86(gf16::opaque_other(bits << 8).wrapping_sub(bits));
         }
     }
     for (row, &yi) in a.chunks_exact_mut(ko + 1).zip(y) {
@@ -296,8 +298,10 @@ pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
         for (w, mask) in masks.iter().enumerate().take(words) {
             // through `gf16::opaque`, which keeps this loop scalar on x86
             let aw = gf16::opaque(word_of_bytes(&row[..ko], w));
-            // and each product on i686 (`gf16::opaque_x86`)
-            let product = |b: usize| gf16::opaque_x86((aw << b) & gf16::opaque_x86(mask[b]));
+            // and each product on i686 (`gf16::opaque_x86`) and with AVX but without AVX2
+            // (`gf16::opaque_avx1`, where LLVM took the four with `VXORPS` on 256 bits)
+            let keep = |x: u64| gf16::opaque_avx1(gf16::opaque_x86(x));
+            let product = |b: usize| keep((aw << b) & keep(mask[b]));
             sum ^= product(0) ^ product(1) ^ product(2) ^ product(3);
         }
         sum ^= sum >> 32;
@@ -305,7 +309,10 @@ pub(crate) fn subtract_a_times_r(a: &mut [u8], y: &[u8], r: &[u8], ko: usize) {
         sum ^= sum >> 8;
         // the sum has degree at most 6: x^4 = x + 1, x^5 = x^2 + x, x^6 = x^3 + x^2
         let top = gf16::opaque(sum & 0x70);
-        row[ko] = yi ^ ((sum ^ (top >> 4) ^ (top >> 3)) & 0xf) as u8;
+        let value = (sum ^ (top >> 4) ^ (top >> 3)) & 0xf;
+        // with `yi` through `gf16::opaque_avx1`: with AVX but without AVX2 LLVM made the case of
+        // no words (k·o = 0, which no parameter set has) `VXORPS` on 32 rows at a time
+        row[ko] = gf16::opaque_avx1(u64::from(yi) ^ value) as u8;
     }
     masks.as_flattened_mut().zeroize();
 }
@@ -359,10 +366,7 @@ pub(crate) fn sample_solution<const W: usize>(
         subtract_a_times_r(a, y, r, ko);
         echelon_form::<W>(a, m, cols);
     }
-    let mut full_rank = 0u8;
-    for &e in &a[(m - 1) * cols..][..ko] {
-        full_rank |= e;
-    }
+    let full_rank = gf16::or_bytes(&a[(m - 1) * cols..][..ko]);
     // whether an attempt fails is public: the reference marks it so as well
     if ctgrind::declassify(full_rank) == 0 {
         return false;
@@ -411,10 +415,7 @@ pub(crate) fn sample_solution_prepared<const W: usize>(
         Some(simd) => crate::avx2::echelon_form(simd, a, m, cols),
         None => echelon_form::<W>(a, m, cols),
     }
-    let mut full_rank = 0u8;
-    for &e in &a[(m - 1) * cols..][..ko] {
-        full_rank |= e;
-    }
+    let full_rank = gf16::or_bytes(&a[(m - 1) * cols..][..ko]);
     // whether an attempt fails is public: the reference marks it so as well
     if ctgrind::declassify(full_rank) == 0 {
         return false;
@@ -515,7 +516,7 @@ fn back_substitution_rows(a: &mut [u8], x: &mut [u8], m: usize, ko: usize) {
 fn back_substitution_columns(a: &[u8], x: &mut [u8], m: usize, ko: usize) {
     let cols = ko + 1;
     let mp = m.div_ceil(16) * 16;
-    let mut t = wipe::Secret::new(vec![0u8; cols * mp]);
+    let mut t = wipe::SecretVec::from_vec(vec![0u8; cols * mp]);
     for (r, row) in a.chunks_exact(cols).enumerate().take(m) {
         for (c, &e) in row.iter().enumerate() {
             t[c * mp + r] = e;

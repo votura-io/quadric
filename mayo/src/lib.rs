@@ -104,13 +104,13 @@
 //! and i686) and on the `shake` crate on other targets, with no table and no branch on the data in
 //! either.
 //!
-//! With the feature `constant-time`, key generation, the expansion of a secret key, signing and
-//! the comparison of secret keys run with DIT set where the processor has it
-//! ([`dit`](side_channel_toolkit::dit)), and secret keys compare without an early exit. Without
-//! the feature no guard sets DIT and the comparison stops at the first difference. Signing tries
-//! another counter exactly when a linear system has rank below `m`, which reveals the number of
-//! attempts, as in the reference. Verification takes only public inputs, and it indexes memory
-//! with the signature, as the reference does.
+//! With the feature `constant-time`, key generation, the expansion of a secret key, signing and the
+//! comparison of secret keys run with DIT set where the processor has it
+//! ([`dit`](side_channel_toolkit::dit)). Without the feature no guard sets DIT. Secret keys compare
+//! without an early exit in every build (`subtle`). Signing tries another counter exactly when a
+//! linear system has rank below `m`, which reveals the number of attempts, as in the reference.
+//! Verification takes only public inputs, and it indexes memory with the signature, as the
+//! reference does.
 //!
 //! The secrets of the keys (the seed, `O` and `L`) and the temporaries of key generation,
 //! expansion and signing are wiped on drop, and these operations overwrite the stack below their
@@ -394,7 +394,10 @@ fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
 
 /// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`. Where
 /// an m-vector is its limbs without padding (`MB = 8 L`, MAYO_1 and MAYO_2), the stream is written
-/// into the limbs in place, and otherwise unpacked ([`expand_p1_p2_unpacked`]).
+/// into the limbs in place, and otherwise unpacked ([`expand_p1_p2_unpacked`]). Not inlined, as
+/// [`expand_p12`]: its one caller is now signing with a compact key, into which LLVM inlined it,
+/// and `tools/doit` reads it with the functions of public data.
+#[inline(never)]
 fn expand_p1_p2<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],
@@ -420,6 +423,17 @@ fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],
 ) -> (Vec<u64>, Vec<u64>) {
+    let (p1, p2) = expand_p1_p2_vecs::<L, MB>(p, pk_seed);
+    (p1.into_flattened(), p2.into_flattened())
+}
+
+/// [`expand_p1_p2_unpacked`] as m-vectors, for key generation's whole `P1` and `P2`
+/// ([`matrix::WholeRows`]). Not inlined: `tools/doit` reads it with the functions of public data.
+#[inline(never)]
+fn expand_p1_p2_vecs<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (Vec<[u64; L]>, Vec<[u64; L]>) {
     let (n1, n2) = (triangle(p.v()), p.v() * p.o());
     let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
     let mut chunk = [[0u8; MB]; 16];
@@ -435,13 +449,16 @@ fn expand_p1_p2_unpacked<const L: usize, const MB: usize>(
         gf16::unpack_m_vecs_into::<L, MB>(b2, &mut p2);
         left -= count;
     }
-    (p1.into_flattened(), p2.into_flattened())
+    (p1, p2)
 }
 
 /// `P1 ‖ P2` as m-vectors of `L` limbs in one buffer, as an expanded public key holds them
-/// ([`P12`]): the stream in one pass, written into the limbs in place where an m-vector is its
-/// limbs without padding (`MB = 8 L`, MAYO_1 and MAYO_2), as MAYO-C's `expand_P1_P2` writes it,
-/// and otherwise read sixteen m-vectors at a time and unpacked as [`expand_p1_p2_unpacked`] does.
+/// ([`P12`]) and an expanded secret key before `P2` becomes `L` ([`P1Store::Limbs`]): the stream
+/// in one pass, written into the limbs in place where an m-vector is its limbs without padding
+/// (`MB = 8 L`, MAYO_1 and MAYO_2), as MAYO-C's `expand_P1_P2` writes it, and otherwise read
+/// sixteen m-vectors at a time and unpacked as [`expand_p1_p2_unpacked`] does. Not inlined into
+/// the expansion of a secret key: `tools/doit` reads it with the functions of public data.
+#[inline(never)]
 fn expand_p12<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],
@@ -465,6 +482,93 @@ fn expand_p12<const L: usize, const MB: usize>(
         left -= count;
     }
     p12.into_flattened()
+}
+
+/// The rows of `P1` and `P2` of [`matrix::KeygenRows`] from `AES-128-CTR(seed_pk, ·)`, the stream
+/// of the m-vectors of `P1 ‖ P2` one after the other, for MAYO_1 and MAYO_2, whose m-vectors are
+/// their limbs without padding (`MB = 8 L`, checked by [`StreamRows::new`]): each piece written
+/// into limbs in place from the block of the stream that holds its first byte, the limb of that
+/// block before it dropped, so that no piece needs the stream before it and key generation holds
+/// neither matrix whole. MAYO_3 and MAYO_5 take theirs whole ([`matrix::WholeRows`]).
+struct StreamRows<const L: usize, const MB: usize> {
+    v: usize,
+    o: usize,
+    ctr: prng::Ctr,
+    /// The last piece of `P1` in whole limbs, from the start of its first block.
+    limbs: Vec<u64>,
+}
+
+impl<const L: usize, const MB: usize> StreamRows<L, MB> {
+    fn new(p: &Params, pk_seed: &[u8; PK_SEED_BYTES]) -> Self {
+        assert!(MB == 8 * L, "the stream gives m-vectors without padding");
+        Self {
+            v: p.v(),
+            o: p.o(),
+            ctr: prng::Ctr::new(pk_seed, &[0u8; 16]),
+            limbs: Vec::new(),
+        }
+    }
+}
+
+// The methods of the stream are not inlined into the products, which take their rows: they read
+// the public stream only (`tools/doit` lists them with the functions of public data), and their
+// divisions of public sizes stay out of the products.
+//
+// SAFETY: `p2_rows` writes the stream into every byte of `w` with `Ctr::fill_uninit`, which writes
+// a value into each byte that it is given, and nothing else into `w` before or after it.
+unsafe impl<const L: usize, const MB: usize> matrix::KeygenRows<L> for StreamRows<L, MB> {
+    /// Never called: the backends read the m-vectors of MAYO_1 and MAYO_2, which have no padding,
+    /// in whole limbs ([`matrix::KeygenRows::p1_limbs`]).
+    #[inline(never)]
+    fn p1_packed(&mut self, _r0: usize, _r1: usize) -> &[u8] {
+        unreachable!("the rows of P1 without padding in whole limbs")
+    }
+
+    #[inline(never)]
+    fn p1_limbs(&mut self, r0: usize, r1: usize) -> &[[u64; L]] {
+        let first = matrix::row_start(self.v, r0);
+        let count = matrix::row_start(self.v, r1) - first;
+        // the stream goes into the limbs in place, from the block of the first byte, which starts
+        // 0 or 8 bytes (one limb) before it
+        let start = first * MB;
+        let skip = start % 16 / 8;
+        self.ctr.seek(start / 16);
+        self.limbs.clear();
+        self.ctr.fill_limbs(&mut self.limbs, skip + count * L);
+        mvecs::<L>(&self.limbs[skip..])
+    }
+
+    #[inline(never)]
+    fn p2_rows(&mut self, b0: usize, b1: usize, w: &mut [core::mem::MaybeUninit<[u64; L]>]) {
+        let (n1, o) = (triangle(self.v), self.o);
+        // the stream goes into `w` in place: `P1` and each row of `P2` of MAYO_1 and MAYO_2 are
+        // whole blocks of it (`triangle(v)·MB` and `o·MB` multiples of 16), so that the rows
+        // start a block
+        let start = (n1 + b0 * o) * MB;
+        assert!(
+            start.is_multiple_of(16) && w.len() == (b1 - b0) * o,
+            "rows of P2 from the start of a block"
+        );
+        // SAFETY: `w` is `8 L` bytes an m-vector, and `MaybeUninit<u8>` has alignment 1 and no
+        // invalid values.
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                w.as_mut_ptr().cast::<core::mem::MaybeUninit<u8>>(),
+                w.len() * 8 * L,
+            )
+        };
+        self.ctr.seek(start / 16);
+        self.ctr.fill_uninit(bytes);
+        if cfg!(target_endian = "big") {
+            for e in w.iter_mut() {
+                // SAFETY: the stream wrote every byte of the m-vector.
+                let e = unsafe { e.assume_init_mut() };
+                for limb in e.iter_mut() {
+                    *limb = u64::from_le(*limb);
+                }
+            }
+        }
+    }
 }
 
 /// The most elements of a target (`m`, MAYO_5's), for the buffers of verification on the stack.
@@ -609,46 +713,57 @@ fn keygen_core<
     seed: &[u8],
 ) -> PublicKey {
     let parts = expand_seed(p, seed);
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if MB < 8 * L
-        && let Some(simd) = avx2::detect()
-    {
-        // P1 stays packed, as MAYO-C's key generation reads it: only P2, which becomes
-        // P1 O + P2, goes into whole limbs
-        let (packed, p2) = expand_p1_packed_p2::<L, MB>(p, &parts.pk_seed);
-        let mut p2 = wipe::Secret::new(p2);
-        let p3 = x86_p3_upper::<L, R4, OP>(
-            simd,
-            p,
-            avx2::P1::Packed(&packed),
-            mvecs_mut::<L>(&mut p2),
-            &parts.o,
-        );
-        return public_key::<L, MB>(p, parts.pk_seed, &p3);
-    }
-    let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-    // P2 becomes P1 O + P2, which depends on O
-    let mut p2 = wipe::Secret::new(p2);
-    let portable = |p2: &mut [[u64; L]]| {
-        let om = wipe::Secret::new(matrix::masks(&parts.o));
-        matrix::p3_upper::<L, O>(p, mvecs::<L>(&p1), p2, &om)
+    // the public key's bytes first, below the matrices in the heap. Allocated after the products,
+    // which free `W` when they return, they took the start of the space that `W` left, between the
+    // freed `P1 ‖ P2` and the top of the heap, and the first expansion of a secret key after a key
+    // generation no longer fitted below them: with glibc's thresholds raised the heap grew by 368
+    // and 692 KiB for MAYO_3 and MAYO_5, where it did not grow in 0.2.6, whose `W` lived to the end
+    let p3_bytes = matrix::zeroed::<u8>(p.p3_bytes());
+    let p3 = if MB == 8 * L {
+        // MAYO_1 and MAYO_2: P1 and P2 from the stream a piece at a time ([`StreamRows`]), never
+        // whole, and `W = P1 O + P2`, which depends on O, a pass at a time
+        // ([`matrix::KeygenRows`]): their whole buffers made glibc's heap grow and shrink in every
+        // call
+        let mut rows = StreamRows::<L, MB>::new(p, &parts.pk_seed);
+        p3_of_rows::<L, O, R, R4, OP>(p, &mut rows, &parts.o)
+    } else {
+        // MAYO_3 and MAYO_5: P1 and P2 whole, as up to 0.2.6 ([`matrix::WholeRows`])
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if packed_layout(p) {
+            let (packed, p2) = expand_p1_packed_p2_vecs::<L, MB>(p, &parts.pk_seed);
+            let mut rows = matrix::WholeRows::new(p, &[], p2, Some(&packed));
+            let p3 = p3_of_rows::<L, O, R, R4, OP>(p, &mut rows, &parts.o);
+            return public_key::<L, MB>(p, parts.pk_seed, &p3, p3_bytes);
+        }
+        let (p1, p2) = expand_p1_p2_vecs::<L, MB>(p, &parts.pk_seed);
+        let mut rows = matrix::WholeRows::new(p, &p1, p2, None);
+        p3_of_rows::<L, O, R, R4, OP>(p, &mut rows, &parts.o)
+    };
+    public_key::<L, MB>(p, parts.pk_seed, &p3, p3_bytes)
+}
+
+/// `P3 = Upper(Oᵀ (P1 O + P2))` of key generation from the rows of `P1` and `P2` that `rows` gives,
+/// on the backend of the target and the processor.
+#[allow(unused_variables)]
+fn p3_of_rows<const L: usize, const O: usize, const R: usize, const R4: usize, const OP: usize>(
+    p: &Params,
+    rows: &mut dyn matrix::KeygenRows<L>,
+    o: &[u8],
+) -> Vec<[u64; L]> {
+    let portable = |rows: &mut dyn matrix::KeygenRows<L>| {
+        let om = wipe::SecretVec::from_vec(matrix::masks(o));
+        matrix::p3_upper::<L, O>(p, rows, &om)
     };
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
         not(quadric_mayo_backend = "portable")
     ))]
-    let p3 = neon::p3_upper::<L, R, OP>(p, mvecs::<L>(&p1), mvecs_mut::<L>(&mut p2), &parts.o);
+    return neon::p3_upper::<L, R, OP>(p, rows, o);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let p3 = match avx2::detect() {
-        Some(simd) => x86_p3_upper::<L, R4, OP>(
-            simd,
-            p,
-            avx2::P1::Limbs(mvecs::<L>(&p1)),
-            mvecs_mut::<L>(&mut p2),
-            &parts.o,
-        ),
-        None => portable(mvecs_mut::<L>(&mut p2)),
+    return match avx2::detect() {
+        Some(simd) => x86_p3_upper::<L, R4, OP>(simd, p, rows, o),
+        None => portable(rows),
     };
     #[cfg(not(any(
         all(
@@ -658,23 +773,21 @@ fn keygen_core<
         ),
         all(target_arch = "x86_64", target_feature = "sse2")
     )))]
-    let p3 = portable(mvecs_mut::<L>(&mut p2));
-    public_key::<L, MB>(p, parts.pk_seed, &p3)
+    portable(rows)
 }
 
 /// `P3` of key generation on x86-64 with AVX2: the products of the GFNI backend where the processor
-/// has GFNI and AVX-512, else those of AVX2. `p2` becomes `P1 O + P2`.
+/// has GFNI and AVX-512, else those of AVX2, from the rows of `P1` and `P2` that `rows` gives.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn x86_p3_upper<const L: usize, const R4: usize, const OP: usize>(
     simd: avx2::Avx2,
     p: &Params,
-    p1: avx2::P1<'_, L>,
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
     match gfni::detect() {
-        Some(gfni) => gfni::p3_upper::<L, R4, OP>(gfni, p, p1, p2, o),
-        None => avx2::p3_upper::<L, R4, OP>(simd, p, p1, p2, o),
+        Some(gfni) => gfni::p3_upper::<L, R4, OP>(gfni, p, rows, o),
+        None => avx2::p3_upper::<L, R4, OP>(simd, p, rows, o),
     }
 }
 
@@ -705,7 +818,7 @@ fn x86_sps<const L: usize, const R4: usize, const K: usize, const KP: usize>(
 ) -> Vec<[u64; L]> {
     match gfni::detect() {
         Some(gfni) => {
-            let mut sps = vec![[0u64; L]; K * K];
+            let mut sps = matrix::zeroed::<[u64; L]>(K * K);
             gfni::sps::<L, R4, K, KP>(gfni, p, p12, p3, s, lambda, &mut sps);
             sps
         }
@@ -713,13 +826,17 @@ fn x86_sps<const L: usize, const R4: usize, const K: usize, const KP: usize>(
     }
 }
 
-/// The compact public key `seed_pk ‖ P3` from the m-vectors of `P3`.
+/// The compact public key `seed_pk ‖ P3` from the m-vectors of `P3`, encoded into `p3_bytes`, the
+/// `p3_bytes` zero bytes that key generation allocates before its matrices. Not inlined into key
+/// generation: `tools/doit` reads it with the functions of public data.
+#[inline(never)]
 fn public_key<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: [u8; PK_SEED_BYTES],
     p3: &[[u64; L]],
+    mut p3_bytes: Vec<u8>,
 ) -> PublicKey {
-    let mut p3_bytes = vec![0u8; p.p3_bytes()];
+    assert!(p3_bytes.len() == p.p3_bytes(), "the bytes of P3");
     gf16::pack_m_vecs::<L, MB>(p3, &mut p3_bytes);
     // the public key, derived from the secret seed (ctgrind)
     ctgrind::public(&mut p3_bytes[..]);
@@ -764,16 +881,15 @@ impl Drop for SecretKey {
 impl ZeroizeOnDrop for SecretKey {}
 
 impl PartialEq for SecretKey {
-    /// Compares the seeds, without an early exit with the feature `constant-time`: only the
-    /// parameter sets, which are public, may end the comparison.
+    /// Compares the seeds without an early exit (`subtle`): only the parameter sets, which are
+    /// public, may end the comparison. With the feature `constant-time` under DIT on AArch64.
+    /// (Up to 0.2.6 the seeds were compared with an early exit without that feature, which with
+    /// `-C target-cpu` set to a processor with AVX but without AVX2 compiled to AVX's
+    /// floating-point logic, off Intel's list.)
     fn eq(&self, other: &Self) -> bool {
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
-        #[cfg(feature = "constant-time")]
         let same = bool::from(self.seed.ct_eq(&other.seed));
-        // without the feature `constant-time`, with an early exit
-        #[cfg(not(feature = "constant-time"))]
-        let same = self.seed == other.seed;
         self.params == other.params && same
     }
 }
@@ -869,29 +985,32 @@ impl SecretKey {
                 l: core::mem::take(&mut *l),
             };
         }
-        let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
-        // L = (P1 + P1ᵀ) O + P2, secret from here on
-        let mut l = wipe::Secret::new(p2);
+        // P1 ‖ P2 in one buffer (`P1Store::Limbs`), then L = (P1 + P1ᵀ) O + P2 over P2, secret
+        // from there on
+        let mut buf = wipe::Secret::new(expand_p12::<L, MB>(p, &parts.pk_seed));
+        let p1_len = triangle(p.v()) * L;
+        let (p1, l) = buf.split_at_mut(p1_len);
+        let p1 = &*p1;
         let portable = |l: &mut [[u64; L]]| {
-            let om = wipe::Secret::new(matrix::masks(&parts.o));
-            matrix::p1p1t_times_o::<L, O>(p, mvecs::<L>(&p1), &om, l);
+            let om = wipe::SecretVec::from_vec(matrix::masks(&parts.o));
+            matrix::p1p1t_times_o::<L, O>(p, mvecs::<L>(p1), &om, l);
         };
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
             not(quadric_mayo_backend = "portable")
         ))]
-        neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(&p1), &parts.o, mvecs_mut::<L>(&mut l));
+        neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(p1), &parts.o, mvecs_mut::<L>(l));
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         match avx2::detect() {
             Some(simd) => x86_p1p1t_times_o::<L, R4, OP>(
                 simd,
                 p,
-                avx2::P1::Limbs(mvecs::<L>(&p1)),
+                avx2::P1::Limbs(mvecs::<L>(p1)),
                 &parts.o,
-                mvecs_mut::<L>(&mut l),
+                mvecs_mut::<L>(l),
             ),
-            None => portable(mvecs_mut::<L>(&mut l)),
+            None => portable(mvecs_mut::<L>(l)),
         }
         #[cfg(not(any(
             all(
@@ -901,15 +1020,18 @@ impl SecretKey {
             ),
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
-        portable(mvecs_mut::<L>(&mut l));
+        portable(mvecs_mut::<L>(l));
         ExpandedSecretKey {
             params: *p,
             seed: self.seed,
             o_bytes: core::mem::take(&mut *parts.o_bytes),
             o_mats: o_matrices(p, &parts.o),
             o: core::mem::take(&mut *parts.o),
-            p1: P1Store::Limbs(p1),
-            l: core::mem::take(&mut *l),
+            p1: P1Store::Limbs {
+                buf: core::mem::take(&mut *buf),
+                p1_len,
+            },
+            l: Vec::new(),
         }
     }
 
@@ -971,7 +1093,9 @@ pub struct ExpandedSecretKey {
     seed: [u8; SK_SEED_BYTES_MAX],
     o_bytes: Vec<u8>,
     o: Vec<u8>,
+    /// `P1`, and `L` after it where `P1` is in whole limbs ([`P1Store::Limbs`]).
     p1: P1Store,
+    /// `L` where `P1` is packed (`P1Store::Packed`, on x86-64), else empty: [`Self::l`] reads it.
     l: Vec<u64>,
     /// Where the GFNI backend signs, the matrix of each element of `O` (`gfni::o_matrices`), which
     /// signing would otherwise make, and wipe, for each signature. Empty elsewhere. Wiped on drop.
@@ -1002,6 +1126,15 @@ impl ExpandedSecretKey {
     fn kept_o_mats(&self) -> Option<&[u64]> {
         (!self.o_mats.is_empty()).then_some(&self.o_mats[..])
     }
+
+    /// `L`, `v·o` m-vectors in whole limbs: after `P1` in [`P1Store::Limbs`]'s buffer, or apart.
+    fn l(&self) -> &[u64] {
+        match &self.p1 {
+            P1Store::Limbs { buf, p1_len } => &buf[*p1_len..],
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            P1Store::Packed(_) => &self.l,
+        }
+    }
 }
 
 impl Zeroize for ExpandedSecretKey {
@@ -1009,6 +1142,22 @@ impl Zeroize for ExpandedSecretKey {
         wipe::wipe(&mut self.seed);
         wipe::wipe_vec(&mut self.o_bytes);
         wipe::wipe_vec(&mut self.o);
+        // `L` alone where it follows `P1` in one buffer: `P1` is public, and wiping it too made the
+        // expansion of a secret key of MAYO_1, whose benchmark drops each key, take 1.09 times
+        // 0.2.6's time on an AMD EPYC Milan and 1.12 on an AMD EPYC 9B14 (toolkit 0.2.2)
+        match &mut self.p1 {
+            P1Store::Limbs { buf, p1_len } => {
+                let l = &mut buf[*p1_len..];
+                // SAFETY: the bytes of `l`, valid for writes of its length in bytes, and every byte
+                // value is a valid part of a `u64` (`u8` has alignment 1).
+                let bytes = unsafe {
+                    core::slice::from_raw_parts_mut(l.as_mut_ptr().cast::<u8>(), 8 * l.len())
+                };
+                wipe::wipe(bytes);
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            P1Store::Packed(_) => {}
+        }
         wipe::wipe_vec(&mut self.l);
         wipe::wipe_vec(&mut self.o_mats);
     }
@@ -1027,22 +1176,18 @@ impl ZeroizeOnDrop for ExpandedSecretKey {}
 
 impl PartialEq for ExpandedSecretKey {
     /// Compares every component, as a decoded key need not be the expansion of its seed, without
-    /// an early exit in the secret ones with the feature `constant-time`.
+    /// an early exit in the secret ones (`subtle`), as [`SecretKey`]'s comparison.
     fn eq(&self, other: &Self) -> bool {
         if self.params != other.params || self.p1 != other.p1 {
             return false;
         }
         #[cfg(feature = "constant-time")]
         let _dit = side_channel_toolkit::dit::DitGuard::new();
-        #[cfg(feature = "constant-time")]
-        let same = bool::from(
+        bool::from(
             self.seed.ct_eq(&other.seed)
                 & self.o_bytes.ct_eq(&other.o_bytes)
-                & self.l.ct_eq(&other.l),
-        );
-        #[cfg(not(feature = "constant-time"))]
-        let same = self.seed == other.seed && self.o_bytes == other.o_bytes && self.l == other.l;
-        same
+                & self.l().ct_eq(other.l()),
+        )
     }
 }
 
@@ -1066,27 +1211,34 @@ impl ExpandedSecretKey {
         seed[..seed_bytes.len()].copy_from_slice(seed_bytes);
         let mut o = vec![0u8; p.v() * p.o()];
         gf16::decode(o_bytes, &mut o);
-        let mut l = vec![0u64; p.v() * p.o() * mvl];
-        let p1 = with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-            gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(&mut l));
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            if packed_layout(p) {
+        // `P1 ‖ L` in whole limbs in one buffer, as the expansion makes it, or `P1` packed and `L`
+        // apart where the expansion keeps `P1` packed
+        let limbs = || {
+            let p1_len = triangle(p.v()) * mvl;
+            let mut buf = vec![0u64; p1_len + p.v() * p.o() * mvl];
+            with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+                let (p1, l) = buf.split_at_mut(p1_len);
+                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(p1));
+                gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(l));
+            });
+            (P1Store::Limbs { buf, p1_len }, Vec::new())
+        };
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let (p1, l) = if packed_layout(p) {
+            let mut l = vec![0u64; p.v() * p.o() * mvl];
+            let packed = with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+                gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(&mut l));
                 let mut packed = Vec::with_capacity(p1_bytes.len() + avx2::packed_slack::<L>(MB));
                 packed.extend_from_slice(p1_bytes);
                 packed.resize(p1_bytes.len() + avx2::packed_slack::<L>(MB), 0);
-                P1Store::Packed(packed)
-            } else {
-                let mut p1 = vec![0u64; triangle(p.v()) * mvl];
-                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
-                P1Store::Limbs(p1)
-            }
-            #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            {
-                let mut p1 = vec![0u64; triangle(p.v()) * mvl];
-                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(&mut p1));
-                P1Store::Limbs(p1)
-            }
-        });
+                packed
+            });
+            (P1Store::Packed(packed), l)
+        } else {
+            limbs()
+        };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        let (p1, l) = limbs();
         Ok(Self {
             params: *p,
             seed,
@@ -1109,11 +1261,13 @@ impl ExpandedSecretKey {
         o_bytes.copy_from_slice(&self.o_bytes);
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
             match &self.p1 {
-                P1Store::Limbs(limbs) => gf16::pack_m_vecs::<L, MB>(mvecs::<L>(limbs), p1),
+                P1Store::Limbs { buf, p1_len } => {
+                    gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&buf[..*p1_len]), p1);
+                }
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 P1Store::Packed(packed) => p1.copy_from_slice(&packed[..p1.len()]),
             }
-            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&self.l), l);
+            gf16::pack_m_vecs::<L, MB>(mvecs::<L>(self.l()), l);
         });
         out
     }
@@ -1174,7 +1328,7 @@ impl ExpandedSecretKey {
             K = k, O = o, R = m_vec_regs, R4 = m_vec_regs32, KP = k_pairs, OP = o_pairs,
         ] => {
             let p1 = self.p1.view();
-            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, self.kept_o_mats(), p1, &self.l, true, msg, r)
+            sign_core::<L, MB, VL, W, K, O, R, R4, KP, OP>(p, self.seed(), &self.o, self.kept_o_mats(), p1, self.l(), true, msg, r)
         })
     }
 }
@@ -1219,8 +1373,8 @@ enum SignProducts<'a, const K: usize, const O: usize, const KP: usize, const OP:
     )]
     /// The masks of `O`, and of `V` in the order of `Vᵀ` ([`matrix::masks_transposed`]).
     Portable {
-        om: wipe::Secret<Vec<gf16::Masks>>,
-        vt: wipe::Secret<Vec<gf16::Masks>>,
+        om: wipe::SecretVec<gf16::Masks>,
+        vt: wipe::SecretVec<gf16::Masks>,
         /// The lifetime of the matrices of `O` that the GFNI state borrows, for every target.
         kept: core::marker::PhantomData<&'a [u64]>,
     },
@@ -1261,8 +1415,8 @@ impl<'a, const K: usize, const O: usize, const KP: usize, const OP: usize>
             };
         }
         Self::Portable {
-            om: wipe::Secret::new(matrix::masks(o)),
-            vt: wipe::Secret::new(vec![gf16::Masks::default(); p.k() * p.v()]),
+            om: wipe::SecretVec::from_vec(matrix::masks(o)),
+            vt: wipe::SecretVec::from_vec(vec![gf16::Masks::default(); p.k() * p.v()]),
             kept: core::marker::PhantomData,
         }
     }
@@ -1647,20 +1801,42 @@ impl P12 {
 }
 
 /// `P1` of an expanded secret key, as the products of signing on this processor read it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 enum P1Store {
-    /// Each m-vector in `L` whole limbs, its padding zero.
-    Limbs(Vec<u64>),
+    /// `P1 ‖ L`, each m-vector in `L` whole limbs, its padding zero, `P1` the first `p1_len` limbs:
+    /// one allocation, which for MAYO_1 (155,200 bytes) glibc's default `malloc` serves first by
+    /// `mmap` and then from the heap with its thresholds raised above it, where `P1` alone
+    /// (129,600 bytes, just under the 128 KiB threshold of `mmap`) and `L` made the heap grow and
+    /// shrink in every expansion that a key generation did not precede.
+    Limbs { buf: Vec<u64>, p1_len: usize },
     /// The `MB` bytes of each m-vector as the stream gives them, then `avx2::packed_slack` zero
     /// bytes, where [`packed_layout`] holds.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Packed(Vec<u8>),
 }
 
+/// `P1` alone, which is public: the `L` of [`P1Store::Limbs`] is compared apart, without an early
+/// exit ([`ExpandedSecretKey`]'s comparison).
+impl PartialEq for P1Store {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Limbs { buf: a, p1_len: n }, Self::Limbs { buf: b, p1_len: k }) => {
+                a[..*n] == b[..*k]
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            (Self::Packed(a), Self::Packed(b)) => a == b,
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            _ => false,
+        }
+    }
+}
+
+impl Eq for P1Store {}
+
 impl P1Store {
     fn view(&self) -> P1View<'_> {
         match self {
-            Self::Limbs(p1) => P1View::Limbs(p1),
+            Self::Limbs { buf, p1_len } => P1View::Limbs(&buf[..*p1_len]),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Packed(bytes) => P1View::Packed(bytes),
         }
@@ -1684,6 +1860,18 @@ fn expand_p1_packed_p2<const L: usize, const MB: usize>(
     p: &Params,
     pk_seed: &[u8; PK_SEED_BYTES],
 ) -> (Vec<u8>, Vec<u64>) {
+    let (packed, p2) = expand_p1_packed_p2_vecs::<L, MB>(p, pk_seed);
+    (packed, p2.into_flattened())
+}
+
+/// [`expand_p1_packed_p2`] with `P2` as m-vectors, for key generation's whole `P1` and `P2`
+/// ([`matrix::WholeRows`]). Not inlined: `tools/doit` reads it with the functions of public data.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(never)]
+fn expand_p1_packed_p2_vecs<const L: usize, const MB: usize>(
+    p: &Params,
+    pk_seed: &[u8; PK_SEED_BYTES],
+) -> (Vec<u8>, Vec<[u64; L]>) {
     let mut packed = expand_p1_p2_packed::<L>(p, pk_seed);
     let (n1, n2) = (triangle(p.v()) * MB, p.v() * p.o() * MB);
     let mut p2 = Vec::with_capacity(p.v() * p.o());
@@ -1691,7 +1879,7 @@ fn expand_p1_packed_p2<const L: usize, const MB: usize>(
     let slack = avx2::packed_slack::<L>(MB);
     packed.truncate(n1 + slack);
     packed[n1..].fill(0);
-    (packed, p2.into_flattened())
+    (packed, p2)
 }
 
 /// Whether expanded public keys keep `P1 ‖ P2` packed ([`P12::Packed`]): where an m-vector has
@@ -1994,6 +2182,53 @@ mod tests {
                 assert_eq!(p12.len(), p1.len() + p2.len(), "{}", p.name());
                 assert_eq!(p12[..p1.len()], p1[..], "{}", p.name());
                 assert_eq!(p12[p1.len()..], p2[..], "{}", p.name());
+            });
+        }
+    }
+
+    /// The rows of the stream of MAYO_1 and MAYO_2 ([`StreamRows`]) are those of the whole `P1` and
+    /// `P2`: the pieces of `P1` from every row, of one row, three and all the rest (MAYO_1's from
+    /// the second limb of a block where the first entry is odd), and the rows of `P2` one, two and
+    /// all at a time, into places never written and into places that hold other values.
+    #[test]
+    fn stream_rows_are_the_whole_rows() {
+        use matrix::KeygenRows;
+        let seed: [u8; PK_SEED_BYTES] = core::array::from_fn(|i| (13 * i + 7) as u8);
+        for p in [Params::MAYO_1, Params::MAYO_2] {
+            with_shape!(&p, [L = m_vec_limbs, MB = m_bytes] => {
+                let (name, v, o) = (p.name(), p.v(), p.o());
+                let (p1, p2) = expand_p1_p2_vecs::<L, MB>(&p, &seed);
+                let mut rows = StreamRows::<L, MB>::new(&p, &seed);
+                let mut second_limb = 0;
+                for r0 in 0..v {
+                    for r1 in [r0 + 1, (r0 + 3).min(v), v] {
+                        let (e0, e1) = (matrix::row_start(v, r0), matrix::row_start(v, r1));
+                        second_limb += usize::from(e0 * MB % 16 == 8);
+                        assert_eq!(rows.p1_limbs(r0, r1), &p1[e0..e1], "{name} P1 {r0}..{r1}");
+                    }
+                }
+                assert_eq!(second_limb > 0, MB % 16 == 8, "{name}");
+                for step in [1, 2, v] {
+                    for b0 in (0..v).step_by(step) {
+                        let b1 = (b0 + step).min(v);
+                        let n = (b1 - b0) * o;
+                        let mut fresh = Vec::<[u64; L]>::with_capacity(n);
+                        rows.p2_rows(b0, b1, &mut fresh.spare_capacity_mut()[..n]);
+                        // SAFETY: `p2_rows` wrote a value into each of the n places
+                        // (`KeygenRows`'s contract).
+                        unsafe { fresh.set_len(n) };
+                        assert_eq!(fresh, p2[b0 * o..b1 * o], "{name} P2 {b0}..{b1}");
+                        let mut held = vec![[u64::MAX; L]; n];
+                        // SAFETY: `MaybeUninit<T>` has the layout of `T`, and `p2_rows` writes
+                        // values only (`KeygenRows`'s contract).
+                        let places = unsafe {
+                            &mut *(core::ptr::from_mut(&mut held[..])
+                                as *mut [core::mem::MaybeUninit<[u64; L]>])
+                        };
+                        rows.p2_rows(b0, b1, places);
+                        assert_eq!(held, p2[b0 * o..b1 * o], "{name} P2 {b0}..{b1} over");
+                    }
+                }
             });
         }
     }

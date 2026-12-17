@@ -3,6 +3,137 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- The tests and the known answers on targets other than x86 and AArch64, under QEMU (README, "What
+  is tested", and `tools/qemu/README.md`), where the portable products and the forms of the barriers
+  that these targets take had compiled but never run. CI's job `qemu` runs the crate's unit tests,
+  refusals, doctests and the first 20 vectors of every file of known answers on riscv64 and 32-bit
+  Arm Linux in QEMU's user mode (`riscv64gc-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`,
+  static musl programs that rust-lld links), and the first five on bare-metal 32-bit Arm, where
+  `tools/qemu`, a program of the workspace that the package leaves out, makes the checks of
+  `tests/kat.rs` on QEMU's MPS2 boards (`thumbv6m-none-eabi` and `thumbv7m-none-eabi` on a
+  Cortex-M3, `thumbv7em-none-eabihf` on a Cortex-M4), each with and without `constant-time`, as
+  quadric-uov's job does. All 100 vectors of every file pass in user mode as well, with and without
+  `constant-time` (2026-12-16). `QUADRIC_KAT_VECTORS` limits `tests/kat.rs` to the first vectors
+  of each file.
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.3 (0.2.1 before). Its `wipe` now clears with
+  `memset` and then hands the bytes to an empty block of inline assembly that the compiler must take
+  as reading them, where it made volatile writes of eight bytes, and a wipe of 4 KB to 164 KB is two
+  to five times faster (its issue #1). This crate's `Scratch` and `SecretVec` buffers, its calls of
+  `wipe::wipe` and `wipe_vec` and its wipe of the stack go through it, while the values in a
+  `Secret` keep zeroize's wipe. The other modules that it uses, `ct`, `ctgrind` and `dit`, have the
+  same source in 0.2.3 as in 0.2.1 (the optimization barriers behind `ct` gained two items and
+  changed no line).
+- Key generation of MAYO_1 and MAYO_2 reads `P1` and `P2` from the AES-128-CTR stream of the public
+  seed a piece at a time (`StreamRows`, at most 16 KiB of `P1` a piece, the stream entered at the
+  block of each piece's first byte), and computes `W = P1 O + P2` and `Oᵀ W` in passes of rows (one
+  with AVX2, GFNI and NEON, of 16 KiB with the portable products), the rows of `P2` written straight
+  into `W`, where it expanded the whole of `P1 ‖ P2` first. With glibc's default thresholds of
+  `malloc` the buffers of the whole matrices (129,600 bytes of `P1` for MAYO_1, just under the 128
+  KiB threshold of `mmap`) made the heap grow and shrink with `brk` in every call, 403 and 600 calls
+  of `brk` in 200 key generations of MAYO_1 and MAYO_2, and 8 and 1 page faults a call: key
+  generation of MAYO_1 then took 1.87 times as long as with the thresholds raised (calls 10 to 199
+  of fresh processes on an AMD EPYC Milan, 2026-12-16), the README's 1.81. Now it takes 0.998 times
+  (MAYO_2: 1.008, 0.2.6: 1.52) without a page fault, and every cell of the crate's benchmark 0.976
+  to 1.008 times its time with the thresholds raised. The first calls of a fresh process pay for the
+  heap that they find. With glibc's defaults the first key generation of MAYO_1 takes 117 to 137 µs
+  (0.2.6: 182 to 227), but the first expansion of its secret key 185 to 213 µs, its `P1 ‖ L` mapped
+  afresh (0.2.6: 85 to 99, from the heap that its larger key generation had left), and the first
+  signing with the compact key 273 to 302 µs (0.2.6: 217 to 260), in two runs of ten rounds whose
+  first calls differ by about 10 % (2026-12-16 and 17): a key generation then a signing take 0.90 to
+  1.04 times 0.2.6's time over the four sets, 1.01 to 1.05 with an expansion and a signing with the
+  expanded key in between, with page faults within 3 % of 0.2.6's. Key generation allocates the
+  public key's bytes before its matrices. Allocated after them, behind the products, which free `W`
+  when they return, they took the start of the space that `W` left, just above the freed `P1 ‖ P2`,
+  and with glibc's thresholds raised the first expansion of a secret key of MAYO_3 and MAYO_5 after
+  a key generation then grew the heap by 368 and 692 KiB, with 77 and 173 page faults (0.2.6: no
+  growth, 16 and 29), the two sequences taking 1.13 to 1.15 times 0.2.6's time, as a log of the
+  allocations on the AVX2 path showed. Now these sequences take 0.95 to 1.00 times 0.2.6's time with
+  the thresholds raised, with 2 to 6 % fewer page faults for MAYO_3 and MAYO_5. MAYO_3 and MAYO_5
+  keep their whole `P1 ‖ P2` (376 and 842 KB, over that threshold, which never made the heap cycle)
+  through the same kernels (`matrix::WholeRows`, one pass, one piece): in pieces their key
+  generation took 1.05 and 1.02 times 0.2.6's time on the Apple M4, although it executed 2 % fewer
+  instructions (Callgrind on a Neoverse V2). Against 0.2.6, with glibc's thresholds raised and the
+  calls of both alternated in one program, key generation takes 0.949 to 0.994 times its time on the
+  Apple M4, 0.964 to 1.013 with AVX2 on an AMD EPYC Milan (1.013 for MAYO_5 in the build whose
+  functions are not aligned, where the same code against itself gave 1.005), and with GFNI on an AMD
+  EPYC 9B14 1.015 to 1.017 for MAYO_1 and MAYO_3, 0.992 to 0.994 for MAYO_2 and 0.990 to 0.993 for
+  MAYO_5, MAYO_1 and MAYO_3 beyond that machine's spread of the same code against itself (0.997 to
+  1.001), in the builds with every function aligned too (2026-12-17). The outputs are the same.
+- An expanded secret key holds `P1 ‖ L` in one buffer where `P1` is in whole limbs (as an expanded
+  public key holds `P1 ‖ P2` since 0.2.6), 155,200 bytes for MAYO_1, which glibc's default `malloc`
+  serves by `mmap` the first time and then from the heap with its thresholds raised above it. With
+  `P1` (129,600 bytes, just under the 128 KiB threshold of `mmap`) and `L` apart, the expansion of
+  a secret key of MAYO_1 had the pattern of 0.2.6's key generation, and with the leaner key
+  generation before it made the heap grow and shrink in every call too (1.77 times its time with
+  the thresholds raised, 8 page faults a call, where it now takes 1.000 times without a fault). The
+  encodings and the comparison of expanded keys are the same: `P1` is compared as before, `L`
+  without an early exit.
+- Secret keys compare without an early exit in every build (`subtle`, as with `constant-time`
+  before), where the default build compared their bytes with `==`, which LLVM had made AVX's
+  `VXORPS` and `VORPS` on 256 bits where the target has AVX but not AVX2.
+- The instruction audit (`tools/doit`) builds `amdfam10`, `sandybridge`, `core2` and `bdver2` too,
+  28 builds for x86 (README, "Side channels"). `amdfam10` held nothing beyond the exceptions. With
+  AVX but without AVX2 (`sandybridge`, `bdver2`) LLVM made the portable code's 64-bit logic AVX's
+  floating-point instructions on 256 bits (`VANDPS`, `VORPS`, `VXORPS`, `VSHUFPS`, `VBLENDPS`,
+  `VSHUFPD`, `VMOVLPS`, `VMOVUPD`), which Intel's list does not hold: 193 in 19 functions of
+  `sandybridge`'s default build, in the transposes of the linear system (`transpose_16x16_nibbles`),
+  the masks of the products by a scalar (`gf16::bit`, `Masks::new`, `compute_rhs`), `column_madd` of
+  the back substitution, `y − A r` and the rank test of the solver, and the zero test of `vec![[0;
+  L]; n]`. `gf16::opaque_avx1`, a barrier where the target has AVX but not AVX2 and the identity
+  elsewhere, holds these values in general registers, the rank test is `gf16::or_bytes`, the zeroed
+  buffers of m-vectors come from `alloc_zeroed` in every backend (`matrix::zeroed`, NEON's `zeroed`
+  before), and TBM's `BLSFILL` of the AVX2 pivot's mask in `bdver2`'s builds gives way to
+  `gf16::opaque_tbm`. The builds without AVX compile these functions as before (the zeroed buffers
+  and the comparisons of keys aside, x86-64 and i686 compared function by function). `sandybridge`
+  now keeps to the list. XOP's compares and shifts by vectors (`VPCOMGTB`, `VPCOMNEQB`, `VPSHLB`,
+  `VPSHLW`, `VPSHLQ`) and SSE4a's `INSERTQ` in `bdver2`'s builds, and the copies of 72 bytes or more
+  by `REP MOVSQ` in `core2`'s, are left out of the README's claim, pinned per function and build and
+  not judged (`PROCESSOR_ALLOWED`), the rest of these builds audited. TBM's `BEXTR` with an
+  immediate, with which `bdver2`'s builds mask the public counts that the others mask with `BZHI`,
+  is allowed in `BZHI`'s functions.
+- The audit's driver is a member of the repository's workspace (`tools/doit/driver`, not a default
+  member), as quadric-qruov's: built as a workspace of its own it hashed quadric-mayo's absolute
+  path into the crate's metadata, through which the records of `allowed.json` could follow the
+  checkout's directory. The records of two directories with two Cargo homes are the same byte for
+  byte (`tools/doit/README.md` says how to check them at a release, whose version moves them).
+- AES-128's key schedule on AArch64 (`prng::armv8::expand_key`) is not inlined: with fat LTO on
+  `aarch64-apple-darwin` it was inlined into key generation through the new stream, where the audit
+  found its `FMOV` of each word of the public seed's schedule from a vector register.
+- On targets other than x86 and AArch64 the assembly of the library was read for multiplies,
+  divisions, branches and lookups on secrets (README, "Side channels": `thumbv6m-none-eabi`,
+  `thumbv7m-none-eabi`, `thumbv7em-none-eabihf`, `riscv64gc-unknown-linux-musl`), with the times
+  of the multiplies and divisions from the Technical Reference Manuals of the Cortex-M0, M3 and M4
+  and RISC-V's Zkt. ARMv6-M has no divide instruction: its divisions are calls of
+  compiler-builtins' `__aeabi_uidiv` and `__aeabi_uidivmod`, whose time depends on their operands,
+  244 in the build with `constant-time`, and the operands of each, traced in the optimized LLVM IR,
+  are lengths, dimensions, loop counts and constants, none a secret. On ARMv6-M, which also has no
+  64-bit multiply, LLVM had made the masks of `y − A r` (the bits of `r` shifted by eight,
+  minus themselves) a multiplication by 255 and called `__aeabi_lmul` with the secret bits:
+  compiler-builtins' straight-line products of 16-bit halves, without a branch.
+  `gf16::opaque_other`, an empty `asm!` on 32-bit Arm and RISC-V (`core::hint::black_box` on other
+  targets, the identity on x86 and AArch64), now hides the shifted value. A unit test checks every
+  barrier and that form.
+- The buffers of signing are side-channel-toolkit's `SecretVec`, which its `wipe` clears when they
+  are dropped, where they were `wipe::Secret<Vec<_>>`, which zeroize cleared: the matrices of
+  `SignBuffers` (`M_i`, `V P1 Vᵀ`, `P1 Vᵀ` and `Pᵀ`), the masks of `O` and of `Vᵀ` for the
+  portable products, the columns of `O`, the matrix of the linear system, and the solver's packed
+  rows, factors and `t`. With 0.2.3's wipe, signing takes 0.973 to 0.990 times the time of the same
+  code with `Secret<Vec<_>>` on the Apple M4, 0.978 to 0.997 with AVX2 and 0.960 to 0.995 on i686 on
+  an AMD EPYC Milan (the SSE2 code 0.978 to 1.015, within the spread of the same code against
+  itself), and 0.985 to 1.004 with AVX2 and with GFNI on an AMD EPYC 9B14 (one program with both,
+  their calls alternated, six rounds, glibc's thresholds raised, 2026-12-16).
+- criterion, which the benchmark alone takes, is a dev-dependency of x86-64, 32-bit x86 and AArch64
+  only: its `alloca` compiles C for the target, and the tests under QEMU build without a C compiler
+  for riscv64 and 32-bit Arm. `tests/support/mod.rs` names what it takes of `alloc`, for
+  `tools/qemu`, which includes it without the standard library.
+
 ## [0.2.6] - 2026-12-15
 
 ### Changed

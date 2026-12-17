@@ -12,11 +12,12 @@ only: the machine needs neither AVX-512 nor GFNI.
 Usage (from the repository's root, on x86-64 Linux, or on any Linux with --aarch64):
   python3 mayo/tools/doit/doit.py [--aarch64] [--builds NAME ...] [--target-dir DIR] [--jobs N]
                                   [--list] [--lines] [--moves] [--update-allowed] [--force]
-NAME is one of BUILDS: CPU (x86-64, x86-64-v3, x86-64-v4, znver3, znver4, sapphirerapids), i686,
-i686-znver3, i686-haswell and x86-64-lto (one codegen unit, fat LTO), each also with
-+constant-time. With --aarch64 one of A64_BUILDS: aarch64-linux, aarch64-apple and their -lto
-forms, each also with +constant-time. Default: all of them. --moves counts the moves beyond the
-list per build and function. Each build starts from an empty directory under --target-dir.
+NAME is one of BUILDS: CPU (x86-64, x86-64-v3, x86-64-v4, znver3, znver4, sapphirerapids,
+amdfam10, sandybridge, core2, bdver2), i686, i686-znver3, i686-haswell and x86-64-lto (one codegen
+unit, fat LTO), each also with +constant-time. With --aarch64 one of A64_BUILDS: aarch64-linux,
+aarch64-apple and their -lto forms, each also with +constant-time. Default: BUILDS, or A64_BUILDS.
+--moves counts the moves beyond the list per build and function. Each build starts from an empty
+directory under --target-dir.
 Exit 0 without a finding, 1 with one (a change of the pinned exceptions included), 2 if a build or
 a tool fails, the rustc is not a stable release, a dependency's source differs from Cargo.lock, a
 required function is missing, nothing was audited, a label of an audited crate cannot be read,
@@ -47,8 +48,13 @@ I686_TARGET = "i686-unknown-linux-gnu"
 # newer ones (with their BMI and AVX2), each with the default features and with `constant-time`,
 # in the release profile as cargo's default (16 codegen units, no LTO), and x86-64 at its default
 # CPU in the configuration that many users choose for speed, one codegen unit and fat LTO
-# (`x86-64-lto`), whose inlining across crates gives other code.
-CPUS = ["x86-64", "x86-64-v3", "x86-64-v4", "znver3", "znver4", "sapphirerapids"]
+# (`x86-64-lto`), whose inlining across crates gives other code. `amdfam10` (K10, SSE4a without
+# SSSE3) keeps to the list, and so does `sandybridge` (AVX without AVX2), whose float-domain logic
+# on 256 bits (`VANDPS`, `VXORPS`, `VORPS`, `VSHUFPS`) the crate's barriers keep off its secrets
+# (`gf16::opaque_avx1`). `core2` and `bdver2` take instructions that the list does not hold, which
+# PROCESSOR_ALLOWED pins in their builds alone (below): the README leaves the two out of its claim.
+CPUS = ["x86-64", "x86-64-v3", "x86-64-v4", "znver3", "znver4", "sapphirerapids", "amdfam10",
+        "sandybridge", "core2", "bdver2"]
 I686 = ["i686", "i686-znver3", "i686-haswell"]
 LTO = ["x86-64-lto"]
 FEATURES = ["", "constant-time"]
@@ -101,16 +107,32 @@ PUBLIC = [
     (r"<quadric_mayo::Signature(?: as [^>]*)?>::.*", "signatures, public"),
     (r"quadric_mayo::(?:avx2|gfni|matrix|neon)::sps(?:_in|_fixed_in|_in_sha3)?(?:::<[^>]*>)?",
      "S P Sᵀ of verification, on a public key and signature"),
+    (r"quadric_mayo::matrix::sum_bins::<[^>]*>|quadric_mayo::gf16::multiply_bins::<[^>]*>",
+     "the sums of the bins of the portable S P Sᵀ of verification, on public data"),
     (r"quadric_mayo::avx2::multabs_public(?:::<[^>]*>)?",
      "the tables of a public signature's elements"),
     (r"quadric_mayo::matrix::compute_rhs_public::<[^>]*>",
      "the right-hand side of verification"),
     (r"quadric_mayo::target_and_lambda(?:_into)?::<[^>]*>",
      "t and Λ, from the hash of the message and the salt"),
-    (r"quadric_mayo::expand_p1_p2(?:_packed)?::<[^>]*>", "P1 and P2, from the public seed"),
+    (r"quadric_mayo::expand_p1_(?:p2(?:_packed|_vecs)?|packed_p2(?:_vecs)?)::<[^>]*>"
+     r"|quadric_mayo::expand_p12::<[^>]*>",
+     "P1 and P2, from the public seed (not inlined into the functions on secrets)"),
+    (r"quadric_mayo::public_key::<[^>]*>",
+     "the encoding of the public key, from the public seed and P3 (not inlined into key "
+     "generation)"),
+    (r"<quadric_mayo::StreamRows<[^>]*>(?: as quadric_mayo::matrix::KeygenRows<[^>]*>)?>"
+     r"::(?:p1_packed|p1_limbs|p2_rows)",
+     "the rows of P1 and P2 from the public seed, a piece at a time, for key generation's "
+     "products (not inlined into them)"),
+    (r"quadric_mayo::matrix::w_pass_rows",
+     "the rows of a pass of key generation's W: public sizes"),
     (r"<?quadric_mayo::prng::.*",
      "AES-128-CTR, whose keys and IVs are public (the public seed, Λ's seed)"),
     (r"<?aes::.*", "the aes crate: AES-128-CTR of public keys where AES-NI is off, and on i686"),
+    (r"<\[u16; \d+\]>::try_map::<.*aes::backends::.*",
+     "the aes crate's key schedule of the software backend (public keys), instantiated in core's "
+     "`try_map`"),
     (r"quadric_mayo::(?:avx2|gfni|neon)::detect", "CPUID and the AArch64 features"),
     (r"quadric_mayo_doit_driver::main|core::ptr::drop_glue::<std::env::Args>",
      "the driver's program: it reads the tag from its arguments and prints the count that `run` "
@@ -170,6 +192,8 @@ REQUIRED = {
 # DIV and BZHI, allowed only in these functions, on public operands, each site read in the
 # disassembly (2026-12-13), and pinned per build by function and count in allowed.json: any change
 # is a finding until the sites are read again and the file is written anew (--update-allowed).
+# BEXTR as BZHI, in BZHI's functions: with TBM (`bdver2`) and without BMI2 LLVM masks the same
+# public counts by TBM's BEXTR with an immediate, a start of 0 and a length (2026-12-16).
 DIV_ALLOWED = [
     (r"quadric_mayo::sign_core::<[^>]*>", "the vinegar vectors as chunks of v elements (lengths)"),
     (r"quadric_mayo::matrix::o_columns::<[^>]*>",
@@ -188,6 +212,8 @@ DIV_ALLOWED = [
 ]
 BZHI_ALLOWED = [
     (r"quadric_mayo::sign_core::<[^>]*>", "the byte count of a buffer after its memset"),
+    (r"quadric_mayo::avx2::p1_times_o::<[^>]*>",
+     "the offsets of the rows of a piece of P1 in key generation (row indices)"),
     (r"quadric_mayo::avx2::p3_upper_in::<[^>]*>|quadric_mayo::avx2::echelon_form_in",
      "iteration counts of chunks and zips"),
     (r"<quadric_mayo::keccak::x86::Shake256Reader>::read", "the byte counts of a squeeze"),
@@ -202,20 +228,30 @@ BZHI_ALLOWED = [
 INDIRECT_ALLOWED = [
     (r"quadric_mayo::keygen_inner"
      r"|<quadric_mayo::(?:Expanded)?SecretKey>::(?:expand_inner|sign_inner|from_bytes|to_bytes)",
-     "the jump table of the match on the parameter set (`with_shape!`)"),
+     "the jump table of the match on the parameter set (`with_shape!`), and with LTO the memset of "
+     "the toolkit's wipe (side-channel-toolkit 0.2.3) at the drops of buffers, its address held "
+     "in a register"),
     (r"quadric_mayo::avx2::echelon_form_in",
      "the jump tables of the matches on the count of columns and on the pivot's register "
      "(avx2.rs: `ncols.div_ceil(32)`, `(pad + pivot_col) / 32`), memset and memcpy"),
     (r"quadric_mayo::gfni::compute_a_in::<[^>]*>", "the jump table of `match l / 16`, an index"),
     (r"quadric_mayo::(?:avx2::m_and_vpv_in|matrix::m_and_vpv|matrix::compute_a"
-     r"|solve::echelon_form|sign_core)::<[^>]*>|quadric_mayo::gfni::signature_vectors_in",
-     "memset and memcpy (buffers filled and copied), their address held in a register"),
+     r"|solve::echelon_form|sign_core)::<[^>]*>|quadric_mayo::gfni::signature_vectors_in"
+     r"|quadric_mayo::(?:expand_p1_packed_p2|gf16::unpack_m_vecs_into)::<[^>]*>",
+     "memset and memcpy (buffers filled and copied), their address held in a register (the last "
+     "two for core2, whose copies of MAYO_5's m-vectors call memcpy)"),
     (r"<quadric_mayo::(?:Expanded)?SecretKey as core::cmp::PartialEq>::eq",
-     "the comparison of the bytes (bcmp, with an early exit but with `constant-time`, as the "
-     "crate documents), its address held in a register"),
+     "subtle's barrier `black_box::<u8>` (not inlined, reached through a GOT slot that "
+     "R_X86_64_RELATIVE fills) of the comparison without an early exit, in every build from 0.2.7 "
+     "on, its address held in a register"),
     (r"<quadric_mayo::ExpandedSecretKey as "
      r"(?:core::ops::drop::Drop>::drop|zeroize::Zeroize>::zeroize)",
-     "the toolkit's wipe of the buffers (fill_raw), its address held in a register"),
+     "the toolkit's wipe of the buffers (memset from side-channel-toolkit 0.2.3 on, its fill_raw "
+     "before), its address held in a register"),
+    (r"quadric_mayo::p3_of_rows::<[^>]*>|quadric_mayo::avx2::back_substitution_in",
+     "with LTO, the memset of the toolkit's wipe (side-channel-toolkit 0.2.3: memset, then an "
+     "empty asm block that takes the bytes) at the drops of buffers, its address held in a "
+     "register (2026-12-16)"),
     (r"<.* as core::fmt::Debug>::fmt",
      "with LTO, core::fmt inlined: the calls through the formatter's `dyn Write` and the jump on "
      "an error's variant, in Debug output that names the parameter set and public data only"),
@@ -225,7 +261,38 @@ INDIRECT_ALLOWED = [
      r"|<alloc::vec::into_iter::IntoIter<std::ffi::os_str::OsString>"
      r" as core::ops::drop::Drop>::drop",
      "the driver's comparisons and closure, formatting and the drop of the arguments"),
+    (r"quadric_mayo::(?:avx2|gfni)::p3_upper_in::<[^>]*>"
+     r"|quadric_mayo::matrix::(?:p3_upper|p2_pass)::<[^>]*>",
+     "key generation's calls of the source of the rows of P1 and P2 (`matrix::KeygenRows`, of "
+     "which each parameter set has one kind, `StreamRows` for MAYO_1 and MAYO_2 and "
+     "`matrix::WholeRows` for MAYO_3 and MAYO_5) through its table of methods: fixed targets"),
 ]
+
+# Two processors that the README leaves out of its claim ("Side channels"): the instructions below
+# are not judged, only allowed in the builds for them, in any audited function, and pinned per
+# build by function and count in allowed.json as DIV is, so that the audit still checks the rest
+# of these builds and fails when these change (2026-12-16). For `bdver2` (AMD's processors with
+# XOP, `bdver1` to `bdver4`) LLVM takes XOP's compares, shifts and select for the compares of the
+# AVX2 eliminations and the products of the portable code, and SSE4a's INSERTQ to gather bytes:
+# instructions of AMD alone, which Intel's list does not hold. For `core2` it copies values of 72
+# bytes or more (keys' seeds and encodings, m-vectors of MAYO_5, rows) by `rep movsq`, which the
+# list does not hold either (it holds REP MOVSB, REP MOVSD and REP MOVSW): a copy whose count and
+# addresses are public here, but not one of the moves that the README admits.
+PROCESSOR_ALLOWED = [
+    ("bdver2", {"vpcomeqb", "vpcomneqb", "vpcomltb", "vpcomgtb", "vpcomleb", "vpcomgeb",
+                "vpcomequb", "vpcomnequb", "vpcomltub", "vpcomgtub", "vpshlb", "vpshlw", "vpshld",
+                "vpshlq", "vpshab", "vpshaw", "vpshad", "vpshaq", "vpcmov", "vpperm"},
+     "XOP's compares, shifts by vectors, select and permute"),
+    ("bdver2", {"insertq", "extrq"}, "SSE4a's insert and extract of bits"),
+    ("core2", {"rep_movsq"}, "the copy of a value of 72 bytes or more"),
+]
+
+
+def processor_allowed(build, mn):
+    """Whether instruction `mn` (as canonical() names it) is pinned in this build alone."""
+    cpu = build.partition("+")[0]
+    return any(cpu == c and mn in mns for c, mns, _ in PROCESSOR_ALLOWED)
+
 
 # The helpers of compiler-builtins for divisions wider than a register (64-bit ones on i686): they
 # run DIV, and count as DIV in DIV_ALLOWED.
@@ -429,7 +496,7 @@ def target_and_cpu(name):
 def build(name, target_dir, log, lines=False):
     target, cpu, feature = target_and_cpu(name)
     flags = ["-Csymbol-mangling-version=v0"] + ([f"-Ctarget-cpu={cpu}"] if cpu else [])
-    src = target_dir / "driver-src"
+    src = HERE / "driver"
     out = target_dir / (name + ("-lines" if lines else ""))
     if out.exists():
         # from an empty directory, as the AArch64 builds: no artifact of an earlier run is reused
@@ -456,34 +523,31 @@ def lock_entries(path):
 
 
 def prepare(target_dir):
-    """A copy of the driver with the workspace's lockfile and the crate's path. Cargo drops from the
-    copy the packages that the driver does not use (`cargo metadata`, the one step without
-    `--locked`): every entry left must be the workspace's, and every package of the driver's graph
-    must come from the source that the workspace's lock names (a `[patch]` or another version from
-    a config file stops the audit), the builds then running with `--locked`."""
-    src = target_dir / "driver-src"
-    if src.exists():
-        shutil.rmtree(src)
-    shutil.copytree(HERE / "driver", src)
-    toml = (src / "Cargo.toml").read_text().replace('path = "../../.."', f'path = "{CRATE}"')
-    (src / "Cargo.toml").write_text(toml)
-    shutil.copy(WORKSPACE / "Cargo.lock", src / "Cargo.lock")
+    """The driver must be a member of the workspace whose root is the repository's (`members` of
+    its Cargo.toml, not a default member): in a workspace of its own, its builds would hash the
+    absolute path of quadric-mayo into the crate's metadata, and the records of `allowed.json`
+    would depend on the directory of the checkout, as quadric-qruov's did (its 39c1027). Every
+    package of the workspace's graph must come from the source that `Cargo.lock` names, or be a
+    member of the workspace, so that a `[patch]` or another version from a config file stops the
+    audit (`cargo metadata --locked`), the builds then running with `--locked`."""
     env = environment([])
     env["CARGO_TARGET_DIR"] = str(target_dir / "metadata")
-    meta = json.loads(run([toolchain().cargo, "metadata", "--format-version", "1",
-                           "--manifest-path", str(src / "Cargo.toml")], env=env))
-    workspace = lock_entries(WORKSPACE / "Cargo.lock")
-    driver = lock_entries(src / "Cargo.lock")
-    for key, entry in driver.items():
-        if key[0] != "quadric-mayo-doit-driver" and workspace.get(key) != entry:
-            raise ToolError(f"the driver's lock differs from the workspace's: {key} {entry}")
+    meta = json.loads(run([toolchain().cargo, "metadata", "--format-version", "1", "--locked",
+                           "--manifest-path", str(HERE / "driver" / "Cargo.toml")], env=env))
+    driver = (HERE / "driver" / "Cargo.toml").resolve()
+    ids = [p["id"] for p in meta["packages"] if Path(p["manifest_path"]).resolve() == driver]
+    if (Path(meta["workspace_root"]).resolve() != WORKSPACE.resolve() or len(ids) != 1
+            or ids[0] not in meta["workspace_members"]):
+        raise ToolError(f"the driver is not a member of the workspace at {WORKSPACE} (its root: "
+                        f"{meta['workspace_root']})")
+    members = set(meta["workspace_members"])
+    lock = lock_entries(WORKSPACE / "Cargo.lock")
     for p in meta["packages"]:
         key = (p["name"], p["version"])
         if p["source"] is None:
-            path = Path(p["manifest_path"]).resolve()
-            if path not in ((src / "Cargo.toml").resolve(), (CRATE / "Cargo.toml").resolve()):
-                raise ToolError(f"a path dependency that is not quadric-mayo: {p['manifest_path']}")
-        elif key not in driver or driver[key][0] != p["source"]:
+            if p["id"] not in members:
+                raise ToolError(f"a path dependency outside the workspace: {p['manifest_path']}")
+        elif key not in lock or lock[key][0] != p["source"]:
             raise ToolError(f"{key} from {p['source']}, not from the lock's source")
 
 
@@ -518,7 +582,7 @@ def got_slots(binary):
     return slots
 
 
-def audit(binary, doit, lines=False):
+def audit(binary, doit, build, lines=False):
     names = demangled_names(binary)
     slots = got_slots(binary)
     # the bytes of each instruction on its line (`--insn-width`, x86 instructions take at most 15),
@@ -586,7 +650,9 @@ def audit(binary, doit, lines=False):
             moves[counted][cur] += 1
         if WIDE.search(operands):
             wide.add(cur)
-        if not mn.startswith("v") and XMM.search(operands):
+        pinned_here = processor_allowed(build, canonical(mn, doit, operands, rep))
+        if not mn.startswith("v") and XMM.search(operands) and not pinned_here:
+            # (an instruction of PROCESSOR_ALLOWED without a VEX form, INSERTQ, pinned as itself)
             legacy[cur].append(site)
         if mn == "(bad)":
             findings[cur]["(bad)"].append(site)
@@ -629,8 +695,12 @@ def audit(binary, doit, lines=False):
             continue
         if canonical(mn, doit, operands, rep).upper() in doit:
             continue
-        if (mn, True) in (("div", matches(DIV_ALLOWED, cur)), ("bzhi", matches(BZHI_ALLOWED, cur))):
+        if (mn, True) in (("div", matches(DIV_ALLOWED, cur)), ("bzhi", matches(BZHI_ALLOWED, cur)),
+                          ("bextr", matches(BZHI_ALLOWED, cur))):
             allowed[f"{cur}|{mn}"].append(site)
+            continue
+        if pinned_here:
+            allowed[f"{cur}|{canonical(mn, doit, operands, rep)}"].append(site)
             continue
         findings[cur][mn].append(site)
     for func in wide & set(legacy):
@@ -659,9 +729,15 @@ def required(name):
     if name.partition("+")[0].endswith("-lto"):
         need = REQUIRED["all"] + REQUIRED["x86_64"] + REQUIRED["avx2-products"] + REQUIRED["x86-64"]
         return [f for f in need if f not in LTO_INLINED]
+    if cpu == "bdver2":
+        # its `f1600` (BMI1 without BMI2) inlined into the sponge, the rounds in `f1600_plain`
+        portable = PORTABLE + ["quadric_mayo::keccak::x86::f1600_plain"]
+    else:
+        plain = ("x86-64", "amdfam10", "sandybridge", "core2")
+        portable = REQUIRED["x86-64"] if cpu in plain else []
     return (REQUIRED["all"] + REQUIRED["x86_64"]
             + (REQUIRED["avx2-products"] if cpu not in ("znver4", "sapphirerapids") else [])
-            + (REQUIRED["x86-64"] if cpu == "x86-64" else []))
+            + portable)
 
 
 # --- AArch64 (`--aarch64`): the same program compiled to assembly for two AArch64 targets, compile
@@ -713,6 +789,12 @@ A64_ALLOWED = [
     ({"br", "blr"}, r"<.* as core::fmt::Debug>::fmt",
      "with LTO, core::fmt inlined: the calls through the formatter's `dyn Write` and the jump on "
      "an error's variant, in Debug output that names the parameter set and public data only"),
+    ({"blr"},
+     r"quadric_mayo::neon::p3_upper_in(?:_sha3)?::<[^>]*>"
+     r"|quadric_mayo::matrix::(?:p3_upper|p2_pass)::<[^>]*>",
+     "key generation's calls of the source of the rows of P1 and P2 (`matrix::KeygenRows`, of "
+     "which each parameter set has one kind, `StreamRows` for MAYO_1 and MAYO_2 and "
+     "`matrix::WholeRows` for MAYO_3 and MAYO_5) through its table of methods: fixed targets"),
 ]
 
 
@@ -776,7 +858,7 @@ def build_a64(name, target_dir, log, lines=False):
     base, _, feature = name.partition("+")
     lto = base.endswith("-lto")
     target = A64_TARGETS[base.removesuffix("-lto")]
-    src = target_dir / "driver-src"
+    src = HERE / "driver"
     out = target_dir / (name + ("-lines" if lines else ""))
     if out.exists():
         shutil.rmtree(out)
@@ -968,7 +1050,7 @@ def main():
               f"{platform.machine()} (--force to run anyway)")
         sys.exit(2)
     known = A64_BUILDS if args.aarch64 else BUILDS
-    builds = args.builds or known
+    builds = args.builds or (A64_BUILDS if args.aarch64 else BUILDS)
     unknown = [b for b in builds if b not in known]
     if unknown:
         print(f"unknown builds: {unknown}, known: {known}")
@@ -999,13 +1081,13 @@ def main():
                 lto = name.partition("+")[0].endswith("-lto")
                 findings, audited, public, sites, moves = audit_a64(binary, doit, args.lines, lto)
             else:
-                findings, audited, public, sites, moves = audit(binary, doit, args.lines)
+                findings, audited, public, sites, moves = audit(binary, doit, name, args.lines)
             allowed = {k: len(v) for k, v in sites.items()}
             count = sum(len(v) for f in findings.values() for v in f.values())
             print(f"{name}: {len(audited)} functions audited, {len(public)} public, "
                   f"{count} findings in {len(findings)} functions "
                   f"(allowed: {sum(allowed.values())} at pinned sites: DIV, BZHI, memory MOVSD, "
-                  f"masked moves, indirect jumps and calls)")
+                  f"masked moves, indirect jumps and calls, and the processor's own)")
             names = set(audited)
             need = a64_required(name) if args.aarch64 else required(name)
             missing = [f for f in need if f not in names]

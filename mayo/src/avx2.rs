@@ -35,6 +35,7 @@ use alloc::{vec, vec::Vec};
 use side_channel_toolkit::{ct, wipe::SecretVec};
 use zeroize::Zeroize;
 
+use crate::matrix;
 use crate::params::{Params, triangle};
 
 /// Proof that the processor has AVX2, made only by [`detect`].
@@ -1160,69 +1161,102 @@ pub(crate) enum P1<'a, const L: usize> {
     Packed(&'a [u8]),
 }
 
-/// `acc += P1 O` (`P1_times_O`), `v × o`.
+/// `acc += P1 O` (`P1_times_O`) for rows `r0..r1` of `P1`, whose entries `p1` holds, into rows
+/// `0..r1 − r0` of `acc` (`o` m-vectors a row). Not inlined into [`p3_upper_in`], whose loops over
+/// the passes and pieces kept registers from its sums (2026-12-16: MAYO_2's key generation took
+/// 2.5 % more time than 0.2.6's inlined, 1.8 % not, on an AMD EPYC Milan).
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 fn p1_times_o<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: P1<'_, L>,
+    r0: usize,
+    r1: usize,
     ot: &[[[u8; 16]; OP]],
     acc: &mut [[u64; L]],
 ) {
     let (v, o, mb) = (p.v(), p.o(), p.m_bytes());
     let t = Tables::load();
-    let row = |r: usize| {
+    let base = row_start(v, r0);
+    let row = |i: usize| {
+        let r = r0 + i;
+        let first = row_start(v, r) - base;
         let run = match p1 {
             P1::Limbs(p1) => Run::Slice {
-                entries: &p1[row_start(v, r)..][..v - r],
+                entries: &p1[first..][..v - r],
                 tables: &ot[r..v],
             },
             P1::Packed(bytes) => Run::Packed {
-                bytes: &bytes[row_start(v, r) * mb..],
+                bytes: &bytes[first * mb..],
                 stride: mb,
                 tables: &ot[r..v],
             },
         };
-        ([run, Run::NONE], r * o)
+        ([run, Run::NONE], i * o)
     };
-    products_split::<L, R, OP, _>(&t, v, row, o, acc, 1);
+    products_split::<L, R, OP, _>(&t, r1 - r0, row, o, acc, 1);
 }
 
-/// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
+/// `acc += Oᵀ W` (`Ot_times_P1O_P2`), `o × o`, for rows `b0..b1` of `W` (`v × o` m-vectors), which
+/// `w` holds. Not inlined, as [`p1_times_o`].
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 fn ot_times_w<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     w: &[[u64; L]],
+    b0: usize,
+    b1: usize,
     ot: &[[[u8; 16]; OP]],
     acc: &mut [[u64; L]],
 ) {
-    let (v, o) = (p.v(), p.o());
+    let o = p.o();
     let t = Tables::load();
     let column = |c: usize| {
         let run = Run::Strided {
             entries: w,
             first: c,
             step: o,
-            tables: &ot[..v],
+            tables: &ot[b0..b1],
         };
         ([run, Run::NONE], c)
     };
     products_split::<L, R, OP, _>(&t, o, column, o, acc, o);
 }
 
-/// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::matrix::p3_upper`]. `p2` becomes `P1 O + P2`.
+/// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::matrix::p3_upper`], from the rows of `P1` and `P2` that
+/// `rows` gives, a pass of `W = P1 O + P2` at a time ([`matrix::KeygenRows`]): `P1` packed where
+/// an m-vector has padding, as MAYO-C's key generation reads it.
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: P1<'_, L>,
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    let od = p.o();
+    let (v, od) = (p.v(), p.o());
     let ot = o_multabs_in::<OP>(p, o);
-    p1_times_o::<L, R, OP>(p, p1, &ot, p2);
-    let mut full = SecretVec::from_vec(vec![[0u64; L]; od * od]);
-    ot_times_w::<L, R, OP>(p, p2, &ot, &mut full);
+    let pass = matrix::pass_rows(rows, v, od, matrix::W_PASS_VECTOR);
+    let mut w = SecretVec::new();
+    let mut full = SecretVec::from_vec(matrix::zeroed::<[u64; L]>(od * od));
+    let packed = p.m_bytes() < 8 * L;
+    let mut b0 = 0;
+    while b0 < v {
+        let b1 = (b0 + pass).min(v);
+        let w = matrix::p2_pass(rows, &mut w, b0, b1, od);
+        let mut r0 = b0;
+        while r0 < b1 {
+            let r1 = matrix::piece_end(rows, v, p.m_bytes(), r0, b1);
+            let piece = if packed {
+                P1::Packed(rows.p1_packed(r0, r1))
+            } else {
+                P1::Limbs(rows.p1_limbs(r0, r1))
+            };
+            p1_times_o::<L, R, OP>(p, piece, r0, r1, &ot, &mut w[(r0 - b0) * od..]);
+            r0 = r1;
+        }
+        ot_times_w::<L, R, OP>(p, w, b0, b1, &ot, &mut full);
+        b0 = b1;
+    }
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
         out.push(full[r * od + r]);
@@ -1470,7 +1504,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     multabs_public::<KP>(s, n, k, &mut st);
     let t = Tables::load();
     let st: &[[[u8; 16]; KP]] = &st;
-    let mut ps = vec![[0u64; L]; n * k];
+    let mut ps = matrix::zeroed::<[u64; L]>(n * k);
     let (mb, p1_len) = (p.m_bytes(), triangle(v));
     let p1_p2_row = |r: usize| {
         let runs = match p12 {
@@ -1511,7 +1545,7 @@ fn sps_in<const L: usize, const R: usize, const KP: usize>(
     for (row, lam) in ps.chunks_exact_mut(k).zip(lambda) {
         add_vex(&mut row[0], lam);
     }
-    let mut sps = vec![[0u64; L]; k * k];
+    let mut sps = matrix::zeroed::<[u64; L]>(k * k);
     let ps: &[[u64; L]] = &ps;
     let column = |c: usize| {
         let run = Run::Strided {
@@ -1907,7 +1941,8 @@ fn pivot_column<const REGS: usize, const FIRST: usize>(
     // the lowest set bit as an AND with the negation through `opaque`: LLVM fused `x & -x` into
     // `BLSI`, which is not on Intel's list, where BMI1 is enabled
     let first = both & crate::gf16::opaque(both.wrapping_neg());
-    let take = candidate & (first | first.wrapping_sub(1));
+    // and the subtraction through `gf16::opaque_tbm`: `x | (x - 1)` is TBM's `BLSFILL`
+    let take = candidate & (first | crate::gf16::opaque_tbm(first.wrapping_sub(1)));
     let mut pivot_row = [_mm256_setzero_si256(); REGS];
     for (i, row) in (lower..=last).enumerate() {
         // the shift through `opaque`: no `BEXTR` of the secret `take`
@@ -2524,16 +2559,15 @@ pub(crate) fn v_multabs<const KP: usize>(
     unsafe { v_multabs_in::<KP>(p, v, out) }
 }
 
-/// `P3` of key generation, `p2` becoming `P1 O + P2`.
+/// `P3` of key generation, from the rows of `P1` and `P2` that `rows` gives.
 pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
     _: Avx2,
     p: &Params,
-    p1: P1<'_, L>,
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
     // SAFETY: an `Avx2` token exists only where the processor has AVX2.
-    unsafe { p3_upper_in::<L, R, OP>(p, p1, p2, o) }
+    unsafe { p3_upper_in::<L, R, OP>(p, rows, o) }
 }
 
 /// `L = (P1 + P1ᵀ) O + P2` in place of `P2`.
@@ -2657,18 +2691,16 @@ mod tests {
             let o_el = random_elements(&mut rng, v * o);
             let om = matrix::masks(&o_el);
 
-            let (mut p2a, mut p2b) = (p2.clone(), p2.clone());
-            let a = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
-            let b = p3_upper::<L, R, OP>(simd, p, P1::Limbs(&p1), &mut p2b, &o_el);
-            assert_eq!(a, b, "P3, {name}");
-            assert_eq!(p2a, p2b, "P1 O + P2, {name}");
-            // P1 packed, the bytes after it not zero: P1 O + P2 then differs at most in its
-            // padding, and P3, from it, too
+            // P1 packed, the bytes after it not zero, which the products read where an m-vector
+            // has padding (MAYO_3, MAYO_5): P1 O + P2 then differs at most in its padding, and P3,
+            // from it, too
             let mb = p.m_bytes();
             let mut packed = vec![0xa5u8; p1.len() * mb + packed_slack::<L>(mb)];
             gf16::pack_m_vecs::<L, MB>(&p1, &mut packed[..p1.len() * mb]);
-            let mut p2c = p2.clone();
-            let c = p3_upper::<L, R, OP>(simd, p, P1::Packed(&packed), &mut p2c, &o_el);
+            let rows = |packed, pieces| matrix::rows_for_test(p, &p1, &p2, packed, pieces);
+            let a = matrix::p3_upper::<L, O>(p, &mut rows(None, false), &om);
+            let c = p3_upper::<L, R, OP>(simd, p, &mut rows(Some(&packed), false), &o_el);
+            let d = p3_upper::<L, R, OP>(simd, p, &mut rows(Some(&packed), true), &o_el);
             let tails = |vecs: &[[u64; L]]| -> Vec<[u64; L]> {
                 vecs.iter()
                     .map(|e| {
@@ -2680,8 +2712,8 @@ mod tests {
                     })
                     .collect()
             };
-            assert_eq!(tails(&a), tails(&c), "P3 from packed P1, {name}");
-            assert_eq!(tails(&p2a), tails(&p2c), "P1 O + P2 from packed P1, {name}");
+            assert_eq!(tails(&a), tails(&c), "P3, {name}");
+            assert_eq!(tails(&a), tails(&d), "P3 in pieces, {name}");
 
             let (mut la, mut lb, mut lc) = (p2.clone(), p2.clone(), p2.clone());
             matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut la);

@@ -47,43 +47,11 @@ use alloc::{vec, vec::Vec};
 use zeroize::Zeroize;
 
 use crate::gf16;
+use crate::matrix::{self, zeroed};
 use crate::params::{Params, triangle};
 use crate::solve::{eq_mask, gt_mask};
 
 use side_channel_toolkit::wipe::SecretVec;
-
-/// Types whose bytes all zero are a valid value: unsigned integers and arrays of them.
-///
-/// # Safety
-///
-/// Every value of all-zero bytes must be a valid value of the type.
-unsafe trait ZeroBytes: Copy {}
-// SAFETY: integers, whose every bit pattern is a value.
-unsafe impl ZeroBytes for u8 {}
-// SAFETY: as `u8`.
-unsafe impl ZeroBytes for u64 {}
-// SAFETY: an array of such elements, without padding.
-unsafe impl<T: ZeroBytes, const N: usize> ZeroBytes for [T; N] {}
-
-/// `n` zero elements, allocated zeroed as `vec![[0; N]; n]` allocates them (`alloc_zeroed`), but
-/// without that macro's `alloc::vec::from_elem`, which tests the element for zero by moving it from
-/// a vector register to a general one with `FMOV`, which DIT does not cover: `tools/doit` reads
-/// that code wherever this crate instantiates it and could not tell a secret element there.
-fn zeroed<T: ZeroBytes>(n: usize) -> Vec<T> {
-    const { assert!(size_of::<T>() > 0, "elements of some size") };
-    if n == 0 {
-        return Vec::new();
-    }
-    let layout = core::alloc::Layout::array::<T>(n).expect("capacity overflow");
-    // SAFETY: a layout of nonzero size, `n` elements of nonzero size.
-    let p = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
-    if p.is_null() {
-        alloc::alloc::handle_alloc_error(layout);
-    }
-    // SAFETY: `n` elements of `T` from the global allocator with `T`'s layout, the capacity of the
-    // allocation, all their bytes zero, which is a valid `T` (`ZeroBytes`).
-    unsafe { Vec::from_raw_parts(p, n, n) }
-}
 
 /// `x^k` in GF(16) for `k = 0, …, 31` (`x` generates the multiplicative group, of order 15).
 const EXP: [u8; 32] = {
@@ -675,53 +643,74 @@ fn row_start(dim: usize, r: usize) -> usize {
     r * dim - r * r.saturating_sub(1) / 2
 }
 
-/// `acc += P1 O` (`P1_times_O`), `v × o`.
+/// `acc += P1 O` (`P1_times_O`) for rows `r0..r1` of `P1`, whose entries `p1` holds, into rows
+/// `0..r1 − r0` of `acc` (`o` m-vectors a row).
 #[target_feature(enable = "neon")]
 fn p1_times_o<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     p1: &[[u64; L]],
+    r0: usize,
+    r1: usize,
     ot: &[[[u8; 16]; OP]],
     acc: &mut [[u64; L]],
 ) {
     let (v, o) = (p.v(), p.o());
     let t = Tables::load();
-    for r in 0..v {
-        let pairs = || p1[row_start(v, r)..][..v - r].iter().zip(&ot[r..v]);
-        row_products::<X, L, R, OP, _>(&t, pairs, o, acc, r * o, 1);
+    let base = row_start(v, r0);
+    for r in r0..r1 {
+        let pairs = || p1[row_start(v, r) - base..][..v - r].iter().zip(&ot[r..v]);
+        row_products::<X, L, R, OP, _>(&t, pairs, o, acc, (r - r0) * o, 1);
     }
 }
 
-/// `acc += Oᵀ W` for `W` of `v × o` m-vectors (`Ot_times_P1O_P2`), `o × o`.
+/// `acc += Oᵀ W` (`Ot_times_P1O_P2`), `o × o`, for rows `b0..b1` of `W` (`v × o` m-vectors), which
+/// `w` holds.
 #[target_feature(enable = "neon")]
 fn ot_times_w<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
     w: &[[u64; L]],
+    b0: usize,
+    b1: usize,
     ot: &[[[u8; 16]; OP]],
     acc: &mut [[u64; L]],
 ) {
-    let (v, o) = (p.v(), p.o());
+    let o = p.o();
     let t = Tables::load();
     for c in 0..o {
-        let pairs = || (0..v).map(move |r| (&w[r * o + c], &ot[r]));
+        let pairs = || (b0..b1).map(move |r| (&w[(r - b0) * o + c], &ot[r]));
         row_products::<X, L, R, OP, _>(&t, pairs, o, acc, c, o);
     }
 }
 
-/// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as [`crate::matrix::p3_upper`].
-/// `p2` becomes `P1 O + P2`.
+/// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as [`crate::matrix::p3_upper`], from
+/// the rows of `P1` and `P2` that `rows` gives, a pass of `W = P1 O + P2` at a time
+/// ([`matrix::KeygenRows`]).
 #[inline]
 #[target_feature(enable = "neon")]
 fn p3_upper_body<X: Xor3, const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    let od = p.o();
+    let (v, od) = (p.v(), p.o());
     let ot = o_multabs_in::<OP>(p, o);
-    p1_times_o::<X, L, R, OP>(p, p1, &ot, p2);
+    let pass = matrix::pass_rows(rows, v, od, matrix::W_PASS_VECTOR);
+    let mut w = SecretVec::new();
     let mut full = SecretVec::from_vec(zeroed::<[u64; L]>(od * od));
-    ot_times_w::<X, L, R, OP>(p, p2, &ot, &mut full);
+    let mut b0 = 0;
+    while b0 < v {
+        let b1 = (b0 + pass).min(v);
+        let w = matrix::p2_pass(rows, &mut w, b0, b1, od);
+        let mut r0 = b0;
+        while r0 < b1 {
+            let r1 = matrix::piece_end(rows, v, p.m_bytes(), r0, b1);
+            let piece = rows.p1_limbs(r0, r1);
+            p1_times_o::<X, L, R, OP>(p, piece, r0, r1, &ot, &mut w[(r0 - b0) * od..]);
+            r0 = r1;
+        }
+        ot_times_w::<X, L, R, OP>(p, w, b0, b1, &ot, &mut full);
+        b0 = b1;
+    }
     let mut out = Vec::with_capacity(triangle(od));
     for r in 0..od {
         out.push(full[r * od + r]);
@@ -1319,11 +1308,10 @@ fn xor_bytes(v: uint8x16_t) -> u8 {
 #[target_feature(enable = "neon")]
 fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    p3_upper_body::<Eor2, L, R, OP>(p, p1, p2, o)
+    p3_upper_body::<Eor2, L, R, OP>(p, rows, o)
 }
 
 /// [`p3_upper_body`] with `EOR3`.
@@ -1331,11 +1319,10 @@ fn p3_upper_in<const L: usize, const R: usize, const OP: usize>(
 #[target_feature(enable = "neon")]
 fn p3_upper_in_sha3<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    p3_upper_body::<Eor3, L, R, OP>(p, p1, p2, o)
+    p3_upper_body::<Eor3, L, R, OP>(p, rows, o)
 }
 
 /// [`p1p1t_times_o_body`] with two `EOR`.
@@ -1444,19 +1431,18 @@ pub(crate) fn v_multabs<const KP: usize>(
     unsafe { v_multabs_in::<KP>(p, v, out) }
 }
 
-/// `P3` of key generation ([`p3_upper_body`]).
+/// `P3` of key generation ([`p3_upper_body`]), from the rows of `P1` and `P2` that `rows` gives.
 pub(crate) fn p3_upper<const L: usize, const R: usize, const OP: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &mut [[u64; L]],
+    rows: &mut dyn matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
     if eor3() {
         // SAFETY: NEON is part of the target, and the processor has FEAT_SHA3 ([`eor3`]).
-        unsafe { p3_upper_in_sha3::<L, R, OP>(p, p1, p2, o) }
+        unsafe { p3_upper_in_sha3::<L, R, OP>(p, rows, o) }
     } else {
         // SAFETY: as for `o_multabs`.
-        unsafe { p3_upper_in::<L, R, OP>(p, p1, p2, o) }
+        unsafe { p3_upper_in::<L, R, OP>(p, rows, o) }
     }
 }
 
@@ -1584,11 +1570,12 @@ mod tests {
             let o_el = random_elements(&mut rng, v * o);
             let om = matrix::masks(&o_el);
 
-            let (mut p2a, mut p2b) = (p2.clone(), p2.clone());
-            let a = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
-            let b = p3_upper::<L, R, OP>(p, &p1, &mut p2b, &o_el);
+            let rows = |pieces| matrix::rows_for_test(p, &p1, &p2, None, pieces);
+            let a = matrix::p3_upper::<L, O>(p, &mut rows(false), &om);
+            let b = p3_upper::<L, R, OP>(p, &mut rows(false), &o_el);
             assert_eq!(a, b, "P3, {name}");
-            assert_eq!(p2a, p2b, "P1 O + P2, {name}");
+            let b = p3_upper::<L, R, OP>(p, &mut rows(true), &o_el);
+            assert_eq!(a, b, "P3 in pieces, {name}");
 
             let (mut la, mut lb) = (p2.clone(), p2.clone());
             matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut la);
@@ -1686,8 +1673,8 @@ mod tests {
         let ot = o_multabs::<OP>(p, &o_el);
         let s = random_elements(&mut rng, k * n);
 
-        let mut p2a = p2.clone();
-        let want_p3 = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
+        let whole = || matrix::rows_for_test(p, &p1, &p2, None, false);
+        let want_p3 = matrix::p3_upper::<L, O>(p, &mut whole(), &om);
         let mut want_l = p2.clone();
         matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut want_l);
         let want_sps = matrix::sps::<L, K>(p, &p1, &p2, &p3, &s, &lambda);
@@ -1698,7 +1685,7 @@ mod tests {
             if eor3 && !sha3 {
                 continue;
             }
-            let (mut p2b, mut l, mut sign) = (p2.clone(), p2.clone(), buffers(p));
+            let (mut l, mut sign) = (p2.clone(), buffers(p));
             // SAFETY: NEON is part of the target, and the `EOR3` entries run only where the
             // processor has FEAT_SHA3 (`sha3`).
             let (got_p3, got_sps) = unsafe {
@@ -1708,20 +1695,19 @@ mod tests {
                         p, &p1, &p2, false, &ot, &vt, &lambda, &mut sign,
                     );
                     (
-                        p3_upper_in_sha3::<L, R, OP>(p, &p1, &mut p2b, &o_el),
+                        p3_upper_in_sha3::<L, R, OP>(p, &mut whole(), &o_el),
                         sps_in_sha3::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
                     )
                 } else {
                     p1p1t_times_o_in::<L, R, OP>(p, &p1, &o_el, &mut l);
                     m_and_vpv_in::<L, R, KP, OP>(p, &p1, &p2, false, &ot, &vt, &lambda, &mut sign);
                     (
-                        p3_upper_in::<L, R, OP>(p, &p1, &mut p2b, &o_el),
+                        p3_upper_in::<L, R, OP>(p, &mut whole(), &o_el),
                         sps_in::<L, R, KP>(p, &p1, &p2, &p3, &s, &lambda),
                     )
                 }
             };
             assert_eq!(got_p3, want_p3, "P3, EOR3 {eor3}, {name}");
-            assert_eq!(p2b, p2a, "P1 O + P2, EOR3 {eor3}, {name}");
             assert_eq!(l, want_l, "(P1 + P1ᵀ) O + P2, EOR3 {eor3}, {name}");
             assert_eq!(got_sps, want_sps, "S P Sᵀ, EOR3 {eor3}, {name}");
             assert_eq!(*sign.m, *want_sign.m, "M, EOR3 {eor3}, {name}");

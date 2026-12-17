@@ -21,6 +21,7 @@
 
 use alloc::{vec, vec::Vec};
 use core::hint::black_box;
+use core::mem::MaybeUninit;
 
 use side_channel_toolkit::wipe;
 use zeroize::Zeroize;
@@ -42,6 +43,214 @@ pub(crate) fn mvecs_mut<const L: usize>(buf: &mut [u64]) -> &mut [[u64; L]] {
     let (vecs, rest) = buf.as_chunks_mut::<L>();
     debug_assert!(rest.is_empty());
     vecs
+}
+
+/// The rows of `P1` and `P2` that key generation reads: for MAYO_1 and MAYO_2 from the stream of
+/// the public seed a piece at a time (`StreamRows` of the crate's root), so that neither matrix is
+/// whole in memory, and for MAYO_3 and MAYO_5 from whole matrices ([`WholeRows`]). With glibc's
+/// default thresholds of `malloc` the buffers of a whole `P1` and `P2` of MAYO_1 and MAYO_2 made
+/// the heap grow and shrink in every call of key generation, which then took its pages again from
+/// the system: MAYO_1 1.89 and MAYO_2 1.51 times as long a call as with the thresholds raised, 8
+/// and 1 page faults a call, on an AMD EPYC Milan (2026-12-16). Each product walks `W = P1 O + P2`
+/// in passes of [`pass_rows`] rows: the rows of `P2` into `W` ([`p2_pass`]), `P1 O` added to them
+/// a piece of rows of `P1` at a time ([`piece_end`]), then `Oᵀ W` of the pass.
+///
+/// # Safety
+///
+/// [`KeygenRows::p2_rows`] writes a value into every place of its `w` before it returns, and never
+/// writes `MaybeUninit::uninit()` or another value with uninitialized bytes into a place, not even
+/// before a panic: [`p2_pass`] takes the places as values after the call, and in the passes after
+/// the first it lends the method places that hold values.
+pub(crate) unsafe trait KeygenRows<const L: usize> {
+    /// The entries of rows `r0..r1` of `P1` (from entry [`row_start`]`(v, r0)` on) packed, `MB`
+    /// bytes apart, then at least `8·L − MB` bytes that the loads of the last entry read past it
+    /// (for the AVX2 and GFNI products).
+    #[cfg_attr(
+        not(all(target_arch = "x86_64", target_feature = "sse2")),
+        allow(dead_code)
+    )]
+    fn p1_packed(&mut self, r0: usize, r1: usize) -> &[u8];
+    /// The entries of rows `r0..r1` of `P1`, in whole limbs.
+    fn p1_limbs(&mut self, r0: usize, r1: usize) -> &[[u64; L]];
+    /// Rows `b0..b1` of `P2` (`o` entries a row) into `w`, `(b1 − b0)·o` places that need not be
+    /// initialized, every place written (the trait's contract), in whole limbs, the padding zero.
+    fn p2_rows(&mut self, b0: usize, b1: usize, w: &mut [MaybeUninit<[u64; L]>]);
+
+    /// Whether the source holds `P1` and `P2` whole ([`WholeRows`]): key generation then takes
+    /// one pass of `W` and one piece of `P1` ([`pass_rows`], [`piece_end`]), and `W` is `P2`'s own
+    /// buffer ([`KeygenRows::take_p2`]), as up to 0.2.6 for every set.
+    fn whole(&self) -> bool {
+        false
+    }
+
+    /// `P2` whole, `v·o` m-vectors, to become `W` in place, where [`KeygenRows::whole`] holds,
+    /// once. The stream has none.
+    fn take_p2(&mut self) -> Vec<[u64; L]> {
+        Vec::new()
+    }
+}
+
+/// The rows of a pass of `W`: all of them where the source is whole ([`KeygenRows::whole`]), else
+/// [`w_pass_rows`] of the budget.
+#[inline(always)]
+pub(crate) fn pass_rows<const L: usize>(
+    rows: &dyn KeygenRows<L>,
+    v: usize,
+    o: usize,
+    budget: usize,
+) -> usize {
+    if rows.whole() {
+        v
+    } else {
+        w_pass_rows(v, o, L, budget)
+    }
+}
+
+/// The end of the piece of rows of `P1` from row `r0`: the pass's end where the source is whole,
+/// else [`p1_piece_end`].
+#[inline(always)]
+pub(crate) fn piece_end<const L: usize>(
+    rows: &dyn KeygenRows<L>,
+    v: usize,
+    mb: usize,
+    r0: usize,
+    end: usize,
+) -> usize {
+    if rows.whole() {
+        end
+    } else {
+        p1_piece_end(v, mb, r0, end)
+    }
+}
+
+/// Rows `b0..b1` of `W` (`o` m-vectors a row) from rows `b0..b1` of `P2` ([`KeygenRows::p2_rows`]),
+/// in the first places of `w`: written without zeroing them first in the first pass (`w` empty,
+/// allocated here for it), over the last pass's values in the others. From a whole source, its
+/// `P2` itself becomes `w`, the one pass ([`KeygenRows::take_p2`]).
+pub(crate) fn p2_pass<'w, const L: usize>(
+    rows: &mut dyn KeygenRows<L>,
+    w: &'w mut wipe::SecretVec<[u64; L]>,
+    b0: usize,
+    b1: usize,
+    o: usize,
+) -> &'w mut [[u64; L]] {
+    let n = (b1 - b0) * o;
+    if rows.whole() {
+        assert!(w.is_empty(), "one pass of W");
+        *w = wipe::SecretVec::from_vec(rows.take_p2());
+        assert!(w.len() == n, "P2 whole");
+        return &mut w[..];
+    }
+    if w.len() < n {
+        // the first pass, of the most rows: `w` is empty
+        assert!(w.is_empty(), "a pass of W");
+        w.reserve(n);
+        rows.p2_rows(b0, b1, &mut w.spare_capacity_mut()[..n]);
+        // SAFETY: `p2_rows` wrote a value into each of the first `n` places past the length 0,
+        // inside the capacity (`KeygenRows`'s contract).
+        unsafe { w.set_len(n) };
+    } else {
+        // SAFETY: `MaybeUninit<T>` has the layout of `T`, and `p2_rows` writes values only, so
+        // that the places hold values after it, even after a panic (`KeygenRows`'s contract).
+        let places =
+            unsafe { &mut *(core::ptr::from_mut(&mut w[..n]) as *mut [MaybeUninit<[u64; L]>]) };
+        rows.p2_rows(b0, b1, places);
+    }
+    &mut w[..n]
+}
+
+/// The index of the first entry of row `r` of an upper triangular `dim × dim` matrix stored row by
+/// row.
+#[inline(always)]
+pub(crate) const fn row_start(dim: usize, r: usize) -> usize {
+    r * dim - r * r.saturating_sub(1) / 2
+}
+
+/// The bytes of `P1` that a piece of rows takes at most (a row of MAYO_5 up to 10,082).
+const P1_PIECE: usize = 16384;
+
+/// The end of the piece of rows of `P1` that starts at row `r0` (`v × v`, `mb` bytes an entry):
+/// the rows while their entries take at most [`P1_PIECE`] bytes, one at least, none at or past
+/// `end`.
+pub(crate) fn p1_piece_end(v: usize, mb: usize, r0: usize, end: usize) -> usize {
+    let mut r1 = r0 + 1;
+    let mut bytes = (v - r0) * mb;
+    while r1 < end && bytes + (v - r1) * mb <= P1_PIECE {
+        bytes += (v - r1) * mb;
+        r1 += 1;
+    }
+    r1
+}
+
+/// The bytes of a pass of `W` of the vector backends (AVX2, GFNI, NEON), which keep the sums of a
+/// column of `Oᵀ W` in registers through a pass and store them at its end: MAYO_1 and MAYO_2, which
+/// the stream gives a piece at a time, in one pass. MAYO_3 and MAYO_5 take theirs whole
+/// ([`WholeRows`]), in one pass too, but in the tests' pieces ([`WholeRows`]'s `in_pieces`), where
+/// this budget splits MAYO_5's into two.
+#[cfg_attr(
+    not(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        )
+    )),
+    allow(dead_code)
+)]
+pub(crate) const W_PASS_VECTOR: usize = 64 * 1024;
+
+/// The bytes of a pass of `W` of the portable products, which add to `Oᵀ W` in memory row by row,
+/// so that more passes cost nothing: less memory beside their masks of `O` (32 bytes an element).
+pub(crate) const W_PASS_PORTABLE: usize = 16 * 1024;
+
+/// The rows of `W = P1 O + P2` (`v × o` m-vectors of `limbs` limbs) that a pass of key generation
+/// keeps: all `v` where they take at most `budget` bytes, else the fewest passes of an even count
+/// of rows each that fit, so that every pass but the last starts and ends on an even row (the
+/// GFNI products take the rows of `O` in pairs). Not inlined, so that its divisions of public
+/// sizes stay out of the products (`tools/doit` lists it with the functions of public data).
+#[inline(never)]
+pub(crate) fn w_pass_rows(v: usize, o: usize, limbs: usize, budget: usize) -> usize {
+    let passes = (v * o * 8 * limbs).div_ceil(budget);
+    if passes <= 1 {
+        return v;
+    }
+    v.div_ceil(passes).next_multiple_of(2)
+}
+
+/// The types that [`zeroed`] may allocate: values of all-zero bytes.
+///
+/// # Safety
+///
+/// Every value of all-zero bytes must be a valid value of the type.
+pub(crate) unsafe trait ZeroBytes: Copy {}
+// SAFETY: integers, whose every bit pattern is a value.
+unsafe impl ZeroBytes for u8 {}
+// SAFETY: as `u8`.
+unsafe impl ZeroBytes for u64 {}
+// SAFETY: an array of such elements, without padding.
+unsafe impl<T: ZeroBytes, const N: usize> ZeroBytes for [T; N] {}
+
+/// `n` zero elements, allocated zeroed as `vec![[0; N]; n]` allocates them (`alloc_zeroed`), but
+/// without that macro's `alloc::vec::from_elem`, which tests the element for zero: on AArch64 by
+/// moving it from a vector register to a general one with `FMOV`, which DIT does not cover, and
+/// with `-C target-cpu` set to a processor with AVX but without AVX2 with `VORPS`, off Intel's
+/// list. `tools/doit` reads that code wherever this crate instantiates it and could not tell a
+/// secret element there.
+pub(crate) fn zeroed<T: ZeroBytes>(n: usize) -> Vec<T> {
+    const { assert!(size_of::<T>() > 0, "elements of some size") };
+    if n == 0 {
+        return Vec::new();
+    }
+    let layout = core::alloc::Layout::array::<T>(n).expect("capacity overflow");
+    // SAFETY: a layout of nonzero size, `n` elements of nonzero size.
+    let p = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<T>();
+    if p.is_null() {
+        alloc::alloc::handle_alloc_error(layout);
+    }
+    // SAFETY: `n` elements of `T` from the global allocator with `T`'s layout, the capacity of the
+    // allocation, all their bytes zero, which is a valid `T` (`ZeroBytes`).
+    unsafe { Vec::from_raw_parts(p, n, n) }
 }
 
 /// The masks of every element of a matrix ([`Masks`]).
@@ -72,17 +281,20 @@ fn fixed_mut<const N: usize, T>(s: &mut [T], start: usize) -> &mut [T; N] {
     (&mut s[start..][..N]).try_into().expect("N items")
 }
 
-/// `acc += P1 O`, `v × o`, with `P1` upper triangular (`P1_times_O`).
+/// `acc += P1 O` for rows `r0..r1` of `P1` (upper triangular, `P1_times_O`), whose entries `p1`
+/// holds, into rows `0..r1 − r0` of `acc` (`o` m-vectors a row).
 pub(crate) fn p1_times_o<const L: usize, const O: usize>(
     p: &Params,
     p1: &[[u64; L]],
+    r0: usize,
+    r1: usize,
     om: &[Masks],
     acc: &mut [[u64; L]],
 ) {
     let v = p.v();
     let mut entries = p1.iter();
-    for r in 0..v {
-        let row = fixed_mut::<O, _>(acc, r * O);
+    for r in r0..r1 {
+        let row = fixed_mut::<O, _>(acc, (r - r0) * O);
         for c in r..v {
             let e = entries.next().expect("an entry of P1");
             madd_columns::<L, 1>(&mut row[..], e, fixed::<O, _>(om, c * O));
@@ -90,19 +302,20 @@ pub(crate) fn p1_times_o<const L: usize, const O: usize>(
     }
 }
 
-/// `acc += Oᵀ W` for `W` of `v × o` m-vectors, the `o × o` matrices (`Ot_times_P1O_P2`,
-/// `mul_add_mat_trans_x_m_mat`).
+/// `acc += Oᵀ W` for rows `b0..b1` of `W` (`v × o` m-vectors), which `w` holds, the `o × o`
+/// matrices (`Ot_times_P1O_P2`, `mul_add_mat_trans_x_m_mat`).
 pub(crate) fn ot_times_p1o_p2<const L: usize, const O: usize>(
-    p: &Params,
     w: &[[u64; L]],
+    b0: usize,
+    b1: usize,
     om: &[Masks],
     acc: &mut [[u64; L]],
 ) {
     // of a constant length, as in `v_times_w`
     let acc = &mut acc[..O * O];
-    for c in 0..p.v() {
+    for c in b0..b1 {
         let factors = fixed::<O, _>(om, c * O);
-        for (col, e) in fixed::<O, _>(w, c * O).iter().enumerate() {
+        for (col, e) in fixed::<O, _>(w, (c - b0) * O).iter().enumerate() {
             // acc[r O + col] for the rows r, a slice of a constant length
             madd_columns::<L, O>(&mut acc[col..][..(O - 1) * O + 1], e, factors);
         }
@@ -125,18 +338,131 @@ fn upper<const L: usize>(o: usize, full: &[[u64; L]]) -> Vec<[u64; L]> {
 }
 
 /// `Upper(Oᵀ P1 O + Oᵀ P2)`, the block `P3` of the public key, as `o(o+1)/2` m-vectors
-/// (`compute_P3` and `m_upper`, with `−1 = 1` in characteristic 2). `p2` becomes `P1 O + P2`, which
-/// depends on the secret `O`.
+/// (`compute_P3` and `m_upper`, with `−1 = 1` in characteristic 2), from the rows of `P1` and `P2`
+/// that `rows` gives, a pass of `W = P1 O + P2` at a time ([`KeygenRows`]). `W` depends on the
+/// secret `O`.
 pub(crate) fn p3_upper<const L: usize, const O: usize>(
     p: &Params,
-    p1: &[[u64; L]],
-    p2: &mut [[u64; L]],
+    rows: &mut dyn KeygenRows<L>,
     om: &[Masks],
 ) -> Vec<[u64; L]> {
-    p1_times_o::<L, O>(p, p1, om, p2);
-    let mut full = wipe::Secret::new(vec![[0u64; L]; O * O]);
-    ot_times_p1o_p2::<L, O>(p, p2, om, &mut full);
+    let v = p.v();
+    let pass = pass_rows(rows, v, O, W_PASS_PORTABLE);
+    let mut w = wipe::SecretVec::new();
+    let mut full = wipe::SecretVec::from_vec(zeroed::<[u64; L]>(O * O));
+    let mut b0 = 0;
+    while b0 < v {
+        let b1 = (b0 + pass).min(v);
+        let w = p2_pass(rows, &mut w, b0, b1, O);
+        let mut r0 = b0;
+        while r0 < b1 {
+            let r1 = piece_end(rows, v, p.m_bytes(), r0, b1);
+            let piece = rows.p1_limbs(r0, r1);
+            p1_times_o::<L, O>(p, piece, r0, r1, om, &mut w[(r0 - b0) * O..]);
+            r0 = r1;
+        }
+        ot_times_p1o_p2::<L, O>(w, b0, b1, om, &mut full);
+        b0 = b1;
+    }
     upper(O, &full)
+}
+
+/// [`KeygenRows`] of whole matrices: `P1` in whole limbs or packed (`mb` bytes an entry, then the
+/// slack of the packed loads), and `P2` in whole limbs, which becomes `W`
+/// ([`KeygenRows::take_p2`]). Key generation of MAYO_3 and MAYO_5 takes them so, as 0.2.6 did:
+/// their `P1 ‖ P2` (376 and 842 KB) is over glibc's threshold of `mmap`, so their buffers never
+/// made its heap grow and shrink, and the stream a piece at a time (`StreamRows` of the crate's
+/// root) cost them time (MAYO_3 1.05 times 0.2.6's on the Apple M4) where its instructions were
+/// fewer. `whole` false gives the rows a piece and a pass at a time, `P2` copied into `W`, for the
+/// tests of the passes.
+pub(crate) struct WholeRows<'a, const L: usize> {
+    v: usize,
+    o: usize,
+    mb: usize,
+    p1: &'a [[u64; L]],
+    p1_packed: Option<&'a [u8]>,
+    p2: Vec<[u64; L]>,
+    whole: bool,
+}
+
+impl<'a, const L: usize> WholeRows<'a, L> {
+    /// `P1` (in whole limbs, or empty where `p1_packed` holds it) and `P2` of the set `p`, one
+    /// pass and one piece.
+    pub(crate) fn new(
+        p: &Params,
+        p1: &'a [[u64; L]],
+        p2: Vec<[u64; L]>,
+        p1_packed: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            v: p.v(),
+            o: p.o(),
+            mb: p.m_bytes(),
+            p1,
+            p1_packed,
+            p2,
+            whole: true,
+        }
+    }
+
+    /// The same rows a piece and a pass at a time, as the stream gives them, for the tests.
+    #[cfg(test)]
+    pub(crate) fn in_pieces(
+        p: &Params,
+        p1: &'a [[u64; L]],
+        p2: Vec<[u64; L]>,
+        p1_packed: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            whole: false,
+            ..Self::new(p, p1, p2, p1_packed)
+        }
+    }
+}
+
+// SAFETY: `p2_rows` checks that `w` has the places of the rows, then writes a value of `P2` into
+// each and nothing else into `w`.
+unsafe impl<const L: usize> KeygenRows<L> for WholeRows<'_, L> {
+    fn p1_packed(&mut self, r0: usize, _r1: usize) -> &[u8] {
+        &self.p1_packed.expect("P1 packed")[row_start(self.v, r0) * self.mb..]
+    }
+
+    fn p1_limbs(&mut self, r0: usize, r1: usize) -> &[[u64; L]] {
+        &self.p1[row_start(self.v, r0)..row_start(self.v, r1)]
+    }
+
+    fn p2_rows(&mut self, b0: usize, b1: usize, w: &mut [MaybeUninit<[u64; L]>]) {
+        let rows = &self.p2[b0 * self.o..b1 * self.o];
+        assert!(w.len() == rows.len(), "the places of rows of P2");
+        for (dst, src) in w.iter_mut().zip(rows) {
+            dst.write(*src);
+        }
+    }
+
+    fn whole(&self) -> bool {
+        self.whole
+    }
+
+    fn take_p2(&mut self) -> Vec<[u64; L]> {
+        core::mem::take(&mut self.p2)
+    }
+}
+
+/// A [`WholeRows`] of a copy of `p2`, whole or (`pieces`) a piece and a pass at a time, for the
+/// tests of the backends' key generation.
+#[cfg(test)]
+pub(crate) fn rows_for_test<'a, const L: usize>(
+    p: &Params,
+    p1: &'a [[u64; L]],
+    p2: &[[u64; L]],
+    p1_packed: Option<&'a [u8]>,
+    pieces: bool,
+) -> WholeRows<'a, L> {
+    if pieces {
+        WholeRows::in_pieces(p, p1, p2.to_vec(), p1_packed)
+    } else {
+        WholeRows::new(p, p1, p2.to_vec(), p1_packed)
+    }
 }
 
 /// `L = (P1 + P1ᵀ) O + P2`, in place of `P2` (`P1P1t_times_O`). The diagonal of `P1 + P1ᵀ`
@@ -285,12 +611,9 @@ pub(crate) fn lambda_times_o<const L: usize, const O: usize>(
 
 /// The columns of `O`, `v` elements each, sixteen to a limb, with their multiples by `x`, `x²` and
 /// `x³` ([`gf16::x_powers`]), for [`o_times_x`].
-pub(crate) fn o_columns<const VL: usize>(
-    p: &Params,
-    o: &[u8],
-) -> wipe::Secret<Vec<[[u64; VL]; 4]>> {
+pub(crate) fn o_columns<const VL: usize>(p: &Params, o: &[u8]) -> wipe::SecretVec<[[u64; VL]; 4]> {
     let (v, od) = (p.v(), p.o());
-    let mut cols = wipe::Secret::new(vec![[[0u64; VL]; 4]; od]);
+    let mut cols = wipe::SecretVec::from_vec(zeroed::<[[u64; VL]; 4]>(od));
     for (row, elements) in o.chunks_exact(od).enumerate().take(v) {
         for (col, &e) in cols.iter_mut().zip(elements) {
             col[0][row / 16] |= gf16::opaque(u64::from(e)) << (4 * (row % 16));
@@ -313,16 +636,17 @@ pub(crate) fn o_times_x<const VL: usize>(cols: &[[[u64; VL]; 4]], x: &[u8]) -> [
 }
 
 /// The buffers of [`m_and_vpv`] (and of the vector backends'), allocated once per signature and
-/// wiped on drop.
+/// wiped on drop (`SecretVec`, whose wipe of a whole allocation is one `memset` from
+/// side-channel-toolkit 0.2.3 on: `P1 Vᵀ` of MAYO_5 is 120 KiB).
 pub(crate) struct SignBuffers {
     /// The `k` matrices `M_i`, `o` m-vectors each (`Mtmp`).
-    pub(crate) m: wipe::Secret<Vec<u64>>,
+    pub(crate) m: wipe::SecretVec<u64>,
     /// The `k × k` m-vectors `v_iᵀ P1 v_j`.
-    pub(crate) vpv: wipe::Secret<Vec<u64>>,
+    pub(crate) vpv: wipe::SecretVec<u64>,
     /// `P1 Vᵀ`, `v × k` m-vectors.
-    pub(crate) pv: wipe::Secret<Vec<u64>>,
+    pub(crate) pv: wipe::SecretVec<u64>,
     /// `P1ᵀ Vᵀ`, without `L` only, and not in the vector backends, which add it to `pv`.
-    pub(crate) pt: wipe::Secret<Vec<u64>>,
+    pub(crate) pt: wipe::SecretVec<u64>,
     /// Whether no attempt has used the buffers since their allocation, which zeroed them.
     fresh: bool,
 }
@@ -333,10 +657,13 @@ impl SignBuffers {
     pub(crate) fn new(p: &Params, use_l: bool, portable: bool) -> Self {
         let (v, o, k, mvl) = (p.v(), p.o(), p.k(), p.m_vec_limbs());
         Self {
-            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
-            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
-            pv: wipe::Secret::new(vec![0u64; v * k * mvl]),
-            pt: wipe::Secret::new(vec![0u64; if use_l || !portable { 0 } else { v * k * mvl }]),
+            m: wipe::SecretVec::from_vec(vec![0u64; k * o * mvl]),
+            vpv: wipe::SecretVec::from_vec(vec![0u64; k * k * mvl]),
+            pv: wipe::SecretVec::from_vec(vec![0u64; v * k * mvl]),
+            pt: wipe::SecretVec::from_vec(vec![
+                0u64;
+                if use_l || !portable { 0 } else { v * k * mvl }
+            ]),
             fresh: true,
         }
     }
@@ -348,10 +675,10 @@ impl SignBuffers {
     pub(crate) fn without_pv(p: &Params) -> Self {
         let (o, k, mvl) = (p.o(), p.k(), p.m_vec_limbs());
         Self {
-            m: wipe::Secret::new(vec![0u64; k * o * mvl]),
-            vpv: wipe::Secret::new(vec![0u64; k * k * mvl]),
-            pv: wipe::Secret::new(Vec::new()),
-            pt: wipe::Secret::new(Vec::new()),
+            m: wipe::SecretVec::from_vec(vec![0u64; k * o * mvl]),
+            vpv: wipe::SecretVec::from_vec(vec![0u64; k * k * mvl]),
+            pv: wipe::SecretVec::new(),
+            pt: wipe::SecretVec::new(),
             fresh: true,
         }
     }
@@ -507,9 +834,16 @@ fn compute_rhs_with<const L: usize, const SECRET: bool>(
         // z^m = f(z) − z^m, as −1 = 1. Where `top` is secret the masks go through `black_box`, as
         // in `gf16::mul`, so that no select on it becomes a branch.
         // (each in general registers on i686, where LLVM put the four in a vector otherwise)
+        // (and through `gf16::opaque_avx1` with AVX but without AVX2, where LLVM took them
+        // together with `VANDPS`)
         let mask = |b: u64| {
-            let v = 0u64.wrapping_sub(barrier(top >> b) & 1);
-            if SECRET { gf16::opaque_x86(v) } else { v }
+            let bit = barrier(top >> b) & 1;
+            let v = 0u64.wrapping_sub(if SECRET { gf16::opaque_avx1(bit) } else { bit });
+            if SECRET {
+                gf16::opaque_x86(gf16::opaque_avx1(v))
+            } else {
+                v
+            }
         };
         let masks = [mask(0), mask(1), mask(2), mask(3)];
         let masks = if SECRET { black_box(masks) } else { masks };
@@ -554,7 +888,7 @@ pub(crate) fn compute_a<const L: usize>(p: &Params, mm: &mut [[u64; L]], a_out: 
     let tri = triangle(k);
     let row_blocks = (m + tri).div_ceil(16);
     // one block more: the carry of a shift out of the highest limb of an m-vector
-    let mut a = wipe::Secret::new(vec![0u64; width * (row_blocks + 1)]);
+    let mut a = wipe::SecretVec::from_vec(vec![0u64; width * (row_blocks + 1)]);
     clear_tails(mm, m);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     let simd = crate::avx2::detect();
@@ -676,29 +1010,31 @@ fn transpose_16x16_nibbles(m: &mut [u64; 16]) {
     const EVEN_BYTES: u64 = 0x00ff_00ff_00ff_00ff;
     const EVEN_2BYTES: u64 = 0x0000_ffff_0000_ffff;
     const EVEN_HALF: u64 = 0x0000_0000_ffff_ffff;
+    // each swapped part through `gf16::opaque_avx1`: with AVX but without AVX2 LLVM made the
+    // stages AVX's floating-point logic (`VXORPS`, `VANDPS`, `VBLENDPS`, `VSHUFPS`)
     for i in (0..16).step_by(2) {
-        let t = ((m[i] >> 4) ^ m[i + 1]) & EVEN_NIBBLES;
+        let t = gf16::opaque_avx1(((m[i] >> 4) ^ m[i + 1]) & EVEN_NIBBLES);
         m[i] ^= t << 4;
         m[i + 1] ^= t;
     }
     for i in (0..16).step_by(4) {
-        let t0 = ((m[i] >> 8) ^ m[i + 2]) & EVEN_BYTES;
-        let t1 = ((m[i + 1] >> 8) ^ m[i + 3]) & EVEN_BYTES;
+        let t0 = gf16::opaque_avx1(((m[i] >> 8) ^ m[i + 2]) & EVEN_BYTES);
+        let t1 = gf16::opaque_avx1(((m[i + 1] >> 8) ^ m[i + 3]) & EVEN_BYTES);
         m[i] ^= t0 << 8;
         m[i + 1] ^= t1 << 8;
         m[i + 2] ^= t0;
         m[i + 3] ^= t1;
     }
     for i in 0..4 {
-        let t0 = ((m[i] >> 16) ^ m[i + 4]) & EVEN_2BYTES;
-        let t1 = ((m[i + 8] >> 16) ^ m[i + 12]) & EVEN_2BYTES;
+        let t0 = gf16::opaque_avx1(((m[i] >> 16) ^ m[i + 4]) & EVEN_2BYTES);
+        let t1 = gf16::opaque_avx1(((m[i + 8] >> 16) ^ m[i + 12]) & EVEN_2BYTES);
         m[i] ^= t0 << 16;
         m[i + 8] ^= t1 << 16;
         m[i + 4] ^= t0;
         m[i + 12] ^= t1;
     }
     for i in 0..8 {
-        let t = ((m[i] >> 32) ^ m[i + 8]) & EVEN_HALF;
+        let t = gf16::opaque_avx1(((m[i] >> 32) ^ m[i + 8]) & EVEN_HALF);
         m[i] ^= t << 32;
         m[i + 8] ^= t;
     }
@@ -727,7 +1063,7 @@ pub(crate) fn sps<const L: usize, const K: usize>(
     let columns: Vec<[u8; K]> = (0..n)
         .map(|j| core::array::from_fn(|col| s[col * n + j] & 0xf))
         .collect();
-    let mut bins = vec![[[0u64; L]; 16]; K];
+    let mut bins = zeroed::<[[u64; L]; 16]>(K);
     let bins: &mut [[[u64; L]; 16]; K] = bins.as_mut_slice().try_into().expect("k sets");
     let gather = |bins: &mut [[[u64; L]; 16]; K], e: &[u64; L], j: usize| {
         for (set, &b) in bins.iter_mut().zip(&columns[j]) {
@@ -871,7 +1207,7 @@ mod tests {
         let lambda = random_mvecs::<L>(&mut rng, m, n);
 
         let mut got = vec![[0u64; L]; v * o];
-        p1_times_o::<L, O>(p, &p1, &om, &mut got);
+        p1_times_o::<L, O>(p, &p1, 0, v, &om, &mut got);
         // the scalars on the right of the m-vectors here
         let mut want = vec![[0u64; L]; v * o];
         for r in 0..v {
@@ -888,7 +1224,7 @@ mod tests {
         assert_eq!(got, want, "P1 O, {name}");
 
         let mut got = vec![[0u64; L]; o * o];
-        ot_times_p1o_p2::<L, O>(p, &w_vo, &om, &mut got);
+        ot_times_p1o_p2::<L, O>(&w_vo, 0, v, &om, &mut got);
         let want = product(o, o, v, |r, c| o_el[c * o + r], |c, col| w_vo[c * o + col]);
         assert_eq!(got, want, "Oᵀ W, {name}");
 
@@ -1017,6 +1353,94 @@ mod tests {
             with_shape!(p, [L = m_vec_limbs, VL = v_limbs, K = k, O = o] => {
                 kernels_are_the_matrix_products::<L, VL, K, O>(&p)
             });
+        }
+    }
+
+    /// The passes of `W` and the pieces of `P1` of key generation take every row once, each pass
+    /// but the last starts and ends on an even row, the passes keep to their budget, and a piece
+    /// of more than one row to [`P1_PIECE`].
+    #[test]
+    fn passes_and_pieces_take_every_row_once() {
+        for &p in Params::ALL {
+            let (v, o, mb, l) = (p.v(), p.o(), p.m_bytes(), p.m_vec_limbs());
+            for budget in [W_PASS_VECTOR, W_PASS_PORTABLE] {
+                let pass = w_pass_rows(v, o, l, budget);
+                assert!(
+                    pass == v || (pass.is_multiple_of(2) && pass * o * 8 * l <= budget),
+                    "{p:?}"
+                );
+                let (mut b0, mut seen) = (0, vec![0u8; v]);
+                while b0 < v {
+                    assert!(b0 % 2 == 0, "a pass from row {b0}, {}", p.name());
+                    let b1 = (b0 + pass).min(v);
+                    let mut r0 = b0;
+                    while r0 < b1 {
+                        let r1 = p1_piece_end(v, mb, r0, b1);
+                        assert!(r0 < r1 && r1 <= b1);
+                        let bytes = (row_start(v, r1) - row_start(v, r0)) * mb;
+                        assert!(r1 == r0 + 1 || bytes <= P1_PIECE, "{}", p.name());
+                        for s in &mut seen[r0..r1] {
+                            *s += 1;
+                        }
+                        r0 = r1;
+                    }
+                    b0 = b1;
+                }
+                assert!(seen.iter().all(|&s| s == 1), "{}", p.name());
+            }
+        }
+    }
+
+    /// `P3` from the passes and pieces of [`p3_upper`] against `Upper(Oᵀ (P1 O + P2))` written
+    /// out, `Upper(M)` keeping the diagonal of `M` and adding `M[c][r]` to `M[r][c]` above it.
+    fn p3_in_passes_is_the_product<const L: usize, const O: usize>(p: &Params) {
+        let mut rng = StdRng::seed_from_u64(0x7033_7570);
+        let (m, v, o) = (p.m(), p.v(), p.o());
+        let p1 = random_mvecs::<L>(&mut rng, m, triangle(v));
+        let p2 = random_mvecs::<L>(&mut rng, m, v * o);
+        let o_el = random_elements(&mut rng, v * o);
+        let got = p3_upper::<L, O>(
+            p,
+            &mut rows_for_test(p, &p1, &p2, None, true),
+            &masks(&o_el),
+        );
+        let whole = p3_upper::<L, O>(
+            p,
+            &mut rows_for_test(p, &p1, &p2, None, false),
+            &masks(&o_el),
+        );
+        assert_eq!(got, whole, "P3 in pieces and whole, {}", p.name());
+        let full = full_upper(&p1, v);
+        let mut w = vec![[0u64; L]; v * o];
+        for r in 0..v {
+            for col in 0..o {
+                w[r * o + col] = p2[r * o + col];
+                for c in 0..v {
+                    madd(
+                        &mut w[r * o + col],
+                        &full[r * v + c],
+                        &Mults::new(o_el[c * o + col]),
+                    );
+                }
+            }
+        }
+        let otw = product(o, o, v, |r, c| o_el[c * o + r], |c, col| w[c * o + col]);
+        let mut want = Vec::new();
+        for r in 0..o {
+            want.push(otw[r * o + r]);
+            for c in r + 1..o {
+                let mut e = otw[r * o + c];
+                add(&mut e, &otw[c * o + r]);
+                want.push(e);
+            }
+        }
+        assert_eq!(got, want, "P3 in passes, {}", p.name());
+    }
+
+    #[test]
+    fn p3_in_passes_agrees_with_the_product() {
+        for &p in Params::ALL {
+            with_shape!(p, [L = m_vec_limbs, O = o] => p3_in_passes_is_the_product::<L, O>(&p));
         }
     }
 

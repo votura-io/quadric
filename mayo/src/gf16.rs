@@ -45,10 +45,12 @@ pub(crate) fn mul(a: u8, b: u8) -> u8 {
 }
 
 /// Bit `k` of `a`, the shift through [`opaque`]: a shift and a mask of one value become `BEXTR`
-/// (BMI1, not on Intel's list) where LLVM tunes for AMD's processors.
+/// (BMI1, not on Intel's list) where LLVM tunes for AMD's processors. The bit through
+/// [`opaque_avx1`] as well: with AVX but without AVX2 (`bdver2`) LLVM took the masks of the four
+/// bits of a scalar together with `VANDPS`.
 #[inline(always)]
 fn bit(a: u8, k: u32) -> u8 {
-    (opaque(u64::from(a) >> k) & 1) as u8
+    opaque_avx1(opaque(u64::from(a) >> k) & 1) as u8
 }
 
 /// $`a^{-1}`$ as $`a^{14}`$, and 0 for 0 (`inverse_f`).
@@ -155,11 +157,11 @@ impl Masks {
         }
     }
 
-    /// The masks of `c`, a nibble.
+    /// The masks of `c`, a nibble (each through [`opaque_avx1`], as its bit in [`bit`]).
     #[inline(always)]
     pub(crate) fn new(c: u8) -> Self {
         Self(black_box(core::array::from_fn(|b| {
-            0u64.wrapping_sub(u64::from(bit(c, b as u32)))
+            opaque_avx1(0u64.wrapping_sub(u64::from(bit(c, b as u32))))
         })))
     }
 }
@@ -223,6 +225,79 @@ pub(crate) fn opaque(x: u64) -> u64 {
     x
 }
 
+/// [`opaque`] in builds whose target has AVX but not AVX2 (`-C target-cpu` set to Sandy Bridge, Ivy
+/// Bridge or AMD's Bulldozer family, `bdver1` to `bdver4`), `x` itself elsewhere. There LLVM
+/// vectorizes the portable code's 64-bit logic into AVX's floating-point instructions on 256 bits
+/// (`VANDPS`, `VORPS`, `VXORPS`, `VSHUFPS`, `VBLENDPS`, `VMOVLPS`, `VSHUFPD`, `VMOVUPD`), which
+/// Intel's list does not name. The audit finds none of them at these places in the other builds,
+/// which compile as without this barrier.
+#[inline(always)]
+pub(crate) fn opaque_avx1(x: u64) -> u64 {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "avx",
+        not(target_feature = "avx2")
+    ))]
+    {
+        opaque(x)
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "avx",
+        not(target_feature = "avx2")
+    )))]
+    {
+        x
+    }
+}
+
+/// [`opaque`] where the target has AMD's TBM (`-C target-cpu` set to `bdver2`, `bdver3` or
+/// `bdver4`), `x` itself elsewhere: there LLVM fuses `x | (x − 1)` into TBM's `BLSFILL`, which
+/// Intel's list does not hold, so the subtraction passes through it.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn opaque_tbm(x: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "tbm"))]
+    {
+        opaque(x)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "tbm")))]
+    {
+        x
+    }
+}
+
+/// The OR of `bytes` (the rank test of the linear system: whether the last row of its echelon form
+/// is zero), through [`opaque_avx1`] a byte at a time where the target has AVX but not AVX2, where
+/// LLVM made it `VORPS` on 256 bits, and as a plain loop elsewhere.
+#[inline(always)]
+pub(crate) fn or_bytes(bytes: &[u8]) -> u8 {
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "avx",
+        not(target_feature = "avx2")
+    ))]
+    {
+        let mut acc = 0u64;
+        for &b in bytes {
+            acc = opaque_avx1(acc | u64::from(b));
+        }
+        acc as u8
+    }
+    #[cfg(not(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "avx",
+        not(target_feature = "avx2")
+    )))]
+    {
+        let mut acc = 0u8;
+        for &b in bytes {
+            acc |= b;
+        }
+        acc
+    }
+}
+
 /// [`opaque`] on 32-bit x86 (i686), `x` itself elsewhere. There a 64-bit operation takes two
 /// instructions, and LLVM packed words from memory and from general registers into SSE2 registers
 /// and worked on them with floating-point logic and shuffles (`ANDPS`, `UNPCKLPS`, `MOVLHPS`,
@@ -236,6 +311,61 @@ pub(crate) fn opaque_x86(x: u64) -> u64 {
     }
     #[cfg(not(target_arch = "x86"))]
     x
+}
+
+/// `x` through an empty `asm!` on the targets where [`opaque`] is `x` itself: 32-bit Arm and
+/// RISC-V (two halves of 32 bits on the 32-bit ones, as `inout(reg)` takes no 64-bit value there),
+/// `core::hint::black_box` on any other, and `x` itself on x86 and AArch64. Where a shift and a
+/// subtraction or an addition of the same value have the shape of a multiplication by a
+/// constant, LLVM makes them one: on ARMv6-M (`thumbv6m-none-eabi`), which has no 64-bit
+/// multiply, a call of `__aeabi_lmul`, and on ARMv7-M a `UMULL`, whose time on the Cortex-M3
+/// depends on its operands. Through this barrier the shifted value is one LLVM cannot see.
+#[inline(always)]
+pub(crate) fn opaque_other(x: u64) -> u64 {
+    #[cfg(any(target_arch = "arm", target_arch = "riscv32"))]
+    {
+        let (mut lo, mut hi) = (x as u32, (x >> 32) as u32);
+        // SAFETY: a template of a comment only, which reads and writes the two registers and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} {1} */",
+                inout(reg) lo,
+                inout(reg) hi,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        u64::from(lo) | (u64::from(hi) << 32)
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let mut x = x;
+        // SAFETY: a template of a comment only, which reads and writes the one register and
+        // nothing else.
+        unsafe {
+            core::arch::asm!(
+                "/* {0} */",
+                inout(reg) x,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        x
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "riscv64"
+    )))]
+    {
+        black_box(x)
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))]
+    {
+        x
+    }
 }
 
 /// x86 with SSE2 (every x86-64 processor, and i686, whose Rust targets enable it), but for
@@ -1073,15 +1203,18 @@ mod sse2 {
         let c = Masks::new(u);
         let last: u128 = (1u128 << (8 * rem)) - 1;
         // the masks of the bits of u, each in both halves of a register, and of the last rows
+        // (each mask through `opaque_avx1`: with AVX but without AVX2 LLVM doubled them with
+        // `VSHUFPD` and stored them with `VMOVUPD`)
+        let m = |i: usize| super::opaque_avx1(c.0[i]);
         let b: [u64; 10] = [
-            c.0[0],
-            c.0[0],
-            c.0[1],
-            c.0[1],
-            c.0[2],
-            c.0[2],
-            c.0[3],
-            c.0[3],
+            m(0),
+            m(0),
+            m(1),
+            m(1),
+            m(2),
+            m(2),
+            m(3),
+            m(3),
             last as u64,
             (last >> 64) as u64,
         ];
@@ -2081,27 +2214,40 @@ pub(crate) fn unpack_m_vecs_into<const L: usize, const MB: usize>(
     bytes: &[u8],
     out: &mut Vec<[u64; L]>,
 ) {
+    let count = bytes.len() / MB;
+    out.reserve(count);
+    let start = out.len();
+    unpack_m_vecs_uninit::<L, MB>(bytes, &mut out.spare_capacity_mut()[..count]);
+    // SAFETY: every limb of the `count` vectors past `start` was written.
+    unsafe { out.set_len(start + count) };
+}
+
+/// The m-vectors of `bytes`, `MB` bytes each, into `out`, which need not be initialized, every
+/// place written. Public data only: the copies are not wiped.
+pub(crate) fn unpack_m_vecs_uninit<const L: usize, const MB: usize>(
+    bytes: &[u8],
+    out: &mut [core::mem::MaybeUninit<[u64; L]>],
+) {
     const { assert!(8 * (L - 1) < MB && MB <= 8 * L) };
     let (vecs, rest) = bytes.as_chunks::<MB>();
-    debug_assert!(rest.is_empty());
-    out.reserve(vecs.len());
-    let start = out.len();
-    let spare = &mut out.spare_capacity_mut()[..vecs.len()];
+    assert!(
+        rest.is_empty() && vecs.len() == out.len(),
+        "the bytes of the m-vectors"
+    );
     // one copy a vector, written in place: the last limb zeroed, then the `MB` bytes over it,
     // which leave its padding (the bytes from `MB` to `8 L`) zero
-    for (src, dst) in vecs.iter().zip(spare.iter_mut()) {
+    for (src, dst) in vecs.iter().zip(out.iter_mut()) {
         let limbs = dst.as_mut_ptr().cast::<u64>();
         // SAFETY: `dst` is `L` limbs, `8 L ≥ MB` bytes, and `src` is `MB` bytes elsewhere.
         unsafe {
             limbs.add(L - 1).write(0);
             core::ptr::copy_nonoverlapping(src.as_ptr(), limbs.cast::<u8>(), MB);
         }
-    }
-    // SAFETY: every limb of the `vecs.len()` vectors past `start` was written.
-    unsafe { out.set_len(start + vecs.len()) };
-    if cfg!(target_endian = "big") {
-        for limb in out[start..].as_flattened_mut() {
-            *limb = u64::from_le(*limb);
+        if cfg!(target_endian = "big") {
+            for l in 0..L {
+                // SAFETY: limb `l` of `dst`, written above.
+                unsafe { limbs.add(l).write(u64::from_le(limbs.add(l).read())) };
+            }
         }
     }
 }
@@ -2275,6 +2421,51 @@ mod tests {
         // emptied for the next sum, but for bin 0, which is not read
         assert_eq!(bins[0], bin0);
         assert!(bins[1..].iter().all(|b| *b == [0; 2]));
+    }
+
+    /// The barriers give back what they take ([`opaque`], [`opaque_x86`], [`opaque_avx1`],
+    /// [`opaque_other`], and [`opaque_tbm`] where it is compiled), [`or_bytes`] is the OR of its
+    /// bytes, and the masks of `y − A r` (`solve::subtract_a_times_r`), a shift and a subtraction
+    /// through [`opaque_other`], are the products by 255 of one bit a byte that they stand for, on
+    /// every target that runs the tests: under QEMU 32-bit Arm and RISC-V, where the barriers
+    /// are assembly of their own.
+    #[test]
+    fn the_barriers_and_forms_of_other_targets_agree() {
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        for _ in 0..10_000 {
+            // splitmix64's step and mix, a spread of values without a generator crate
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let z = z ^ (z >> 31);
+            assert_eq!(opaque(z), z);
+            assert_eq!(opaque_x86(z), z);
+            assert_eq!(opaque_avx1(z), z);
+            assert_eq!(opaque_other(z), z);
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            assert_eq!(opaque_tbm(z), z);
+            let bytes = z.to_le_bytes();
+            for len in 0..=8 {
+                let expected = bytes[..len].iter().fold(0, |acc, &b| acc | b);
+                assert_eq!(or_bytes(&bytes[..len]), expected);
+            }
+        }
+        for pattern in 0..=255u64 {
+            // one bit a byte: bit i of the pattern at bit 8i
+            let t = (0..8).fold(0u64, |t, i| t | (((pattern >> i) & 1) << (8 * i)));
+            let m = opaque_other(t << 8).wrapping_sub(t);
+            assert_eq!(m, t * 255, "{t:#x}");
+            for (i, b) in m.to_le_bytes().into_iter().enumerate() {
+                assert_eq!(b, 0u8.wrapping_sub(((pattern >> i) & 1) as u8), "{t:#x}");
+            }
+        }
+        assert_eq!(or_bytes(&[0; 40]), 0);
+        for i in 0..40 {
+            let mut bytes = [0u8; 40];
+            bytes[i] = 1 << (i % 8);
+            assert_eq!(or_bytes(&bytes), 1 << (i % 8));
+        }
     }
 
     #[test]

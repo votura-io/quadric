@@ -1001,26 +1001,29 @@ enum P1TimesVt {}
 enum PsP1 {}
 enum PsP3 {}
 
-/// `acc[r·o + j] += Σ_{c ≥ r} P1[r][c] O[c][j]` (`P1_times_O`).
+/// `acc[(r − r0)·o + j] += Σ_{c ≥ r} P1[r][c] O[c][j]` (`P1_times_O`) for rows `r0..r1` of `P1`,
+/// whose entries `p1` holds.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 fn p1_times_o<const L: usize, const ZP: usize, const OP: usize>(
     p: &Params,
     p1: Entries,
+    r0: usize,
+    r1: usize,
     bo: &[[u64; OP]],
     acc: &mut [[u64; L]],
 ) {
     let (v, o) = (p.v(), p.o());
     assert!(
-        acc.len() >= v * o && bo.len() == v.div_ceil(2),
+        acc.len() >= (r1 - r0) * o && bo.len() == v.div_ceil(2),
         "the shapes of P1 O"
     );
     let mut e = 0;
-    for r in 0..v {
-        // SAFETY: row r of P1 is the v − r entries from e (the rows of the triangle follow one
-        // another), and its o outputs from r·o are inside `acc` (checked above).
+    for r in r0..r1 {
+        // SAFETY: row r of P1 is the v − r entries from e of the piece (the rows of the triangle
+        // follow one another), and its o outputs from (r − r0)·o are inside `acc` (checked above).
         unsafe {
             let t = p1_row::<L, ZP, OP, P1TimesO>(zeros::<ZP, OP>(), p1, e, r, v, bo);
-            flush::<L, ZP, OP, true>(&t, acc.as_mut_ptr().add(r * o), 1, o);
+            flush::<L, ZP, OP, true>(&t, acc.as_mut_ptr().add((r - r0) * o), 1, o);
         }
         e += v - r;
     }
@@ -1033,34 +1036,45 @@ fn p1_times_o<const L: usize, const ZP: usize, const OP: usize>(
 fn t_times_w<const L: usize, const ZP: usize, const NP: usize, const ADD: bool>(
     p: &Params,
     w: &[[u64; L]],
+    b0: usize,
+    b1: usize,
     blocks: &[[u64; NP]],
     outs: usize,
     acc: &mut [[u64; L]],
 ) {
     let (v, o) = (p.v(), p.o());
-    let w = Entries::limbs(w, v * o);
+    let w = Entries::limbs(w, (b1 - b0) * o);
     assert!(
-        acc.len() >= outs * o && blocks.len() == v.div_ceil(2) && outs.div_ceil(2) == NP,
+        acc.len() >= outs * o
+            && blocks.len() == v.div_ceil(2)
+            && outs.div_ceil(2) == NP
+            && b0.is_multiple_of(2)
+            && b0 <= b1
+            && b1 <= v,
         "the shapes of Tᵀ W"
     );
     for c in 0..o {
         let mut t = zeros::<ZP, NP>();
-        let mut r = 0;
-        // SAFETY: the entries r·o + c < v·o of `w`, and the outputs j·o + c < outs·o of `acc`.
+        let mut r = b0;
+        // SAFETY: the entries (r − b0)·o + c < (b1 − b0)·o of `w`, the blocks r/2 < v/2 of the
+        // pairs of rows from the even b0, and the outputs j·o + c < outs·o of `acc`.
         unsafe {
-            while r + 3 < v {
-                let a = (w.load::<L>(r * o + c), w.load::<L>((r + 1) * o + c));
-                let b = (w.load::<L>((r + 2) * o + c), w.load::<L>((r + 3) * o + c));
+            while r + 3 < b1 {
+                let i = (r - b0) * o + c;
+                let a = (w.load::<L>(i), w.load::<L>(i + o));
+                let b = (w.load::<L>(i + 2 * o), w.load::<L>(i + 3 * o));
                 madd_pairs2::<L, ZP, NP>(&mut t, a, &blocks[r / 2], b, &blocks[r / 2 + 1]);
                 r += 4;
             }
-            if r + 1 < v {
-                let (x, y) = (w.load::<L>(r * o + c), w.load::<L>((r + 1) * o + c));
+            if r + 1 < b1 {
+                let i = (r - b0) * o + c;
+                let (x, y) = (w.load::<L>(i), w.load::<L>(i + o));
                 madd_pair::<L, ZP, NP>(&mut t, x, y, &blocks[r / 2]);
                 r += 2;
             }
-            if r < v {
-                madd_pair::<L, ZP, NP>(&mut t, w.load::<L>(r * o + c), none(), &blocks[r / 2]);
+            if r < b1 {
+                let i = (r - b0) * o + c;
+                madd_pair::<L, ZP, NP>(&mut t, w.load::<L>(i), none(), &blocks[r / 2]);
             }
             flush::<L, ZP, NP, ADD>(&t, acc.as_mut_ptr().add(c), o, outs);
         }
@@ -2220,7 +2234,7 @@ fn m_and_vpv_in<
         );
     }
     if use_l {
-        t_times_w::<L, ZP, KP, false>(p, p2_or_l, &state.bv, k, m);
+        t_times_w::<L, ZP, KP, false>(p, p2_or_l, 0, p.v(), &state.bv, k, m);
         lambda_times_o::<L, O>(p, lambda, state.os(), m);
     } else {
         // SAFETY: the v·KP·ZP registers of P1 Vᵀ, the matrices of O and the k × o outputs.
@@ -2228,7 +2242,7 @@ fn m_and_vpv_in<
             p1t_times_vt::<L, ZP, KP>(p, p1, &state.bv, state.pv.as_mut_ptr().cast());
             pairs_times_o::<L, ZP, KP, O>(p, state.pv.as_ptr().cast(), state.os(), m);
         }
-        t_times_w::<L, ZP, KP, true>(p, p2_or_l, &state.bv, k, m);
+        t_times_w::<L, ZP, KP, true>(p, p2_or_l, 0, p.v(), &state.bv, k, m);
     }
     // Λ_o into the first row of M, in assembly ([`xor_limbs_asm`]): as intrinsics or as the
     // portable `gf16::add`, these loads, XORs and stores of the secret M compiled to `VMOVUPS` and
@@ -2349,21 +2363,47 @@ unsafe fn store_row<const L: usize, const ZP: usize, const KP: usize>(
     }
 }
 
-/// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::avx2`]'s `p3_upper_in`. `p2` becomes `P1 O + P2`.
+/// `Upper(Oᵀ P1 O + Oᵀ P2)`, as [`crate::avx2`]'s `p3_upper_in`, from the rows of `P1` and `P2`
+/// that `rows` gives, a pass of `W = P1 O + P2` at a time ([`crate::matrix::KeygenRows`]).
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 fn p3_upper_in<const L: usize, const ZP: usize, const OP: usize>(
     p: &Params,
-    p1: P1<'_, L>,
-    p2: &mut [[u64; L]],
+    rows: &mut dyn crate::matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
-    let od = p.o();
+    let (v, od, mb) = (p.v(), p.o(), p.m_bytes());
     let mut bo = SecretVec::new();
-    blocks_of_rows::<OP>(o, p.v(), od, &mut bo);
-    p1_times_o::<L, ZP, OP>(p, Entries::p1(p, p1), &bo, p2);
-    let mut full = SecretVec::from_vec(alloc::vec![[0u64; L]; od * od]);
-    t_times_w::<L, ZP, OP, false>(p, p2, &bo, od, &mut full);
+    blocks_of_rows::<OP>(o, v, od, &mut bo);
+    let pass = crate::matrix::pass_rows(rows, v, od, crate::matrix::W_PASS_VECTOR);
+    let mut w = SecretVec::new();
+    let mut full = SecretVec::from_vec(crate::matrix::zeroed::<[u64; L]>(od * od));
+    let packed = mb < 8 * L;
+    let mut b0 = 0;
+    while b0 < v {
+        let b1 = (b0 + pass).min(v);
+        let w = crate::matrix::p2_pass(rows, &mut w, b0, b1, od);
+        let mut r0 = b0;
+        while r0 < b1 {
+            let r1 = crate::matrix::piece_end(rows, v, mb, r0, b1);
+            let count = crate::matrix::row_start(v, r1) - crate::matrix::row_start(v, r0);
+            // the piece's entries are read before `rows` gives the next piece
+            let entries = if packed {
+                Entries::packed::<L>(rows.p1_packed(r0, r1), mb, count)
+            } else {
+                Entries::limbs(rows.p1_limbs(r0, r1), count)
+            };
+            p1_times_o::<L, ZP, OP>(p, entries, r0, r1, &bo, &mut w[(r0 - b0) * od..]);
+            r0 = r1;
+        }
+        // the first pass stores the sums, the others add to them
+        if b0 == 0 {
+            t_times_w::<L, ZP, OP, false>(p, w, b0, b1, &bo, od, &mut full);
+        } else {
+            t_times_w::<L, ZP, OP, true>(p, w, b0, b1, &bo, od, &mut full);
+        }
+        b0 = b1;
+    }
     // the upper triangle of full + fullᵀ, in assembly ([`xor_limbs_asm`]): as intrinsics or as
     // the portable copies and `gf16::add`, these moves and XORs compiled to `VMOVUPS` and `VXORPS`
     let mut out: Vec<[u64; L]> = Vec::with_capacity(triangle(od));
@@ -2409,16 +2449,15 @@ fn p1p1t_times_o_in<const L: usize, const ZP: usize, const OP: usize>(
 // The entry points for the rest of the crate. Each takes the token that `detect` made, which is
 // the safety argument of its one `unsafe` call.
 
-/// `P3` of key generation, `p2` becoming `P1 O + P2`.
+/// `P3` of key generation, from the rows of `P1` and `P2` that `rows` gives.
 pub(crate) fn p3_upper<const L: usize, const ZP: usize, const OP: usize>(
     _: Gfni,
     p: &Params,
-    p1: P1<'_, L>,
-    p2: &mut [[u64; L]],
+    rows: &mut dyn crate::matrix::KeygenRows<L>,
     o: &[u8],
 ) -> Vec<[u64; L]> {
     // SAFETY: a `Gfni` token exists only where the processor has AVX-512 and GFNI.
-    unsafe { p3_upper_in::<L, ZP, OP>(p, p1, p2, o) }
+    unsafe { p3_upper_in::<L, ZP, OP>(p, rows, o) }
 }
 
 /// `L = (P1 + P1ᵀ) O + P2` in place of `P2`.
@@ -2567,18 +2606,14 @@ mod tests {
             let mut packed = vec![0xa5u8; p1.len() * MB + packed_slack::<L>(MB)];
             gf16::pack_m_vecs::<L, MB>(&p1, &mut packed[..p1.len() * MB]);
 
-            let (mut p2a, mut p2b, mut p2c) = (p2.clone(), p2.clone(), p2.clone());
-            let a = matrix::p3_upper::<L, O>(p, &p1, &mut p2a, &om);
-            let b = p3_upper::<L, R, OP>(g, p, P1::Limbs(&p1), &mut p2b, &o_el);
-            assert_eq!(a, b, "P3, {name}");
-            assert_eq!(p2a, p2b, "P1 O + P2, {name}");
-            let c = p3_upper::<L, R, OP>(g, p, P1::Packed(&packed), &mut p2c, &o_el);
-            assert_eq!(tails(m, &a), tails(m, &c), "P3 from packed P1, {name}");
-            assert_eq!(
-                tails(m, &p2a),
-                tails(m, &p2c),
-                "P1 O + P2 from packed P1, {name}"
-            );
+            // the products read P1 packed where an m-vector has padding (MAYO_3, MAYO_5): P3 then
+            // differs at most in its padding
+            let rows = |packed, pieces| matrix::rows_for_test(p, &p1, &p2, packed, pieces);
+            let a = matrix::p3_upper::<L, O>(p, &mut rows(None, false), &om);
+            let c = p3_upper::<L, R, OP>(g, p, &mut rows(Some(&packed), false), &o_el);
+            assert_eq!(tails(m, &a), tails(m, &c), "P3, {name}");
+            let d = p3_upper::<L, R, OP>(g, p, &mut rows(Some(&packed), true), &o_el);
+            assert_eq!(tails(m, &a), tails(m, &d), "P3 in pieces, {name}");
 
             let (mut la, mut lb, mut lc) = (p2.clone(), p2.clone(), p2.clone());
             matrix::p1p1t_times_o::<L, O>(p, &p1, &om, &mut la);
