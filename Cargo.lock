@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "quadric-mqom"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes",
  "criterion",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "quadric-qruov"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes",
  "criterion",

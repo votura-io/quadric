@@ -3,7 +3,7 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
-## [Unreleased]
+## [0.1.8] - 2026-12-17
 
 ### Added
 
@@ -71,11 +71,13 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   (above), and in the twenty others lose `emi::portable::combine` and its divisions of lengths,
   which no longer compile there. With this release's code the compiler places some generic code of
   the standard library and of the `aes` and `hybrid-array` crates in other functions: the x86-64-v3
-  builds count the two copies of the aes crate's `map` (11 and 115 `vmovaps`) as 0.1.7's records
-  did, and core's constructors of `Zip` with their divisions of lengths move in the builds for
-  znver3, znver4, sapphirerapids and i686. Every count is of a class the README admits (moves,
-  zeroing idioms, divisions of public lengths). The records made in two directories, the second with
-  a Cargo home of another length, are the same bytes, and the AArch64 records did not change.
+  build with `constant-time` counts the two copies of the aes crate's `map` (11 and 115 `vmovaps`)
+  as 0.1.7's records did, and the version 0.1.8, which Cargo's hash of the crate covers, moves them
+  from the default x86-64-v3 build to the default build for bdver2 (73 and 115), and core's
+  constructors of `Zip` with their divisions of lengths move in the builds for znver3, znver4,
+  sapphirerapids and i686. Every count is of a class the README admits (moves, zeroing idioms,
+  divisions of public lengths). The records made in two directories, the second with a Cargo home of
+  another length, are the same bytes, and the AArch64 records did not change.
 
 ### Fixed
 

@@ -437,12 +437,6 @@
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
   },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
-   "move vmovaps": 11
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
-   "move vmovaps": 115
-  },
   "<[u16; 8] as core::default::Default>::default": {
    "move vmovups": 1,
    "zeroing vxorps": 1
@@ -5372,6 +5366,12 @@
   },
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
+   "move vmovaps": 73
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
+   "move vmovaps": 115
   },
   "<[u64; 25] as core::default::Default>::default": {
    "move vmovups": 6,
