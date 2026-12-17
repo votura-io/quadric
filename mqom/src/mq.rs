@@ -21,7 +21,9 @@ use side_channel_toolkit::wipe;
 
 #[cfg(not(quadric_mqom_memory = "low"))]
 use crate::field::XI5;
-use crate::field::{lift16, times_xi5_word, xtime_word};
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+use crate::field::xtime_word;
+use crate::field::{lift16, times_xi5_word};
 use crate::params::{Base, Ext, Params};
 use crate::rijndael::Cipher;
 use crate::xof::{domain, xof_of_inputs};
@@ -703,7 +705,9 @@ fn keygen_masks(base: Base, n: usize, kb: usize, x: &[u8], chunks: usize) -> wip
         let (done, next) = xr.split_at_mut(c * n);
         for (r, &v) in next[..n].iter_mut().zip(&done[(c - 1) * n..]) {
             // v·ρ = (v << 1) mod x⁴ + x + 1
-            *r = ((v << 1) & 0xf) ^ (0u8.wrapping_sub(v >> 3) & 0x3);
+            // through a barrier where the target has AVX but not AVX2 (`VANDPS`, `VXORPS`)
+            *r =
+                crate::barrier::opaque_avx1_u8(((v << 1) & 0xf) ^ (0u8.wrapping_sub(v >> 3) & 0x3));
         }
     }
     #[cfg(all(
@@ -727,7 +731,7 @@ fn keygen_masks(base: Base, n: usize, kb: usize, x: &[u8], chunks: usize) -> wip
             if bits == 1 {
                 let m = xm[j];
                 for (o, &v) in row.iter_mut().zip(xs.iter()) {
-                    *o = m & v;
+                    *o = crate::barrier::opaque_avx1_u8(m & v);
                 }
             } else {
                 let m = [xm[j], xm[n + j], xm[2 * n + j], xm[3 * n + j]];
@@ -1239,13 +1243,14 @@ fn add_words2<const W: usize>(t: &mut [u64; W], a: &[u64; W], b: &[u64; W]) {
 /// by doubling, then the 256 sums in Gray-code order, a running sum to which step `i` adds
 /// `ξᵇ·X` for the bit `b` that changes (the trailing zeros of `i`), so that no row is read back.
 /// The order of the stores depends on `i` alone.
+#[cfg(not(quadric_mqom_memory = "low"))]
 fn multiples<const W: usize>(x: &[u64; W], out: &mut [[u64; W]]) {
     // on x86-64 and x86 the words in general registers (`crate::barrier::opaque`): on x86 LLVM
     // vectorized them with SSE2's `SHUFPS` and `MOVLHPS`, outside Intel's list
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     let step = |w: u64| crate::barrier::opaque(xtime_word(crate::barrier::opaque(w)));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    let step = xtime_word;
+    let step = crate::field::xtime_word_rt;
     let mut powers = [*x; 8];
     for b in 1..8 {
         powers[b] = powers[b - 1].map(step);
@@ -1263,6 +1268,72 @@ fn multiples<const W: usize>(x: &[u64; W], out: &mut [[u64; W]]) {
         }
         out[i ^ (i >> 1)] = sum;
     }
+}
+
+/// The multiples of `X` by halves of a byte: `v·X` into `out[v]` and `(v·ξ⁴)·X` into
+/// `out[16 + v]` for every nibble `v`, so that a byte `a` adds `out[a & 15]` and
+/// `out[16 + (a >> 4)]`, whose sum is `a·X`. The powers `ξᵇ·X` by doubling, then each half's 16
+/// sums in Gray-code order, as the default build's `multiples` forms its 256. For the passes of
+/// the low-memory mode, which meet each row with the entries of a few equations only: 32 rows to
+/// form instead of 256, for two to add an entry instead of one. Not inlined: a function of its
+/// own in every build, which the instruction audit requires of it (`tools/doit`).
+#[cfg(quadric_mqom_memory = "low")]
+#[inline(never)]
+fn nibble_multiples<const W: usize>(x: &[u64; W], out: &mut [[u64; W]; 32]) {
+    // on x86-64 and x86 the words in general registers, as in `multiples`, and on AArch64 too
+    // (`crate::barrier::opaque_a64`): LLVM vectorized the doublings there, the words moved into
+    // vector registers by `FMOV` (general), outside DIT
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    let step = |w: u64| crate::barrier::opaque(xtime_word(crate::barrier::opaque(w)));
+    #[cfg(target_arch = "aarch64")]
+    let step = |w: u64| {
+        crate::barrier::opaque_a64(crate::field::xtime_word_rt(crate::barrier::opaque_a64(w)))
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")))]
+    let step = crate::field::xtime_word_rt;
+    let mut powers = [*x; 8];
+    for b in 1..8 {
+        powers[b] = powers[b - 1].map(step);
+    }
+    let (halves, _) = out.as_chunks_mut::<16>();
+    for (half, high) in halves.iter_mut().zip([&powers[..4], &powers[4..]]) {
+        let mut sum = [0u64; W];
+        half[0] = sum;
+        for i in 1..16usize {
+            add_words(&mut sum, &high[i.trailing_zeros() as usize]);
+            #[cfg(target_arch = "aarch64")]
+            {
+                sum = sum.map(crate::barrier::opaque_a64);
+            }
+            half[i ^ (i >> 1)] = sum;
+        }
+    }
+}
+
+/// The bytes that the tables of [`nibble_multiples`] (32 rows of `words` words) save in a pass of
+/// [`transposed_products`] against the 256 rows of multiples that 0.1.7's passes formed: one table
+/// over GF(256), three over GF(2¹⁶), none where GFNI serves, which forms no table.
+#[cfg(quadric_mqom_memory = "low")]
+pub(crate) fn table_room_saved(ext: Ext, words: usize) -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if crate::x86::gfni() {
+        return 0;
+    }
+    let tables = match ext {
+        Ext::Gf256 => 1,
+        Ext::Gf65536 => 3,
+    };
+    tables * (256 - 32) * words * 8
+}
+
+/// The row of [`nibble_multiples`] for the low half of `a` and the one for its high half.
+#[cfg(quadric_mqom_memory = "low")]
+#[inline(always)]
+fn nibbles<const W: usize>(table: &[[u64; W]; 32], a: u8) -> (&[u64; W], &[u64; W]) {
+    (
+        &table[usize::from(a & 15)],
+        &table[16 + usize::from(a >> 4)],
+    )
 }
 
 /// A batch of `vectors` extension field elements in `lanes` lanes (the τ repetitions, or one),
@@ -1311,12 +1382,12 @@ impl Lanes {
     /// [`crate::field::LaneDot`] by a scalar.
     #[cfg(not(quadric_mqom_memory = "low"))]
     pub(crate) fn broadcast(ext: Ext, values: &[u16], lanes: usize) -> Self {
-        const ONES: u64 = 0x0101_0101_0101_0101;
         let mut out = Self::zeroed(ext, values.len(), lanes);
         for (v, &x) in values.iter().enumerate() {
             let (lo, hi) = out.both_mut_any(v);
-            lo.fill(u64::from(x as u8) * ONES);
-            hi.fill(u64::from((x >> 8) as u8) * ONES);
+            // on 32-bit Arm without a product (`crate::field::splat_byte_rt`)
+            lo.fill(crate::field::splat_byte_rt(x as u8));
+            hi.fill(crate::field::splat_byte_rt((x >> 8) as u8));
         }
         out
     }
@@ -1508,12 +1579,14 @@ fn counters_from<const L: usize>(out: &mut [u8], first: u64) {
 /// The column sums `acc[k] = Σ_{j ≥ k} Â_i[j][k]·X_j` for every column `k` and for each equation of
 /// `streams` (its sums in the matching entry of `accs`, zero before, n vectors in the lanes of
 /// `x`), then `b̂_i` into `bs`. Each equation's triangle is read row by row from its stream, and
-/// row `j` meets the 256 multiples of `X_j`, formed once for every equation of the pass, each
-/// public entry selecting one into its column's sum, as `Equations::rows` does with the multiples
-/// of `X_k` down a column. The quadratic and bilinear forms of the PIOP then come out the same with
-/// the roles of rows and columns exchanged: `Σ_j Y_j·(Σ_{k ≤ j} Â[j][k]·X_k) = Σ_k X_k·acc'[k]`
-/// with `acc'` the sums of `Y`. No branch and no address depends on `x`, only on the public
-/// entries.
+/// row `j` meets the multiples of `X_j` by the 16 values of each half of a byte, formed once for
+/// every equation of the pass ([`nibble_multiples`]), each public entry selecting two of them into
+/// its column's sum, as `Equations::rows` does with the 256 multiples of `X_k` down a column (a
+/// pass meets each row with the entries of a few equations, where the default build meets each
+/// column with those of all of them). The quadratic and bilinear forms of the PIOP then come out
+/// the same with the roles of rows and columns exchanged: `Σ_j Y_j·(Σ_{k ≤ j} Â[j][k]·X_k) = Σ_k
+/// X_k·acc'[k]` with `acc'` the sums of `Y`. No branch and no address depends on `x`, only on the
+/// public entries.
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) fn transposed_products(
     ext: Ext,
@@ -1657,7 +1730,7 @@ mod gfni_low {
 /// The tables of the high bytes and of the sums of the two bytes of the multiples of GF(2¹⁶), as
 /// arrays of 256.
 #[cfg(quadric_mqom_memory = "low")]
-type WideTables<'a, const W: usize> = (&'a mut [[u64; W]; 256], &'a mut [[u64; W]; 256]);
+type WideTables<'a, const W: usize> = (&'a mut [[u64; W]; 32], &'a mut [[u64; W]; 32]);
 
 /// [`transposed_products`] for `W` words of lanes.
 #[cfg(quadric_mqom_memory = "low")]
@@ -1674,17 +1747,17 @@ fn transposed_of<const W: usize>(
     let mut row = vec![0u8; n * kb];
     // ξ⁵·e1 of a row's entries over GF(2¹⁶), public
     let mut hi5 = vec![0u8; if wide { n.next_multiple_of(8) } else { 0 }];
-    let tables = if wide { 256 } else { 0 };
-    // the tables of multiples as arrays of 256, so that a byte selects one without a bounds check,
-    // the two of GF(2¹⁶) empty over GF(256)
-    let mut mul_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 256]);
+    let tables = if wide { 32 } else { 0 };
+    // the tables of multiples by nibbles ([`nibble_multiples`]) as arrays of 32, so that a byte
+    // selects its two rows without a bounds check, the two of GF(2¹⁶) empty over GF(256)
+    let mut mul_store = wipe::SecretVec::from_vec(vec![[0u64; W]; 32]);
     let mut hi_store = wipe::SecretVec::from_vec(vec![[0u64; W]; tables]);
     let mut sum_store = wipe::SecretVec::from_vec(vec![[0u64; W]; tables]);
-    let mul: &mut [[u64; W]; 256] = (&mut mul_store[..]).try_into().expect("256 multiples");
+    let mul: &mut [[u64; W]; 32] = (&mut mul_store[..]).try_into().expect("32 multiples");
     let mut wide_tables: Option<WideTables<'_, W>> = if wide {
         Some((
-            (&mut hi_store[..]).try_into().expect("256 multiples"),
-            (&mut sum_store[..]).try_into().expect("256 multiples"),
+            (&mut hi_store[..]).try_into().expect("32 multiples"),
+            (&mut sum_store[..]).try_into().expect("32 multiples"),
         ))
     } else {
         None
@@ -1692,12 +1765,12 @@ fn transposed_of<const W: usize>(
     let word = |v: &[u64], k: usize| *v[k * W..].first_chunk::<W>().unwrap();
     for j in 0..n {
         let lo = word(&x.lo, j);
-        multiples::<W>(&lo, mul);
+        nibble_multiples::<W>(&lo, mul);
         if let Some((mul_hi, mul_sum)) = wide_tables.as_mut() {
             let hi = word(&x.hi, j);
             let sum: [u64; W] = core::array::from_fn(|w| crate::xor::xor_u64(lo[w], hi[w]));
-            multiples::<W>(&hi, &mut mul_hi[..]);
-            multiples::<W>(&sum, &mut mul_sum[..]);
+            nibble_multiples::<W>(&hi, mul_hi);
+            nibble_multiples::<W>(&sum, mul_sum);
         }
         for (stream, acc) in streams.iter_mut().zip(accs.iter_mut()) {
             debug_assert_eq!(acc.words, W);
@@ -1720,22 +1793,26 @@ fn transposed_of<const W: usize>(
                     .zip(pairs)
                     .zip(hi5.iter())
                 {
-                    let (m0, m15) = (&mul[usize::from(a0)], &mul_hi[usize::from(a15)]);
-                    let (h0, s1) = (&mul_hi[usize::from(a0)], &mul_sum[usize::from(a1)]);
+                    let ((m0, n0), (m15, n15)) = (nibbles(mul, a0), nibbles(mul_hi, a15));
+                    let ((h0, g0), (s1, r1)) = (nibbles(mul_hi, a0), nibbles(mul_sum, a1));
                     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                     {
-                        add_words2(t_lo, m0, m15);
-                        add_words2(t_hi, h0, s1);
+                        add_words2(t_lo, m0, n0);
+                        add_words2(t_lo, m15, n15);
+                        add_words2(t_hi, h0, g0);
+                        add_words2(t_hi, s1, r1);
                     }
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
                     for w in 0..W {
-                        t_lo[w] ^= m0[w] ^ m15[w];
-                        t_hi[w] ^= h0[w] ^ s1[w];
+                        t_lo[w] ^= m0[w] ^ n0[w] ^ m15[w] ^ n15[w];
+                        t_hi[w] ^= h0[w] ^ g0[w] ^ s1[w] ^ r1[w];
                     }
                 }
             } else {
                 for (t, &a) in acc_lo[..=j].iter_mut().zip(entries.iter()) {
-                    add_words(t, &mul[usize::from(a)]);
+                    let (m, n) = nibbles(mul, a);
+                    add_words(t, m);
+                    add_words(t, n);
                 }
             }
         }

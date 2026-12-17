@@ -636,8 +636,12 @@ const PASS_BYTES: usize = 16 * 1024;
 
 /// The number of equations of a pass, their column sums and streams within [`PASS_BYTES`], at
 /// least one. A stream holds a key schedule and a batch of blocks (at most 32), its cipher counted
-/// as the 992 bytes of 0.1.4's ([`crate::rijndael::CIPHER_ROOM`]), so that a pass takes as many
-/// equations as in 0.1.4 whatever the backend, for a stream smaller by the difference.
+/// as the 992 bytes of 0.1.4's ([`crate::rijndael::CIPHER_ROOM`]), so that a pass takes at least as
+/// many equations as in 0.1.4 whatever the backend, for a stream smaller by the difference. Where
+/// the pass forms tables of multiples (not with GFNI), as many more equations as the bytes that
+/// its tables by halves of a byte save against the 256 rows of 0.1.7's hold, each counted at the
+/// room above, so that a pass and its tables take no more memory than in 0.1.7
+/// ([`crate::mq::table_room_saved`]).
 #[cfg(quadric_mqom_memory = "low")]
 fn equations_per_pass(params: &Params, words: usize) -> usize {
     let sums = params.n() * words * 8 * params.ext_bytes();
@@ -645,7 +649,9 @@ fn equations_per_pass(params: &Params, words: usize) -> usize {
         - core::mem::size_of::<crate::rijndael::Cipher>()
         + crate::rijndael::CIPHER_ROOM
         + 32 * params.lambda();
-    (PASS_BYTES / (sums + stream)).clamp(1, params.m_hat())
+    let each = sums + stream;
+    let per = (PASS_BYTES / each).clamp(1, params.m_hat());
+    (per + crate::mq::table_room_saved(params.ext(), words) / each).min(params.m_hat())
 }
 
 /// The η sums `Σ_i Γ[e][r][i]·z_i[e]` of every repetition (in lanes) for each batch of `zs` (m̂

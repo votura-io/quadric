@@ -5,13 +5,32 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ## [Unreleased]
 
+### Added
+
+- The tests and the known answers on targets other than x86 and AArch64, under QEMU (README, "What
+  is tested", and `tools/qemu/README.md`), where the bitsliced cipher, the products in general
+  registers and the forms that 32-bit Arm takes had compiled but never run. CI's job `qemu` runs the
+  crate's unit tests, refusals, doctests and the first 20 vectors of every file of known answers on
+  riscv64 and 32-bit Arm Linux in QEMU's user mode (`riscv64gc-unknown-linux-musl`,
+  `armv7-unknown-linux-musleabihf`, static musl programs that rust-lld links), and the first five on
+  bare-metal 32-bit Arm, where `tools/qemu`, a program of the workspace that the package leaves out,
+  makes the checks of `tests/kat.rs` on QEMU's MPS2 boards (`thumbv6m-none-eabi` and
+  `thumbv7m-none-eabi` on a Cortex-M3, `thumbv7em-none-eabihf` on a Cortex-M4), each with and
+  without `constant-time`. All pass (2026-12-17, QEMU 8.2.2 on an AMD EPYC Milan: 267 to 279 s on
+  the boards with a Cortex-M3 or M4 for thumbv7m and thumbv7em, 422 to 428 s for thumbv6m, 129 to
+  267 s under user mode, builds included), the default mode's heap peaking at 9,544 KiB of the
+  boards' 16 MiB, and the low-memory mode passed the same checks by hand. A known answer changed in
+  a copy of its file makes both kinds of run fail. `QUADRIC_KAT_VECTORS` limits `tests/kat.rs` to
+  the first vectors of each file, and criterion, whose `alloca` compiles C for the target, is a
+  dev-dependency of x86 and AArch64 only.
+
 ### Changed
 
-- The repository's lock takes side-channel-toolkit 0.2.3 (0.2.1 before), which quadric-uov and
-  quadric-mayo require and this crate's `^0.2.1` admits. The modules of it that this crate uses,
-  `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for `wipe`, which now
-  clears with `memset` and then an empty block of inline assembly that the compiler must take as
-  reading the bytes, where it made volatile writes of eight bytes. The audit's pinned counts
+- The requirement of side-channel-toolkit is 0.2.3 (0.2.1 before), the version of the repository's
+  lock, which quadric-uov 0.2.7 and quadric-mayo 0.2.7 require too. The modules of it that this
+  crate uses, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for `wipe`,
+  which now clears with `memset` and then an empty block of inline assembly that the compiler must
+  take as reading the bytes, where it made volatile writes of eight bytes. The audit's pinned counts
   (`tools/doit/doit.lock.json`) follow: the builds call `memset` in the toolkit's `fill_raw` and in
   the drop of its `Scratch` (`bzero` in the builds for Apple's AArch64), with fat LTO in the
   functions that inline them, and calls of `free` and `calloc` and one `BSR` of the big tree's
@@ -21,6 +40,44 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   `blc::is_valid_challenge` too, into which the builds with fat LTO now inline the height of the big
   tree through a frame without a line. The counts made in one directory pass the audit in another,
   deeper one with its own Cargo home, on x86 and on AArch64.
+- The low-memory mode signs and verifies faster: the passes of the PIOP form, for each row, the
+  multiples of the row's lanes by the 16 values of each half of a byte (32 rows) instead of the 256
+  multiples, two of them added for each public entry, a pass takes as many more equations as the
+  smaller tables leave room for in the memory that 0.1.7's pass and tables took (none with GFNI,
+  which has no table), and for `ot` the five ciphers of a repetition's leaves are scheduled in place
+  for each group that the window hands on, where they were made anew and copied (2.5 KiB). On the
+  Apple M4 the mode signs in 0.832 to 0.950 times the time of 0.1.7's mode and verifies in 0.827 to
+  0.940, with and without `constant-time` (calls alternated in one program, the medians, two passes,
+  2026-12-17), on an AMD EPYC of the Milan generation in 0.863 to 0.957 and 0.866 to 0.971 (three
+  passes), and on the M4 the mode's signing takes 1.08 to 1.33 times the default build's time (0.1.7
+  in the same runs: 1.18 to 1.47) and verification 1.09 to 1.33 (1.19 to 1.50) (README, "The
+  low-memory mode" and "Performance"). No call of any instance takes more heap than with 0.1.7 (in
+  the mode signing and pre-signatures up to 13.3 KiB less, verification up to 10.7 KiB less), the
+  stack is the same by default and 16 to 32 bytes shallower in the mode on the M4, 32 to 96 bytes
+  deeper in the mode on the EPYC (at most 11,848 bytes, under the 32 KiB that signing wipes), and
+  the outputs are the same bytes (the known answers pass in the mode).
+- The instruction audit (`tools/doit`) builds for four more processors of x86-64: `amdfam10` (SSE4a)
+  and `sandybridge` (AVX without AVX2), which pass with two exceptions on the equations' public
+  coefficients (SSE4a's `INSERTQ`, AVX's `VXORPS` and `VBLENDPS`), and `core2` and `bdver2`, whose
+  findings (`REP MOVSQ`, AMD's XOP and TBM, AVX's floating-point logic) are pinned per build and
+  which the README leaves out of its claim, as no vendor document lists those instructions: 60
+  builds (52 in the claim). Where the target has AVX but not AVX2, LLVM had put secrets into AVX's
+  floating-point logic (`VXORPS`, `VANDPS`) in the folds of the commitments, the products of the
+  PIOP, the masks of key generation and the XORs of words: `barrier::opaque_avx1` keeps them in
+  general registers there and changes nothing elsewhere. An exception may name the processors it
+  holds for (`cpus`). The audit's program is now a member of the workspace (`tools/doit/driver`, not
+  a default one), so that Cargo hashes its path and the crate's relative to the workspace's root and
+  the pinned counts no longer depend on the directory of the checkout, which the tool checks before
+  it builds: the counts made in a directory with a Cargo home as long as CI's and CI's i686 sysroot
+  are the same bytes as those made in a deeper one with a longer Cargo home, on x86 and on AArch64.
+  Its README says how the i686 builds' calls are read (a call through the GOT by `ebx`, through a
+  register or a relocated slot stays a finding, no immediate is a code address).
+- On 32-bit Arm the products by constants of the fields' words of secrets (the doubling by `0x1b`,
+  the masks by `0xff`, the broadcast of a byte) are shifts and XORs behind `barrier::opaque_arm`, an
+  empty block of inline assembly: on ARMv6-M, which has no multiplication of 64 bits, they had been
+  calls of compiler-builtins' `__aeabi_lmul` with secrets, a routine whose time no vendor document
+  gives (README, "Side channels", which records the reading of the multiplications, divisions,
+  branches and table lookups of these targets). A unit test holds the forms to the constant ones.
 
 ## [0.1.7] - 2026-12-15
 

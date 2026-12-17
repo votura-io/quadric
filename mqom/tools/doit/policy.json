@@ -1,7 +1,7 @@
 {
   "about": "The policy of doit.py: the builds it audits, which functions, and what besides Intel's list (intel-doit.txt) an instruction of them may be. See README.md.",
   "builds": {
-    "about": "Every build: each target with each of its target CPUs, each feature set, each memory mode (36 builds, and with the variants below 44). i686 with its default CPU (pentium4, SSE2, named so that the tool's RUSTFLAGS are never empty) and two tuned ones (haswell and znver3, AVX2 and BMI on the portable code of x86).",
+    "about": "Every build: each target with each of its target CPUs, each feature set, each memory mode (52 builds, and with the variants below 60). i686 with its default CPU (pentium4, SSE2, named so that the tool's RUSTFLAGS are never empty) and two tuned ones (haswell and znver3, AVX2 and BMI on the portable code of x86).",
     "targets": [
       {
         "target": "x86_64-unknown-linux-gnu",
@@ -11,7 +11,11 @@
           "x86-64-v4",
           "znver3",
           "znver4",
-          "sapphirerapids"
+          "sapphirerapids",
+          "amdfam10",
+          "sandybridge",
+          "bdver2",
+          "core2"
         ]
       },
       {
@@ -339,7 +343,7 @@
       ]
     },
     {
-      "reason": "The trailing zeros of public indexes (TZCNT, BSF on x86 without BMI1): the Gray code of the leaves (blc::gray_bucket, inlined in the groups of leaves) and of the 256 multiples (mq::multiples). With fat LTO, gray_bucket's lines inlined into the groups' `add`. Since 0.1.7 the line tables of some builds give gray_bucket's TZCNT to the loop over the tape's blocks in `process_group` (the only trailing zeros that it reaches).",
+      "reason": "The trailing zeros of public indexes (TZCNT, BSF on x86 without BMI1): the Gray code of the leaves (blc::gray_bucket, inlined in the groups of leaves) and of the 256 multiples (mq::multiples) and, since 0.1.8 in the low-memory mode, of the 16 multiples of each half of a byte (mq::nibble_multiples). With fat LTO, gray_bucket's lines inlined into the groups' `add`. Since 0.1.7 the line tables of some builds give gray_bucket's TZCNT to the loop over the tape's blocks in `process_group` (the only trailing zeros that it reaches).",
       "mnemonics": [
         "TZCNT",
         "BSF"
@@ -349,7 +353,8 @@
         "blc.rs:gray_bucket",
         "blc.rs:process_group",
         "blc.rs:process_leaves",
-        "mq.rs:multiples"
+        "mq.rs:multiples",
+        "mq.rs:nibble_multiples"
       ]
     },
     {
@@ -390,7 +395,7 @@
         "mq.rs:transposed"
       ],
       "unattributed": [
-        "mqom_doit_driver::main",
+        "mqom_doit_driver::run",
         "quadric_mqom::mq::gfni_low::transposed::<1>",
         "quadric_mqom::mq::gfni_low::transposed::<2>"
       ]
@@ -545,6 +550,75 @@
       "unattributed": [
         "quadric_mqom::sample_challenge_bitsliced"
       ]
+    },
+    {
+      "reason": "The coefficients of the equations, public (the PRG of the public seed mseed_eq), whose bytes LLVM gathers with SSE4a's INSERTQ where the target has it (amdfam10, bdver2): the deinterleaving of the pairs of GF(2^16) in expand_as (inlined into expand) and, in the low-memory mode, the high bytes of a row of the transposed products (hi5 in transposed_of, inlined into transposed_products, where the gather has no line of the crate). Only the builds for those processors.",
+      "mnemonics": [
+        "INSERTQ"
+      ],
+      "sites": [
+        "mq.rs:expand",
+        "mq.rs:transposed_products"
+      ],
+      "cpus": [
+        "amdfam10",
+        "bdver2"
+      ],
+      "unattributed": [
+        "quadric_mqom::mq::transposed_products"
+      ]
+    },
+    {
+      "reason": "core2 only: LLVM copies values of fixed size (signatures and pre-signatures out of their Result, clones of keys and parameters, the lanes of the PIOP, the key's parts in finish and keygen_inner) with REP MOVSQ, which Intel's list does not name (it names REP_MOVSB, REP_MOVSD and REP_MOVSW). The count of each build is pinned, and the README leaves core2 out of its claim.",
+      "mnemonics": [
+        "REP_MOVSQ"
+      ],
+      "everywhere": true,
+      "cpus": [
+        "core2"
+      ]
+    },
+    {
+      "reason": "The coefficients of the equations, public (the PRG of the public seed mseed_eq): where the target has AVX but not AVX2 (sandybridge, bdver2) LLVM deinterleaves the pairs of GF(2^16) of expand_as (inlined into Equations::expand) and their sums with AVX's floating-point instructions. Only the builds for those processors.",
+      "mnemonics": [
+        "VXORPS",
+        "VBLENDPS"
+      ],
+      "sites": [
+        "mq.rs:expand_as"
+      ],
+      "cpus": [
+        "sandybridge",
+        "bdver2"
+      ]
+    },
+    {
+      "reason": "bdver2 only, out of the README's claim: the instructions that LLVM chooses with the processor's XOP and TBM (VPROTQ for the rotations of the sponges' permutations, VPPERM, VPSHLQ, VPSHAQ, VPSHLD, the comparisons VPCOMGTUQ and VPCOMLTUQ, BEXTR with an immediate) and AVX's floating-point logic, moves and masks (VANDPS, VXORPS, VORPS, VSHUFPS, VSHUFPD, VUNPCKHPD, VMOVUPD, VMOVLHPS, VBLENDVPD, VMOVMSKPD, VTESTPD), which no vendor document lists as data-independent (Intel's list does not name AMD's XOP and TBM). Among them the two-lane permutation of SHAKE on 128-bit registers, which runs on this processor with secret inputs: the processor is left out of the claim and the count of each build pinned, as the mode of the build may change them.",
+      "mnemonics": [
+        "VPROTQ",
+        "VPPERM",
+        "VPSHLQ",
+        "VPSHAQ",
+        "VPSHLD",
+        "VPCOMGTUQ",
+        "VPCOMLTUQ",
+        "BEXTR",
+        "VANDPS",
+        "VXORPS",
+        "VORPS",
+        "VSHUFPS",
+        "VSHUFPD",
+        "VUNPCKHPD",
+        "VMOVUPD",
+        "VMOVLHPS",
+        "VBLENDVPD",
+        "VMOVMSKPD",
+        "VTESTPD"
+      ],
+      "everywhere": true,
+      "cpus": [
+        "bdver2"
+      ]
     }
   ],
   "required": {
@@ -696,12 +770,12 @@
         "quadric_mqom::mq::gfni_low::transposed::<4>",
         "quadric_mqom::mq::gfni_low::transposed::<5>",
         "quadric_mqom::mq::gfni_low::transposed::<6>",
-        "quadric_mqom::mq::multiples::<1>",
-        "quadric_mqom::mq::multiples::<2>",
-        "quadric_mqom::mq::multiples::<3>",
-        "quadric_mqom::mq::multiples::<4>",
-        "quadric_mqom::mq::multiples::<5>",
-        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::mq::nibble_multiples::<1>",
+        "quadric_mqom::mq::nibble_multiples::<2>",
+        "quadric_mqom::mq::nibble_multiples::<3>",
+        "quadric_mqom::mq::nibble_multiples::<4>",
+        "quadric_mqom::mq::nibble_multiples::<5>",
+        "quadric_mqom::mq::nibble_multiples::<6>",
         "quadric_mqom::piop::avx2::lane_row::<1>",
         "quadric_mqom::piop::avx2::lane_row::<2>",
         "quadric_mqom::piop::avx2::lane_row::<3>",
@@ -779,12 +853,12 @@
         "quadric_mqom::ggm::spread::<16>",
         "quadric_mqom::keygen::<mqom_doit_driver::Counter>",
         "quadric_mqom::keygen_inner",
-        "quadric_mqom::mq::multiples::<1>",
-        "quadric_mqom::mq::multiples::<2>",
-        "quadric_mqom::mq::multiples::<3>",
-        "quadric_mqom::mq::multiples::<4>",
-        "quadric_mqom::mq::multiples::<5>",
-        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::mq::nibble_multiples::<1>",
+        "quadric_mqom::mq::nibble_multiples::<2>",
+        "quadric_mqom::mq::nibble_multiples::<3>",
+        "quadric_mqom::mq::nibble_multiples::<4>",
+        "quadric_mqom::mq::nibble_multiples::<5>",
+        "quadric_mqom::mq::nibble_multiples::<6>",
         "quadric_mqom::mq::public_values",
         "quadric_mqom::piop::gammas_streamed::<core::slice::iter::Iter<alloc::vec::Vec<u8>>>",
         "quadric_mqom::piop::portable::lane_dot::<1, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_mqom::piop::portable::lane_row<1>::{closure#0}>>",
@@ -824,12 +898,12 @@
         "<quadric_mqom::SecretKey>::pre_sign_inner",
         "<quadric_mqom::SecretKey>::sign_inner",
         "quadric_mqom::keygen_inner",
-        "quadric_mqom::mq::multiples::<1>",
-        "quadric_mqom::mq::multiples::<2>",
-        "quadric_mqom::mq::multiples::<3>",
-        "quadric_mqom::mq::multiples::<4>",
-        "quadric_mqom::mq::multiples::<5>",
-        "quadric_mqom::mq::multiples::<6>",
+        "quadric_mqom::mq::nibble_multiples::<1>",
+        "quadric_mqom::mq::nibble_multiples::<2>",
+        "quadric_mqom::mq::nibble_multiples::<3>",
+        "quadric_mqom::mq::nibble_multiples::<4>",
+        "quadric_mqom::mq::nibble_multiples::<5>",
+        "quadric_mqom::mq::nibble_multiples::<6>",
         "quadric_mqom::rijndael::sse2::encrypt_states",
         "quadric_mqom::xof::sponge::keccak_f1600"
       ]

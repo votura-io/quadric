@@ -153,7 +153,9 @@ pub(crate) fn xor_to(dst: &mut [u8], a: &[u8], b: &[u8]) {
 pub(crate) fn xor_u64(a: u64, b: u64) -> u64 {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        crate::barrier::opaque(a) ^ b
+        // the sum too where the target has AVX but not AVX2, where LLVM gathers a few of these
+        // into AVX's floating-point logic (`VXORPS`) otherwise
+        crate::barrier::opaque_avx1(crate::barrier::opaque(a) ^ b)
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     {

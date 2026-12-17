@@ -228,6 +228,26 @@ pub(crate) const fn xtime_word(x: u64) -> u64 {
     ((x & LOW7) << 1) ^ (((x >> 7) & HIGH) * 0x1b)
 }
 
+/// [`xtime_word`] at run time, for words of secrets: on 32-bit Arm the product of the top bits by
+/// `0x1b` as XORs of shifts of their masks, hidden by `barrier::opaque_arm` (ARMv6-M has
+/// no multiply of 64 bits, and LLVM called the C runtime's `__aeabi_lmul` with them), elsewhere
+/// [`xtime_word`], so that the code of other targets stays the same.
+#[inline(always)]
+pub(crate) fn xtime_word_rt(x: u64) -> u64 {
+    #[cfg(target_arch = "arm")]
+    {
+        const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        const HIGH: u64 = 0x0101_0101_0101_0101;
+        // bytes of 0 or 1: times 0x1b = 0b1_1011 by bits 0, 1, 3 and 4, within each byte
+        let m = crate::barrier::opaque_arm((x >> 7) & HIGH);
+        ((x & LOW7) << 1) ^ m ^ (m << 1) ^ (m << 3) ^ (m << 4)
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        xtime_word(x)
+    }
+}
+
 /// The eight GF(256) products of the bytes of `a` and `b`, in assembly whose every instruction is
 /// a data-independent-time instruction of Arm's DIT (DDI 0487 M.d): `INS` (general) into the
 /// vector registers (C7.2.203), `PMULL` (C7.2.258), the reduction by `XTN`, `SHRN`, `PMULL` and
@@ -272,7 +292,8 @@ fn clmul_bytes(a: u64, b: u64) -> u64 {
     any(
         all(target_arch = "aarch64", target_feature = "neon"),
         target_arch = "x86_64",
-        target_arch = "x86"
+        target_arch = "x86",
+        target_arch = "arm"
     ),
     allow(dead_code)
 )]
@@ -315,7 +336,23 @@ pub(crate) fn mul_word_rt(a: u64, b: u64) -> u64 {
         }
         r
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    // on 32-bit Arm the masks without a product by 0xff and the doublings by `xtime_word_rt`, so
+    // that no secret goes into ARMv6-M's call of `__aeabi_lmul` (`crate::barrier::opaque_arm`)
+    #[cfg(target_arch = "arm")]
+    {
+        const LOW: u64 = 0x0101_0101_0101_0101;
+        let mut a = a;
+        let mut r = 0u64;
+        for i in 0..8 {
+            // bytes of 0 or 1 into 0 or 0xff without borrows between them, the shifted masks
+            // hidden so that the difference stays a subtraction
+            let m = (b >> i) & LOW;
+            r ^= a & crate::barrier::opaque_arm(m << 8).wrapping_sub(m);
+            a = xtime_word_rt(a);
+        }
+        r
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm")))]
     {
         mul_word(a, b)
     }
@@ -336,6 +373,32 @@ pub(crate) const fn times_xi5_word(x: u64) -> u64 {
 #[inline(always)]
 pub(crate) const fn splat_byte(v: u8) -> u64 {
     v as u64 * 0x0101_0101_0101_0101
+}
+
+/// The word of eight copies of a secret `v` at run time: on 32-bit Arm by shifts of `v` hidden by
+/// `barrier::opaque_arm`, not by a product (ARMv6-M's `__aeabi_lmul`), elsewhere the
+/// product by `0x0101_0101_0101_0101` as before.
+#[cfg_attr(
+    all(
+        quadric_mqom_memory = "low",
+        target_arch = "aarch64",
+        target_feature = "neon"
+    ),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) fn splat_byte_rt(v: u8) -> u64 {
+    #[cfg(target_arch = "arm")]
+    {
+        let w = crate::barrier::opaque_arm(u64::from(v));
+        let w = w | (w << 8);
+        let w = w | (w << 16);
+        w | (w << 32)
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        u64::from(v) * 0x0101_0101_0101_0101
+    }
 }
 
 /// Sums of lane-by-lane products over the extension field K, `Σ a_k ⊙ b_k` for vectors of
@@ -432,7 +495,7 @@ impl<const W: usize> LaneDot<W> {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
-            let b = splat_byte(*s as u8);
+            let b = splat_byte_rt(*s as u8);
             for w in 0..W {
                 self.acc[0][w] ^= mul_word_rt(a[w], b);
             }
@@ -462,7 +525,7 @@ impl<const W: usize> LaneDot<W> {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
-            let (b0, b1) = (splat_byte(*s as u8), splat_byte((*s >> 8) as u8));
+            let (b0, b1) = (splat_byte_rt(*s as u8), splat_byte_rt((*s >> 8) as u8));
             for w in 0..W {
                 self.acc[0][w] ^= mul_word_rt(a0[w], b0);
                 self.acc[1][w] ^= mul_word_rt(a1[w], b1);
@@ -505,8 +568,17 @@ impl<const W: usize> LaneDot<W> {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         for w in 0..W {
-            out_lo[w] = self.acc[0][w] ^ times_xi5_word(self.acc[1][w]);
-            out_hi[w] = self.acc[0][w] ^ self.acc[2][w];
+            // the sums in general registers where the target has AVX but not AVX2, against AVX's
+            // floating-point logic (`VANDPS`, `VXORPS`)
+            // (each of the five products by ξ too, which LLVM otherwise gathers into vectors)
+            let a0 = crate::barrier::opaque_avx1(self.acc[0][w]);
+            let mut t = crate::barrier::opaque_avx1(self.acc[1][w]);
+            for _ in 0..5 {
+                t = crate::barrier::opaque_avx1(xtime_word_rt(t));
+            }
+            let a2 = crate::barrier::opaque_avx1(self.acc[2][w]);
+            out_lo[w] = crate::barrier::opaque_avx1(a0 ^ t);
+            out_hi[w] = crate::barrier::opaque_avx1(a0 ^ a2);
         }
     }
 }
@@ -1045,6 +1117,26 @@ mod tests {
         let bytes = times_xi5_word(x).to_le_bytes();
         for (k, &v) in x.to_le_bytes().iter().enumerate() {
             assert_eq!(bytes[k], mul8(XI5, v));
+        }
+    }
+
+    /// The run-time forms (on 32-bit Arm shifts and XORs behind `barrier::opaque_arm`, no product
+    /// by a constant, elsewhere the constant forms themselves) against the constant forms: every
+    /// byte broadcast, words whose bytes take every value with and without the top bit, and a
+    /// walk of pairs of words through the products.
+    #[test]
+    fn the_run_time_forms_agree_with_the_constant_forms() {
+        for v in 0..=255u8 {
+            assert_eq!(splat_byte_rt(v), u64::from(v) * 0x0101_0101_0101_0101);
+            let w = u64::from_le_bytes([v, v ^ 0x80, !v, v.rotate_left(3), 0x80, 0x7f, 0xff, 0]);
+            assert_eq!(xtime_word_rt(w), xtime_word(w), "{w:#018x}");
+        }
+        let (mut a, mut b) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
+        for _ in 0..10_000 {
+            assert_eq!(xtime_word_rt(a), xtime_word(a), "{a:#018x}");
+            assert_eq!(mul_word_rt(a, b), mul_word(a, b), "{a:#018x} {b:#018x}");
+            a = a.rotate_left(7) ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            b = b.rotate_right(11).wrapping_add(a);
         }
     }
 

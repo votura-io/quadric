@@ -1,0 +1,21 @@
+# The program that mqom's instruction audit (doit.py) builds and reads: every operation of
+# quadric-mqom on secrets, for the eighteen parameter sets. A member of the repository's workspace
+# (not a default member), so that its builds take the workspace's Cargo.lock and Cargo hashes its
+# path and quadric-mqom's relative to the workspace's root: the same builds in every directory.
+[package]
+name = "mqom-doit-driver"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+quadric-mqom = { path = "../../.." }
+# The explicit wipes, as a caller has them.
+zeroize = { version = "1", default-features = false }
+
+[features]
+constant-time = ["quadric-mqom/constant-time"]
+
+# The audit's builds pass `--cfg quadric_mqom_memory="low"` to every crate of the program.
+[lints.rust.unexpected_cfgs]
+level = "allow"

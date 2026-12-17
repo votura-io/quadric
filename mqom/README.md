@@ -152,9 +152,22 @@ crate's are the same bytes.
   on 200 random vectors, and the XORs of byte strings by 64-bit words and the comparison without an
   early exit (`src/xor.rs`) against byte loops, for every length up to 41 at every offset in a word.
 * **The instruction audits** (`tools/doit`, compile only): no instruction outside Intel's list of
-  data-operand-independent-timing instructions takes a secret in 44 builds of the crate for x86-64
+  data-operand-independent-timing instructions takes a secret in 52 builds of the crate for x86-64
   and i686, and none outside Arm's data-independent-time instructions in 12 builds for AArch64
-  (`--aarch64`, with `constant-time`) (side channels, below).
+  (`--aarch64`, with `constant-time`). Eight more x86-64 builds, for `core2` and `bdver2`, are
+  audited with their instructions outside the list pinned, and left out of that claim (side
+  channels, below).
+* **Targets other than x86 and AArch64, under QEMU** (`tools/qemu`): the unit tests, the refusals,
+  the doctests and the first 20 vectors of each file of known answers on riscv64 and 32-bit Arm
+  Linux (`riscv64gc-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`) in QEMU's user mode, and
+  the first five vectors of each file on bare-metal 32-bit Arm (`thumbv6m-none-eabi` and
+  `thumbv7m-none-eabi` on QEMU's MPS2 board with a Cortex-M3, `thumbv7em-none-eabihf` on the one
+  with a Cortex-M4), with and without `constant-time`, in CI: the bitsliced cipher, the products in
+  general registers and the forms of 32-bit Arm (side channels), which run nowhere else. The default
+  mode's heap peaks at 9,544 KiB on these boards (L5-gf2-shorter-ot signing), under their 16 MiB.
+  The low-memory mode passed the same checks by hand on every one of these targets (one vector a
+  file on bare metal, two under user mode, 2026-12-17), and a known answer changed in a copy of a
+  file made both kinds of run fail.
 * **Under Intel SDE** (the Software Development Emulator 10.13.1): the tests and known answers run
   on the paths of AVX-512, GFNI and 512-bit VAES (`sde64 -spr --`) and of GFNI and VAES on 256-bit
   registers (`sde64 -adl --`), in both memory modes, on a processor without them:
@@ -358,47 +371,60 @@ the doubling by `ST2` and the products in assembly above remove (a copy of a 128
 holds for these builds.
 
 On x86-64 and 32-bit x86, no instruction outside Intel's list of data-operand-independent-timing
-instructions (ID 768547, updated 2026-02-23) takes a secret in the 44 builds that the crate's audit
+instructions (ID 768547, updated 2026-02-23) takes a secret in the 52 builds that the crate's audit
 covers (`tools/doit`, its README gives the method): `x86_64-unknown-linux-gnu` with the target CPUs
-`x86-64` (the default), `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4` and `sapphirerapids`, and
-`i686-unknown-linux-gnu` with its default (`pentium4`), `haswell` and `znver3`, each with the
-default features and with `constant-time`, in both memory modes, the release profile, and the two
-default CPUs again with `codegen-units = 1` and `lto = "fat"`, as many users build, rustc 1.100.1
-and the versions of the dependencies in the workspace's `Cargo.lock` (a build that resolves another
-version or source stops the audit). The audit compiles a program that runs every operation on
-secrets (key generation, signing, pre-signing and its end, a secret key's encoding, decoding, clone,
-`==`, `!=` and wiping, a key pair's clone) and checks every instruction of every function that holds
-the crate's code or that those reach by calls, the C library's copies, fills and allocator aside,
-each call out of the program pinned by callee, caller and number of sites (so that a comparison of
-secrets by `bcmp` would show). Besides the list it allows the branches, whose conditions and targets
-the constant-time check below verifies on the AVX2 paths (jump tables only where the index has a
-bound and every entry up to it lands in the same function), no-ops, and plain moves and zeroing
-idioms in encodings that the list does not name: `VMOVUPS`, `VMOVAPS` and `VMOVSS` unmasked, the VEX
-and EVEX forms of listed moves (a move under a mask is a blend, a finding), move vectors, secret
-ones among them, and `VXORPS`, `VXORPD` or `XORPD` of a register with itself zero one. Intel lists
-`MOVUPS`, `MOVAPS`, `MOVSS` and `XORPS` and the VEX forms of other moves (`VMOVDQU`, `VMOVD`,
-`VMOVSD`), and these copy the same bits without looking at them: a judgment of this crate, not
-Intel's word (the PD moves, `MOVUPD`, `MOVAPD` and their VEX forms, are not allowed: no audited
-build has them). By the same judgment, provisionally until the user confirms it before a release,
-the memory forms of SSE2's `movsd` (`MOVSD_XMM` in Intel's naming, where `MOVSD` is the string
-move), the legacy encoding of the listed `VMOVSD`, are admitted and counted per build: LLVM moves
-eight-byte pieces of copies on i686 with SSE2 by them, which no barrier or listed instruction
-replaces there, and loads a few on x86-64. Its register form, which merges into its destination (a
-blend), and `CMPSD_XMM` stay findings, and no audited build has them. The audit reads the other
-names as XED gives them too: a locked instruction is `ADD_LOCK` and so on, which the list does not
-name (the programs' locked instructions are all outside the audited functions), and a compare into a
-mask register printed as `vpcmpeq` or `vpcmpgt` is named by its bytes, since binutils 2.42 prints
-EVEX's `VPCMPD` of predicate 0, which the list does not name, as `vpcmpeqd`. Every other instruction
-outside the list is an exception of the audit's policy, each with its reason and its count in each
-build pinned, all on public values: `DIV` of lengths, `TZCNT` and `BSF`, `LZCNT`, `BSR` and `BLSMSK`
-of indexes and parameters, `BZHI` and `BEXTR` of lengths, bounds and the processor's features,
-blends, gathers and shuffles that collect slices (their pointers and lengths), `VPEXPANDQ` of the
-PRG's counters, a scatter of the constant `None`, `VMOVW` of the grinding's values, `VPERMT2B` and
-`VTESTPS` of the equations' coefficients, `BEXTR` of the round keys of public keys, unpacks of the
-references to the known parts of the trees that the low-memory mode collects for a batch of
-repetitions, the shuffles and bit lengths of the grinding on the bitsliced cipher (whose values are
-all public), and on x86 moves and blends of references, of the fields of a decoded key and of the
-indexes of batches of repetitions.
+`x86-64` (the default), `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4`, `sapphirerapids`, `amdfam10`
+and `sandybridge`, and `i686-unknown-linux-gnu` with its default (`pentium4`), `haswell` and
+`znver3`, each with the default features and with `constant-time`, in both memory modes, the release
+profile, and the two default CPUs again with `codegen-units = 1` and `lto = "fat"`, as many users
+build, rustc 1.100.1 and the versions of the dependencies in the workspace's `Cargo.lock` (a build
+that resolves another version or source stops the audit). The audit builds a program
+(`tools/doit/driver`, a member of the workspace, so that its builds do not depend on the directory
+of the checkout) that runs every operation on secrets (key generation, signing, pre-signing and its
+end, a secret key's encoding, decoding, clone, `==`, `!=` and wiping, a key pair's clone) and checks
+every instruction of every function that holds the crate's code or that those reach by calls, the C
+library's copies, fills and allocator aside, each call out of the program pinned by callee, caller
+and number of sites (so that a comparison of secrets by `bcmp` would show). Besides the list it
+allows the branches, whose conditions and targets the constant-time check below verifies on the AVX2
+paths (jump tables only where the index has a bound and every entry up to it lands in the same
+function), no-ops, and plain moves and zeroing idioms in encodings that the list does not name:
+`VMOVUPS`, `VMOVAPS` and `VMOVSS` unmasked, the VEX and EVEX forms of listed moves (a move under a
+mask is a blend, a finding), move vectors, secret ones among them, and `VXORPS`, `VXORPD` or `XORPD`
+of a register with itself zero one. Intel lists `MOVUPS`, `MOVAPS`, `MOVSS` and `XORPS` and the VEX
+forms of other moves (`VMOVDQU`, `VMOVD`, `VMOVSD`), and these copy the same bits without looking at
+them: a judgment of this crate, not Intel's word (the PD moves, `MOVUPD`, `MOVAPD` and their VEX
+forms, are not allowed: no audited build has them). By the same judgment, provisionally until the
+user confirms it before a release, the memory forms of SSE2's `movsd` (`MOVSD_XMM` in Intel's
+naming, where `MOVSD` is the string move), the legacy encoding of the listed `VMOVSD`, are admitted
+and counted per build: LLVM moves eight-byte pieces of copies on i686 with SSE2 by them, which no
+barrier or listed instruction replaces there, and loads a few on x86-64. Its register form, which
+merges into its destination (a blend), and `CMPSD_XMM` stay findings, and no audited build has them.
+The audit reads the other names as XED gives them too: a locked instruction is `ADD_LOCK` and so on,
+which the list does not name (the programs' locked instructions are all outside the audited
+functions), and a compare into a mask register printed as `vpcmpeq` or `vpcmpgt` is named by its
+bytes, since binutils 2.42 prints EVEX's `VPCMPD` of predicate 0, which the list does not name, as
+`vpcmpeqd`. Every other instruction outside the list is an exception of the audit's policy, each
+with its reason and its count in each build pinned, all on public values: `DIV` of lengths, `TZCNT`
+and `BSF`, `LZCNT`, `BSR` and `BLSMSK` of indexes and parameters, `BZHI` and `BEXTR` of lengths,
+bounds and the processor's features, blends, gathers and shuffles that collect slices (their
+pointers and lengths), `VPEXPANDQ` of the PRG's counters, a scatter of the constant `None`, `VMOVW`
+of the grinding's values, `VPERMT2B` and `VTESTPS` of the equations' coefficients, `BEXTR` of the
+round keys of public keys, unpacks of the references to the known parts of the trees that the
+low-memory mode collects for a batch of repetitions, the shuffles and bit lengths of the grinding on
+the bitsliced cipher (whose values are all public), on x86 moves and blends of references, of the
+fields of a decoded key and of the indexes of batches of repetitions, and for `amdfam10` (and
+`bdver2`) SSE4a's `INSERTQ` and for `sandybridge` (and `bdver2`) AVX's `VXORPS` and `VBLENDPS` of
+the equations' coefficients, which LLVM gathers with them on those processors. Where the target has
+AVX but not AVX2 (`sandybridge`, `ivybridge`, `bdver1` to `bdver4`), LLVM vectorized the logic of
+the products and folds on words of secrets into AVX's floating-point instructions, which the list
+does not name: the code goes through a barrier there (`barrier::opaque_avx1`, nothing on other
+targets, so that their builds do not change). The audit builds for `core2` and `bdver2` too, with
+their findings pinned per build, but leaves them out of this claim: on `core2` LLVM copies values of
+fixed size with `REP MOVSQ`, which the list does not name (it names the byte, word and doubleword
+forms), and on `bdver2` it takes AMD's XOP and TBM (`VPROTQ` for the rotations of SHAKE's
+permutation of two lanes, which runs there on secrets, `VPPERM`, `VPSHLQ`, the comparisons
+`VPCOMGTUQ` and `VPCOMLTUQ`, `BEXTR` with an immediate) and AVX's floating-point logic, moves and
+masks, which no vendor document lists.
 
 The audit shows these builds, not every build. It does not cover other feature sets (`signature`,
 `ctgrind`, without default features or without `std`), the builds without `std` with target features
@@ -461,6 +487,38 @@ reports none of them to the program, so the constant-time check runs the AVX2 pa
 paths with them were checked another way: their sources for the branches and the addresses (all on
 public lengths and indexes), and the audit above for their instructions. Intel SDE runs their tests
 and known answers on processors without them (above).
+
+The targets that run the tests under QEMU (`tools/qemu`) have no audit of their instructions, but
+their multiplications, divisions, branches and table lookups were read in the library's builds for
+`thumbv6m-none-eabi`, `thumbv7m-none-eabi`, `thumbv7em-none-eabihf` and
+`riscv64gc-unknown-linux-musl`, with and without `constant-time`, in both memory modes (rustc
+1.100.1, 16 codegen units, line tables, and the divisions in the optimized LLVM IR, every operand
+traced, 2026-12-17). A `UDIV` takes 2 to 12 cycles by its operands on Cortex-M3 and Cortex-M4, and a
+`UMULL` 3 to 5 on Cortex-M3, which ends it early by the size of its operands, where `MUL`, `MLA` and
+`MLS` take one or two cycles (table 3-1 of their technical reference manuals, ARM 100165_0201 and
+100166_0001). ARMv6-M has no division and no multiplication of 64 bits: a division calls
+compiler-builtins' `__aeabi_uidiv` or `__aeabi_uidivmod`, which branch on their operands, a product
+of 64 bits `__aeabi_lmul`, and a Cortex-M0 takes 1 or 32 cycles for every `MULS`, as the chip
+implements it (DDI 0432C, 1.4.1). RISC-V's Zkt includes multiplication but not division or
+remainder (Scalar Cryptography 1.0.1, 31.1.5.5.2). The library divides only lengths, counts and
+parameters (116 divisions in the default mode, 138 in the low-memory mode on 32-bit Arm, 115 and
+132 on riscv64: slice lengths, fields of the parameters, the position in a sponge's block, the
+repetitions of a batch), and its long multiplications on ARMv7-M are the reciprocals of divisions of
+lengths by constants (by 3, 5, 17 and 168, with shifts for their multiples by powers of two, such
+as λ = 24 and SHAKE's rate of 136) and sizes of allocations. The products by `0x1b` and `0xff` of
+the fields' words, `MUL` on ARMv7-M and `mul` on riscv64 in a fixed time, had been calls of
+`__aeabi_lmul` with secrets on ARMv6-M (about 3,100 to 3,700 call sites a build, in the products of
+the PIOP, the doublings of the multiples and key generation): on 32-bit
+Arm they are now shifts and XORs behind an empty block of inline assembly (`barrier::opaque_arm`,
+since LLVM turns such shifts back into a product when it sees that their bits do not overlap), and
+`__aeabi_lmul` takes only the expansion of the bitsliced cipher's public keys, the doublings of the
+public coefficients and sizes of allocations, while a unit test holds the forms to the constant
+ones. The conditional branches and Thumb-2's `IT` blocks of the fields' code and the bitsliced
+cipher are on loop bounds, lengths, λ and the bounds of slices, but for the products of single
+elements of GF(256) (`mul8`), whose masks LLVM turns into branches on ARMv6-M and riscv64 and into
+`IT` blocks on ARMv7-M: only verification calls them (the opening's evaluations), on public values.
+No table is indexed by a secret: the S-box's table serves the key schedule of public keys, and the
+multiples of the PIOP are selected by the equations' public coefficients.
 
 Key generation, signing, pre-signatures and their finalization run with Arm's DIT set where the
 processor has it ([`dit`](https://docs.rs/side-channel-toolkit)), under which Arm requires the time
@@ -540,92 +598,133 @@ sponge of two lanes on 128-bit registers): the walks of the correlated trees of 
 advance a piece at a time together, and the window of the big tree hands on the groups of two
 repetitions at once. The opening derives again from the master seed (Algorithms 40 and 42), and the
 verifier expands the big tree along the opening (Algorithm 43). The PIOP reads each equation row by
-row from its PRG and applies it to every repetition at once: row j meets the 256 multiples of `x_j`
-(with GFNI, `x_j` itself and `VGF2P8MULB`), each public entry adding one of them into the sum of its
-column, and the sums of the columns give
-the same field elements as the sums of the rows, each a sum over the entries of the triangle taken
-in another order. A pass takes the equations whose sums fit in 16 KiB and derives their seeds as it
-begins, and the batching matrices Γ come a row at a time, from sponges in lockstep as well, four at
-a time on AVX2. Key generation reads each equation row by row as well, as the package's
-memory-efficient key generation does: each row against planes of masks of the bits of x, which serve
-every row, then the sums of the rows against the masks of the bits of `x_j` (the lift of GF(16) into
-the extension being a field embedding, the products `x_j·x_k` need no masks of their own). No tree,
-array of leaves, input of a commitment, expanded equation or Γ is ever whole. The keys and the
-signatures are the same bytes (the known answers pass in the mode), the walks, the products and the
-masked sums keep the constant-time discipline of the default code (public order and keys, multiples
-selected by public entries, public rows under masks of x), and the mode is a configuration of the
-final build rather than a feature, as `quadric_mqom_backend` is.
+row from its PRG and applies it to every repetition at once: row j meets the multiples of `x_j` by
+the 16 values of each half of a byte (32 rows, with GFNI `x_j` itself and `VGF2P8MULB`), each public
+entry adding two of them into the sum of its column, and the sums of the columns give the same field
+elements as the sums of the rows, each a sum over the entries of the triangle taken in another
+order. A pass takes the equations whose sums and streams fit in 16 KiB, and where it forms tables of
+multiples (not with GFNI) as many more as the tables by halves of a byte leave room for in the
+memory that 0.1.7's tables of 256 rows took, and derives their seeds as it begins, and the batching
+matrices Γ come a row at a time, from sponges in lockstep as well, four at a time on AVX2. Key
+generation reads each equation row by row as well, as the package's memory-efficient key generation
+does: each row against planes of masks of the bits of x, which serve every row, then the sums of the
+rows against the masks of the bits of `x_j` (the lift of GF(16) into the extension being a field
+embedding, the products `x_j·x_k` need no masks of their own). No tree, array of leaves, input of a
+commitment, expanded equation or Γ is ever whole. The keys and the signatures are the same bytes
+(the known answers pass in the mode), the walks, the products and the masked sums keep the
+constant-time discipline of the default code (public order and keys, multiples selected by public
+entries, public rows under masks of x), and the mode is a configuration of the final build rather
+than a feature, as `quadric_mqom_backend` is.
 
 The heap at its peak during each call, its output included, in KiB (a counting allocator, Apple M4,
-measured on 2026-12-14), and the time of the mode over the default build's (the medians of this
-version's calls in the comparisons with 0.1.6 of the performance section, 240, 96 and 64 calls at
-levels 1, 3 and 5, each cell the lower of two passes, load average 3.6 to 6.2, measured on
-2026-12-14):
+measured on 2026-12-17), and the time of the mode over the default build's (the medians of this
+version's calls in the comparisons with 0.1.7 of the performance section, 240, 96 and 64 calls at
+levels 1, 3 and 5, each cell the mean of two passes' ratios, load average 3.4 to 5.2, measured on
+2026-12-17):
 
 | instance | key generation, default | low-memory | signing, default | low-memory | verification, default | low-memory | time, low-memory over default: key generation, signing, verification |
 |---|---|---|---|---|---|---|---|
-| L1-gf2-shorter-ct | 52.2 | 2.1 | 506 | 33.4 | 499 | 32.2 | 0.99, 1.24, 1.27 |
-| L1-gf2-shorter-ot | 52.2 | 2.1 | 3,211 | 33.6 | 3,209 | 32.2 | 0.98, 1.37, 1.34 |
-| L1-gf16-short-ct | 22.9 | 2.4 | 200 | 30.8 | 200 | 29.7 | 1.23, 1.22, 1.18 |
-| L1-gf16-short-ot | 22.9 | 2.4 | 951 | 31.0 | 936 | 29.7 | 1.23, 1.35, 1.31 |
-| L1-gf16-fast-ct | 14.2 | 2.1 | 201 | 26.9 | 199 | 25.1 | 1.52, 1.34, 1.35 |
-| L1-gf16-fast-ot | 14.2 | 2.1 | 337 | 28.9 | 199 | 30.7 | 1.49, 1.44, 1.41 |
-| L3-gf2-shorter-ct | 116 | 2.4 | 1,589 | 48.3 | 1,542 | 32.6 | 1.00, 1.22, 1.25 |
-| L3-gf2-shorter-ot | 116 | 2.4 | 4,942 | 49.9 | 3,762 | 52.6 | 1.02, 1.26, 1.24 |
-| L3-gf16-short-ct | 49.9 | 2.9 | 598 | 40.9 | 592 | 38.6 | 1.09, 1.22, 1.22 |
-| L3-gf16-short-ot | 49.9 | 2.9 | 2,423 | 49.7 | 2,078 | 52.3 | 1.09, 1.22, 1.21 |
-| L3-gf16-fast-ct | 29.9 | 2.5 | 612 | 34.1 | 609 | 30.5 | 1.20, 1.27, 1.29 |
-| L3-gf16-fast-ot | 29.9 | 2.5 | 924 | 45.6 | 609 | 47.5 | 1.19, 1.33, 1.31 |
-| L5-gf2-shorter-ct | 205 | 2.8 | 3,719 | 59.1 | 3,702 | 56.3 | 0.99, 1.23, 1.24 |
-| L5-gf2-shorter-ot | 205 | 2.8 | 9,351 | 61.3 | 6,299 | 63.9 | 1.01, 1.25, 1.27 |
-| L5-gf16-short-ct | 87.2 | 3.4 | 1,398 | 52.8 | 1,386 | 49.0 | 1.10, 1.33, 1.34 |
-| L5-gf16-short-ot | 87.2 | 3.4 | 4,598 | 65.8 | 3,540 | 69.6 | 1.09, 1.37, 1.37 |
-| L5-gf16-fast-ct | 51.4 | 2.9 | 1,375 | 44.7 | 1,370 | 38.8 | 1.20, 1.30, 1.33 |
-| L5-gf16-fast-ot | 51.4 | 2.9 | 1,953 | 67.5 | 1,373 | 66.6 | 1.21, 1.37, 1.40 |
+| L1-gf2-shorter-ct | 52.2 | 2.1 | 506 | 29.4 | 499 | 28.2 | 0.91, 1.08, 1.14 |
+| L1-gf2-shorter-ot | 52.2 | 2.1 | 3,211 | 29.6 | 3,209 | 28.2 | 1.01, 1.31, 1.28 |
+| L1-gf16-short-ct | 22.9 | 2.4 | 200 | 27.0 | 200 | 25.8 | 1.29, 1.14, 1.09 |
+| L1-gf16-short-ot | 22.9 | 2.4 | 951 | 27.2 | 936 | 26.6 | 1.28, 1.26, 1.20 |
+| L1-gf16-fast-ct | 14.2 | 2.1 | 201 | 24.5 | 199 | 22.6 | 1.38, 1.16, 1.20 |
+| L1-gf16-fast-ot | 14.2 | 2.1 | 337 | 28.9 | 199 | 30.7 | 1.56, 1.30, 1.28 |
+| L3-gf2-shorter-ct | 116 | 2.4 | 1,589 | 45.4 | 1,542 | 32.6 | 0.99, 1.12, 1.12 |
+| L3-gf2-shorter-ot | 116 | 2.4 | 4,942 | 49.9 | 3,762 | 52.6 | 1.03, 1.16, 1.16 |
+| L3-gf16-short-ct | 49.9 | 2.9 | 598 | 36.6 | 592 | 34.4 | 1.11, 1.12, 1.14 |
+| L3-gf16-short-ot | 49.9 | 2.9 | 2,423 | 49.7 | 2,078 | 52.3 | 1.13, 1.17, 1.16 |
+| L3-gf16-fast-ct | 29.9 | 2.5 | 612 | 31.3 | 609 | 30.1 | 1.21, 1.17, 1.20 |
+| L3-gf16-fast-ot | 29.9 | 2.5 | 924 | 45.6 | 609 | 47.5 | 1.24, 1.23, 1.22 |
+| L5-gf2-shorter-ct | 205 | 2.8 | 3,719 | 45.8 | 3,702 | 45.6 | 1.01, 1.17, 1.18 |
+| L5-gf2-shorter-ot | 205 | 2.8 | 9,351 | 61.3 | 6,299 | 63.9 | 1.04, 1.25, 1.22 |
+| L5-gf16-short-ct | 87.2 | 3.4 | 1,398 | 50.7 | 1,386 | 46.9 | 1.12, 1.12, 1.12 |
+| L5-gf16-short-ot | 87.2 | 3.4 | 4,598 | 65.8 | 3,540 | 69.6 | 1.12, 1.20, 1.20 |
+| L5-gf16-fast-ct | 51.4 | 2.9 | 1,375 | 42.4 | 1,370 | 38.6 | 1.23, 1.19, 1.21 |
+| L5-gf16-fast-ot | 51.4 | 2.9 | 1,953 | 67.5 | 1,373 | 66.6 | 1.29, 1.33, 1.32 |
 
-A pre-signature takes the heap of signing in both modes. The stack goes up to 11,192 bytes for
-signing and pre-signatures (9,000 by default), 11,032 for verification (8,792), the most for `ot`,
+A pre-signature takes the heap of signing in both modes. The stack goes up to 11,176 bytes for
+signing and pre-signatures (9,000 by default), 11,000 for verification (8,792), the most for `ot`,
 and 5,040 for key generation (3,888), under the 32 KiB that signing and key generation wipe
-(side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`, and 0.1.6
-measured the same way on 2026-12-14: 9,536, 9,360 and 5,072, by default 7,248, 7,040 and 3,920): the
-ciphers that this version schedules together sit on the stack (four of a tree's levels, the five of
-a repetition's leaves). Every call of every instance takes at most the heap of 0.1.6 (signing and
-pre-signatures up to 1.5 KiB less, verification up to 1.4 KiB less, key generation and the
-completion of a pre-signature the same), and so it does with the bitsliced cipher (`--cfg
-quadric_mqom_backend="portable"`, in both modes), whose stack is 2.9 to 3.8 KiB deeper than 0.1.6's
-for signing, pre-signatures, their completion and verification, up to 12,496 bytes. On x86-64 with
-AVX2 the heap of the mode is that of the table, byte for byte (an AMD EPYC of the Milan generation,
-2026-12-14): four walks in lockstep there, each walk of a correlated tree keeping a piece and the
-ciphers of its levels, had taken 7.2 to 21.1 KiB more than 0.1.4 for the `ct` instances (the most
-for the verification of L5-gf16-fast-ct, 60.9 KiB against 39.8) and up to 2.0 KiB more for some `ot`
-ones, and two do not. The stack there goes up to 11,752 bytes for signing and pre-signatures (0.1.6:
-8,656), 11,800 for verification (8,712) and 6,416 for key generation (6,512). Key generation needs
-no planes of masks of the products `x_j·x_k`, which the default build keeps for a whole triangle
-beside the stream of a whole equation, and takes the seeds of the equations four at a time: its heap
-stays between 2.1 and 3.4 KiB, against 14.2 to 205 KiB by default. Its time over the default build's
-is 0.98 to 1.02 for GF(2), whose rows each meet one plane, and 1.09 to 1.52 for GF(16), whose rows
-meet four planes and then sixteen masked sums each, the most where the rows are shortest
-(L1-gf16-fast). On x86-64 with AVX2 (detected at run time) the sums take 32 bytes a register, each
-chunk of a row of GF(16) against two planes at once. On an AMD EPYC of the Milan generation key
-generation in the mode then takes 1.01 to 1.07 times the default build's time for GF(16)-short, 1.09
-to 1.25 for GF(2) and 1.13 to 1.36 for GF(16)-fast, the most at level 1 (the lower of three passes'
-medians of the performance section's runs, 120, 48 and 32 calls, load average 115 to 117,
-2026-12-14), where code placement alone moves key generation by a few per cent: in the same runs
-this version's of L1-gf2-shorter-ct took 38.0 to 38.2 µs by the medians, and 37.0 to 37.2 with every
-function aligned to 64 bytes (in an earlier run 0.1.6's moved from 37.3 to 37.9 aligned to 41.9 to
-46.5). The portable code of 64-bit words took 1.20 to 1.70 times the default build's time there,
-with the same heap and 6,224 bytes of stack (6,128 before), the medians of 1,001 key generations,
-four runs of each build alternated, load average 55.7 to 56.9, measured on 2026-12-11. The
-completion of a pre-signature (6.1 to 39.5 KiB) is the same code in both modes. In 0.1.4 a third of
-the mode's time in a profile of L1-gf2-shorter-ot was SHAKE, one sponge at a time. With the sponges
-in lockstep the mode signs in 0.80 to 0.97 times the time of 0.1.4's mode on the M4 (verification
-0.81 to 0.95) and in 0.84 to 0.96 times on the EPYC (verification 0.84 to 0.96, the minima of two
-runs of 30, 12 and 8 calls at levels 1, 3 and 5, load average 140), where Cachegrind counts 0.03 to
-8.4 % fewer instructions for signing and verification. Four walks in lockstep on AVX2 had signed in
-0.66 to 0.89 times the time of 0.1.4's mode, for more heap than 0.1.4. The multiples of the PIOP,
-formed once a row for every pass rather than once a column, add more where the equations are large.
+(side-channel-toolkit's `stack_depth`, the most of three fresh threads, without `zeroize`, and 0.1.7
+measured the same way on 2026-12-17: 11,192, 11,032 and 5,040, by default the same as this version),
+the ciphers scheduled together sitting on the stack (four of a tree's levels, the five of a
+repetition's leaves). In the low-memory mode every call of every instance takes at most the heap of
+0.1.7 (signing and pre-signatures up to 13.3 KiB less, verification up to 10.7 KiB less, where the
+tables of multiples by halves of a byte replace the 256 rows of 0.1.7's, key generation and the
+completion of a pre-signature the same), and the default mode the same heap. In 0.1.6 every call
+took at most the heap of 0.1.5 (signing and pre-signatures up to 1.5 KiB less, verification up to
+1.4 KiB less), and so it did with the bitsliced cipher (`--cfg quadric_mqom_backend="portable"`, in
+both modes), whose stack is 2.9 to 3.8 KiB deeper than 0.1.6's for signing, pre-signatures, their
+completion and verification, up to 12,496 bytes. On x86-64 with AVX2 the heap of the mode is that of
+the table, byte for byte (an AMD EPYC of the Milan generation, 2026-12-17): four walks in lockstep
+there, each walk of a correlated tree keeping a piece and the ciphers of its levels, had taken 7.2
+to 21.1 KiB more than 0.1.4 for the `ct` instances (the most for the verification of
+L5-gf16-fast-ct, 60.9 KiB against 39.8) and up to 2.0 KiB more for some `ot` ones, and two do not.
+The stack there goes up to 11,848 bytes for signing and pre-signatures (0.1.7: 11,752), 11,832 for
+verification (11,800) and 6,416 for key generation (the same). Key generation needs no planes of
+masks of the products `x_j·x_k`, which the default build keeps for a whole triangle beside the
+stream of a whole equation, and takes the seeds of the equations four at a time: its heap stays
+between 2.1 and 3.4 KiB, against 14.2 to 205 KiB by default. Its time over the default build's is
+0.99 to 1.04 for GF(2), whose rows each meet one plane (L1-gf2-shorter-ct's 0.91 aside, the first
+cell of each run of the table, whose medians moved between 25 and 48 µs in both builds from one run
+to the next), and 1.11 to 1.56 for GF(16), whose rows meet four planes and then sixteen masked sums
+each, the most where the rows are shortest (L1-gf16-fast), as in 0.1.7. On x86-64 with AVX2
+(detected at run time) the sums take 32 bytes a register, each chunk of a row of GF(16) against two
+planes at once. On an AMD EPYC of the Milan generation key generation in the mode then takes 1.01 to
+1.07 times the default build's time for GF(16)-short, 1.09 to 1.25 for GF(2) and 1.13 to 1.36 for
+GF(16)-fast, the most at level 1 (the lower of three passes' medians of the performance section's
+runs, 120, 48 and 32 calls, load average 115 to 117, 2026-12-14), where code placement alone moves
+key generation by a few per cent: in the same runs this version's of L1-gf2-shorter-ct took 38.0 to
+38.2 µs by the medians, and 37.0 to 37.2 with every function aligned to 64 bytes (in an earlier run
+0.1.6's moved from 37.3 to 37.9 aligned to 41.9 to 46.5). The portable code of 64-bit words took
+1.20 to 1.70 times the default build's time there, with the same heap and 6,224 bytes of stack
+(6,128 before), the medians of 1,001 key generations, four runs of each build alternated, load
+average 55.7 to 56.9, measured on 2026-12-11. The completion of a pre-signature (6.1 to 39.5 KiB) is
+the same code in both modes. In 0.1.4 a third of the mode's time in a profile of L1-gf2-shorter-ot
+was SHAKE, one sponge at a time. With the sponges in lockstep the mode signs in 0.80 to 0.97 times
+the time of 0.1.4's mode on the M4 (verification 0.81 to 0.95) and in 0.84 to 0.96 times on the EPYC
+(verification 0.84 to 0.96, the minima of two runs of 30, 12 and 8 calls at levels 1, 3 and 5, load
+average 140), where Cachegrind counts 0.03 to 8.4 % fewer instructions for signing and verification.
+Four walks in lockstep on AVX2 had signed in 0.66 to 0.89 times the time of 0.1.4's mode, for more
+heap than 0.1.4. The multiples of the PIOP, formed once a row for every pass rather than once a
+column, add more where the equations are large.
 
 ## Performance
+
+Version 0.1.8 changes the low-memory mode's passes and its window of the big tree (the low-memory
+mode, above) and, for the targets that take them, the forms of 32-bit Arm and the barrier of AVX
+without AVX2 (side channels). On the Apple M4 (macOS 27.2.1, rustc 1.100.1, 2026-12-17), 0.1.7 (from
+crates.io) and this version alternating call by call in one program, both given the same inputs, two
+passes of 240, 96 and 64 calls a side at levels 1, 3 and 5, load average 2.7 to 5.2, this version's
+medians over 0.1.7's (below 1 faster): in the low-memory mode signing 0.832 to 0.950 (geometric mean
+0.907) and verification 0.827 to 0.940 (0.903), with `constant-time` 0.834 to 0.936 and 0.829 to
+0.933, key generation 0.992 to 1.021, and by default key generation, signing and verification 0.986
+to 1.016, pre-signatures 0.997 to 1.028 and their completion 0.987 to 1.020, with `constant-time`
+0.992 to 1.016, the bitsliced cipher (`--cfg quadric_mqom_backend="portable"`) 0.967 to 1.016, no
+cell above 1.02 in both passes (one cell disturbed in one pass aside: L1-gf16-fast-ct's key
+generation, 0.1.7's median 28.0 µs there against 12.1 in the other pass). 0.1.7 against itself as a
+second crate (an A/A run in the same program) gave 0.983 to 1.010 by default and 0.988 to 1.011 in
+the low-memory mode. The default build for Apple's AArch64 differs from 0.1.7's in one function,
+`blc::process_leaves` (the instructions of its folds, as many as before), which pre-signing runs and
+the completion does not: with every function aligned to 64 bytes in both crates pre-signatures took
+0.979 to 1.008 times 0.1.7's time (an A/A run 0.988 to 1.005) and their completion 0.958 to 1.033
+(A/A 0.974 to 1.041, the length of the grinding varying), which puts the 1.028 and 1.020 above down
+to code placement rather than the change. On an AMD EPYC of the Milan generation (Zen 3, AVX2 and
+256-bit VAES, no GFNI, a shared virtual machine at load average 101 to 135, one core pinned, glibc's
+thresholds raised, rustc 1.100.1, 2026-12-17), the same program with 120, 48 and 32 calls a side,
+the median of three passes' ratios: in the low-memory mode signing 0.867 to 0.952 (geometric mean
+0.913) and verification 0.867 to 0.955 (0.912), with `constant-time` 0.863 to 0.957 and 0.866 to
+0.971, key generation 0.987 to 1.003, by default key generation, signing and verification 0.978 to
+1.009, pre-signatures 0.982 to 0.998 and their completion 0.961 to 1.033, with `constant-time` 0.985
+to 1.000, the bitsliced cipher 0.994 to 1.020, every function aligned to 64 bytes in both crates
+(the control for code placement) 0.994 to 1.005, and no cell above 1.02 in all three passes, the A/A
+run 0.982 to 1.008 by default and 0.986 to 1.011 in the low-memory mode. There the mode's heap is
+the M4's in every call and the default build's 0.1.7's. On the M4 against 0.1.5 in the same way (two
+passes, 2026-12-17), of the 216 cells of key generation, signing and verification by default, with
+`constant-time`, in the low-memory mode and in both, which 0.1.6 had left above 0.1.5's time in both
+passes in 66 cells (one above 1.02), this version is above it in both passes in 4, at most 1.008,
+within the spread of the passes (by default 0.008 apart at the median), and nowhere above 1.02.
 
 Version 0.1.7 schedules the keys of a correlated tree's levels four at a time and the five ciphers
 of a repetition's leaves together, ends the folding over GF(16) with loops that the compiler

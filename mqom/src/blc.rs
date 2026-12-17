@@ -745,6 +745,54 @@ impl LeafCiphers {
         );
         ciphers
     }
+
+    /// The five ciphers of repetition `e` scheduled again in place, over those of another
+    /// repetition: the low-memory mode's window of the big tree hands on the leaves of every
+    /// repetition in turn, and a schedule in place copies none of the 2.5 KiB of round keys that
+    /// [`LeafCiphers::new`] returns. Not inlined, as [`LeafCiphers::new`].
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(never)]
+    pub(crate) fn schedule(&mut self, params: &Params, salt: &[u8], e: usize) {
+        let lambda = params.lambda();
+        let keys = Self::keys(params, salt, e);
+        let Self {
+            left,
+            right,
+            expand,
+        } = self;
+        let [e0, e1, e2] = expand.each_mut();
+        Cipher::schedule_many(
+            [left, right, e0, e1, e2],
+            lambda,
+            &keys[..(2 + EXPAND_BLOCKS) * lambda],
+        );
+    }
+
+    /// The keys of the five ciphers of repetition `e` (`IndexIdentifier(e, b)` tweaked into the
+    /// salt), λ bytes each, as [`LeafCiphers::new`] forms them (written again there, so that the
+    /// default build's code stays as it was).
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    fn keys(params: &Params, salt: &[u8], e: usize) -> [u8; (2 + EXPAND_BLOCKS) * 32] {
+        let lambda = params.lambda();
+        // the tape's blocks, |x| + |u| bytes rounded up to λ (checked against the constant)
+        assert!(params.x_bytes() + params.u_bytes() <= EXPAND_BLOCKS * lambda);
+        assert!(params.x_bytes() + params.u_bytes() > (EXPAND_BLOCKS - 1) * lambda);
+        let mut keys = [0u8; (2 + EXPAND_BLOCKS) * 32];
+        let tweaks = [
+            (sel::COMMIT_LEFT, e),
+            (sel::COMMIT_RIGHT, e),
+            (sel::EXPAND, index_identifier(e, 0)),
+            (sel::EXPAND, index_identifier(e, 1)),
+            (sel::EXPAND, index_identifier(e, 2)),
+        ];
+        for (t, (s, v)) in tweaks.into_iter().enumerate() {
+            let mut key = [0u8; 32];
+            keys[t * lambda..(t + 1) * lambda]
+                .copy_from_slice(ggm::tweak_salt(params, salt, s, v, &mut key));
+        }
+        keys
+    }
 }
 
 /// Commits, expands and folds one group of at most [`GROUP`] leaves of a repetition, the leaves
@@ -870,7 +918,11 @@ fn process_leaves(
 #[inline(always)]
 fn fold_bit<const B: u32>(x: &mut [u16], v: &[u8], cb: u16, one: u8) {
     for (xf, &v) in x.iter_mut().zip(v) {
-        *xf ^= cb & 0u16.wrapping_sub(u16::from((v >> B) & one));
+        // through a barrier where the target has AVX but not AVX2, against AVX's floating-point
+        // logic (`VANDPS`, `VXORPS`)
+        *xf = crate::barrier::opaque_avx1_u16(
+            *xf ^ (cb & 0u16.wrapping_sub(u16::from((v >> B) & one))),
+        );
     }
 }
 
@@ -937,7 +989,7 @@ pub(crate) fn finish_fold(params: &Params, fold: &[u8], hidden: usize) -> Folded
             .iter_mut()
             .zip(&fd[j * raw_bytes + x_bytes..(j + 1) * raw_bytes])
         {
-            *a = xtime(*a) ^ v;
+            *a = crate::barrier::opaque_avx1_u8(xtime(*a) ^ v);
         }
     }
     for (k, uf) in u_fold.iter_mut().enumerate() {
@@ -1580,9 +1632,11 @@ fn walk_leaves<'a>(
             let mut reps: Vec<Repetition> = (0..tau)
                 .map(|e| Repetition::new(params, hidden(e)))
                 .collect();
+            // one set of ciphers, scheduled in place for each repetition's group in turn
+            let mut ciphers = LeafCiphers::new(params, salt, 0);
             BigTree::walk(params, salt, &known_ot, &mut |first, seeds| {
                 window.push(first, seeds, &mut |e, j, group| {
-                    let ciphers = LeafCiphers::new(params, salt, e);
+                    ciphers.schedule(params, salt, e);
                     let lane = e % width;
                     let n = groups.add(
                         params,

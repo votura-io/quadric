@@ -32,14 +32,21 @@ the host is not x86-64 Linux).
 ## What it checks
 
 The builds of `policy.json`: `x86_64-unknown-linux-gnu` with the target CPUs `x86-64`, `x86-64-v3`,
-`x86-64-v4`, `znver3`, `znver4` and `sapphirerapids`, and `i686-unknown-linux-gnu` with its default
-`pentium4` and with `haswell` and `znver3` (AVX2 and BMI on x86's portable code), each with the
-default features and with `constant-time`, in the default and the low-memory mode, and the variant
-`fat-lto` of the release profile (`codegen-units = 1`, `lto = "fat"`, which many users set) for
-`x86-64` and `pentium4`: 44 builds (`--variant release` or `--variant fat-lto` picks). For each it
-writes a small program that runs every operation of the crate on secrets (key generation, signing,
-pre-signing and its end, a secret key's encoding, decoding, clone, `==`, `!=` and wiping, a key
-pair's clone), builds it in release with line tables, and disassembles it.
+`x86-64-v4`, `znver3`, `znver4`, `sapphirerapids`, `amdfam10` (SSE4a), `sandybridge` (AVX without
+AVX2), `bdver2` (AVX, XOP and TBM without AVX2) and `core2` (SSSE3), and `i686-unknown-linux-gnu`
+with its default `pentium4` and with `haswell` and `znver3` (AVX2 and BMI on x86's portable code),
+each with the default features and with `constant-time`, in the default and the low-memory mode,
+and the variant `fat-lto` of the release profile (`codegen-units = 1`, `lto = "fat"`, which many
+users set) for `x86-64` and `pentium4`: 60 builds (`--variant release` or `--variant fat-lto`
+picks). For each it builds the program of `driver/` (every operation of the crate on secrets: key
+generation, signing, pre-signing and its end, a secret key's encoding, decoding, clone, `==`, `!=`
+and wiping, a key pair's clone) in release with line tables, and disassembles it. The driver is a
+member of the repository's workspace, not a default one, so that its builds take the workspace's
+`Cargo.lock` and Cargo hashes its path and the crate's relative to the workspace's root: up to
+quadric-mqom 0.1.7 the tool wrote it into a temporary directory with a workspace of its own and the
+crate's absolute path, and the counts of `doit.lock.json` could depend on the directory of the
+checkout. The tool checks the layout first (`cargo metadata`: the driver a member of the workspace
+whose root is the repository's) and stops otherwise.
 
 The builds fail closed. The environment loses every variable of Cargo's but `CARGO_HOME`, the
 caller's `RUSTFLAGS`, `RUSTC`, `RUSTC_*` (`RUSTC_BOOTSTRAP` among them), `RUSTDOC*` and wrappers,
@@ -53,11 +60,12 @@ configuration file (a package named both ways makes Cargo stop, which stops the 
 takes the repository's `Cargo.lock`: a build that resolves a package at another version or from
 another source (a `[patch]`) stops the audit, and so does a package that Cargo builds from anywhere
 but its cache of crates.io (a source replacement or a path override of a configuration file, which
-the lock does not show: `cargo metadata` of the program, only the driver and the crate as path
-packages). Each target and memory mode names the functions that every build must audit
+the lock does not show: `cargo metadata --frozen` of the workspace, which reads every package of the
+lock from Cargo's cache, as CI's `cargo fetch --locked` leaves it, only the workspace's members as
+path packages). Each target and memory mode names the functions that every build must audit
 (`required`: the operations and the kernels that take secrets, each instance of a generic one), and
 a build without such an entry stops the audit, so that a renamed variant or target cannot turn the
-check off. Each build is a new directory and target directory: nothing is reused.
+check off. Each build has a new target directory: nothing is reused.
 
 The functions it checks are those that hold code of the crate's sources (by the line tables, so the
 callers that the crate's code is inlined into count too) and every function they reach by calls and
@@ -87,14 +95,23 @@ finding. Any other call or jump through a register or memory, or with an operand
 not read (`call DWORD PTR ds:0x804a010`), any byte that objdump cannot decode (`(bad)`), and any
 line of an instruction that the audit cannot read (its pattern takes the prefixes and objdump's
 pseudo-prefixes such as `{vex}`, and a mnemonic only whole, followed by a space or the end of the
-line, so that `mov.s` is no `MOV`) is a finding. The walk stops at the public boundaries of
-`policy.json`: panics and their messages, allocation, the detection of the processor's features, the
-sort of the hidden leaves' indexes. Each pattern there matches a whole name (`re.fullmatch`), so
-every alternative is anchored at both ends. A call to the C library must be one that `policy.json`
-allows (copies and fills, the allocator, unwinding, and `bcmp` from the comparison of public keys
-only), and every call that leaves the program is pinned in `doit.lock.json` by its callee, its
-caller and the number of its sites (`CALL bcmp <...>::eq`), so that a new one, a comparison of
-secrets by `bcmp` among them, is a finding until a reviewer accepts it with `--bless`.
+line, so that `mov.s` is no `MOV`) is a finding. On i686 the data flow of GOT loads does not apply:
+the tool follows x86-64's GOT through `rip`-relative slots, while i686 reaches its GOT through a
+register (`call DWORD PTR [ebx+0x1c]` in a position-independent program), so such a call, a call
+through a register and the slots of `R_386_RELATIVE` relocations stay unresolved, a finding in an
+audited function, never a call taken as resolved. No immediate is taken for a code address, on
+either target. The inline read of the program counter (`call` to the next instruction, then `pop`)
+is a direct call into the same function and links to nothing, and a call of `__x86.get_pc_thunk.bx`
+links to that function, which is then audited. The audited i686 builds have no unresolved call:
+their calls are direct or through the PLT (`call <memcpy@plt>`, whose stub is not followed). The
+walk stops at the public boundaries of `policy.json`: panics and their messages, allocation, the
+detection of the processor's features, the sort of the hidden leaves' indexes. Each pattern there
+matches a whole name (`re.fullmatch`), so every alternative is anchored at both ends. A call to the
+C library must be one that `policy.json` allows (copies and fills, the allocator, unwinding, and
+`bcmp` from the comparison of public keys only), and every call that leaves the program is pinned in
+`doit.lock.json` by its callee, its caller and the number of its sites (`CALL bcmp <...>::eq`), so
+that a new one, a comparison of secrets by `bcmp` among them, is a finding until a reviewer accepts
+it with `--bless`.
 
 Every instruction of those functions must be on Intel's list (under any of objdump's names for it,
 string instructions by their size: the list names instructions as Intel's XED does, where `MOVSD`
@@ -127,11 +144,12 @@ public there. The number of instructions that each exception allows in each buil
 `doit.lock.json`: any change, a count that drops to zero included, is a finding until a reviewer
 accepts it with `--bless`, and a run of every build fails on a place of an exception that allowed
 nothing (remove it from the policy). An exception may also admit its mnemonics everywhere, in the
-forms it names, counted per build under one key. The inline chains are `addr2line -i`'s, each
-address asked three times in one run and the third answer kept: binutils 2.42 answers some addresses
-without their inline frames the first time a run asks for them, so that a place depended on the
-other addresses asked, and the audit stops (exit 2) if the second and third answers differ. The
-exceptions as of version 0.1.6:
+forms it names, counted per build under one key. An exception that names `cpus` holds only in the
+builds for those target CPUs. The inline chains are `addr2line -i`'s, each address asked three times
+in one run and the third answer kept: binutils 2.42 answers some addresses without their inline
+frames the first time a run asks for them, so that a place depended on the other addresses asked,
+and the audit stops (exit 2) if the second and third answers differ. The exceptions as of version
+0.1.8:
 
 * everywhere, the memory forms of SSE2's `movsd` (`MOVSD_XMM`: `movsd xmm, QWORD PTR [m]` and
   `movsd QWORD PTR [m], xmm`), LLVM's moves of eight-byte pieces of copies on i686 with SSE2, which
@@ -140,7 +158,8 @@ exceptions as of version 0.1.6:
   until the user confirms it before a release. Its register form `movsd xmm, xmm`, which merges into
   its destination (a blend), and `CMPSD_XMM` stay findings: no audited build has them.
 * `DIV` of lengths, counts and indexes by public sizes.
-* `TZCNT` and `BSF` of public indexes (the Gray code of the leaves and of the 256 multiples).
+* `TZCNT` and `BSF` of public indexes (the Gray code of the leaves, of the 256 multiples and, in the
+  low-memory mode, of the 16 multiples of each half of a byte).
 * `LZCNT`, `BSR` and `BLSMSK` of public indexes and parameters (tree heights, walks, windows).
 * `BZHI` and `BEXTR` of public lengths, bounds and indexes, and of the processor's features.
 * `VBLENDPS`, `VPGATHERQQ`, `SHUFPS` and `VSHUFPS` that collect or concatenate slices (pointers,
@@ -152,6 +171,20 @@ exceptions as of version 0.1.6:
   and the key schedule of public keys.
 * on x86, `MOVLPS`, `VMOVLPS`, `VBLENDPS` and `VEXTRACTPS` of references, of the indexes of the
   batches of repetitions and of the fields of a decoded key (pointers, lengths and indexes).
+* for `amdfam10` and `bdver2`, SSE4a's `INSERTQ` of the equations' coefficients (public: the PRG of
+  the public seed), and for `sandybridge` and `bdver2` (AVX without AVX2) `VXORPS` and `VBLENDPS`
+  of them where LLVM deinterleaves the pairs of GF(2¹⁶). The code on secrets that LLVM gave AVX's
+  floating-point logic on these two processors goes through `barrier::opaque_avx1`, a barrier only
+  where the target has AVX and not AVX2 (the other builds compile as before).
+* everywhere for `core2`, `REP MOVSQ` (`REP_MOVSQ`, which the list does not name) of LLVM's copies
+  of fixed size, and everywhere for `bdver2` the instructions of XOP and TBM that LLVM chooses there
+  (`VPROTQ` for the rotations of SHAKE's two-lane permutation, which runs on that processor with
+  secret inputs, `VPPERM`, `VPSHLQ`, `VPSHAQ`, `VPSHLD`, `VPCOMGTUQ`, `VPCOMLTUQ`, `BEXTR` with an
+  immediate) and AVX's floating-point logic, moves and masks (`VANDPS`, `VXORPS`, `VORPS`,
+  `VSHUFPS`, `VSHUFPD`, `VUNPCKHPD`, `VMOVUPD`, `VMOVLHPS`, `VBLENDVPD`, `VMOVMSKPD`, `VTESTPD`).
+  No vendor document lists them as data-independent, so these two processors are left out of the
+  crate's claim (its README): their counts are pinned per build, so that a change shows, but nothing
+  says that they take public values only.
 
 ## AArch64 (`--aarch64`)
 
@@ -233,8 +266,7 @@ crate's `x86::v128` and `x86::v256` wrappers keep single instructions in `asm!`,
 and `xor::xor_to` XOR byte strings by words there), or it does not, and an exception with its
 reason goes into `policy.json` after a review of the operands, then `--bless`.
 
-On the AMD EPYC 9B14 of the measurements (eight vCPUs, `--jobs 4`) the 44 builds took 313 s
-with rustc 1.100.1 and an earlier version of the tool, and on a shared AMD EPYC of the Milan
-generation (64 vCPUs of a virtual machine at load 125 to 135, `--jobs 6`, the i686 builds linked by
-`--i686-link-arg` against a 32-bit glibc unpacked into a directory) 189 s, and the 12 builds of
-`--aarch64` 76 s.
+On a shared AMD EPYC of the Milan generation (32 vCPUs of a virtual machine at load about 100,
+`--jobs 4`, the i686 builds linked by `--i686-link-arg` against a copy of CI's 32-bit sysroot) the
+60 builds took 272 to 298 s with rustc 1.100.1 (2026-12-17), and the 12 builds of `--aarch64` 83 to
+84 s.

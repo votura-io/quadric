@@ -1,7 +1,16 @@
 //! What the integration tests share: the NIST AES-256 CTR DRBG of the KAT generators and the
-//! parser of the files of `tests/kat/`.
+//! parser of the files of `tests/kat/`. It names what it takes of `alloc`, as the program of
+//! `tools/qemu`, which includes it without the standard library, needs.
 
 #![allow(dead_code)] // each test file uses part of it
+
+extern crate alloc;
+
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
 
 use aes::{
     Aes256,

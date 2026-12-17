@@ -6,12 +6,21 @@ use quadric_mqom::{Params, Signature, keygen};
 use sha2::{Digest, Sha256};
 use support::{NistDrbg, kat_seeds_and_messages, parse_kat};
 
+/// The vectors of each file to check: all 100, or the first `QUADRIC_KAT_VECTORS` (1 to 100).
+fn count() -> usize {
+    std::env::var("QUADRIC_KAT_VECTORS").ok().map_or(100, |n| {
+        n.parse::<usize>()
+            .expect("QUADRIC_KAT_VECTORS")
+            .clamp(1, 100)
+    })
+}
+
 fn run(params: Params, file: &str) {
     let (name, vectors) = parse_kat(file);
     assert_eq!(name, params.name());
     assert_eq!(vectors.len(), 100);
     let drawn = kat_seeds_and_messages();
-    for (vector, (seed, msg)) in vectors.iter().zip(&drawn) {
+    for (vector, (seed, msg)) in vectors.iter().zip(&drawn).take(count()) {
         let count = vector.count;
         assert_eq!(vector.seed, seed, "seed of vector {count}");
         assert_eq!(

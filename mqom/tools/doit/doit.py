@@ -71,64 +71,14 @@ class ToolError(Exception):
     """The audit could not be carried out (exit status 2)."""
 
 
-DRIVER_MAIN = r'''//! The program that mqom/tools/doit compiles (never runs): every operation of
-//! quadric-mqom on secrets, so that the audit sees their code as a program built with the
-//! same flags would.
-use quadric_mqom::rand_core::{Infallible, TryCryptoRng, TryRng};
-use quadric_mqom::{KeyPair, Params, PreSignature, SecretKey, keygen, keygen_from_randomness};
-use std::hint::black_box;
-use zeroize::Zeroize;
-
-/// A deterministic generator, enough for a program that only gets compiled.
-struct Counter(u64);
-
-impl TryRng for Counter {
-    type Error = Infallible;
-    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
-        Ok(self.try_next_u64()? as u32)
-    }
-    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        Ok(self.0)
-    }
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Infallible> {
-        for b in dest {
-            *b = self.try_next_u64()? as u8;
-        }
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for Counter {}
-
-fn main() {
-    let mut rng = Counter(black_box(1));
-    let msg = black_box([0x42u8; 32]);
-    for p in Params::ALL {
-        let pair: KeyPair = keygen(p, &mut rng);
-        let sig = pair.secret.sign(&msg, &mut rng).unwrap();
-        black_box(sig.to_bytes());
-        let pre = pair.secret.pre_sign(&mut rng);
-        let bytes = pre.to_bytes();
-        let pre = PreSignature::from_bytes(p, &bytes).unwrap();
-        black_box(pair.secret.finalize_sign(pre, &msg).unwrap());
-        let enc = pair.secret.to_bytes();
-        let mut sk = SecretKey::from_bytes(p, &enc).unwrap();
-        black_box(sk == pair.secret);
-        black_box(sk != black_box(&pair).secret);
-        let x = vec![black_box(7u8); p.sk_bytes() - p.pk_bytes()];
-        let mseed = vec![black_box(9u8); 2 * p.security_bits() / 8];
-        let pair2 = keygen_from_randomness(p, &x, &mseed).unwrap();
-        let seed = vec![black_box(3u8); p.security_bits() / 8];
-        black_box(pair2.secret.sign_with_randomness(&msg, &seed, &seed).unwrap());
-        black_box(pair2.secret.pre_sign_with_randomness(&seed, &seed, &[5u8; 32]).unwrap());
-        black_box(pair2.secret.clone());
-        black_box(pair2.clone());
-        sk.zeroize();
-        black_box(&sk);
-    }
-}
-'''
+# The program that the audit builds and reads (tools/doit/driver): a member of the repository's
+# workspace, not a default one, so that its builds take the workspace's Cargo.lock and Cargo hashes
+# its path and quadric-mqom's relative to the workspace's root. In a workspace of its own (a copy in
+# a temporary directory, as up to 0.1.7) Cargo hashed the absolute path of quadric-mqom into the
+# crate's metadata, and the counts of doit.lock.json could depend on the directory of the checkout,
+# as quadric-qruov's records did (its 39c1027).
+DRIVER = os.path.join(HERE, "driver")
+WORKSPACE = os.path.dirname(CRATE)
 
 # The release profile as Cargo's defaults have it, but with line tables, and rustc from the PATH:
 # pinned against a configuration file or variables that would change the audited build.
@@ -229,26 +179,23 @@ def lock_packages(path):
             for p in lock.get("package", [])}
 
 
-def write_driver(workdir, features, staticlib=False):
-    """The driver's package: a program, or for the AArch64 builds (compiled only, no linker) a
-    static library whose exported `mqom_doit` runs the program's `main`."""
-    os.makedirs(os.path.join(workdir, "src"), exist_ok=True)
-    feats = ", ".join(f'"{f}"' for f in features)
-    lib = '[lib]\npath = "src/lib.rs"\ncrate-type = ["staticlib"]\n\n' if staticlib else ""
-    with open(os.path.join(workdir, "Cargo.toml"), "w") as f:
-        f.write(
-            '[package]\nname = "mqom-doit-driver"\nversion = "0.0.0"\nedition = "2024"\n'
-            f'publish = false\n\n{lib}[workspace]\n\n[dependencies]\n'
-            f'quadric-mqom = {{ path = "{CRATE}", features = [{feats}] }}\n'
-            'zeroize = { version = "1", default-features = false }\n\n'
-            '[lints.rust.unexpected_cfgs]\nlevel = "allow"\n'
-        )
-    with open(os.path.join(workdir, "src", "lib.rs" if staticlib else "main.rs"), "w") as f:
-        f.write(DRIVER_MAIN)
-        if staticlib:
-            f.write('\n/// The entry that the static library exports.\n#[unsafe(no_mangle)]\n'
-                    'pub extern "C" fn mqom_doit() {\n    main();\n}\n')
-    shutil.copy(repo_lock(), os.path.join(workdir, "Cargo.lock"))
+def check_workspace():
+    """The driver must be a member of the workspace whose root is the repository's (`members` of
+    its Cargo.toml, not a default member): stops the audit otherwise (see `DRIVER`)."""
+    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked",
+                           "--manifest-path", os.path.join(DRIVER, "Cargo.toml")],
+                          cwd=WORKSPACE, env=clean_env({})))
+    driver = os.path.realpath(os.path.join(DRIVER, "Cargo.toml"))
+    ids = [p["id"] for p in meta["packages"] if os.path.realpath(p["manifest_path"]) == driver]
+    if (os.path.realpath(meta["workspace_root"]) != os.path.realpath(WORKSPACE) or len(ids) != 1
+            or ids[0] not in meta["workspace_members"]):
+        raise ToolError(f"the driver is not a member of the workspace at {WORKSPACE} (its root: "
+                        f"{meta['workspace_root']})")
+
+
+def features_args(features):
+    """The driver's features, which pass on to quadric-mqom's."""
+    return ["--features", ",".join(features)] if features else []
 
 
 def profile_pins(variant=None):
@@ -265,7 +212,8 @@ def profile_pins(variant=None):
     names = {}
     for name, version, _, _ in lock_packages(repo_lock()):
         names.setdefault(name, []).append(version)
-    specs = ['"*"', '"mqom-doit-driver"']
+    names.setdefault("mqom-doit-driver", ["0.0.0"])
+    specs = ['"*"']
     for name, versions in sorted(names.items()):
         specs += [f'"{name}"'] if len(versions) == 1 else [f'"{name}@{v}"' for v in versions]
     for spec in specs:
@@ -280,21 +228,23 @@ def profile_pins(variant=None):
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 
 
-def check_sources(workdir):
-    """Every package of the program from where Cargo.lock says it is, as Cargo resolves it with the
-    configuration files that apply: a package of crates.io from Cargo's cache of crates.io, and no
-    path package but the driver and the crate. A source replacement or a path override of a
-    configuration file, which Cargo.lock does not show, stops the audit."""
-    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--frozen"], cwd=workdir,
-                          env=clean_env({})))
+def check_sources():
+    """Every package of the workspace's graph from where Cargo.lock says it is, as Cargo resolves it
+    with the configuration files that apply (those of the workspace's directory, where the builds
+    run): a package of crates.io from Cargo's cache of crates.io, and no path package but the
+    workspace's members. A source replacement or a path override of a configuration file, which
+    Cargo.lock does not show, stops the audit. `--frozen`: the packages of the whole lock must be in
+    Cargo's cache (`cargo fetch --locked`, as CI's job runs it), and nothing is downloaded."""
+    meta = json.loads(run(["cargo", "metadata", "--format-version", "1", "--frozen",
+                           "--manifest-path", os.path.join(DRIVER, "Cargo.toml")],
+                          cwd=WORKSPACE, env=clean_env({})))
     home = os.path.realpath(os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo"))
     cache = re.compile(re.escape(os.path.join(home, "registry", "src")) +
                        r"/index\.crates\.io-[0-9a-f]+/[^/]+/Cargo\.toml")
-    paths = {os.path.realpath(os.path.join(workdir, "Cargo.toml")),
-             os.path.realpath(os.path.join(CRATE, "Cargo.toml"))}
+    members = set(meta["workspace_members"])
     for pkg in meta["packages"]:
         where = os.path.realpath(pkg["manifest_path"])
-        if pkg["source"] is None and where in paths:
+        if pkg["source"] is None and pkg["id"] in members:
             continue
         if pkg["source"] == CRATES_IO and cache.fullmatch(where):
             continue
@@ -302,7 +252,7 @@ def check_sources(workdir):
                         f"{pkg['source']}), not where Cargo.lock has it")
 
 
-def build(workdir, target, cpu, mode, target_dir, variant=None, link_args=()):
+def build(features, target, cpu, mode, target_dir, variant=None, link_args=()):
     # the names of policy.json are v0 symbols as objdump demangles them (`rows::<1>`)
     flags = f"-C target-cpu={cpu} -C symbol-mangling-version=v0"
     if mode == "low":
@@ -310,20 +260,14 @@ def build(workdir, target, cpu, mode, target_dir, variant=None, link_args=()):
     # arguments of the link only (where the 32-bit C library is): the code is the same
     if target.startswith("i686-"):
         flags += "".join(f" -C link-arg={a}" for a in link_args)
-    # the repository's Cargo.lock, to which cargo adds the program's own entry (no --locked),
-    # then checked: every package of the program as the repository's lock has it
-    cmd = ["cargo", "build", "--release", "--quiet", "--target", target] + profile_pins(variant)
+    # the workspace's Cargo.lock as it is (--locked: a build that would resolve anything else stops)
+    cmd = (["cargo", "build", "--release", "--quiet", "--locked", "--manifest-path",
+            os.path.join(DRIVER, "Cargo.toml"), "--bin", "mqom-doit-driver", "--target", target]
+           + features_args(features) + profile_pins(variant))
     env = clean_env({"RUSTFLAGS": flags, "CARGO_TARGET_DIR": target_dir})
-    out = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    out = subprocess.run(cmd, cwd=WORKSPACE, env=env, capture_output=True, text=True)
     if out.returncode != 0:
         raise ToolError(f"build failed ({target} {cpu} {mode}):\n{out.stderr[-3000:]}")
-    ours = lock_packages(repo_lock())
-    other = {p for p in lock_packages(os.path.join(workdir, "Cargo.lock"))
-             if p[0] != "mqom-doit-driver"} - ours
-    if other:
-        raise ToolError(f"build {target} {cpu} {mode} resolved packages that Cargo.lock does not "
-                        f"have: {sorted(other, key=str)}")
-    check_sources(workdir)
     return os.path.join(target_dir, target, "release", "mqom-doit-driver")
 
 
@@ -1149,12 +1093,13 @@ def source_site(path, line):
     return name, "?", lines[line - 1]
 
 
-def excepted_by(policy, mn, f, frame, ops=""):
+def excepted_by(policy, mn, f, frame, ops="", cpu=None):
     """((the index of the exception of policy.json that allows instruction `mn` (operands `ops`)
     of function `f`, whose first frame in the crate's code is `frame`, and the place it matched),
     the key of its count in doit.lock.json), or (None, None). An exception `everywhere` allows its
     mnemonics at any place (in the forms it names: `memory`, an operand in memory), counted per
-    build under one key."""
+    build under one key. An exception with `cpus` applies only to the builds for those target CPUs
+    (`cpu`, that of the build): the instructions of one processor's builds, pinned per build."""
     site, text = None, ""
     if frame:
         m = re.match(r"^(.*):(\d+)", frame[1])
@@ -1163,6 +1108,8 @@ def excepted_by(policy, mn, f, frame, ops=""):
             site = f"{fname}:{fn}"
     for i, ex in enumerate(policy["exceptions"]):
         if mn not in ex["mnemonics"]:
+            continue
+        if "cpus" in ex and cpu not in ex["cpus"]:
             continue
         if ex.get("everywhere"):
             if ex.get("forms") == "memory" and "[" not in ops:
@@ -1184,9 +1131,8 @@ def audit_build(policy, listed, target, cpu, features, mode, keep=None, variant=
         name += f" {variant['name']}"
     tmp = tempfile.mkdtemp(prefix="mqom-doit-")
     try:
-        work = os.path.join(tmp, "driver")
-        write_driver(work, features)
-        binary = build(work, target, cpu, mode, os.path.join(tmp, "target"), variant, link_args)
+        binary = build(features, target, cpu, mode, os.path.join(tmp, "target"), variant,
+                       link_args)
         if keep:
             os.makedirs(keep, exist_ok=True)
             shutil.copy(binary, os.path.join(keep, name.replace(" ", "-")))
@@ -1221,7 +1167,8 @@ def audit_build(policy, listed, target, cpu, features, mode, keep=None, variant=
             ]
             inner = crate_frames[0][0] if crate_frames else f
             where = crate_frames[0][1].split("/")[-1].split(" ")[0] if crate_frames else "?"
-            ex, key = excepted_by(policy, mn, f, crate_frames[0] if crate_frames else None, ops)
+            ex, key = excepted_by(policy, mn, f, crate_frames[0] if crate_frames else None, ops,
+                                  cpu)
             if ex:
                 counts[key] = counts.get(key, 0) + 1
                 used.add(ex)
@@ -1453,27 +1400,24 @@ def a64_demangle(symbols, elf):
             for s, d in zip(syms, out)}
 
 
-def a64_build(workdir, target, mode, backend, target_dir, variant=None):
+def a64_build(target, mode, backend, target_dir, variant=None):
     """The assembly of a build, compile only: the crate's files (the release build, one for each of
     its codegen units, from one compilation) or the program's one file (a variant, such as fat
-    LTO, of the driver as a static library). Returns the paths."""
+    LTO, of the driver as a static library, `cargo rustc --crate-type staticlib`). Returns the
+    paths."""
     flags = "--emit=asm -C symbol-mangling-version=v0"
     if mode == "low":
         flags += ' --cfg quadric_mqom_memory="low"'
     if backend:
         flags += f' --cfg quadric_mqom_backend="{backend}"'
-    cmd = ["cargo", "build", "--release", "--quiet", "--target", target] + profile_pins(variant)
+    verb = ["rustc", "--crate-type", "staticlib"] if variant else ["build"]
+    cmd = (["cargo"] + verb + ["--release", "--quiet", "--locked", "--lib", "--manifest-path",
+                               os.path.join(DRIVER, "Cargo.toml"), "--target", target]
+           + features_args(["constant-time"]) + profile_pins(variant))
     env = clean_env({"RUSTFLAGS": flags, "CARGO_TARGET_DIR": target_dir})
-    out = subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True)
+    out = subprocess.run(cmd, cwd=WORKSPACE, env=env, capture_output=True, text=True)
     if out.returncode != 0:
         raise ToolError(f"build failed ({target} {mode} {backend or ''}):\n{out.stderr[-3000:]}")
-    ours = lock_packages(repo_lock())
-    other = {p for p in lock_packages(os.path.join(workdir, "Cargo.lock"))
-             if p[0] != "mqom-doit-driver"} - ours
-    if other:
-        raise ToolError(f"build {target} {mode} resolved packages that Cargo.lock does not "
-                        f"have: {sorted(other, key=str)}")
-    check_sources(workdir)
     root = os.path.join(target_dir, target, "release")
     name = "mqom_doit_driver-" if variant else "quadric_mqom-"
     found = sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
@@ -1498,9 +1442,7 @@ def a64_audit_build(policy, dit, target, mode, kind, keep=None):
     elf = "linux" in target
     tmp = tempfile.mkdtemp(prefix="mqom-doit-a64-")
     try:
-        work = os.path.join(tmp, "driver")
-        write_driver(work, ["constant-time"], staticlib=True)
-        paths = a64_build(work, target, mode, backend, os.path.join(tmp, "target"), variant)
+        paths = a64_build(target, mode, backend, os.path.join(tmp, "target"), variant)
         if keep:
             os.makedirs(keep, exist_ok=True)
             for p in paths:
@@ -1682,6 +1624,8 @@ def main():
         raise ToolError(f"--bless pins the counts of toolchain {TOOLCHAIN[0]} only")
     TOOLCHAIN[0] = args.toolchain
     check_toolchain()
+    check_workspace()
+    check_sources()
     policy, listed = load_policy(args.policy)
     policy["_explore"] = bool(args.policy)
     if args.aarch64:
