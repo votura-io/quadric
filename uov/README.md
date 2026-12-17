@@ -224,40 +224,42 @@ inlined into the program, each with the default features and with `constant-time
 dependencies of `Cargo.lock`, in cargo's release profile pinned by `--config` whatever the
 environment says (but a configuration file's `[profile.release.package.*]`, `build.rustc` and
 `build.rustc-wrapper`, which it does not override), disassembles it, and follows from these
-operations every call and jump and every code address that a function loads, which it may call (on
-i686 also relative to the global offset table, in whichever register a function holds its address,
-which the audit finds back along every path to the addition of the table's offset to the program
-counter that the function read, as LLVM's `call`, `pop` and `add` or GCC's thunk make it, and the
+operations every call and jump and every code address that a function loads, which it may call (no
+immediate, as the builds are position-independent, and on i686 also relative to the global offset
+table, in whichever register a function holds its address, which the audit finds back along every
+path to the addition of the table's offset to the program counter that the function read, as LLVM's
+`call`, `pop` and `add` or GCC's thunk make it, with any instructions between them, and the
 addresses in the slots of R_386_RELATIVE, which it reads from the binary, as objdump shows them no
 addend, an address of code so named by a register that holds the table on some paths only being a
 finding). It decodes the jump tables of LLVM's x86-64 form from the read-only data, whose cases are
 then jumps within their function, and a call or a jump through a register or a stack slot goes where
 the function's own instructions put an address into it, followed back along every path (the
 fall-through, the direct jumps, the cases of the decoded tables, and from every call and every jump
-that it does not decode to the landing pads and anything else that nothing reaches) through moves
-and spills. One that this does not resolve is a finding, as is a line that objdump cannot decode or
-the script cannot read: in the thirty builds every call and jump through a register resolves, and
-the i686 builds have none in the functions checked. Every function so reached, less those that see
-no secret (panics and the formatting of their messages, the allocator, the detection of the
-processor's features, the expansion of the public seed), may hold only the instructions of Intel's
-list of data operand independent timing instructions (ID 768547, updated 2026-02-23, in XED's names:
-SSE2's scalar `movsd` and `cmpsd` are `MOVSD_XMM` and `CMPSD_XMM` there and not on it, its `MOVSD`
-and `CMPSD` the string instructions, the forms with the prefix `lock` are `ADD_LOCK` and so on, none
-on it, and EVEX's `VPCMPD` with the predicate 0, which GNU objdump writes as `vpcmpeqd`, as it
-writes the listed `VPCMPEQD`, is told from it by its bytes), jumps, calls and returns, instructions
-that compute nothing (`NOP`, `ENDBR64`, and `INT3` and `UD2`, which never run), and plain moves:
-Intel lists `MOVUPS`, `MOVAPS` and the VEX and EVEX forms of the integer moves, but not every
-encoding of the floating-point moves, which LLVM picks to copy vectors of any type, and this crate
-judges that `VMOVUPS` and `VMOVAPS`, the VEX and EVEX encodings of the listed `MOVUPS` and `MOVAPS`,
-copy their bits as these do in their forms without a mask register (under one, merging or zeroing,
-such a move is a blend, which would need an entry of its own, per function and pinned with its
-reason: no build has one), that SSE2's `movsd` between an XMM register and memory, a load or a store
-of eight bytes, the legacy encoding of the listed `VMOVSD`, moves its bits as `VMOVSD` does (LLVM
-takes it for the pieces of eight bytes of the copies of memory on i686 with SSE2, where the builds
-for `znver3` and `haswell` take `VMOVSD`), its form between two registers, which merges into the low
-half, and `cmpsd` staying findings, and that `VXORPS` of a register with itself zeroes it whatever
-it held. The double-precision moves (`MOVUPD`, `MOVAPD` and their VEX forms), which Intel does not
-list either, are not admitted: no build applies one to a secret. The divisions of public lengths are
+that it does not decode to the landing pads and anything else that nothing reaches, but for the
+calls of the C library's functions, which never unwind) through moves and spills. One that this does
+not resolve is a finding, as is a line that objdump cannot decode or the script cannot read: in the
+thirty builds every call and jump through a register resolves, and the i686 builds have none in the
+functions checked. Every function so reached, less those that see no secret (panics and the
+formatting of their messages, the allocator, the detection of the processor's features, the
+expansion of the public seed), may hold only the instructions of Intel's list of data operand
+independent timing instructions (ID 768547, updated 2026-02-23, in XED's names: SSE2's scalar
+`movsd` and `cmpsd` are `MOVSD_XMM` and `CMPSD_XMM` there and not on it, its `MOVSD` and `CMPSD` the
+string instructions, the forms with the prefix `lock` are `ADD_LOCK` and so on, none on it, and
+EVEX's `VPCMPD` with the predicate 0, which GNU objdump writes as `vpcmpeqd`, as it writes the
+listed `VPCMPEQD`, is told from it by its bytes), jumps, calls and returns, instructions that
+compute nothing (`NOP`, `ENDBR64`, and `INT3` and `UD2`, which never run), and plain moves: Intel
+lists `MOVUPS`, `MOVAPS` and the VEX and EVEX forms of the integer moves, but not every encoding of
+the floating-point moves, which LLVM picks to copy vectors of any type, and this crate judges that
+`VMOVUPS` and `VMOVAPS`, the VEX and EVEX encodings of the listed `MOVUPS` and `MOVAPS`, copy their
+bits as these do in their forms without a mask register (under one, merging or zeroing, such a move
+is a blend, which would need an entry of its own, per function and pinned with its reason: no build
+has one), that SSE2's `movsd` between an XMM register and memory, a load or a store of eight bytes,
+the legacy encoding of the listed `VMOVSD`, moves its bits as `VMOVSD` does (LLVM takes it for the
+pieces of eight bytes of the copies of memory on i686 with SSE2, where the builds for `znver3` and
+`haswell` take `VMOVSD`), its form between two registers, which merges into the low half, and
+`cmpsd` staying findings, and that `VXORPS` of a register with itself zeroes it whatever it held.
+The double-precision moves (`MOVUPD`, `MOVAPD` and their VEX forms), which Intel does not list
+either, are not admitted: no build applies one to a secret. The divisions of public lengths are
 admitted in the functions and the numbers that `tools/doit/pinned.txt` fixes for each build. A call
 may leave the binary only for the C library's `memcpy`, `memmove`, `memset` and `bzero`, which copy
 and fill buffers (their code is the host's and outside the audit), its allocator (`malloc`,

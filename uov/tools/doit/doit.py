@@ -7,44 +7,48 @@ never inlined) in release, disassembles it with GNU objdump, and follows the cal
 functions through the whole binary: direct calls and tail calls, calls through the global offset
 table (resolved with the dynamic relocations), and every code address that a checked function loads,
 which it may call: on x86-64 from a slot that a dynamic relocation fills (of the global offset table
-or of other data), by `LEA`, or as an immediate, on i686 the same relative to the global offset
-table, in whichever register a function holds its address (`got_relative`: found back along every
-path to the addition of the table's offset to the program counter that the function has read, LLVM's
-`call 1f`, `1: pop r`, `add r, imm` or GCC's thunk `__x86.get_pc_thunk.*`), the slots of
-R_386_RELATIVE read from the binary, as objdump shows no addend for them (`file_words`), and an
-operand that would name code from a register that holds the table on some paths only is a finding
-(`gotmixed`). The immediate of that addition is the offset of the table, not an address, though it
-may equal the start of a function (`pc_got`). The jump tables of LLVM's x86-64 form (`movsxd r,
-DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b` loaded by `lea b, [rip+T]`) are decoded from the
-read-only data (`decode_tables`), and their cases are jumps within the function. A call or a jump
-through a register or a stack slot goes where the function's own instructions put an address into
-it: followed back along every path of the function (its fall-through, its direct jumps and its
-decoded tables, and from every call and every jump that is not decoded to the landing pads and the
-other instructions that nothing else reaches, padding that nothing reaches never running), through
-moves, spills to the stack (pushes and adjustments of the stack pointer between) and calls that keep
-callee-saved registers, to the loads of code addresses, it resolves to the set of these, and a value
-from elsewhere (the caller, other memory, a call that may change the register, a slot within reach
-of an address that the function takes) leaves it unresolved, `?`. Every function so reached is
-checked, less those that `functions.txt` skips, each for its reason (they see no secret: panics and
-the formatting of their messages, the allocator, the expansion of the public seed). Every
-instruction of a checked function must be on Intel's list of data operand independent timing
-instructions (`intel-doit.txt`, XED's names, in which SSE2's scalar `movsd` and `cmpsd` are
-MOVSD_XMM and CMPSD_XMM, MOVSD and CMPSD the string instructions, and an instruction with the prefix
-`lock` is `<NAME>_LOCK`, none listed, and in which EVEX's VPCMP{B,W,D,Q} with the predicate 0, which
-objdump writes as `vpcmpeq*`, is told from the listed VPCMPEQ* by its bytes), a jump, a call of the
-binary or a return, or an exception of `allow.txt` with its reason (which may take apart the forms
-with and without a mask register of AVX-512, and those with an operand in memory, and may hold for
-one build alone, as the instructions of the two processors that the README leaves out of its claim
-do), every call out of the binary and every unresolved call or jump must be admitted there, and a
-line that objdump cannot decode or this script cannot read (an unknown pseudo-prefix in braces, say)
-is a finding. A function that uses 256- or 512-bit registers must hold no legacy SSE encoding, and
-must not call a function that holds one where a 256- or 512-bit instruction reaches the call along a
-path without `VZEROUPPER` or a call between (the transition penalty of Intel's processors, which
-AMD's timings do not show). The exceptions marked `pin` (divisions, `bcmp`) must appear in each
-build in exactly the functions and the numbers of `pinned.txt`, as must every function that a `must`
-pattern matches (`checked`), so that a change fails until someone looks at it (`--pin` prints the
-current ones). The script reads instructions only: whether a branch or an address depends on a
-secret is the constant-time check's question.
+or of other data), by `LEA`, or, in an executable at a fixed address only, as an immediate (the
+builds are position-independent, where no immediate is an address), on i686 the same relative to the
+global offset table, in whichever register a function holds its address (`got_relative`: found back
+along every path to the addition of the table's offset to the program counter that the function has
+read, LLVM's `call 1f`, `1: pop r`, `add r, imm` or GCC's thunk `__x86.get_pc_thunk.*`, itself found
+back along every path from the `add` to the read, with any instructions between, `got_additions`),
+the slots of R_386_RELATIVE read from the binary, as objdump shows no addend for them
+(`file_words`), and an operand that would name code from a register that holds the table on some
+paths only is a finding (`gotmixed`). The immediate of that addition is the offset of the table, not
+an address, though it may equal the start of a function. `--self-test`, which every audit runs
+first, checks these readings on code written out in the script. The jump tables of LLVM's x86-64
+form (`movsxd r, DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b` loaded by `lea b, [rip+T]`) are
+decoded from the read-only data (`decode_tables`), and their cases are jumps within the function. A
+call or a jump through a register or a stack slot goes where the function's own instructions put an
+address into it: followed back along every path of the function (its fall-through, its direct jumps
+and its decoded tables, and from every call and every jump that is not decoded to the landing pads
+and the other instructions that nothing else reaches, but for the calls of the C library's functions
+that never unwind, padding that nothing reaches never running), through moves, spills to the stack
+(pushes and adjustments of the stack pointer between) and calls that keep callee-saved registers, to
+the loads of code addresses, it resolves to the set of these, and a value from elsewhere (the
+caller, other memory, a call that may change the register, a slot within reach of an address that
+the function takes) leaves it unresolved, `?`. Every function so reached is checked, less those that
+`functions.txt` skips, each for its reason (they see no secret: panics and the formatting of their
+messages, the allocator, the expansion of the public seed). Every instruction of a checked function
+must be on Intel's list of data operand independent timing instructions (`intel-doit.txt`, XED's
+names, in which SSE2's scalar `movsd` and `cmpsd` are MOVSD_XMM and CMPSD_XMM, MOVSD and CMPSD the
+string instructions, and an instruction with the prefix `lock` is `<NAME>_LOCK`, none listed, and in
+which EVEX's VPCMP{B,W,D,Q} with the predicate 0, which objdump writes as `vpcmpeq*`, is told from
+the listed VPCMPEQ* by its bytes), a jump, a call of the binary or a return, or an exception of
+`allow.txt` with its reason (which may take apart the forms with and without a mask register of
+AVX-512, and those with an operand in memory, and may hold for one build alone, as the instructions
+of the two processors that the README leaves out of its claim do), every call out of the binary and
+every unresolved call or jump must be admitted there, and a line that objdump cannot decode or this
+script cannot read (an unknown pseudo-prefix in braces, say) is a finding. A function that uses 256-
+or 512-bit registers must hold no legacy SSE encoding, and must not call a function that holds one
+where a 256- or 512-bit instruction reaches the call along a path without `VZEROUPPER` or a call
+between (the transition penalty of Intel's processors, which AMD's timings do not show). The
+exceptions marked `pin` (divisions, `bcmp`) must appear in each build in exactly the functions and
+the numbers of `pinned.txt`, as must every function that a `must` pattern matches (`checked`), so
+that a change fails until someone looks at it (`--pin` prints the current ones). The script reads
+instructions only: whether a branch or an address depends on a secret is the constant-time check's
+question.
 
 It fails closed. The builds run without the environment's CARGO_* settings (but CARGO_HOME and the
 network's) and RUSTFLAGS-like variables, RUSTUP_TOOLCHAIN among them (`--toolchain` names one,
@@ -250,6 +254,11 @@ NORETURN = re.compile(
     r"|core::slice::index::slice_index_fail|alloc::alloc::handle_alloc_error"
     r"|alloc::raw_vec::(handle_error|capacity_overflow)|std::process::abort|std::alloc::rust_oom)$")
 NORETURN_EXTERNAL = {"_Unwind_Resume", "abort", "exit", "_exit", "__stack_chk_fail"}
+# the C library's functions that the builds call and that never unwind: their calls are no
+# predecessors of a landing pad (`predecessors`)
+NOUNWIND_EXTERNAL = {"memcpy", "memmove", "memset", "bzero", "bcmp", "memcmp", "malloc", "calloc",
+                     "realloc", "posix_memalign", "free", "getauxval", "__errno_location",
+                     "syscall"}
 # an operand of AVX-512 under a mask register, merging (`{k1}`) or zeroing (`{k1}{z}`)
 MASK = re.compile(r"\{k[1-7]\}")
 # 256- and 512-bit registers, and 128-bit ones, for the transitions between SSE and AVX
@@ -479,10 +488,11 @@ class Insn:
     the address that its memory operand names where its base register holds the address of the
     global offset table (`got_relative`, else None), whether that register holds it on some paths
     only (`gotmixed`, a finding), and for a call that reads the program counter `next` (LLVM's
-    `call 1f`) or the register that a thunk `__x86.get_pc_thunk.*` writes (`reads_pc`)."""
+    `call 1f`) or the register that a thunk `__x86.get_pc_thunk.*` writes (`reads_pc`), with the
+    address that it reads, that of the instruction after it (`pc`)."""
 
     __slots__ = ("address", "mnemonic", "operands", "line", "target", "string", "cases",
-                 "gotref", "gotmixed", "reads_pc")
+                 "gotref", "gotmixed", "reads_pc", "pc")
 
     def __init__(self, address, mnemonic, operands, line, target=None, string=False):
         self.address, self.mnemonic, self.operands = address, mnemonic, operands
@@ -491,6 +501,7 @@ class Insn:
         self.gotref = None
         self.gotmixed = False
         self.reads_pc = None
+        self.pc = None
 
 
 def section(binary, name):
@@ -508,6 +519,16 @@ def section(binary, name):
             raise Failure(f"{binary}: the dump of {name} is not contiguous at {address:x}")
         data += bytes.fromhex(m.group(2).replace(" ", ""))
     return None if start is None else (start, bytes(data))
+
+
+def elf_type(binary):
+    """The type of an ELF file of x86 (little-endian): 2 for an executable at a fixed address
+    (ET_EXEC), 3 for a position-independent executable or a shared object (ET_DYN)."""
+    with open(binary, "rb") as f:
+        head = f.read(18)
+    if head[:4] != b"\x7fELF" or len(head) < 18:
+        raise Failure(f"{binary}: not an ELF file")
+    return int.from_bytes(head[16:18], "little")
 
 
 def symbols(binary):
@@ -556,6 +577,9 @@ def disassemble(binary, bits):
     the register or stack slot it goes through may hold, from the instructions of its function
     (`resolve`)."""
     out = run(["objdump", "-d", "-M", "intel", "--no-show-raw-insn", "-C", str(binary)])
+    # a position-independent executable (ET_DYN), as all the builds are: no immediate is a code
+    # address there, since the code's address is known only when it is loaded (`loaded`)
+    pie = elf_type(binary) == 3
     slots = relocations(binary)
     got, external = symbols(binary)
     functions = {}
@@ -651,9 +675,12 @@ def disassemble(binary, bits):
     def loaded(insn):
         """The code address or external function that an instruction loads, or None: from a
         slot that a dynamic relocation fills (of the global offset table or other data), by `LEA`
-        of the code, or as an immediate that is the start of a function. On i686 the slot or the
-        code is named relative to the global offset table, by a register that holds its address
-        there (`got_relative`)."""
+        of the code, or, in an executable at a fixed address only, as an immediate that is the
+        start of a function. On i686 the slot or the code is named relative to the global offset
+        table, by a register that holds its address there (`got_relative`). In a
+        position-independent executable an immediate is no address, though it may equal the
+        start of a function: twice an i686 build's offset of the global offset table did
+        (`got_additions`), and the audit followed it into the standard library."""
         a = ANNOTATED.search(insn.operands)
         where = int(a.group(1), 16) if a else insn.gotref
         if where is not None:
@@ -667,13 +694,7 @@ def disassemble(binary, bits):
             if insn.mnemonic == "LEA" and code(where) is not None:
                 return where
             return None
-        if (insn.mnemonic != "CALL" and not insn.mnemonic.startswith("J")
-                and insn.address not in pc_got):
-            bare = re.sub(r"\[[^\]]*\]", "", insn.operands.split("#", 1)[0])
-            for immediate in re.findall(r"\b0x([0-9a-f]+)\b", bare):
-                if int(immediate, 16) in functions:
-                    return int(immediate, 16)
-        return None
+        return immediate_code(insn, functions, pie, pc_got)
 
     noreturn = {a for a, (n, _) in functions.items() if NORETURN.match(n)} | NORETURN_EXTERNAL
     # the jump tables of x86-64 (`decode_tables`): the read-only data, and every address that an
@@ -683,37 +704,14 @@ def disassemble(binary, bits):
              for a in [ANNOTATED.search(i.operands)] if a}
     loads = {}
     # i686: the additions of the offset of the global offset table to the program counter that a
-    # function has read, `call 1f`, `1: pop r`, `add r, imm` (LLVM's form) or a call of a thunk
-    # `__x86.get_pc_thunk.*` and `add r, imm` (GCC's), each told by its sum, which is the table's
-    # address: their immediates are no code addresses (`loaded`)
+    # function has read (`got_additions`), whose register then holds the table's address
+    # (`got_relative`)
     pc_got = set()
     for start, (_, instructions) in functions.items():
-        # i686: the calls that read the program counter, which call nothing that could unwind or
-        # jump elsewhere (`predecessors`), a thunk writing its register (`effect`)
-        for k, insn in enumerate(instructions):
-            if bits != 32 or insn.mnemonic != "CALL" or not isinstance(insn.target, int):
-                continue
-            if k + 1 < len(instructions) and insn.target == instructions[k + 1].address:
-                insn.reads_pc = "next"
-            elif functions.get(insn.target, ("",))[0].startswith("__x86.get_pc_thunk."):
-                insn.reads_pc = register("e" + functions[insn.target][0].rsplit(".", 1)[1])
-        for k, insn in enumerate(instructions):
-            if bits != 32 or got is None or k == 0 or insn.mnemonic != "ADD":
-                continue
-            ops = [o.strip() for o in insn.operands.split(",")]
-            value = immediate(ops[1]) if len(ops) == 2 else None
-            if value is None:
-                continue
-            prev = instructions[k - 1]
-            if (k >= 2 and prev.mnemonic == "POP" and prev.operands.strip() == ops[0]
-                    and instructions[k - 2].mnemonic == "CALL"
-                    and instructions[k - 2].target == prev.address
-                    and (prev.address + value) % (1 << 32) == got):
-                pc_got.add(insn.address)
-            elif (prev.mnemonic == "CALL" and prev.reads_pc not in (None, "next")
-                    and REGISTER.match(ops[0]) and register(ops[0]) == prev.reads_pc
-                    and (insn.address + value) % (1 << 32) == got):
-                pc_got.add(insn.address)
+        if bits == 32:
+            mark_pc_reads(instructions, functions)
+            if got is not None:
+                pc_got |= got_additions(instructions, got, noreturn)
         # i686: a register holds the global offset table only where the function puts it there,
         # found back along every path (`got_relative`), and elsewhere `[r+…]` is anything
         if bits == 32 and got is not None:
@@ -734,6 +732,88 @@ def disassemble(binary, bits):
             decode_tables(instructions, loaded, noreturn, rodata, named)
         resolve(instructions, bits, loaded, noreturn)
     return functions, loads, code
+
+
+def immediate_code(insn, functions, pie, pc_got):
+    """The start of a function that an instruction names as an immediate, in an executable at a
+    fixed address only (`pie` false): in a position-independent one an immediate is no address,
+    though it may equal the start of a function (`loaded`). None for a call or a jump, whose
+    targets are followed as such, and for the additions of `got_additions`."""
+    if pie or insn.mnemonic == "CALL" or insn.mnemonic.startswith("J") or insn.address in pc_got:
+        return None
+    bare = re.sub(r"\[[^\]]*\]", "", insn.operands.split("#", 1)[0])
+    for value in re.findall(r"\b0x([0-9a-f]+)\b", bare):
+        if int(value, 16) in functions:
+            return int(value, 16)
+    return None
+
+
+def mark_pc_reads(instructions, functions):
+    """Marks the calls of an i686 function that read the program counter: LLVM's `call 1f` (of
+    the next instruction, `next`, which pushes its address) and GCC's call of a thunk
+    `__x86.get_pc_thunk.*` (the register that the thunk writes with its return address), each
+    with the address it reads, that of the instruction after it (`pc`). They call nothing that
+    could unwind or jump elsewhere (`predecessors`), and a thunk writes its register (`effect`)."""
+    for k, insn in enumerate(instructions):
+        if insn.mnemonic != "CALL" or not isinstance(insn.target, int):
+            continue
+        if k + 1 >= len(instructions) or instructions[k + 1].address is None:
+            continue
+        if insn.target == instructions[k + 1].address:
+            insn.reads_pc = "next"
+        elif functions.get(insn.target, ("",))[0].startswith("__x86.get_pc_thunk."):
+            insn.reads_pc = register("e" + functions[insn.target][0].rsplit(".", 1)[1])
+        else:
+            continue
+        insn.pc = instructions[k + 1].address
+
+
+def got_additions(instructions, got, noreturn):
+    """The addresses of an i686 function's additions of the offset of the global offset table to
+    the program counter that it has read: `add r, imm` where `r` holds on every path back
+    (`search`, through moves, pushes and pops, spills) the address that a call reading the
+    program counter put there (`mark_pc_reads`: the slot that `call 1f` pushes, which a `pop`
+    takes, or the register of a thunk), and that address plus `imm` is the table's. LLVM may
+    schedule other instructions between the `pop` and the `add`: in 0.2.7's i686 build with LTO
+    and `constant-time`, `<SecretKey>::from_seed_inner` read `call 1f`, `pop ebx`, `mov esi,
+    edx`, a store, `add ebx, 0x45f0d`, an addition that an earlier form of this, which wanted the
+    `add` right after the `pop` or the thunk's call, did not see (`--self-test`)."""
+    reads = {insn.pc for insn in instructions if insn.reads_pc is not None}
+    if not reads:
+        return set()
+    found, preds, low = set(), None, None
+
+    def step(insn, loc):
+        if insn.reads_pc is not None:
+            if insn.reads_pc == "next" and loc == ("rsp", 0):
+                return ("value", insn.pc)  # the address that `call 1f` pushes
+            if insn.reads_pc == loc:
+                return ("value", insn.pc)  # a thunk's register, its return address
+        if insn.mnemonic == "POP" and isinstance(loc, str):
+            ops = [o.strip() for o in insn.operands.split("#", 1)[0].split(",") if o.strip()]
+            if (len(ops) == 1 and REGISTER.match(ops[0]) and register(ops[0]) == loc
+                    and ops[0] == "e" + loc[1:]):
+                return ("copy", ("rsp", 0))  # the slot at the top of the stack before the `pop`
+        return effect(insn, loc, 32, low, lambda _insn: None)
+
+    for k, insn in enumerate(instructions):
+        if insn.mnemonic != "ADD" or insn.address is None:
+            continue
+        ops = [o.strip() for o in insn.operands.split("#", 1)[0].split(",")]
+        if len(ops) != 2 or not REGISTER.match(ops[0]) or ops[0] != "e" + register(ops[0])[1:]:
+            continue
+        value = immediate(ops[1])
+        if value is None:
+            continue
+        read = (got - value) % (1 << 32)
+        if read not in reads:
+            continue
+        if preds is None:
+            preds = predecessors(instructions, noreturn)
+            low = stack_escape(instructions)
+        if search(instructions, preds, k, register(ops[0]), step) == {read}:
+            found.add(insn.address)
+    return found
 
 
 def got_relative(instructions, got, pc_got, slots, code, external, noreturn):
@@ -839,7 +919,8 @@ def predecessors(instructions, noreturn, cases=None, fallback=True):
     falling through from it. An instruction that nothing reaches otherwise is the target of a jump
     through a register that is not decoded, or a landing pad: its predecessors are every such jump
     and every call of the function (none without `fallback`) but those that read the program
-    counter on i686 (`reads_pc`), which call nothing that unwinds."""
+    counter on i686 (`reads_pc`) and those of the C library's functions that never unwind
+    (`NOUNWIND_EXTERNAL`), which call nothing that unwinds."""
     if cases is None:
         cases = {k: i.cases for k, i in enumerate(instructions) if i.cases is not None}
     index = {insn.address: k for k, insn in enumerate(instructions) if insn.address is not None}
@@ -851,7 +932,8 @@ def predecessors(instructions, noreturn, cases=None, fallback=True):
         m = insn.mnemonic
         ends = m in ("JMP", "RET", "UD2", "INT3", "HLT") or (
             m == "CALL" and not isinstance(insn.target, tuple) and insn.target in noreturn)
-        if m == "CALL" and not insn.reads_pc:
+        if m == "CALL" and not insn.reads_pc and not (
+                isinstance(insn.target, str) and insn.target in NOUNWIND_EXTERNAL):
             calls.append(k)
         if m == "JMP" and not isinstance(insn.target, int) and k not in cases:
             undecoded.append(k)
@@ -1648,6 +1730,76 @@ def a64_lto_audit(paths, target, dit, scope, allow, features):
     return checked, findings, examples, pins, missing
 
 
+def self_test():
+    """Checks the reading of the program counter and of immediates on i686 code written out here
+    as LLVM and GCC emit it (`--self-test`, and before every audit): `got_additions` finds the
+    addition of the offset of the global offset table with instructions between the `pop` and
+    the `add` (0.2.7's `<SecretKey>::from_seed_inner` in the i686 build with LTO and
+    `constant-time`), right after the `pop`, through a move to another register and after a
+    thunk, and none where the register holds another value on some path, a call of `memset`
+    precedes no landing pad (`predecessors`), and `immediate_code` takes no immediate for an
+    address in a position-independent executable, where 0x45f0d, that offset there, was the start
+    of `<rustc_demangle::v0::Printer>::print_pat`."""
+    got = 0x7567C
+
+    def additions(rows, functions):
+        instructions = [Insn(a, m, o, f"{a:x}: {m.lower()} {o}", t) for a, m, o, t in rows]
+        mark_pc_reads(instructions, functions)
+        return got_additions(instructions, got, set())
+
+    pc = 0x2F76F
+    cases = [
+        ("scheduled", [(0x2F76A, "CALL", "2f76f", pc), (pc, "POP", "ebx", None),
+                       (0x2F770, "MOV", "esi,edx", None),
+                       (0x2F772, "MOV", "DWORD PTR [esp+0x68],ecx", None),
+                       (0x2F776, "ADD", f"ebx,{got - pc:#x}", None),
+                       (0x2F77C, "RET", "", None)], {}, {0x2F776}),
+        ("adjacent", [(0x100, "CALL", "105", 0x105), (0x105, "POP", "esi", None),
+                      (0x106, "ADD", f"esi,{got - 0x105:#x}", None),
+                      (0x10C, "RET", "", None)], {}, {0x106}),
+        ("moved", [(0x100, "CALL", "105", 0x105), (0x105, "POP", "eax", None),
+                   (0x106, "MOV", "ebx,eax", None),
+                   (0x108, "ADD", f"ebx,{got - 0x105:#x}", None),
+                   (0x10E, "RET", "", None)], {}, {0x108}),
+        ("thunk", [(0x100, "CALL", "500", 0x500), (0x105, "MOV", "eax,ecx", None),
+                   (0x107, "ADD", f"ebx,{got - 0x105:#x}", None),
+                   (0x10D, "RET", "", None)], {0x500: ("__x86.get_pc_thunk.bx", [])}, {0x107}),
+        ("another value", [(0x100, "CALL", "105", 0x105), (0x105, "POP", "edx", None),
+                           (0x106, "PUSH", "ecx", None), (0x107, "POP", "ebx", None),
+                           (0x108, "ADD", f"ebx,{got - 0x105:#x}", None),
+                           (0x10E, "RET", "", None)], {}, set()),
+        ("on some paths", [(0x100, "CALL", "105", 0x105), (0x105, "POP", "ebx", None),
+                           (0x106, "TEST", "eax,eax", None), (0x108, "JE", "10c", 0x10C),
+                           (0x10A, "MOV", "ebx,ecx", None),
+                           (0x10C, "ADD", f"ebx,{got - 0x105:#x}", None),
+                           (0x112, "RET", "", None)], {}, set()),
+    ]
+    for name, rows, functions, expected in cases:
+        found = additions(rows, functions)
+        if found != expected:
+            raise Failure(f"self-test: got_additions, {name}: {sorted(map(hex, found))} where "
+                          f"{sorted(map(hex, expected))}")
+    # a landing pad, which nothing in the function jumps to: every call that may unwind precedes
+    # it, not one of `memset` (in 0.2.7's i686 build with LTO, `<SecretKey>` signing over GF(256)
+    # kept the global offset table in `esi` across `memset` and `free`, and a pad that a call of
+    # `memset` would have reached held it for the pointer of its wipe)
+    rows = [(0x100, "CALL", "memset@plt", "memset"), (0x105, "CALL", "200", 0x200),
+            (0x10A, "RET", "", None), (0x10B, "MOV", "edi,esi", None), (0x10D, "RET", "", None)]
+    pad = predecessors([Insn(a, m, o, f"{a:x}: {m.lower()} {o}", t) for a, m, o, t in rows],
+                       set())[3]
+    if pad != [1]:
+        raise Failure(f"self-test: the predecessors of a landing pad: {pad} where [1]")
+    insn = Insn(0x2F776, "ADD", "ebx,0x45f0d", "2f776: add ebx,0x45f0d")
+    starts = {0x45F0D: ("<rustc_demangle::v0::Printer>::print_pat", [])}
+    if immediate_code(insn, starts, True, set()) is not None:
+        raise Failure("self-test: an immediate read as a code address in a position-independent "
+                      "executable")
+    if immediate_code(insn, starts, False, set()) != 0x45F0D:
+        raise Failure("self-test: an immediate not read as a code address at a fixed address")
+    if immediate_code(insn, starts, False, {0x2F776}) is not None:
+        raise Failure("self-test: the offset of the global offset table read as a code address")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--builds", default=",".join(b[0] for b in BUILDS),
@@ -1672,7 +1824,14 @@ def main():
     parser.add_argument("--toolchain", metavar="NAME",
                         help="rustup's toolchain for cargo (`cargo +NAME`): RUSTUP_TOOLCHAIN in "
                         "the environment is not passed on")
+    parser.add_argument("--self-test", action="store_true",
+                        help="only the checks of the reading of i686 code, which every audit "
+                        "runs first")
     args = parser.parse_args()
+    self_test()
+    if args.self_test:
+        print("doit: self-test passed", file=sys.stderr)
+        return 0
     if args.toolchain:
         CARGO[:] = ["cargo", f"+{args.toolchain}"]
     # the compiler of the builds, on the error stream (the output may be pinned.txt's lines)

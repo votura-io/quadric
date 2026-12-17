@@ -74,22 +74,39 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 - The audit on i686 follows the code addresses that a function loads relative to the global offset
   table in whichever register it holds the table's address, which the audit finds back along every
-  path to the addition that LLVM's `call`, `pop` and `add` (or GCC's thunk) makes, and reads the
-  addends of R_386_RELATIVE from the binary, which objdump does not show (`doit.py`'s `got_relative`
-  and `file_words`). It did so only in the functions that called `__x86.get_pc_thunk.bx`, as 0.2.6
-  said: in the i686 build without `constant-time`, 5 of the 620 calls that read the program counter.
-  An operand whose register holds the table on some paths only, and whose address would name code,
-  is a finding. The calls that read the program counter, which call nothing that unwinds, are no
-  longer predecessors of the landing pads in the search, a thunk's call writes its register, and
-  `call 1f` moves the stack as a push. In that build 76 operands now resolve, and the audit follows
-  56 code addresses and 2 external functions that functions load, where 0.2.6's followed 1 external
-  function: all of them lead to panics and the standard library, which `tools/doit/functions.txt`
-  leaves out, so the functions checked and the pins of the eight i686 builds stayed 0.2.6's (with
-  side-channel-toolkit 0.2.2, before the change of the builds with LTO above), and no function on
-  secrets had gone unchecked. No operand of a checked function is relative to the table on some
-  paths only, in any of the eight builds (two of `std::rt::lang_start_internal` were, before the
-  calls that read the program counter left the landing pads' predecessors). An i686 build takes 33
-  to 37 s to audit where it took about 16.
+  path to the addition that LLVM's `call`, `pop` and `add` (or GCC's thunk) makes, itself found back
+  along every path from the `add` to the read of the program counter, with any instructions between
+  them (`got_additions`), and reads the addends of R_386_RELATIVE from the binary, which objdump
+  does not show (`doit.py`'s `got_relative` and `file_words`). It did so only in the functions that
+  called `__x86.get_pc_thunk.bx`, as 0.2.6 said: in the i686 build without `constant-time`, 5 of the
+  622 calls that read the program counter. LLVM often schedules other instructions between the `pop`
+  and the `add`: a form of the search that wanted the `add` right after the `pop` or the thunk's
+  call saw 368 of that build's 620 additions. An operand whose register holds the table on some
+  paths only, and whose address would name code, is a finding. The calls that read the program
+  counter, which call nothing that unwinds, and those of the C library's functions that never unwind
+  (`memset`, `free` and the like) are no predecessors of the landing pads in the search, a thunk's
+  call writes its register, and `call 1f` moves the stack as a push. In that build 125 operands now
+  resolve, and functions load 88 code addresses and 5 external functions, where 0.2.6's tool
+  followed 1 external function: the functions checked load 2 of the addresses, both of functions
+  that `tools/doit/functions.txt` leaves out, and the rest are the standard library's, so the
+  functions checked and the pins of the eight i686 builds stayed 0.2.6's (with side-channel-toolkit
+  0.2.2, before the change of the builds with LTO above), and no function on secrets had gone
+  unchecked. No operand of a checked function is relative to the table on some paths only, in any of
+  the eight builds (two of `std::rt::lang_start_internal` were, before the calls that read the
+  program counter left the landing pads' predecessors, and 47 in signing over GF(256) from an
+  expanded key in the builds with LTO, which keeps the table in `esi` across calls of `memset` and
+  `free`, before those calls left them). An i686 build takes 33 to 37 s to audit where it took about
+  16.
+- The audit takes no immediate for a code address in a position-independent executable, and all
+  its builds are. Before, an immediate that equalled the start of a function was a code address that
+  a function loads, and in CI's layout of the i686 build with LTO and `constant-time` (another
+  length of the path of the Cargo home moves the global offset table) the offset of the table that
+  `<SecretKey>::from_seed_inner` adds to the program counter, 0x45f0d, which the search for these
+  additions missed (above), was the start of `<rustc_demangle::v0::Printer>::print_pat`: the audit
+  followed it into the standard library's demangler, 119 functions checked and 98 findings in 13 of
+  them, where the build checks 75. `doit.py --self-test`, which every audit runs first, checks these
+  readings on code written out in the script. The functions checked and the pins of the thirty
+  builds are the same as before, in CI's environment and with a Cargo home of another length.
 
 ## [0.2.6] - 2026-12-15
 
