@@ -9,7 +9,8 @@
 # function outside the binary, `jmp ?` or `call ?` for a jump or a call that the audit cannot
 # resolve.
 # <functions> is a Python regular expression of a whole demangled name (anchored by ^ and $), or
-# `.` for every function, <builds> `*` or a set of features (`default`, `constant-time`). `pin`
+# `.` for every function, <builds> `*`, a set of features (`default`, `constant-time`), a build of
+# doit.py's list (`core2`), or a build and a set of features (`bdver2 constant-time`). `pin`
 # marks the exceptions whose functions and numbers in each build must also be those of
 # pinned.txt, so that any change fails until someone looks at it (`doit.py --pin`). Jumps, calls
 # of the functions of the binary and returns need no entry: the audit follows the calls and
@@ -83,6 +84,23 @@ pin DIV | ^quadric_uov::matrix::solve_packed_(ssse3|avx2|avx512)$ | * | the same
   of uov-Is
 pin DIV | ^quadric_uov::sign_core::<.*>$ | * | the rows of the linear system (`chunks_exact`),
   inlined there with LTO
+#
+# Two builds whose processors the README leaves out of the claim ("Side channels"): their
+# instructions below are not judged, only pinned, so that the audit still checks the rest of these
+# builds (TBM's `BLCIC` for `bdver2`, the AVX float logic of both processors without AVX2) and fails
+# when these change. For `bdver2` (AMD's processors with XOP, `bdver1` to `bdver4`) LLVM takes XOP's
+# compares, byte shifts and conditional move for the compares and selects of the vector code,
+# instructions of AMD alone, which Intel's list does not hold. For `core2` it copies values of 72 to
+# 88 bytes (a compressed secret key with its seed, a signature, a compressed public key, the state
+# of the public map) by `rep movsq`, which Intel does not list: a copy whose count and addresses are
+# public here, but not one of the moves that the README admits.
+pin VPCOMEQB | . | bdver2 | XOP's compare for equality, left out of the claim (above)
+pin VPCOMNEQB | . | bdver2 | XOP's compare for inequality, the same
+pin VPCOMLTB | . | bdver2 | XOP's signed compare, the same
+pin VPCOMGTB | . | bdver2 | XOP's signed compare, the same
+pin VPSHLB | . | bdver2 | XOP's shift of bytes by bytes, the same
+pin VPCMOV | . | bdver2 | XOP's select by a mask, the same
+pin REP_MOVSQ | . | core2 | the copy of a value of 72 to 88 bytes, left out of the claim (above)
 #
 # AArch64 (--aarch64): the instructions outside Arm's list of data-independent-time instructions
 # (arm-dit.txt), pinned like the others. The AES of the public seed, whose key schedules and

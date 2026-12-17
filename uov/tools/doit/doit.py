@@ -6,41 +6,45 @@ For each build (a target and a target CPU, and a set of features), the script bu
 never inlined) in release, disassembles it with GNU objdump, and follows the calls from the `doit_*`
 functions through the whole binary: direct calls and tail calls, calls through the global offset
 table (resolved with the dynamic relocations), and every code address that a checked function loads,
-which it may call: on x86-64 from the global offset table, by `LEA`, or as an immediate, on i686 the
-same but relative to the global offset table only in the functions that set `ebx` by
-`__x86.get_pc_thunk.bx` (GCC's form: LLVM reads the program counter in most functions by a call of
-the next instruction and a `pop`, whose `[ebx+…]` this does not resolve), and without the slots of
-R_386_RELATIVE, whose addend objdump does not show. The immediate that a function adds to the
-program counter it has read, in either form, is the offset of the global offset table, not an
-address, though it may equal the start of a function (`pc_got`). The jump tables of LLVM's x86-64 form (`movsxd r, DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b`
-loaded by `lea b, [rip+T]`) are decoded from the read-only data (`decode_tables`), and their cases
-are jumps within the function. A call or a jump through a register or a stack slot goes where the
-function's own instructions put an address into it: followed back along every path of the function
-(its fall-through, its direct jumps and its decoded tables, and from every call and every jump that
-is not decoded to the landing pads and the other instructions that nothing else reaches, padding
-that nothing reaches never running), through moves, spills to the stack (pushes and adjustments of
-the stack pointer between) and calls that keep callee-saved registers, to the loads of code
-addresses, it resolves to the set of these, and a value from elsewhere (the caller, other memory, a
-call that may change the register, a slot within reach of an address that the function takes) leaves
-it unresolved, `?`. Every function so reached is checked, less those that `functions.txt` skips,
-each for its reason (they see no secret: panics and the formatting of their messages, the allocator,
-the expansion of the public seed). Every instruction of a checked function must be on Intel's list
-of data operand independent timing instructions (`intel-doit.txt`, XED's names, in which SSE2's
-scalar `movsd` and `cmpsd` are MOVSD_XMM and CMPSD_XMM, MOVSD and CMPSD the string instructions, and
-an instruction with the prefix `lock` is `<NAME>_LOCK`, none listed, and in which EVEX's
-VPCMP{B,W,D,Q} with the predicate 0, which objdump writes as `vpcmpeq*`, is told from the listed
-VPCMPEQ* by its bytes), a jump, a call of the binary or a return, or an exception of `allow.txt`
-with its reason (which may take apart the forms with and without a mask register of AVX-512, and
-those with an operand in memory), every call out of the binary and every unresolved call or jump
-must be admitted there, and a line that objdump cannot decode or this script cannot read (an unknown
-pseudo-prefix in braces, say) is a finding. A function that uses 256- or 512-bit registers must hold
-no legacy SSE encoding, and must not call a function that holds one where a 256- or 512-bit
-instruction reaches the call along a path without `VZEROUPPER` or a call between (the transition
-penalty of Intel's processors, which AMD's timings do not show). The exceptions marked `pin`
-(divisions, `bcmp`) must appear in each build in exactly the functions and the numbers of
-`pinned.txt`, as must every function that a `must` pattern matches (`checked`), so that a change
-fails until someone looks at it (`--pin` prints the current ones). The script reads instructions
-only: whether a branch or an address depends on a secret is the constant-time check's question.
+which it may call: on x86-64 from a slot that a dynamic relocation fills (of the global offset table
+or of other data), by `LEA`, or as an immediate, on i686 the same relative to the global offset
+table, in whichever register a function holds its address (`got_relative`: found back along every
+path to the addition of the table's offset to the program counter that the function has read, LLVM's
+`call 1f`, `1: pop r`, `add r, imm` or GCC's thunk `__x86.get_pc_thunk.*`), the slots of
+R_386_RELATIVE read from the binary, as objdump shows no addend for them (`file_words`), and an
+operand that would name code from a register that holds the table on some paths only is a finding
+(`gotmixed`). The immediate of that addition is the offset of the table, not an address, though it
+may equal the start of a function (`pc_got`). The jump tables of LLVM's x86-64 form (`movsxd r,
+DWORD PTR [b+i*4]`, `add r, b`, `jmp r`, `b` loaded by `lea b, [rip+T]`) are decoded from the
+read-only data (`decode_tables`), and their cases are jumps within the function. A call or a jump
+through a register or a stack slot goes where the function's own instructions put an address into
+it: followed back along every path of the function (its fall-through, its direct jumps and its
+decoded tables, and from every call and every jump that is not decoded to the landing pads and the
+other instructions that nothing else reaches, padding that nothing reaches never running), through
+moves, spills to the stack (pushes and adjustments of the stack pointer between) and calls that keep
+callee-saved registers, to the loads of code addresses, it resolves to the set of these, and a value
+from elsewhere (the caller, other memory, a call that may change the register, a slot within reach
+of an address that the function takes) leaves it unresolved, `?`. Every function so reached is
+checked, less those that `functions.txt` skips, each for its reason (they see no secret: panics and
+the formatting of their messages, the allocator, the expansion of the public seed). Every
+instruction of a checked function must be on Intel's list of data operand independent timing
+instructions (`intel-doit.txt`, XED's names, in which SSE2's scalar `movsd` and `cmpsd` are
+MOVSD_XMM and CMPSD_XMM, MOVSD and CMPSD the string instructions, and an instruction with the prefix
+`lock` is `<NAME>_LOCK`, none listed, and in which EVEX's VPCMP{B,W,D,Q} with the predicate 0, which
+objdump writes as `vpcmpeq*`, is told from the listed VPCMPEQ* by its bytes), a jump, a call of the
+binary or a return, or an exception of `allow.txt` with its reason (which may take apart the forms
+with and without a mask register of AVX-512, and those with an operand in memory, and may hold for
+one build alone, as the instructions of the two processors that the README leaves out of its claim
+do), every call out of the binary and every unresolved call or jump must be admitted there, and a
+line that objdump cannot decode or this script cannot read (an unknown pseudo-prefix in braces, say)
+is a finding. A function that uses 256- or 512-bit registers must hold no legacy SSE encoding, and
+must not call a function that holds one where a 256- or 512-bit instruction reaches the call along a
+path without `VZEROUPPER` or a call between (the transition penalty of Intel's processors, which
+AMD's timings do not show). The exceptions marked `pin` (divisions, `bcmp`) must appear in each
+build in exactly the functions and the numbers of `pinned.txt`, as must every function that a `must`
+pattern matches (`checked`), so that a change fails until someone looks at it (`--pin` prints the
+current ones). The script reads instructions only: whether a branch or an address depends on a
+secret is the constant-time check's question.
 
 It fails closed. The builds run without the environment's CARGO_* settings (but CARGO_HOME and the
 network's) and RUSTFLAGS-like variables, RUSTUP_TOOLCHAIN among them (`--toolchain` names one,
@@ -86,9 +90,9 @@ requirements of `functions.txt` are their own (`lto`, `aarch64-lto`).
 Exit status: 0 when nothing is found, 1 on a finding (each printed with its function and an example
 line), 2 when a build, the disassembly or the script fails, or a build reaches less than it must.
 
-    python3 uov/tools/doit/doit.py --clean            # the 22 builds
+    python3 uov/tools/doit/doit.py --clean            # the 30 builds
     python3 uov/tools/doit/doit.py --builds znver4 --features constant-time
-    python3 uov/tools/doit/doit.py --pin              # the pins of the 22 builds
+    python3 uov/tools/doit/doit.py --pin              # the pins of the 30 builds
     python3 uov/tools/doit/doit.py --aarch64 --clean  # the six AArch64 builds
 """
 
@@ -117,6 +121,10 @@ BUILDS = [
     ("znver3", X86_64, "znver3", False),
     ("znver4", X86_64, "znver4", False),
     ("sapphirerapids", X86_64, "sapphirerapids", False),
+    ("core2", X86_64, "core2", False),
+    ("amdfam10", X86_64, "amdfam10", False),
+    ("bdver2", X86_64, "bdver2", False),
+    ("sandybridge", X86_64, "sandybridge", False),
     ("i686", I686, None, False),
     ("i686-znver3", I686, "znver3", False),
     ("i686-haswell", I686, "haswell", False),
@@ -202,9 +210,6 @@ THROUGH = re.compile(r"\[rip\+0x[0-9a-f]+\]\s+# ([0-9a-f]+) <(.*)>$")
 REGISTER = re.compile(r"^(r[0-9]+[dwb]?|[re]?[abcd]x|[abcd][lh]|[re]?(si|di|bp|sp)l?)$")
 # objdump's note of an operand at an address that it knows: `[rip+0x10]        # 4010 <name>`
 ANNOTATED = re.compile(r"\[rip[+-]0x[0-9a-f]+\]\s+# ([0-9a-f]+)(?: <.*>)?$")
-# i686's operands relative to the global offset table, which `ebx` holds in its position-
-# independent code
-GOTREL = re.compile(r"\[ebx([+-])0x([0-9a-f]+)\]")
 # a memory operand, its size and the expression in brackets
 MEMORY = re.compile(r"(?:(\w+) PTR )?(?:[a-z]s:)?\[([^\]]+)\]")
 WIDTH = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8, "MMWORD": 8, "TBYTE": 10, "XMMWORD": 16,
@@ -404,9 +409,48 @@ def run(command, **kwargs):
         raise Failure(f"{' '.join(command[:3])}: {error}") from None
 
 
+def file_words(binary):
+    """A reader of the binary's loaded sections by address, from the section headers of its ELF
+    file: `word(address, size)` is the little-endian word of `size` bytes there, None outside
+    them."""
+    data = Path(binary).read_bytes()
+    if data[:4] != b"\x7fELF" or data[5] != 1:
+        raise Failure(f"{binary}: not a little-endian ELF file")
+    wide = data[4] == 2
+
+    def field(offset, size):
+        return int.from_bytes(data[offset:offset + size], "little")
+
+    shoff, shentsize, shnum = (field(0x28, 8), field(0x3a, 2), field(0x3c, 2)) if wide else (
+        field(0x20, 4), field(0x2e, 2), field(0x30, 2))
+    sections = []
+    for i in range(shnum):
+        h = shoff + i * shentsize
+        kind = field(h + 4, 4)
+        if wide:
+            address, offset, size = field(h + 16, 8), field(h + 24, 8), field(h + 32, 8)
+        else:
+            address, offset, size = field(h + 12, 4), field(h + 16, 4), field(h + 20, 4)
+        # the sections with contents in the file that the program loads: SHT_PROGBITS and the
+        # arrays of constructors and destructors
+        if kind in (1, 14, 15, 16) and address:
+            sections.append((address, offset, size))
+
+    def word(address, size):
+        for start, offset, length in sections:
+            if start <= address and address + size <= start + length:
+                return field(offset + address - start, size)
+        return None
+
+    return word
+
+
 def relocations(binary):
-    """The targets of the slots of the global offset table: {slot: address or external name}."""
+    """The targets of the slots of the global offset table and of the other data that the dynamic
+    relocations fill: {slot: address or external name}. A relocation of i686 (REL) keeps the
+    addend of R_386_RELATIVE in the slot itself, where this reads it, as objdump shows none."""
     slots = {}
+    word = None
     for line in run(["objdump", "-R", str(binary)]).splitlines():
         words = line.split()
         if len(words) != 3 or not re.fullmatch(r"[0-9a-f]+", words[0]):
@@ -416,6 +460,11 @@ def relocations(binary):
             m = re.fullmatch(r"\*ABS\*\+0x([0-9a-f]+)", words[2])
             if m:
                 slots[slot] = int(m.group(1), 16)
+            elif words[1] == "R_386_RELATIVE" and words[2] == "*ABS*":
+                word = word or file_words(binary)
+                value = word(slot, 4)
+                if value is not None:
+                    slots[slot] = value
         else:
             slots[slot] = words[2].split("@", 1)[0]
     return slots
@@ -425,15 +474,23 @@ class Insn:
     """An instruction of the disassembly: its address (None for a line that objdump's syntax does
     not explain), mnemonic, operands, the line itself, the target of a call or a jump (an address,
     the name of an external function, `?`, a register or stack slot to resolve, or after that the
-    set of what it may hold), whether it is a string instruction, and for a jump through a decoded
-    jump table the indices of its cases in the function (`decode_tables`, else None)."""
+    set of what it may hold), whether it is a string instruction, for a jump through a decoded
+    jump table the indices of its cases in the function (`decode_tables`, else None), and on i686
+    the address that its memory operand names where its base register holds the address of the
+    global offset table (`got_relative`, else None), whether that register holds it on some paths
+    only (`gotmixed`, a finding), and for a call that reads the program counter `next` (LLVM's
+    `call 1f`) or the register that a thunk `__x86.get_pc_thunk.*` writes (`reads_pc`)."""
 
-    __slots__ = ("address", "mnemonic", "operands", "line", "target", "string", "cases")
+    __slots__ = ("address", "mnemonic", "operands", "line", "target", "string", "cases",
+                 "gotref", "gotmixed", "reads_pc")
 
     def __init__(self, address, mnemonic, operands, line, target=None, string=False):
         self.address, self.mnemonic, self.operands = address, mnemonic, operands
         self.line, self.target, self.string = line, target, string
         self.cases = None
+        self.gotref = None
+        self.gotmixed = False
+        self.reads_pc = None
 
 
 def section(binary, name):
@@ -559,19 +616,22 @@ def disassemble(binary, bits):
         if mnemonic == "CALL" or mnemonic.startswith("J"):
             direct = DIRECT.match(operands)
             through = THROUGH.search(operands)
-            gotrel = GOTREL.search(operands) if bits == 32 and got is not None else None
+            place = None if direct or REGISTER.match(operands) else memory(operands)
             if direct:
                 callee = direct.group(2)
                 target = callee.split("@", 1)[0] if callee.endswith("@plt") else int(
                     direct.group(1), 16)
             elif through and operands.startswith("QWORD PTR [rip"):
                 target = slots.get(int(through.group(1), 16), "?")
-            elif gotrel and operands.startswith("DWORD PTR [ebx"):
-                target = ("got", got + gotrel_offset(gotrel))
             elif REGISTER.match(operands):
                 target = ("reg", register(operands))
+            elif (bits == 32 and got is not None and operands.startswith("DWORD PTR [")
+                  and place and place[0] not in (None, "rsp") and not place[3]
+                  and REGISTER.match(place[0])):
+                # a slot relative to a register that may hold the global offset table
+                # (`got_relative`)
+                target = ("got", place[0], place[1])
             else:
-                place = memory(operands)
                 stack = place and place[0] == "rsp" and not place[3] and place[2] == bits // 8
                 target = ("slot", place[1]) if stack else "?"
         current.append(Insn(address, mnemonic, operands, line.strip(), target, string))
@@ -588,17 +648,14 @@ def disassemble(binary, bits):
         start = containing(starts, address)
         return start if address <= ends[start] else None
 
-    def loaded(insn, base=None):
+    def loaded(insn):
         """The code address or external function that an instruction loads, or None: from a
-        slot of the global offset table, by `LEA` of the code, or as an immediate that is the
-        start of a function. `base` is the address of the global offset table where the
-        function holds it in `ebx` (i686), else None."""
+        slot that a dynamic relocation fills (of the global offset table or other data), by `LEA`
+        of the code, or as an immediate that is the start of a function. On i686 the slot or the
+        code is named relative to the global offset table, by a register that holds its address
+        there (`got_relative`)."""
         a = ANNOTATED.search(insn.operands)
-        where = int(a.group(1), 16) if a else None
-        if where is None and base is not None:
-            g = GOTREL.search(insn.operands)
-            if g:
-                where = base + gotrel_offset(g)
+        where = int(a.group(1), 16) if a else insn.gotref
         if where is not None:
             if where in slots:
                 value = slots[where]
@@ -619,7 +676,6 @@ def disassemble(binary, bits):
         return None
 
     noreturn = {a for a, (n, _) in functions.items() if NORETURN.match(n)} | NORETURN_EXTERNAL
-    thunks = {a for a, (n, _) in functions.items() if n == "__x86.get_pc_thunk.bx"}
     # the jump tables of x86-64 (`decode_tables`): the read-only data, and every address that an
     # instruction names, at which another table or object begins
     rodata = section(binary, ".rodata") if bits == 64 else None
@@ -632,6 +688,15 @@ def disassemble(binary, bits):
     # address: their immediates are no code addresses (`loaded`)
     pc_got = set()
     for start, (_, instructions) in functions.items():
+        # i686: the calls that read the program counter, which call nothing that could unwind or
+        # jump elsewhere (`predecessors`), a thunk writing its register (`effect`)
+        for k, insn in enumerate(instructions):
+            if bits != 32 or insn.mnemonic != "CALL" or not isinstance(insn.target, int):
+                continue
+            if k + 1 < len(instructions) and insn.target == instructions[k + 1].address:
+                insn.reads_pc = "next"
+            elif functions.get(insn.target, ("",))[0].startswith("__x86.get_pc_thunk."):
+                insn.reads_pc = register("e" + functions[insn.target][0].rsplit(".", 1)[1])
         for k, insn in enumerate(instructions):
             if bits != 32 or got is None or k == 0 or insn.mnemonic != "ADD":
                 continue
@@ -645,34 +710,85 @@ def disassemble(binary, bits):
                     and instructions[k - 2].target == prev.address
                     and (prev.address + value) % (1 << 32) == got):
                 pc_got.add(insn.address)
-            elif (prev.mnemonic == "CALL" and isinstance(prev.target, int)
-                    and functions.get(prev.target, ("",))[0].startswith("__x86.get_pc_thunk.")
+            elif (prev.mnemonic == "CALL" and prev.reads_pc not in (None, "next")
+                    and REGISTER.match(ops[0]) and register(ops[0]) == prev.reads_pc
                     and (insn.address + value) % (1 << 32) == got):
                 pc_got.add(insn.address)
-        # i686: `ebx` holds the global offset table only where the function puts it there, by
-        # the thunk that reads the program counter; elsewhere `[ebx+…]` is anything
-        base = got if bits == 32 and got is not None and any(
-            i.mnemonic == "CALL" and i.target in thunks for i in instructions) else None
-
-        def here(insn, base=base):
-            return loaded(insn, base)
-
+        # i686: a register holds the global offset table only where the function puts it there,
+        # found back along every path (`got_relative`), and elsewhere `[r+…]` is anything
+        if bits == 32 and got is not None:
+            got_relative(instructions, got, pc_got, slots, code, external, noreturn)
         for insn in instructions:
             if isinstance(insn.target, tuple) and insn.target[0] == "got":
-                insn.target = slots.get(insn.target[1], "?") if base is not None else "?"
+                insn.target = slots.get(insn.gotref, "?") if insn.gotref is not None else "?"
 
         refs = set()
         for insn in instructions:
             if insn.mnemonic == "CALL" or insn.mnemonic.startswith("J"):
                 continue  # their targets are followed as such
-            value = here(insn)
+            value = loaded(insn)
             if value is not None:
                 refs.add(value)
         loads[start] = refs
         if rodata is not None:
-            decode_tables(instructions, here, noreturn, rodata, named)
-        resolve(instructions, bits, here, noreturn)
+            decode_tables(instructions, loaded, noreturn, rodata, named)
+        resolve(instructions, bits, loaded, noreturn)
     return functions, loads, code
+
+
+def got_relative(instructions, got, pc_got, slots, code, external, noreturn):
+    """Marks the instructions of an i686 function whose memory operand `[r ± d]` is relative to
+    the global offset table: `r` holds the table's address on every path back to the instruction
+    (`search`, through moves, pushes and the stack slots of the function, a call keeping the
+    registers that the callee saves), and only the addition of the table's offset to the program
+    counter that the function has read puts it there (`pc_got`: LLVM's `call 1f`, `1: pop r`,
+    `add r, imm` in any register, or GCC's thunk), not the caller (the entry is `?`). The search
+    runs for the operands whose address `loaded` would follow, a slot of the dynamic relocations
+    that holds a code address or an external function, or with `LEA` the code, and for the calls
+    through a slot, and a found one gets the address in `gotref`. One whose register holds the
+    table on some paths and something else on others gets `gotmixed`, a finding in a checked
+    function (`audit`): the code that its address names would go unchecked. The calls that read
+    the program counter are no predecessors of the landing pads (`predecessors`), as nothing that
+    they call unwinds: before them the register holds the caller's value, which put `?` in every
+    search from a block that only the fallback reaches."""
+    preds, low = None, None
+
+    def step(insn, loc):
+        if isinstance(loc, str) and insn.address in pc_got and register(
+                insn.operands.split(",", 1)[0].strip()) == loc:
+            return ("value", "GOT")
+        return effect(insn, loc, 32, low, lambda _insn: None)
+
+    for k, insn in enumerate(instructions):
+        if isinstance(insn.target, tuple) and insn.target[0] == "got":
+            base, disp = insn.target[1], insn.target[2]
+        else:
+            if insn.mnemonic == "CALL" or insn.mnemonic.startswith("J") or insn.address is None:
+                continue
+            place = memory(insn.operands.split("#", 1)[0])
+            if (place is None or place[0] in (None, "rsp") or place[3]
+                    or not REGISTER.match(place[0])):
+                continue
+            base, disp = place[0], place[1]
+        where = (got + disp) % (1 << 32)
+        if insn.mnemonic == "CALL" or insn.mnemonic.startswith("J"):
+            if where not in slots:
+                continue
+        elif where in slots:
+            value = slots[where]
+            if not ((isinstance(value, int) and code(value) is not None)
+                    or (isinstance(value, str) and value in external)):
+                continue
+        elif not (insn.mnemonic == "LEA" and code(where) is not None):
+            continue
+        if preds is None:
+            preds = predecessors(instructions, noreturn)
+            low = stack_escape(instructions)
+        values = search(instructions, preds, k, base, step)
+        if values == {"GOT"}:
+            insn.gotref = where
+        elif "GOT" in values:
+            insn.gotmixed = True
 
 
 def compares(binary, functions):
@@ -707,11 +823,6 @@ def compares(binary, functions):
             insn.mnemonic = {0x1F: ("VPCMPD", "VPCMPQ"), 0x3F: ("VPCMPB", "VPCMPW")}[opcode][w]
 
 
-def gotrel_offset(match):
-    value = int(match.group(2), 16)
-    return -value if match.group(1) == "-" else value
-
-
 def padding(insn):
     """Whether an instruction is padding: `NOP`, the two-byte `XCHG ax,ax` or `INT3`."""
     return insn.mnemonic in ("NOP", "INT3") or (
@@ -727,7 +838,8 @@ def predecessors(instructions, noreturn, cases=None, fallback=True):
     a case after an unconditional jump with it), and the instruction after it is not reached by
     falling through from it. An instruction that nothing reaches otherwise is the target of a jump
     through a register that is not decoded, or a landing pad: its predecessors are every such jump
-    and every call of the function (none without `fallback`)."""
+    and every call of the function (none without `fallback`) but those that read the program
+    counter on i686 (`reads_pc`), which call nothing that unwinds."""
     if cases is None:
         cases = {k: i.cases for k, i in enumerate(instructions) if i.cases is not None}
     index = {insn.address: k for k, insn in enumerate(instructions) if insn.address is not None}
@@ -739,7 +851,7 @@ def predecessors(instructions, noreturn, cases=None, fallback=True):
         m = insn.mnemonic
         ends = m in ("JMP", "RET", "UD2", "INT3", "HLT") or (
             m == "CALL" and not isinstance(insn.target, tuple) and insn.target in noreturn)
-        if m == "CALL":
+        if m == "CALL" and not insn.reads_pc:
             calls.append(k)
         if m == "JMP" and not isinstance(insn.target, int) and k not in cases:
             undecoded.append(k)
@@ -942,6 +1054,9 @@ def effect(insn, loc, bits, low, loaded):
     first = ops[0] if ops else ""
     if isinstance(loc, str):
         if m == "CALL":
+            # a thunk that reads the program counter writes its register (`reads_pc`)
+            if insn.reads_pc == loc:
+                return ("unknown",)
             return ("unknown",) if loc in clobbered else None
         if insn.string and loc in ("rsi", "rdi", "rcx", "rax"):
             return ("unknown",)
@@ -977,6 +1092,11 @@ def effect(insn, loc, bits, low, loaded):
     # a stack slot of `word` bytes at offset `off` from the stack pointer, which the pushes, pops
     # and adjustments of the stack pointer around calls with arguments on the stack move
     off = loc[1]
+    if m == "CALL" and insn.reads_pc == "next":
+        # `call 1f` pushes the address of `1f` and returns nowhere: a push of the program counter
+        if off < 0 or 0 < off < word:
+            return ("unknown",)
+        return ("copy", ("rsp", off - word)) if off > 0 else ("unknown",)
     if m == "PUSH":
         if off < 0 or 0 < off < word:
             return ("unknown",)
@@ -1051,9 +1171,10 @@ def containing(starts, address):
     return starts[lo]
 
 
-def audit(binary, target, features, intel, scope, allow, lto):
+def audit(binary, target, features, intel, scope, allow, lto, label):
     """The checked functions, the findings, an example line of each, the counts of the pinned
-    exceptions, and what the build lacks of `must` and `expect`."""
+    exceptions, and what the build lacks of `must` and `expect`. `label` names the build, which
+    an exception of allow.txt may be for alone (`builds`)."""
     bits = 32 if target == I686 else 64
     functions, loads, code = disassemble(binary, bits)
     noreturn = {a for a, (n, _) in functions.items() if NORETURN.match(n)} | NORETURN_EXTERNAL
@@ -1071,7 +1192,7 @@ def audit(binary, target, features, intel, scope, allow, lto):
         for pinned, a_what, a_operands, a_where, a_builds in allow:
             if a_what != mnemonic or not a_where.search(name):
                 continue
-            if a_builds != "*" and a_builds != features:
+            if a_builds not in ("*", features, label, f"{label} {features}"):
                 continue
             ops = [o.strip() for o in operands.split("#", 1)[0].split(",") if o.strip()]
             masked = MASK.search(operands) is not None
@@ -1128,6 +1249,9 @@ def audit(binary, target, features, intel, scope, allow, lto):
         for insn in instructions:
             mnemonic, operands, line, target_ = insn.mnemonic, insn.operands, insn.line, insn.target
             mnemonics[mnemonic] += 1
+            if insn.gotmixed and mnemonic != "CALL" and not mnemonic.startswith("J"):
+                # i686: relative to the global offset table on some paths only (`got_relative`)
+                find(name, "an operand relative to the global offset table on some paths", line)
             if isinstance(target_, frozenset):
                 # through a register or a stack slot, which only these values reach
                 for value in sorted(target_, key=str):
@@ -1588,7 +1712,8 @@ def main():
                 binary = build(label, target, cpu, features, target_dir, args.verbose,
                                args.i686_link_arg, lto)
                 checked, findings, examples, pins, missing = audit(binary, target, features,
-                                                                   intel, scope, allow, lto)
+                                                                   intel, scope, allow, lto,
+                                                                   label)
             key = f"{label} {features}"
             if args.pin:
                 for (what, function), count in sorted(pins.items()):

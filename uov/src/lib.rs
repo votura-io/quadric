@@ -104,16 +104,19 @@
 //! variable time, and no guard sets DIT. Signing retries a vinegar vector exactly when its linear
 //! system is singular, which reveals the number of attempts, as in the reference.
 //!
-//! The secrets are wiped on drop, eight bytes at a time, and key generation, the expansion of a
-//! seed and signing overwrite the stack below their frames, with the feature `zeroize`, on by
-//! default ([`wipe`]). The test `tests/ctgrind.rs` runs key
-//! generation, signing and the public map at a secret point under Valgrind's Memcheck with every
-//! secret marked undefined ([`ctgrind`], the feature `ctgrind`),
-//! which then reports each branch and each memory address that depends on a secret. Valgrind
-//! 3.26 does not run AVX-512 or GFNI, and its processor reports neither, so under it the crate
-//! takes AVX2. On x86-64 the instructions applied to secrets are checked instead, against Intel's
-//! list of data operand independent timing instructions, in the builds for six target processors
-//! with and without the feature `constant-time` (`tools/doit`, README, "Side channels").
+//! The secrets are wiped on drop, the buffers by `memset` and an empty block of inline assembly
+//! that keeps the writes, and key generation, the expansion of a seed and signing overwrite the
+//! stack below their frames, with the feature `zeroize`, on by default ([`wipe`]). The test
+//! `tests/ctgrind.rs` runs key generation, signing and the public map at a secret point under
+//! Valgrind's Memcheck with every secret marked undefined ([`ctgrind`], the feature `ctgrind`),
+//! which then reports each branch and each memory address that depends on a secret. Valgrind 3.26
+//! does not run AVX-512 or GFNI, and its processor reports neither, so under it the crate takes
+//! AVX2. On x86-64 the instructions applied to secrets are checked instead, against Intel's list of
+//! data operand independent timing instructions, in the builds for ten target processors with and
+//! without the feature `constant-time`, of which the README leaves `bdver2` and `core2` out of the
+//! claim (`tools/doit`, README, "Side channels"). The tests and the known answers run on riscv64
+//! and 32-bit Arm under QEMU too (`tools/qemu`), where the portable path takes the forms of other
+//! targets.
 //!
 //! # Backends
 //!
@@ -533,8 +536,8 @@ fn keygen_inner(params: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
 }
 
 /// An expanded secret key `(sk_seed, O, P1, S)` (`sk_t`), kept as its encoding (two elements a
-/// byte over GF(16)). Wiped on drop, eight bytes at a time ([`wipe`]): about 280 KB for uov-Ip and
-/// 350 KB for uov-Is.
+/// byte over GF(16)). Wiped on drop by `memset` ([`wipe`]): about 280 KB for uov-Ip and 350 KB for
+/// uov-Is.
 #[derive(Clone)]
 pub struct SecretKey {
     params: Params,
@@ -1111,10 +1114,15 @@ impl CompressedPublicKey {
 /// may be secret (crate docs, "Side channels"): the point's tables and the partial sums are wiped.
 struct Evaluation<F: Field> {
     b: gf256::Backend,
-    /// The tables of the point. `wipe::Secret` wipes each table by its two halves of 16 bytes,
-    /// half the writes of `wipe::SecretVec`'s eight bytes a write, and the vector never grows:
-    /// 0.02 to 0.09 % fewer instructions a verification, and 0.1 % a key generation and an
-    /// expansion of the seed of uov-Is for the tables of `O` (Cachegrind on x86-64, 2026-12-12).
+    /// The tables of the point. `wipe::Secret` wipes each table by its two halves of 16 bytes, and
+    /// the vector never grows. With side-channel-toolkit 0.2.1 that was half the writes of
+    /// `wipe::SecretVec`'s eight bytes a write (0.02 to 0.09 % fewer instructions a verification,
+    /// and 0.1 % a key generation and an expansion of the seed of uov-Is for the tables of `O`,
+    /// Cachegrind on x86-64, 2026-12-12). 0.2.3's `SecretVec` wipes by `memset`: with it for these
+    /// tables, those of `O` and those of the vinegar values, every operation took 0.943 to 1.014
+    /// times the time of this form (AVX2, with and without `constant-time`, the medians of five
+    /// processes), inside the range that a copy of the same code under another name gives, 0.926 to
+    /// 1.031 (AMD EPYC Milan, 2026-12-17).
     xt: wipe::Secret<Vec<gf256::MulTable>>,
     y: Vec<u8>,
     tmp: wipe::Scratch,

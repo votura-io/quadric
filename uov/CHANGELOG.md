@@ -3,6 +3,94 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Added
+
+- The tests and the known answers on targets other than x86 and AArch64, under QEMU (README, "What
+  is tested", and `tools/qemu/README.md`), where the forms that 0.2.5 gave these targets (the
+  products by constants written as shifts, the masks, the barriers of `opaque`) and the portable
+  tables of the default build had compiled but never run. CI's job `qemu` runs the crate's unit
+  tests, refusals, doctests and the first 20 vectors of every file of known answers on riscv64 and
+  32-bit Arm Linux in QEMU's user mode (`riscv64gc-unknown-linux-musl`,
+  `armv7-unknown-linux-musleabihf`, static musl programs that rust-lld links), and the first five on
+  bare-metal 32-bit Arm, where `tools/qemu`, a program of the workspace that the package leaves out,
+  makes the checks of `tests/kat.rs` on QEMU's MPS2 boards (`thumbv6m-none-eabi` and
+  `thumbv7m-none-eabi` on a Cortex-M3, `thumbv7em-none-eabihf` on a Cortex-M4), each with and
+  without `constant-time`. All pass, and all 100 vectors of every file in user mode as well
+  (2026-12-16, QEMU 8.2.2 on an AMD EPYC Milan: the known answers took 244 s on riscv64 by default
+  and 717 s on 32-bit Arm with `constant-time`). `QUADRIC_KAT_VECTORS` limits `tests/kat.rs` to the
+  first vectors of each file. Their divisions and long multiplications, whose time may depend on
+  their operands on these cores, take only lengths and sizes (README, "Side channels").
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.3 (0.2.1 before). Its `wipe` now clears with
+  `memset` and then hands the bytes to an empty block of inline assembly that the compiler must take
+  as reading them, where it made volatile writes of eight bytes, and a wipe of 4 KB to 164 KB is two
+  to five times faster (its issue #1). This crate's `Scratch` and `SecretVec` buffers, its secret
+  keys (`wipe::wipe` and `wipe_vec`) and its wipe of the stack go through it, while the
+  multiplication tables in a `Secret` keep their two volatile writes of sixteen bytes each, and the
+  state of the sponge zeroize's volatile writes, a word at a time. The other modules that it uses,
+  `ctgrind` and `dit`, have the same source in 0.2.3 as in 0.2.1. With LTO the new wipe is inlined:
+  the four x86 builds of the audit with LTO have no `fill_raw`, and the drops of `Scratch`,
+  `SecretVec<u8>` and `CompressedSecretKey` and `Evaluation::finish` are part of their callers, five
+  functions fewer to check in each (their code checked there), and the two AArch64 builds with LTO
+  six fewer, their pins unchanged. So the pins change in the two i686 builds with LTO only, in their
+  `MOVSD` loads and stores (340 in 28 functions where 0.2.6 had 360 in 30): the drop of a secret key
+  wipes its 32-byte seed by four `MOVSD` stores there. In the two x86-64 builds with LTO, LLVM holds
+  the address of `memset` in a register in three functions, the drop of a secret key and the signing
+  with an expanded key over either field (nine calls), as it holds `memcpy`'s and `free`'s in
+  others: the audit follows each such register back along every path to its load from the slot of
+  the global offset table that a dynamic relocation names, so these calls resolve to `memset` (rustc
+  1.100.1).
+- The audit of the instructions applied to secrets builds `core2`, `amdfam10`, `bdver2` and
+  `sandybridge` too, thirty builds (README, "Side channels"), and an exception of
+  `tools/doit/allow.txt` may name a build. `amdfam10` held nothing beyond the admissions. With
+  `constant-time`, `sandybridge` and `bdver2`, processors with AVX and without AVX2, held `VANDPS`,
+  `VXORPS`, `VSHUFPS` and `VMOVLPS` on integers in five functions: LLVM had gathered the eight or
+  four terms of each product of the portable path into vector registers to add them up, and on
+  `bdver2` made its masks with XOP's `VPSHAQ`. The sums and the masks of `swar::mul8`, `mul16` and
+  `masks` of both fields now pass through optimization barriers on x86, the identity elsewhere. The
+  builds without `constant-time` compile as before, and those with it differ in the functions that
+  hold the portable products: `swar::madd` and `solve_in`, the dispatch of `Backend::madd_table` and
+  the public map's `Evaluation::add_row`, whose portable arms changed and whose spills moved, and
+  the solvers of uov-Is with SSSE3, AVX2 and AVX-512, which scale one element of the right-hand side
+  by the portable product and now make its masks in general purpose registers (x86-64 and x86-64-v3,
+  rustc 1.100.1). The pins and the functions checked of 0.2.6's twenty-two builds and of the AArch64
+  builds were the same with side-channel-toolkit 0.2.2 (0.2.3 changes those of the builds with LTO,
+  above). XOP's compares, shifts and select in `bdver2`'s builds (18 functions) and the copies of 72
+  to 88 bytes by `rep movsq` in `core2`'s (13 functions) are left out of the README's claim, pinned
+  per function and not judged, the rest of these builds audited. The barriers against TBM's `BLCIC`,
+  which no build had audited, hold: `bdver2`'s builds have none. Against 0.2.6, both on
+  side-channel-toolkit 0.2.3, this version takes 0.967 to 1.017 times its time with AVX2, SSSE3 and
+  SSE2, with and without `constant-time`, against an A/A of 0.926 to 1.064 (README, "Performance").
+- criterion, which the benchmark alone takes, is a dev-dependency of x86-64, 32-bit x86 and AArch64
+  only: its `alloca` compiles C for the target, and the tests under QEMU build without a C compiler
+  for riscv64 and 32-bit Arm. `tests/support/mod.rs` names what it takes of `alloc`, for
+  `tools/qemu`, which includes it without the standard library.
+
+### Fixed
+
+- The audit on i686 follows the code addresses that a function loads relative to the global offset
+  table in whichever register it holds the table's address, which the audit finds back along every
+  path to the addition that LLVM's `call`, `pop` and `add` (or GCC's thunk) makes, and reads the
+  addends of R_386_RELATIVE from the binary, which objdump does not show (`doit.py`'s `got_relative`
+  and `file_words`). It did so only in the functions that called `__x86.get_pc_thunk.bx`, as 0.2.6
+  said: in the i686 build without `constant-time`, 5 of the 620 calls that read the program counter.
+  An operand whose register holds the table on some paths only, and whose address would name code,
+  is a finding. The calls that read the program counter, which call nothing that unwinds, are no
+  longer predecessors of the landing pads in the search, a thunk's call writes its register, and
+  `call 1f` moves the stack as a push. In that build 76 operands now resolve, and the audit follows
+  56 code addresses and 2 external functions that functions load, where 0.2.6's followed 1 external
+  function: all of them lead to panics and the standard library, which `tools/doit/functions.txt`
+  leaves out, so the functions checked and the pins of the eight i686 builds stayed 0.2.6's (with
+  side-channel-toolkit 0.2.2, before the change of the builds with LTO above), and no function on
+  secrets had gone unchecked. No operand of a checked function is relative to the table on some
+  paths only, in any of the eight builds (two of `std::rt::lang_start_internal` were, before the
+  calls that read the program counter left the landing pads' predecessors). An i686 build takes 33
+  to 37 s to audit where it took about 16.
+
 ## [0.2.6] - 2026-12-15
 
 ### Changed

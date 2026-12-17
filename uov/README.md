@@ -117,7 +117,7 @@ random and defines no deterministic signing.
   paths, and builds the crate without `std` for `aarch64-unknown-none`, `thumbv7em-none-eabihf` and
   `x86_64-unknown-none`.
 * **The instructions on secrets, x86** (`tools/doit/doit.py`): the audit of Side channels, of the
-  builds for six x86-64 target processors and three i686 ones, and of both default processors with
+  builds for ten x86-64 target processors and three i686 ones, and of both default processors with
   one codegen unit and fat LTO, with and without `constant-time`, compiled and disassembled on any
   x86-64 Linux host. Its mode `--aarch64` checks AArch64 against Arm's data-independent-time
   instructions, compile only (Side channels). CI runs both on every push with rustc 1.100.1, pinned,
@@ -125,6 +125,14 @@ random and defines no deterministic signing.
   push it also runs the tests of the AVX-512 path and the known answers of uov-Ip and uov-Is on
   processors without AVX-512 under Intel's Software Development Emulator as a Sapphire Rapids
   (`sde64 -spr`), and every week all the known answers.
+* **Targets other than x86 and AArch64, under QEMU** (`tools/qemu`): the unit tests, the refusals,
+  the doctests and the first 20 vectors of each file of known answers on riscv64 and 32-bit Arm
+  Linux (`riscv64gc-unknown-linux-musl`, `armv7-unknown-linux-musleabihf`) in QEMU's user mode, and
+  the first five vectors of each file on bare-metal 32-bit Arm (`thumbv6m-none-eabi` and
+  `thumbv7m-none-eabi` on QEMU's MPS2 board with a Cortex-M3, `thumbv7em-none-eabihf` on the one
+  with a Cortex-M4), with and without `constant-time`, in CI: the forms of the products, the masks
+  and the barriers that these targets take (Side channels), which run nowhere else. All 100 vectors
+  of every file passed in user mode as well (2026-12-16).
 * **Backends** (unit test): `Backend::selected` against the dispatch of the products, with each
   `--cfg quadric_uov_backend`. A key pair clones and prints without its secrets.
 
@@ -206,98 +214,101 @@ elimination, which steps through 32 and 16 bytes. Valgrind 3.26 stops at these i
 processor that it emulates reports neither AVX-512 nor GFNI, so on processors that have them the
 constant-time check under Memcheck runs the AVX2 path.
 
-The instructions that x86-64 and 32-bit x86 apply to secrets are checked instead, in twenty-two
-builds: `tools/doit/doit.py` builds a program of every operation on secrets (`tools/doit/driver.rs`)
-for x86-64 Linux with `-C target-cpu` set to `x86-64` (the default), `x86-64-v3`, `x86-64-v4`,
-`znver3`, `znver4` and `sapphirerapids`, and for i686 Linux with its own processor, `znver3` and
-`haswell`, and for both with their default processor, one codegen unit and fat link-time
-optimization (`lto = "fat"`), as many applications build theirs, the crate inlined into the program,
-each with the default features and with `constant-time`, with the dependencies of `Cargo.lock`, in
-cargo's release profile pinned by `--config` whatever the environment says (but a configuration
-file's `[profile.release.package.*]`, `build.rustc` and `build.rustc-wrapper`, which it does not
-override), disassembles it, and follows from these operations every call and jump and every code
-address that a function loads, which it may call (on i686 only the addresses that it loads relative
-to the global offset table in a function that gets that from `__x86.get_pc_thunk.bx`, and not those
-of the slots of R_386_RELATIVE, whose addend objdump does not show: a function that only such an
-address reaches would go unchecked there). It decodes the jump tables of LLVM's x86-64 form from the
-read-only data, whose cases are then jumps within their function, and a call or a jump through a
-register or a stack slot goes where the function's own instructions put an address into it, followed
-back along every path (the fall-through, the direct jumps, the cases of the decoded tables, and from
-every call and every jump that it does not decode to the landing pads and anything else that nothing
-reaches) through moves and spills. One that this does not resolve is a finding, as is a line that
-objdump cannot decode or the script cannot read: in the twenty-two builds every call and jump
-through a register resolves, and the i686 builds have none in the functions checked. Every function
-so reached, less those that see no secret (panics and the formatting of their messages, the
-allocator, the detection of the processor's features, the expansion of the public seed), may hold
-only the instructions of Intel's list of data operand independent timing instructions (ID 768547,
-updated 2026-02-23, in XED's names: SSE2's scalar `movsd` and `cmpsd` are `MOVSD_XMM` and
-`CMPSD_XMM` there and not on it, its `MOVSD` and `CMPSD` the string instructions, the forms with the
-prefix `lock` are `ADD_LOCK` and so on, none on it, and EVEX's `VPCMPD` with the predicate 0, which
-GNU objdump writes as `vpcmpeqd`, as it writes the listed `VPCMPEQD`, is told from it by its bytes),
-jumps, calls and returns, instructions that compute nothing (`NOP`, `ENDBR64`, and `INT3` and `UD2`,
-which never run), and plain moves: Intel lists `MOVUPS`, `MOVAPS` and the VEX and EVEX forms of the
-integer moves, but not every encoding of the floating-point moves, which LLVM picks to copy vectors
-of any type, and this crate judges that `VMOVUPS` and `VMOVAPS`, the VEX and EVEX encodings of the
-listed `MOVUPS` and `MOVAPS`, copy their bits as these do in their forms without a mask register
-(under one, merging or zeroing, such a move is a blend, which would need an entry of its own, per
-function and pinned with its reason: no build has one), that SSE2's `movsd` between an XMM register
-and memory, a load or a store of eight bytes, the legacy encoding of the listed `VMOVSD`, moves its
-bits as `VMOVSD` does (LLVM takes it for the pieces of eight bytes of the copies of memory on i686
-with SSE2, where the builds for `znver3` and `haswell` take `VMOVSD`), its form between two
-registers, which merges into the low half, and `cmpsd` staying findings, and that `VXORPS` of a
-register with itself zeroes it whatever it held. The double-precision moves (`MOVUPD`, `MOVAPD` and
-their VEX forms), which Intel does not list either, are not admitted: no build applies one to a
-secret. The divisions of public lengths are admitted in the functions and the numbers that
-`tools/doit/pinned.txt` fixes for each build. A call may leave the binary only for the C library's
-`memcpy`, `memmove`, `memset` and `bzero`, which copy and fill buffers (their code is the host's and
-outside the audit), its allocator (`malloc`, `calloc`, `posix_memalign` and `free`, into which LTO
-inlines Rust's) and `getauxval` (the detection of the processor's features, which LTO inlines),
-`_Unwind_Resume`, which a panic reaches, and `bcmp` (`memcmp` on AArch64 with LTO) on the names of
-the parameter sets, in one function. A function that uses 256- or 512-bit registers may hold no
-legacy SSE encoding, nor call a function that holds one where a 256- or 512-bit instruction reaches
-the call without `VZEROUPPER` or a call between (the transition penalty of Intel's processors, which
-AMD's timings do not show). A build fails the audit as well when it reaches less than the functions
-and the instructions that `tools/doit/functions.txt` requires, or when an instance of those
-functions comes or goes. With the tables decoded, three calls through a register in the signing over
-GF(256) from a compressed key in the two builds with LTO for x86-64, which wipe and free the buffers
-of an attempt whose linear system has no solution, resolve to the C library's `free`: before, the
-cases of the function's jump tables counted as reached from every call and jump of the function,
-which took the search through the products before them, where the register points into a vector. In
-all twenty-two builds, with rustc 1.100.1 (GNU objdump 2.42, 2026-12-14), the audit finds nothing
-beyond these admissions, among them, pinned per function, the `movsd` loads and stores of the four
-builds for i686 with its own processor (with and without LTO and `constant-time`): 440 in 35
-functions without LTO and 360 in 30 with it, in each feature set, none between registers, in the
-copies of keys, seeds and signatures among others. In 0.2.4 an earlier form of the audit, in the
-fourteen builds that it then had (all but the tuned i686 ones and those with LTO, rustc 1.100.1),
-found on secrets `VXORPS` in every x86-64 build (in the products of the AVX2 path in all twelve, in
-its eliminations without `constant-time`, and in key generation, signing and the `shake` crate's
-sponge in the builds for processors with AVX2), calls of the C library's `bcmp` on the components of
-secret keys in every build without `constant-time`, calls through registers that it could not follow
-(not examined) in the five x86-64 builds for processors with AVX2 without `constant-time`, BMI1's
-`BEXTR` in those for `znver3` and `znver4`, SSE4a's `INSERTQ` in those for `znver3`, AVX-512 VBMI's
-byte permutes `VPERMI2B` and `VPERMT2B` in those for `znver4` and `sapphirerapids` and `VPERMB` in
-those for `sapphirerapids` (the unpacking of GF(16) vectors, their tables, the solver of uov-Is),
-AVX-512 FP16's `VMOVSH` in the one for `sapphirerapids` without `constant-time`, and `VXORPD` in the
-one for `znver4` with `constant-time`: in the i686 build with `constant-time` it found only calls of
-`bcmp` on the public names of the parameter sets, which every build makes (the CHANGELOG counts each
+The instructions that x86-64 and 32-bit x86 apply to secrets are checked instead, in thirty builds:
+`tools/doit/doit.py` builds a program of every operation on secrets (`tools/doit/driver.rs`) for
+x86-64 Linux with `-C target-cpu` set to `x86-64` (the default), `x86-64-v3`, `x86-64-v4`, `znver3`,
+`znver4`, `sapphirerapids`, `core2`, `amdfam10`, `bdver2` and `sandybridge`, and for i686 Linux with
+its own processor, `znver3` and `haswell`, and for both with their default processor, one codegen
+unit and fat link-time optimization (`lto = "fat"`), as many applications build theirs, the crate
+inlined into the program, each with the default features and with `constant-time`, with the
+dependencies of `Cargo.lock`, in cargo's release profile pinned by `--config` whatever the
+environment says (but a configuration file's `[profile.release.package.*]`, `build.rustc` and
+`build.rustc-wrapper`, which it does not override), disassembles it, and follows from these
+operations every call and jump and every code address that a function loads, which it may call (on
+i686 also relative to the global offset table, in whichever register a function holds its address,
+which the audit finds back along every path to the addition of the table's offset to the program
+counter that the function read, as LLVM's `call`, `pop` and `add` or GCC's thunk make it, and the
+addresses in the slots of R_386_RELATIVE, which it reads from the binary, as objdump shows them no
+addend, an address of code so named by a register that holds the table on some paths only being a
+finding). It decodes the jump tables of LLVM's x86-64 form from the read-only data, whose cases are
+then jumps within their function, and a call or a jump through a register or a stack slot goes where
+the function's own instructions put an address into it, followed back along every path (the
+fall-through, the direct jumps, the cases of the decoded tables, and from every call and every jump
+that it does not decode to the landing pads and anything else that nothing reaches) through moves
+and spills. One that this does not resolve is a finding, as is a line that objdump cannot decode or
+the script cannot read: in the thirty builds every call and jump through a register resolves, and
+the i686 builds have none in the functions checked. Every function so reached, less those that see
+no secret (panics and the formatting of their messages, the allocator, the detection of the
+processor's features, the expansion of the public seed), may hold only the instructions of Intel's
+list of data operand independent timing instructions (ID 768547, updated 2026-02-23, in XED's names:
+SSE2's scalar `movsd` and `cmpsd` are `MOVSD_XMM` and `CMPSD_XMM` there and not on it, its `MOVSD`
+and `CMPSD` the string instructions, the forms with the prefix `lock` are `ADD_LOCK` and so on, none
+on it, and EVEX's `VPCMPD` with the predicate 0, which GNU objdump writes as `vpcmpeqd`, as it
+writes the listed `VPCMPEQD`, is told from it by its bytes), jumps, calls and returns, instructions
+that compute nothing (`NOP`, `ENDBR64`, and `INT3` and `UD2`, which never run), and plain moves:
+Intel lists `MOVUPS`, `MOVAPS` and the VEX and EVEX forms of the integer moves, but not every
+encoding of the floating-point moves, which LLVM picks to copy vectors of any type, and this crate
+judges that `VMOVUPS` and `VMOVAPS`, the VEX and EVEX encodings of the listed `MOVUPS` and `MOVAPS`,
+copy their bits as these do in their forms without a mask register (under one, merging or zeroing,
+such a move is a blend, which would need an entry of its own, per function and pinned with its
+reason: no build has one), that SSE2's `movsd` between an XMM register and memory, a load or a store
+of eight bytes, the legacy encoding of the listed `VMOVSD`, moves its bits as `VMOVSD` does (LLVM
+takes it for the pieces of eight bytes of the copies of memory on i686 with SSE2, where the builds
+for `znver3` and `haswell` take `VMOVSD`), its form between two registers, which merges into the low
+half, and `cmpsd` staying findings, and that `VXORPS` of a register with itself zeroes it whatever
+it held. The double-precision moves (`MOVUPD`, `MOVAPD` and their VEX forms), which Intel does not
+list either, are not admitted: no build applies one to a secret. The divisions of public lengths are
+admitted in the functions and the numbers that `tools/doit/pinned.txt` fixes for each build. A call
+may leave the binary only for the C library's `memcpy`, `memmove`, `memset` and `bzero`, which copy
+and fill buffers (their code is the host's and outside the audit), its allocator (`malloc`,
+`calloc`, `posix_memalign` and `free`, into which LTO inlines Rust's) and `getauxval` (the detection
+of the processor's features, which LTO inlines), `_Unwind_Resume`, which a panic reaches, and `bcmp`
+(`memcmp` on AArch64 with LTO) on the names of the parameter sets, in one function. A function that
+uses 256- or 512-bit registers may hold no legacy SSE encoding, nor call a function that holds one
+where a 256- or 512-bit instruction reaches the call without `VZEROUPPER` or a call between (the
+transition penalty of Intel's processors, which AMD's timings do not show). A build fails the audit
+as well when it reaches less than the functions and the instructions that `tools/doit/functions.txt`
+requires, or when an instance of those functions comes or goes. With the tables decoded, three calls
+through a register in the signing over GF(256) from a compressed key in the two builds with LTO for
+x86-64, which wipe and free the buffers of an attempt whose linear system has no solution, resolve
+to the C library's `free`: before, the cases of the function's jump tables counted as reached from
+every call and jump of the function, which took the search through the products before them, where
+the register points into a vector. In all thirty builds, with rustc 1.100.1 (GNU objdump 2.42,
+2026-12-17), the audit finds nothing beyond these admissions and the instructions of the two
+processors below, among them, pinned per function, the `movsd` loads and stores of the four builds
+for i686 with its own processor (with and without LTO and `constant-time`): 440 in 35 functions
+without LTO and 340 in 28 with it, in each feature set, none between registers, in the copies of
+keys, seeds and signatures among others. In 0.2.4 an earlier form of the audit, in the fourteen
+builds that it then had (all but the tuned i686 ones and those with LTO, rustc 1.100.1), found on
+secrets `VXORPS` in every x86-64 build (in the products of the AVX2 path in all twelve, in its
+eliminations without `constant-time`, and in key generation, signing and the `shake` crate's sponge
+in the builds for processors with AVX2), calls of the C library's `bcmp` on the components of secret
+keys in every build without `constant-time`, calls through registers that it could not follow (not
+examined) in the five x86-64 builds for processors with AVX2 without `constant-time`, BMI1's `BEXTR`
+in those for `znver3` and `znver4`, SSE4a's `INSERTQ` in those for `znver3`, AVX-512 VBMI's byte
+permutes `VPERMI2B` and `VPERMT2B` in those for `znver4` and `sapphirerapids` and `VPERMB` in those
+for `sapphirerapids` (the unpacking of GF(16) vectors, their tables, the solver of uov-Is), AVX-512
+FP16's `VMOVSH` in the one for `sapphirerapids` without `constant-time`, and `VXORPD` in the one for
+`znver4` with `constant-time`: in the i686 build with `constant-time` it found only calls of `bcmp`
+on the public names of the parameter sets, which every build makes (the CHANGELOG counts each
 build's). The crate now unpacks and packs GF(16) vectors with SSE2, has a sponge and a
 Keccak-f\[1600\] of its own on x86-64 and 32-bit x86 (the `keccak` crate dispatches from 0.2.3 on at
 run time to code that the audit of `Cargo.lock`'s 0.2.2 does not see), adds sums back to memory by
 `VPXOR` written out, multiplies in GF(256) and GF(16) by integer products of spread bits rather than
 tests of single bits, compares secret keys without `constant-time` eight bytes at a time, and passes
 values through optimization barriers where LLVM chose these instructions, and where it could choose
-TBM's `BLCIC` for the processors `bdver2` to `bdver4`, which no build audits (an empty `asm!` that
-takes the value in a register, and `core::hint::black_box` in a `const fn`): on targets other than
-x86-64 and 32-bit x86 the barriers are the identity. The audit checks instructions, not whether a
-branch or an address depends on a secret, the constant-time check's question. It covers these
-twenty-two builds and no others: not other rustc versions or dependency versions than
-`Cargo.lock`'s, not the other sets of features (without `std`, `signature`, `ctgrind`), nor builds
-without `std` that enable target features, nor `--cfg quadric_uov_backend`, nor other profiles
-(debug, `opt-level` `s` or `z`, thin LTO, fat LTO or one codegen unit for the other processors,
-`panic = "abort"`) or target processors, nor the functions that a caller compiles in its own crate:
-the generic ones (`keygen` and `sign` with the caller's generator, the traits of the feature
-`signature`) and the `#[inline]` ones of `field` and `field16`, whose instructions that crate's
-compiler chooses, nor the public functions that the driver does not call on secrets:
+TBM's `BLCIC` for the processors `bdver2` to `bdver4`, none of which the builds for `bdver2` hold
+(an empty `asm!` that takes the value in a register, and `core::hint::black_box` in a `const fn`):
+on targets other than x86-64 and 32-bit x86 the barriers are the identity. The audit checks
+instructions, not whether a branch or an address depends on a secret, the constant-time check's
+question. It covers these thirty builds and no others: not other rustc versions or dependency
+versions than `Cargo.lock`'s, not the other sets of features (without `std`, `signature`,
+`ctgrind`), nor builds without `std` that enable target features, nor `--cfg quadric_uov_backend`,
+nor other profiles (debug, `opt-level` `s` or `z`, thin LTO, fat LTO or one codegen unit for the
+other processors, `panic = "abort"`) or target processors, nor the functions that a caller compiles
+in its own crate: the generic ones (`keygen` and `sign` with the caller's generator, the traits of
+the feature `signature`) and the `#[inline]` ones of `field` and `field16`, whose instructions that
+crate's compiler chooses, nor the public functions that the driver does not call on secrets:
 `field::portable::dot_entries`, and `field::MulTable::mul`, which is for public operands only (the
 accessors and `Debug` compute nothing on them). Intel describes the timing of the listed
 instructions as independent of their data on its processors from Ice Lake on (and Gracemont on) only
@@ -308,6 +319,22 @@ AVX2, SSSE3 and SSE2 paths also run on earlier processors, AVX-512 ones among th
 Skylake-X, Cannon Lake, Cascade Lake, Cooper Lake), where the listed timing may be assumed without
 it. This crate cannot set the bit, and whether an operating system does was not checked. The list
 says nothing of AMD's processors, on which the paths were measured, nor of power or frequency.
+
+Two of the audit's processors are left out of this claim: their builds are audited for everything
+else, and these instructions are pinned per function, not judged (`tools/doit/allow.txt`). In the
+builds for `bdver2`, AMD's Piledriver, LLVM takes XOP's compares (`VPCOMEQB`, `VPCOMNEQB`,
+`VPCOMLTB`, `VPCOMGTB`), its shift of bytes by bytes (`VPSHLB`) and its select (`VPCMOV`) for the
+compares and selects of the vector code, in 18 functions, instructions of AMD's processors with XOP
+(`bdver1` to `bdver4`) alone, which Intel's list does not hold. In the builds for `core2` LLVM
+copies values of 72 to 88 bytes (a compressed secret key with its seed, a signature, a compressed
+public key, the state of the public map) by `rep movsq`, in 13 functions, which Intel does not list:
+a copy whose count and addresses are public here, but not one of the moves admitted above. So a
+build that enables XOP (`-C target-cpu=bdver1` to `bdver4`, or `-C target-feature=+xop`) or targets
+`core2` is outside what this section says. The builds for `amdfam10` and `sandybridge` hold nothing
+beyond the admissions, since 0.2.7: on processors with AVX and without AVX2 (`sandybridge`,
+`bdver2`) LLVM had added up the eight or four terms of each product of the portable path in vector
+registers, with `VANDPS`, `VXORPS` and `VSHUFPS` on integers, and made its masks with XOP's `VPSHAQ`
+(`bdver2`), which the sum and the masks now prevent by passing through optimization barriers on x86.
 
 Key generation, the expansion of a secret seed, signing and the comparison of secret keys run with
 Arm's DIT set where the processor has it (side-channel-toolkit's `dit`: FEAT_DIT known at compile
@@ -331,7 +358,7 @@ here does not cover, is a finding, and every label of the assembly is read, a fu
 its suffix. Outside x86 that stream is inlined, and on macOS its key schedule with it, so the audit
 pins the schedule's `FMOV` where the build with LTO for macOS has it: once in the expansion of `P1`
 and `P2` and four times in the verification with the compressed key. In all six builds, with rustc
-1.100.1 (2026-12-14), it finds nothing else. It finds in 0.2.4, in all four builds of the library,
+1.100.1 (2026-12-17), it finds nothing else. It finds in 0.2.4, in all four builds of the library,
 two `FMOV` between general and vector registers in each of `gf16::packed_table` (the tables of the
 vinegar values in signing) and `solve_in::<Gf16>` (the elimination over GF(16)), functions that only
 the portable products call, so on targets with NEON only with `--cfg
@@ -345,12 +372,34 @@ memory-dependent prefetcher in the measurements of the GoFetch authors (USENIX S
 guard costs about 31 ns on the M4, a nested one 1 ns. Without DIT, whether `TBL` takes the same time
 for all data is up to the processor.
 
+The targets that run the tests under QEMU (`tools/qemu`) have no audit of their instructions, but
+their divisions and long multiplications, whose time may depend on their operands, were read in the
+builds that CI runs: the bare-metal programs for `thumbv6m-none-eabi`, `thumbv7m-none-eabi` and
+`thumbv7em-none-eabihf` and the known answers for `riscv64gc-unknown-linux-musl`, with and without
+`constant-time` (rustc 1.100.1, built again with line tables, which left the number of these
+instructions in each function as it was, 2026-12-17). ARMv6-M has no division instruction, and a
+division calls compiler-builtins' `__aeabi_uidiv` or `__aeabi_uidivmod`, which branch on their
+operands. A `UDIV` takes 2 to 12 cycles by its operands on Cortex-M3 and Cortex-M4, and a `UMULL` 3
+to 5 on Cortex-M3, which ends it early by the size of its operands, where `MUL`, `MLA` and `MLS`
+take one or two cycles (table 3-1 of their technical reference manuals, ARM 100165_0201 and
+100166_0001), and a Cortex-M0 takes 1 or 32 cycles for every `MULS`, as the chip implements it (DDI
+0432C, 1.4.1). RISC-V's Zkt includes multiplication but not division or remainder (Scalar
+Cryptography 1.0.1, 31.1.5.5.2). The library divides only lengths: the number of outputs of
+`Backend::dot_multi`, the `chunks_exact` of `linear_part_implicit` and `s_and_p3`, and the blocks of
+136 bytes of SHAKE256, which the ARMv7-M builds divide by a `UMULL` by the reciprocal, their only
+long multiplication in the library. No Arm build has an `SDIV`, a call of `__aeabi_uldivmod` (a
+64-bit division) or one of `__aeabi_lmul` in the library, riscv64's `divu` and `remu` divide the
+same lengths, and its multiplications there are of sizes and indices.
+
 Signing retries exactly when a linear system is singular, which reveals the number of attempts,
 as in the reference. Memcheck checks the build that it runs, on the inputs that it runs: it does
 not see instructions whose time depends on their operands, or the microarchitecture.
 
-The secrets are wiped on drop, eight bytes at a time where `zeroize` writes one, and sixteen per
-multiplication table (side-channel-toolkit's `wipe`): the secret key over its whole allocation, the
+The secrets are wiped on drop (side-channel-toolkit's `wipe`): the buffers by `memset` and an empty
+block of inline assembly that the compiler must take as reading them, so that it keeps the writes
+(by volatile writes of eight bytes on WebAssembly, where the toolkit has no inline assembly), each
+multiplication table by two volatile writes of sixteen bytes, and the state of the sponge by
+`zeroize`, a volatile write a word. They are the secret key over its whole allocation, the
 compressed secret key and the `O` it expands to sign, the vinegar vector and its tables, the linear
 systems and their solution, the sponge that holds the secret seed, and the tables and partial sums
 of the public map, evaluated at a point that may be secret. Key generation, the expansion of a seed
@@ -580,6 +629,17 @@ In a binary with both, their AVX2 elimination and products by one scalar had the
 the same counts, their sums of products the same but for the branches, and their sums of several
 outputs at once, behind key generation and the expansion of a secret key, other counts: the macro
 that makes them for every backend now also makes the AVX-512 ones.
+
+Against 0.2.6, both with side-channel-toolkit 0.2.3, with a copy of this version under another crate
+name in the same process as below (2026-12-17, rustc 1.100.1, the AMD EPYC Milan shared with other
+users, five processes, 2 s a side, the median over the processes of each side's median, every
+operation of every set): this version takes 0.993 to 1.004 times 0.2.6's time with AVX2 (0.990 to
+1.011 with `constant-time`), 0.996 to 1.005 with SSSE3 (0.967 to 1.008) and 0.999 to 1.002 with SSE2
+(0.990 to 1.017), against an A/A of 0.926 to 1.064, the cells outside it the key generation and the
+expansion of a secret key of uov-Ip with SSSE3 and `constant-time`, 0.978 and 0.967. Cachegrind
+counts the same instructions within 14 in every cell, of 0.17 to 208 million (AVX2 and SSSE3). Its
+builds without `constant-time` compile as 0.2.6's, and those with it differ in the portable products
+(CHANGELOG).
 
 Against 0.2.4 and 0.2.5, the three and a copy of this version under another crate name (the A/A
 control) in one process, their calls in turn and the order rotated every round (2026-12-15, rustc

@@ -1051,15 +1051,21 @@ mod swar {
     ///
     /// Each bit is shifted down through an optimization barrier ([`crate::opaque`]): the shift
     /// and the mask together LLVM made `BEXTR` where the target favors it (`znver3`, `znver4`),
-    /// which Intel does not list.
+    /// which Intel does not list. Each mask passes through another, so that the eight are made in
+    /// general purpose registers: LLVM made them in vector registers with XOP's `VPSHAQ`
+    /// (`bdver2`).
     #[inline(always)]
     pub(super) fn masks(c: u8) -> [u64; 8] {
         core::hint::black_box(core::array::from_fn(|i| {
-            0u64.wrapping_sub(u64::from(crate::opaque::byte(c >> i) & 1))
+            crate::opaque::word(0u64.wrapping_sub(u64::from(crate::opaque::byte(c >> i) & 1)))
         }))
     }
 
-    /// `c` times each of the eight bytes of `v`, for the masks `m` of `c` ([`masks`]).
+    /// `c` times each of the eight bytes of `v`, for the masks `m` of `c` ([`masks`]). The sum
+    /// passes through an optimization barrier at each step ([`crate::opaque`]): LLVM gathered the
+    /// eight terms into vector registers and added them up there, which on processors with AVX
+    /// and without AVX2 (`sandybridge`, `bdver2`) takes `VANDPS`, `VXORPS` and `VSHUFPS` on
+    /// integers, which Intel does not list.
     #[inline(always)]
     pub(super) fn mul8(v: u64, m: &[u64; 8]) -> u64 {
         let mut v = v;
@@ -1067,7 +1073,7 @@ mod swar {
         let mut i = 1;
         while i < 8 {
             v = xtime8(v);
-            r ^= v & m[i];
+            r = crate::opaque::word(r ^ (v & m[i]));
             i += 1;
         }
         r

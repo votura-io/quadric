@@ -194,15 +194,17 @@ pub(crate) mod swar {
     }
 
     /// The masks `0 − c_i` of the four bits `c_i` of `c`, through an optimization barrier, each
-    /// bit shifted down through another (see `gf256`'s `swar::masks`).
+    /// bit shifted down through another and each mask passed through a third (see `gf256`'s
+    /// `swar::masks`).
     #[inline(always)]
     pub(crate) fn masks(c: u8) -> [u64; 4] {
         core::hint::black_box(core::array::from_fn(|i| {
-            0u64.wrapping_sub(u64::from(crate::opaque::byte(c >> i) & 1))
+            crate::opaque::word(0u64.wrapping_sub(u64::from(crate::opaque::byte(c >> i) & 1)))
         }))
     }
 
-    /// `c` times each of the eight elements of `v`, for the masks `m` of `c` ([`masks`]).
+    /// `c` times each of the eight elements of `v`, for the masks `m` of `c` ([`masks`]), the
+    /// sum through an optimization barrier at each step (see `gf256`'s `swar::mul8`).
     #[inline(always)]
     pub(crate) fn mul8(v: u64, m: &[u64; 4]) -> u64 {
         let mut v = v;
@@ -210,7 +212,7 @@ pub(crate) mod swar {
         let mut i = 1;
         while i < 4 {
             v = xtime8(v);
-            r ^= v & m[i];
+            r = crate::opaque::word(r ^ (v & m[i]));
             i += 1;
         }
         r
@@ -283,7 +285,8 @@ pub(crate) mod swar {
         ((v & LOW3_NIBBLES) << 1) ^ t3
     }
 
-    /// `c` times each of the sixteen elements of `v`, packed two a byte, for the masks `m` of `c`.
+    /// `c` times each of the sixteen elements of `v`, packed two a byte, for the masks `m` of `c`,
+    /// the sum through an optimization barrier at each step (see `gf256`'s `swar::mul8`).
     #[inline(always)]
     pub(crate) fn mul16(v: u64, m: &[u64; 4]) -> u64 {
         let mut v = v;
@@ -291,7 +294,7 @@ pub(crate) mod swar {
         let mut i = 1;
         while i < 4 {
             v = xtime16(v);
-            r ^= v & m[i];
+            r = crate::opaque::word(r ^ (v & m[i]));
             i += 1;
         }
         r

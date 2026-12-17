@@ -541,6 +541,59 @@ jobs:
       - run: cargo build --locked --release -p quadric-uov --no-default-features --target ${{ matrix.target }}
       - run: cargo build --locked --release -p quadric-uov --no-default-features --features zeroize,constant-time,signature --target ${{ matrix.target }}
 
+  # The tests and known answers on targets other than x86 and AArch64, where the constant-time code
+  # takes other forms (products by constants as shifts, masks, optimization barriers) and the
+  # default code the portable tables, under QEMU 8.2 from Ubuntu's packages. riscv64 and 32-bit Arm
+  # Linux in user mode: the crate's own tests and doctests, static musl programs linked by rust-lld,
+  # so that no C compiler for the target is needed (criterion, whose `alloca` needs one, is a
+  # dev-dependency of x86 and AArch64 only). Bare-metal 32-bit Arm on QEMU's MPS2 boards, a
+  # Cortex-M3 for thumbv6m and thumbv7m and a Cortex-M4 for thumbv7em: `<crate>/tools/qemu`, which
+  # checks the first vectors of each file of known answers and leaves through semihosting.
+  qemu:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [uov]
+        target: [riscv64gc-unknown-linux-musl, armv7-unknown-linux-musleabihf, thumbv6m-none-eabi, thumbv7m-none-eabi, thumbv7em-none-eabihf]
+        variant: [default, constant-time]
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUNNER: qemu-riscv64-static
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER: rust-lld
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS: -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static
+      CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUNNER: qemu-arm-static
+      # rustdoc takes RUSTDOCFLAGS, not the target's RUSTFLAGS, for the doctests of the target
+      RUSTDOCFLAGS: -C linker-flavor=ld.lld -C link-self-contained=yes -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+          components: clippy
+      - run: sudo apt-get update && sudo apt-get install -y qemu-user-static qemu-system-arm
+      - name: cargo test under QEMU's user mode
+        if: contains(matrix.target, '-linux-')
+        env:
+          # the first 20 vectors of each file of known answers (`tests/kat.rs`)
+          QUADRIC_KAT_VECTORS: "20"
+        run: cargo test --locked --release -p quadric-${{ matrix.crate }} --target ${{ matrix.target }} ${{ matrix.variant == 'constant-time' && '--features constant-time' || '' }}
+      - name: the known answers under qemu-system-arm
+        if: startsWith(matrix.target, 'thumb')
+        env:
+          # the first 5 vectors of each file, read when the program is built
+          QUADRIC_KAT_VECTORS: "5"
+        run: |
+          cargo clippy --locked -p quadric-${{ matrix.crate }}-qemu --target ${{ matrix.target }} ${{ matrix.variant == 'constant-time' && '--features constant-time,zeroize' || '' }} -- -D warnings
+          cargo build --locked --release -p quadric-${{ matrix.crate }}-qemu --target ${{ matrix.target }} ${{ matrix.variant == 'constant-time' && '--features constant-time,zeroize' || '' }}
+          machine=mps2-an385
+          if [ "${{ matrix.target }}" = thumbv7em-none-eabihf ]; then machine=mps2-an386; fi
+          timeout 1800 qemu-system-arm -machine "$machine" -nographic -monitor none -serial none \
+            -semihosting-config enable=on,target=native \
+            -kernel "target/${{ matrix.target }}/release/quadric-${{ matrix.crate }}-qemu"
+
   # The instruction audits (each crate's tools/doit, compile only): the builds of the crate's list
   # (target processors, i686, one codegen unit with fat LTO, with and without `constant-time`)
   # compiled in release and disassembled, and the functions that take secrets checked against
