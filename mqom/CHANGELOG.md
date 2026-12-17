@@ -3,6 +3,25 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The repository's lock takes side-channel-toolkit 0.2.3 (0.2.1 before), which quadric-uov and
+  quadric-mayo require and this crate's `^0.2.1` admits. The modules of it that this crate uses,
+  `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for `wipe`, which now
+  clears with `memset` and then an empty block of inline assembly that the compiler must take as
+  reading the bytes, where it made volatile writes of eight bytes. The audit's pinned counts
+  (`tools/doit/doit.lock.json`) follow: the builds call `memset` in the toolkit's `fill_raw` and in
+  the drop of its `Scratch` (`bzero` in the builds for Apple's AArch64), with fat LTO in the
+  functions that inline them, and calls of `free` and `calloc` and one `BSR` of the big tree's
+  height moved with the inlining. In `tools/doit/policy.json` the exception for the shuffles of the
+  grinding on the bitsliced cipher keeps its function and drops the lines of `first_valid`, where no
+  build has them any more, and the one for the bit lengths of public parameters admits them in
+  `blc::is_valid_challenge` too, into which the builds with fat LTO now inline the height of the big
+  tree through a frame without a line. The counts made in one directory pass the audit in another,
+  deeper one with its own Cargo home, on x86 and on AArch64.
+
 ## [0.1.7] - 2026-12-15
 
 ### Added

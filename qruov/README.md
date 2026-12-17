@@ -444,7 +444,8 @@ symbols) is public only if all its names are. Every instruction of every other f
 the list, a direct branch or call, a call or jump through the GOT's entry of a symbol or through a
 register that holds the address of one (by the type of the relocation that put it there: a `mov`
 from the GOT or a `lea` of the symbol, not a load of its contents, the registers followed along the
-paths of the function, through moves and the slots of the stack), a no-op (the check under Valgrind
+paths of the function, through moves and the slots of the stack, and in code that no known path
+reaches, a landing pad, along the paths from its start), a no-op (the check under Valgrind
 covers the conditions of the branches for the paths it can run, not those of AVX-512, whose loops
 are those of the AVX2 kernels), or one of these exceptions, counted per build and function:
 

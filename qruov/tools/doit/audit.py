@@ -31,7 +31,9 @@ Direct branches and calls and no-ops are allowed (the check under Valgrind cover
 and so is a call or jump through the GOT's entry of a symbol or through a register that holds the
 address of one, by the type of the relocation that put it there (on x86 a `mov` from the GOT or a
 `lea` of the symbol, on AArch64 `add` after `adrp`, `adr`, or `ldr` from the GOT: a load of the
-symbol's contents is not an address). A call or jump (a tail call) to an integer division of
+symbol's contents is not an address), the registers followed from the entry, and in code that no
+known path from it reaches (a landing pad) from that code's start. A call or jump (a tail call) to
+an integer division of
 compiler_builtins (`__udivdi3` and its kin, which i686 calls for 64-bit divisions) is counted as a
 division. Any other indirect jump or call, one through memory with an index register (a table) too
 but the jump tables of the policy, bytes that the disassembler cannot decode, and any line of its
@@ -808,28 +810,50 @@ def successors(f, arch):
 
 def register_states(f, arch, track):
     """The symbols that the registers hold before each instruction of `f`: a forward dataflow over
-    its direct jumps and fallthroughs, a register keeping its symbol where every path into an
-    instruction agrees on it, nothing known where no known path leads (after a jump table)."""
+    its direct jumps and fallthroughs from its entry, a register keeping its symbol where every path
+    into an instruction agrees on it. An instruction that no known path from the entry reaches (a
+    landing pad, which only unwinding enters, or a case of a jump table) starts a pass of its own
+    with nothing known, along the paths from it that stay out of the code the entry reaches, whose
+    states it leaves as they are: a block that loads a symbol's address from the GOT and calls it
+    through the register (a landing pad calling `free` twice) is followed as the entry's code is."""
     insns = f.insns
     succ = successors(f, arch)
     states = [None] * len(insns)
-    if insns:
-        states[0] = {}
-    work = [0] if insns else []
-    while work:
-        i = work.pop()
-        out = dict(states[i])
-        mn, ops, sym, _, rtype = insns[i]
-        track(mn, ops, sym, rtype, out)
-        for j in succ[i]:
-            if states[j] is None:
-                states[j] = dict(out)
-                work.append(j)
-            else:
-                merged = {k: v for k, v in states[j].items() if out.get(k) == v}
-                if merged != states[j]:
-                    states[j] = merged
+    from_entry = None
+
+    def flow(start):
+        states[start] = {}
+        work = [start]
+        while work:
+            i = work.pop()
+            out = dict(states[i])
+            mn, ops, sym, _, rtype = insns[i]
+            track(mn, ops, sym, rtype, out)
+            for j in succ[i]:
+                if from_entry is not None and from_entry[j]:
+                    continue
+                if states[j] is None:
+                    states[j] = dict(out)
                     work.append(j)
+                else:
+                    merged = {k: v for k, v in states[j].items() if out.get(k) == v}
+                    if merged != states[j]:
+                        states[j] = merged
+                        work.append(j)
+
+    if insns:
+        flow(0)
+    from_entry = [st is not None for st in states]
+    has_pred = [False] * len(insns)
+    for nxt in succ:
+        for j in nxt:
+            has_pred[j] = True
+    # the heads of the code that no known path reaches first, then what is left (a loop that only
+    # an unknown path enters)
+    for heads_only in (True, False):
+        for i in range(len(insns)):
+            if states[i] is None and (not has_pred[i] or not heads_only):
+                flow(i)
     return [st if st is not None else {} for st in states]
 
 
@@ -1341,8 +1365,11 @@ SELF_TEST = """
 
 # the registers and the types of relocations (x86, then AArch64): `t` calls through the GOT's
 # entry of a symbol (allowed), through the contents of one (a finding), through a `lea` of one
-# (allowed), and jumps through a table (a finding), `a` calls through `adrp` and `add` of a symbol
-# (allowed) and through a `ldr` of the contents of one (a finding)
+# (allowed), and jumps through a table (a finding), `u` calls in code that no known path reaches (a
+# landing pad) twice through a register loaded from the GOT there (allowed) and once through one
+# it never loads (a finding), `v` keeps what the entry's code knows where such code jumps into it
+# (allowed), `a` calls through `adrp` and `add` of a symbol (allowed) and through a `ldr` of the
+# contents of one (a finding)
 SELF_TEST_TRACK = """
 0000000000000100 <t>:
  100:\t48 8b 05 00 00 00 00 \tmov    rax,QWORD PTR [rip+0x0]
@@ -1356,6 +1383,23 @@ SELF_TEST_TRACK = """
  119:\tff d0 \tcall   rax
  11b:\tff 24 c5 00 00 00 00 \tjmp    QWORD PTR [rax*8+0x0]
 \t\t\t11e: R_X86_64_32S\t.rodata
+
+0000000000000200 <u>:
+ 200:\tc3 \tret
+ 201:\t4c 8b 3d 00 00 00 00 \tmov    r15,QWORD PTR [rip+0x0]
+\t\t\t204: R_X86_64_GOTPCREL\tfree-0x4
+ 208:\t41 ff d7 \tcall   r15
+ 20b:\t41 ff d7 \tcall   r15
+ 20e:\t41 ff d6 \tcall   r14
+ 211:\tc3 \tret
+
+0000000000000300 <v>:
+ 300:\t48 8b 05 00 00 00 00 \tmov    rax,QWORD PTR [rip+0x0]
+\t\t\t303: R_X86_64_REX_GOTPCRELX\tfoo-0x4
+ 307:\tff d0 \tcall   rax
+ 309:\tc3 \tret
+ 30a:\t31 c0 \txor    eax,eax
+ 30c:\teb f9 \tjmp    307 <v+0x7>
 """
 SELF_TEST_TRACK_A64 = """
 0000000000000000 <a>:
@@ -1451,7 +1495,8 @@ def classes_test():
                 wrong.append(("{} {} {}".format(mn, ops, sym or "").strip(), got, want))
     # the registers along a function, with the types of the relocations
     for arch, listing, want in (
-            ("x86", SELF_TEST_TRACK, ["indirect call", "indirect jmp through a table"]),
+            ("x86", SELF_TEST_TRACK, ["indirect call", "indirect jmp through a table",
+                                      "indirect call"]),
             ("aarch64", SELF_TEST_TRACK_A64, ["indirect blr"])):
         listed = load_list(os.path.join(HERE, "intel-doit-list.txt" if arch == "x86"
                                         else "arm-dit-list.txt"), 500, "the list")

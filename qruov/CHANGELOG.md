@@ -3,6 +3,30 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The repository's lock takes side-channel-toolkit 0.2.3 (0.2.1 before), which quadric-uov and
+  quadric-mayo require and this crate's `^0.2.1` admits. The modules of it that this crate uses,
+  `ct`, `ctgrind`, `dit` and `wipe`, have the same source in 0.2.3 as in 0.2.1 but for `wipe`, which
+  now clears with `memset` and then an empty block of inline assembly that the compiler must take as
+  reading the bytes, where it made volatile writes of eight bytes (the optimization barriers behind
+  `ct` gained two items and changed no line). Cargo's hash of this crate covers its dependencies'
+  versions, and with 0.2.3 the compiler places the two copies of the aes crate's `map` (11 and 115
+  `vmovaps`) in neither x86-64-v3 build, so the x86 records (`tools/doit/exceptions.json`) no longer
+  count them. The records made in two directories, the second with its own Cargo home, are the same
+  bytes, and the AArch64 records did not change.
+
+### Fixed
+
+- The audit (`tools/doit/audit.py`) follows the registers in code that no known path from a
+  function's entry reaches, as a landing pad, from that code's start, where it took every register
+  there as unknown. With side-channel-toolkit 0.2.3 the builds with fat LTO load `free` from the GOT
+  into a register once in a landing pad of `emi::public_p3_with` and call it twice through that
+  register, two findings (`indirect call`) that the audit now resolves. The code that the entry
+  reaches is judged as before, and the self-test covers both cases.
+
 ## [0.1.7] - 2026-12-16
 
 ### Changed

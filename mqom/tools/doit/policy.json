@@ -353,7 +353,7 @@
       ]
     },
     {
-      "reason": "The bit lengths of public indexes and parameters: the height of the big tree (params::big_tree_height), the nodes and walks of the trees (ggm::changed_bit, ggm::BigTree::walk_known and derive_piece), the window of the commitments (blc::Window::new). The grinding on the bitsliced cipher has its own exception below.",
+      "reason": "The bit lengths of public indexes and parameters: the height of the big tree (params::big_tree_height), the nodes and walks of the trees (ggm::changed_bit, ggm::BigTree::walk_known and derive_piece), the window of the commitments (blc::Window::new). The grinding on the bitsliced cipher has its own exception below. Since the repository's lock takes side-channel-toolkit 0.2.3, the builds with fat LTO inline the height of the big tree (`usize::BITS - (leaves - 1).leading_zeros()` of leaves = tau * N, BigTree::shape) into the test of the challenge, blc::is_valid_challenge, where the frame of ggm.rs that it comes through has no line.",
       "mnemonics": [
         "LZCNT",
         "BSR",
@@ -364,7 +364,8 @@
         "ggm.rs:changed_bit",
         "ggm.rs:walk_known",
         "params.rs:big_tree_height",
-        "ggm.rs:derive_piece"
+        "ggm.rs:derive_piece",
+        "blc.rs:is_valid_challenge"
       ],
       "unattributed": [
         "<quadric_mqom::ggm::BigTree>::derive_piece::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
@@ -536,13 +537,10 @@
       "text": "(0..tau).step_by(width)"
     },
     {
-      "reason": "The grinding on the bitsliced cipher (`sample_challenge_bitsliced`, not inlined, and its test of each nonce, `first_valid`), whose values are all public: the two keys of the grinding expanded once, the plaintexts of the nonces, their ciphertexts and the challenge found. On x86 with fat LTO the shuffles of the challenge's vector (its pointer and length) and the bit lengths of its sizes (the eight-byte moves of the vector and of the result, `MOVLPS` and `VMOVLPS`, left the code when the test of the nonces came to stop at the last one).",
+      "reason": "The grinding on the bitsliced cipher (`sample_challenge_bitsliced`, not inlined, and its test of each nonce, `first_valid`), whose values are all public: the two keys of the grinding expanded once, the plaintexts of the nonces, their ciphertexts and the challenge found. On x86 with fat LTO the shuffles of the challenge's vector (its pointer and length) and the bit lengths of its sizes (the eight-byte moves of the vector and of the result, `MOVLPS` and `VMOVLPS`, left the code when the test of the nonces came to stop at the last one). Since the repository's lock takes side-channel-toolkit 0.2.3, whose wipe calls memset, no build has them at the lines of `first_valid` any more, only without a line of the crate in `sample_challenge_bitsliced`.",
       "mnemonics": [
         "SHUFPS",
         "BSR"
-      ],
-      "sites": [
-        "lib.rs:first_valid"
       ],
       "unattributed": [
         "quadric_mqom::sample_challenge_bitsliced"

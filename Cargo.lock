@@ -743,9 +743,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "side-channel-toolkit"
-version = "0.2.1"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b76997d85cd525bcf77045c2266117d9eeea644663c97410883c58e260a5ed1f"
+checksum = "0a8279c4f7547a60687a1d0b990fbd15d294f2c1ea818754f0f06f97a6c0733b"
 dependencies = [
  "zeroize",
 ]
