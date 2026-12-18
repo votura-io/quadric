@@ -1,5 +1,11 @@
 # quadric-mayo
 
+[![crates.io](https://img.shields.io/crates/v/quadric-mayo.svg)](https://crates.io/crates/quadric-mayo)
+[![docs.rs](https://docs.rs/quadric-mayo/badge.svg)](https://docs.rs/quadric-mayo)
+[![CI](https://github.com/votura-io/quadric/actions/workflows/ci.yml/badge.svg)](https://github.com/votura-io/quadric/actions/workflows/ci.yml)
+![MSRV 1.95](https://img.shields.io/badge/rustc-1.95+-blue.svg)
+![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
+
 The MAYO signature scheme in the version of round 3 of NIST's call for additional digital
 signature schemes, in Rust, for the parameter sets over GF(16) MAYO_1
 $`(n, m, o, k) = (88, 80, 8, 10)`$, MAYO_2 $`(86, 64, 13, 5)`$, MAYO_3 $`(118, 108, 10, 11)`$ and
@@ -20,7 +26,7 @@ signature schemes. Version 0.2, not audited.
 
 ```toml
 [dependencies]
-quadric-mayo = "0.2"
+quadric-mayo = "0.3"
 ```
 
 ## Usage
@@ -126,6 +132,18 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   `thumbv6m` runs on the Cortex-M3 there, under ARMv7-M's rules for unaligned accesses, so an
   access that an ARMv6-M processor faults on would go unseen. All 100 vectors of every file passed
   in user mode as well (2026-12-16).
+* **The instructions of these targets** (the repository's `tools/sites`): CI's job `sites` builds
+  the programs of the job `qemu` again with line tables (rustc 1.100.1) and holds the source lines
+  of their conditional branches, `IT` blocks, divisions, long multiplications, loads and stores at
+  an index in a register, jumps and calls through a register and calls of the runtime's arithmetic
+  to those of `tools/sites/sites.json`, each read with its reason (988 lines by class in the eight
+  builds, 2026-12-18), so that a compiler or a change of the code that brings a new one fails until
+  it is read: undoing `gf16::opaque_other` in `y − A r` makes it fail (a call of `__aeabi_lmul` on
+  the secret bits on `thumbv6m`). The job also builds the probes of `src/probes.rs`, which compile
+  only with `--cfg quadric_mayo_probes`, and side-channel-toolkit's `ct-asmcheck` must find no
+  branch, address or division on a secret in the ten probes (the products, inverse and masks of
+  GF(16), the masks of `y − A r`, the leading-one test's `eq_mask`, `gt_mask`, `or_bytes` and the
+  extraction of an element) and a leak in each of three planted on purpose, in every build.
 * **Backends**: `Backend::selected` against the dispatch of the products. CI runs the tests, the
   known answers and the constant-time check also with a backend forced: the portable products
   (`--cfg quadric_mayo_backend="portable"`) on x86-64, arm64 and 32-bit x86 Linux, AVX2 (`"avx2"`,
@@ -400,13 +418,15 @@ blocks) of the functions on secrets on these targets test loop counts, bounds, t
 declassified rank test and, on 32-bit Arm, the public amounts of 64-bit shifts (read by source line,
 and in full in the solver and the products of signing), and no table is indexed by a secret. A unit
 test checks that every barrier gives back what it takes and that the masks' form is the product it
-stands for, also under QEMU on these targets (What is tested). The reference's products multiply the
-bit planes of each limb by the integers $`c`$, $`cx`$, $`cx^2`$ and $`cx^3`$ and rely on
-multiplication taking a time independent of its operands. SHAKE256, which takes the secret seed,
-runs on the `shake` crate (with the SHA-3 instructions of AArch64 where the processor has them), and
-on x86 (x86-64 and i686) on a Keccak-f\[1600\] of this crate (`src/keccak.rs`), its rounds on lanes
-in registers, with `ANDN` and `RORX` where the processor has BMI1 and BMI2: no table and no branch
-on the data in either.
+stands for, also under QEMU on these targets (What is tested). CI's job `sites` holds the programs
+of the job `qemu` to this reading on every push (What is tested): a source line with a new branch,
+division, long multiplication, indexed access or call of the runtime's arithmetic fails it until it
+is read. The reference's products multiply the bit planes of each limb by the integers $`c`$,
+$`cx`$, $`cx^2`$ and $`cx^3`$ and rely on multiplication taking a time independent of its operands.
+SHAKE256, which takes the secret seed, runs on the `shake` crate (with the SHA-3 instructions of
+AArch64 where the processor has them), and on x86 (x86-64 and i686) on a Keccak-f\[1600\] of this
+crate (`src/keccak.rs`), its rounds on lanes in registers, with `ANDN` and `RORX` where the
+processor has BMI1 and BMI2: no table and no branch on the data in either.
 
 The pivot of a column is sought in the 32 rows past the highest row that a full-rank matrix allows
 for it, and the leading one of row `r` in the columns $`r, \dots, r + \lfloor 32/(m - r) \rfloor`$.
@@ -459,8 +479,8 @@ is off since it adds a dependency:
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret keys and of the
   temporaries, the overwriting of the stack after key generation, expansion and signing, and the
   sponges (`shake/zeroize`, and on x86-64 the crate's own). Explicit calls (`Zeroize::zeroize`)
-  and the `Zeroizing` encodings that the API returns wipe either way, so that no type depends on
-  the feature.
+  and the encodings of secret keys that the API returns (`SecretBytes`) wipe either way, so that
+  no type depends on the feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
 * `signature`: the traits of the `signature` crate 3.0, re-exported as `quadric_mayo::signature`.
@@ -573,26 +593,30 @@ of the benchmark takes 0.976 to 1.008 times its time with the thresholds raised 
 setting, alternated, 2026-12-16, where 0.2.6's key generation of MAYO_1 took 1.82 times), and from
 the tenth call of a fresh process on, key generation of MAYO_1 and MAYO_2 takes 0.998 and 1.008
 times its time with them, without a page fault (0.2.6: 1.87 and 1.52, 8 and 1 page faults a call).
-The first calls of a fresh process pay for the heap that they find. With the defaults the first
-expansion of a secret key of MAYO_1 after a key generation takes 185 to 213 µs, its `P1 ‖ L` mapped
-afresh (0.2.6: 85 to 99, from the heap that its larger key generation had left), and the first
-signing with the compact key 273 to 302 µs (0.2.6: 217 to 260), while the first key generation takes
-117 to 137 µs (0.2.6: 182 to 227), in two runs of ten rounds whose first calls differ by about 10 %:
-a key generation then a signing take 0.90 to 1.04 times 0.2.6's time over the four parameter sets,
-1.01 to 1.05 with an expansion and a signing with the expanded key in between, with page faults
-within 3 % of 0.2.6's, and 0.95 to 1.00 times with the thresholds raised. Key generation allocates
-the public key's bytes before its matrices, so that the space that they leave stays in one piece for
-an expansion after it: allocated after them, behind the products, which free `W` when they return,
+The first calls of a fresh process pay for the heap that they find. Since 0.3.0 an expansion of a
+key takes its buffer of `P1 ‖ L` or `P1 ‖ P2` from the heap from the first call on, glibc's
+thresholds raised above the buffer's size first by an untouched block of that size taken and given
+back, once for each size, where 0.2.7 mapped MAYO_1's 155,200 bytes afresh in the first call and
+took them from a grown heap in the second (CHANGELOG): with the defaults, after a key generation,
+the first expansion of a secret key of MAYO_1 takes 128 µs and the second 60 µs (0.2.7: 171 and 112,
+0.2.6: 77 and 57, from the heap that its larger key generation had left), and of its public key 82
+and 11 µs (0.2.7: 113 and 66), in ten rounds of fresh processes on 2026-12-18 whose first calls vary
+by about 10 % from run to run. The page faults move to the first signing with the expanded key, so
+that a key generation, an expansion and a signing with the expanded key take 0.95 to 1.00 times
+0.2.7's time over the four parameter sets, and a key generation then a signing with the compact key
+0.90 to 1.03 times, with page faults within 3 % of 0.2.7's and 0.2.6's. Key generation allocates the
+public key's bytes before its matrices, so that the space that they leave stays in one piece for an
+expansion after it: allocated after them, behind the products, which free `W` when they return,
 those bytes split it, and with the thresholds raised the first expansion of MAYO_3 and MAYO_5 after
 a key generation grew the heap by 368 and 692 KiB, with 77 and 173 page faults (0.2.6: 16 and 29),
-in a log of the allocations on the AVX2 path. The columns: this crate
-with AVX2 and VAES, the same with the detection of AVX2 switched off (the portable products, with
-AES-NI), which processors without AVX2 run, the `oqs` crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2
-with AVX2 and AES through OpenSSL, measured on 2026-12-09 with the same method but under another
-load, so that the ratios to it are rougher than those within one run), and the round-3 package's
-`avx2` build with its CMake defaults (`-march=native`, so VAES there too), the medians of 200 calls
-of each function (`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has other
-parameters for MAYO_1 and MAYO_2.
+in a log of the allocations on the AVX2 path. The columns: this crate with AVX2 and VAES, the same
+with the detection of AVX2 switched off (the portable products, with AES-NI), which processors
+without AVX2 run, the `oqs` crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2 with AVX2 and AES through
+OpenSSL, measured on 2026-12-09 with the same method but under another load, so that the ratios to
+it are rougher than those within one run), and the round-3 package's `avx2` build with its CMake
+defaults (`-march=native`, so VAES there too), the medians of 200 calls of each function
+(`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has other parameters for MAYO_1
+and MAYO_2.
 
 | x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) | MAYO-C AVX2 (round 3) |
 |---|---|---|---|---|
@@ -658,6 +682,16 @@ MAYO_3 and MAYO_5 and 0.92 to 1.02 for MAYO_2, verification and the expansion of
 to 1.05 at 0.2.4's instructions per call. In the same runs the package's AVX2 build took 1.01 to
 1.42 times this crate's time with AVX2.
 
+0.3.0 against 0.2.7 and 0.2.6 on that machine (2026-12-18, rustc 1.100.1, the program that
+alternates the versions call by call with the tree against itself as a fourth side, six rounds,
+glibc's thresholds raised): with AVX2 0.978 to 1.007 times 0.2.7's time (0.989 to 1.004 with every
+function aligned to 64 bytes), key generation 0.992 to 0.997 (the wipe of `O`, CHANGELOG), the tree
+against itself 0.968 to 1.013. On i686 verification with an expanded key takes 0.875 to 0.953 times
+0.2.7's time and 0.870 to 0.948 times 0.2.6's (with a compact key 0.929 to 0.970 and 0.935 to
+0.968), where 0.2.7 took 1.059 times 0.2.6's for MAYO_3, and every other cell 0.985 to 1.012 times
+0.2.7's. With SSE2 alone verification takes 0.902 to 0.991 times 0.2.7's time (the tree against
+itself 0.974 to 1.004 there) and every other cell 0.985 to 1.011.
+
 On x86-64 processors with GFNI and AVX-512 the crate was measured on a Google Cloud c3d-standard-8
 instance (an AMD EPYC 9B14, Zen 4, four cores of two threads, nothing else running, every binary
 pinned to one thread whose sibling stayed idle) on 2026-12-13 (quadric-mayo 0.2.5, rustc 1.100.1,
@@ -718,8 +752,8 @@ the same runs this crate took 0.69 to 1.04 times the time of the package's GFNI 
 (`bench_ref.c`, the median of two runs), above 1 for the expansion of a public key of MAYO_1 and
 MAYO_2 (1.04, 1.03) and the signing of MAYO_2 with an expanded key (1.00).
 
-This version against 0.2.5, 0.2.4 and the package's GFNI build on a c3d-standard-8 of the same
-kind (2026-12-15, rustc 1.100.1, gcc 15.2) in one program that links all four: their calls take
+0.2.6 against 0.2.5, 0.2.4 and the package's GFNI build on a c3d-standard-8 of the same kind
+(2026-12-15, rustc 1.100.1, gcc 15.2) in one program that links all four: their calls take
 turns on the same inputs (one key pair, sixteen messages and randomizers, MAYO-C's `randombytes`
 returning them, so that its keys and signatures equal this crate's, which the program checks), and
 the ratio of a cell is the median of its 300 paired calls' ratios, then the median over eight
@@ -738,6 +772,15 @@ AMD EPYC Milan could not. On that AMD EPYC Milan (AVX2 and 256-bit VAES, the sam
 average of about 120) this version takes 0.959 to 1.023 times 0.2.5's time (median 0.988), 0.959
 to 0.968 for the expansion of a public key, whose counters stay in registers now, and on an Apple
 M4 0.986 to 1.003 (median 0.996), signing with an expanded key 0.987 to 0.998 there.
+
+0.3.0 against 0.2.7 and 0.2.6 on a c3d-standard-8 of the same kind (2026-12-18, rustc 1.100.1),
+in the same program with the tree against itself as a fourth side, six rounds: with GFNI key
+generation takes 0.983, 0.983, 0.967 and 0.993 times 0.2.7's time for MAYO_1, MAYO_2, MAYO_3 and
+MAYO_5 and 1.000, 0.994, 0.981 and 0.983 times 0.2.6's, where 0.2.7 took 1.015 to 1.017 times
+0.2.6's for MAYO_1 and MAYO_3 (its products inlined into the loops over the passes and pieces of
+`W`, CHANGELOG), the same with every function aligned to 64 bytes and with `constant-time`, and
+every cell 0.966 to 1.009 times 0.2.7's time, the tree against itself 0.986 to 1.008. The AVX2
+code there takes 0.991 to 1.005 times 0.2.7's time.
 
 ## License
 

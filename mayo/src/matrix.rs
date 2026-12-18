@@ -1065,28 +1065,21 @@ pub(crate) fn sps<const L: usize, const K: usize>(
         .collect();
     let mut bins = zeroed::<[[u64; L]; 16]>(K);
     let bins: &mut [[[u64; L]; 16]; K] = bins.as_mut_slice().try_into().expect("k sets");
-    let gather = |bins: &mut [[[u64; L]; 16]; K], e: &[u64; L], j: usize| {
-        for (set, &b) in bins.iter_mut().zip(&columns[j]) {
-            gf16::add_public(&mut set[usize::from(b)], e);
-        }
-    };
     // PS = P Sᵀ, n × k, row by row
     let mut ps = Vec::with_capacity(n * K);
-    let mut p1_entries = p1.iter();
+    let mut p1_rest = p1;
     for row in 0..v {
-        for j in row..v {
-            gather(bins, p1_entries.next().expect("an entry of P1"), j);
-        }
-        for (j, e) in p2[row * o..][..o].iter().enumerate() {
-            gather(bins, e, v + j);
-        }
+        let (entries, rest) = p1_rest.split_at(v - row);
+        gather_row(bins, entries, &columns[row..v]);
+        p1_rest = rest;
+        gather_row(bins, &p2[row * o..][..o], &columns[v..]);
         sum_bins(bins, &mut ps);
     }
-    let mut p3_entries = p3.iter();
+    let mut p3_rest = p3;
     for row in v..n {
-        for j in row..n {
-            gather(bins, p3_entries.next().expect("an entry of P3"), j);
-        }
+        let (entries, rest) = p3_rest.split_at(n - row);
+        gather_row(bins, entries, &columns[row..]);
+        p3_rest = rest;
         sum_bins(bins, &mut ps);
     }
     // Λ into column 0 of PS: S PS then puts Λ s_i in entry (i, 0) of SPS
@@ -1105,6 +1098,24 @@ pub(crate) fn sps<const L: usize, const K: usize>(
         sum_bins(bins, &mut sps);
     }
     sps
+}
+
+/// Adds each m-vector of `entries` to the bin of each set that its column in `columns` names, the
+/// entries of one row of [`sps`]. Not inlined: inlined into `sps` on i686, its loop kept the
+/// pointer to the column in a register or on the stack depending on the code around it, and since
+/// 0.2.7's allocation of the bins (`zeroed`) it stored and loaded it again for every set, so that
+/// verification of MAYO_3 took 1.06 times 0.2.6's time there, and 1.07 with every function aligned.
+#[inline(never)]
+fn gather_row<const L: usize, const K: usize>(
+    bins: &mut [[[u64; L]; 16]; K],
+    entries: &[[u64; L]],
+    columns: &[[u8; K]],
+) {
+    for (e, col) in entries.iter().zip(columns) {
+        for (set, &b) in bins.iter_mut().zip(col) {
+            gf16::add_public(&mut set[usize::from(b)], e);
+        }
+    }
 }
 
 /// Appends the weighted sum of each set of bins to `out`, which leaves the bins empty but for bin

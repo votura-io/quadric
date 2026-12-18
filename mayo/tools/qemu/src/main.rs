@@ -269,6 +269,9 @@ fn run(
 
 #[entry]
 fn main() -> ! {
+    // the probes of the repository's `tools/sites`, kept in the program that it checks
+    #[cfg(quadric_mayo_probes)]
+    core::hint::black_box(quadric_mayo::probes::keep());
     // SAFETY: the PSRAM holds nothing else (`memory.x`), and this runs once, before any
     // allocation.
     unsafe { (*ALLOCATOR.heap.get()).init(HEAP_START as *mut u8, HEAP_SIZE) };

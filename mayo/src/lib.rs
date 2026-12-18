@@ -197,6 +197,12 @@ mod matrix;
 mod neon;
 mod params;
 mod prng;
+mod secret_bytes;
+// The kernels that side-channel-toolkit's `ct-asmcheck` checks on bare-metal 32-bit Arm and
+// riscv64 (the repository's `tools/sites`), compiled only with `--cfg quadric_mayo_probes`.
+#[cfg(quadric_mayo_probes)]
+#[doc(hidden)]
+pub mod probes;
 mod solve;
 #[cfg(feature = "signature")]
 mod traits;
@@ -209,12 +215,13 @@ use params::with_shape;
 use keccak::Shake256;
 use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::params::LAMBDA_SEED_BYTES;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SK_SEED_BYTES_MAX, triangle};
+pub use crate::secret_bytes::SecretBytes;
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
 /// re-exported so that callers can name its traits and wrappers without depending on it.
 pub use rand_core;
@@ -363,33 +370,43 @@ fn shake256(parts: &[&[u8]], out: &mut [u8]) {
 const STACK_WIPE: usize = 8 * 1024;
 
 /// `seed_pk` and `O` from the secret seed: the first `pk_seed_bytes + O_bytes` bytes of
-/// `SHAKE256(seed_sk)`.
+/// `SHAKE256(seed_sk)`. `O` and its bytes are wiped on drop over their whole allocations by
+/// [`wipe::wipe_vec`] (`memset` where the target has inline assembly), where up to 0.2.7 a
+/// `wipe::Secret` wiped them with zeroize's writes of one byte at a time.
 struct SeedParts {
     pk_seed: [u8; PK_SEED_BYTES],
     /// The bytes of `O` as SHAKE256 gave them, its last nibble included when `(n − o)·o` is odd
     /// (MAYO_2), for the encoding of the expanded secret key.
-    o_bytes: wipe::Secret<Vec<u8>>,
+    o_bytes: Vec<u8>,
     /// `O`, `(n − o) × o` elements row by row, one a byte.
-    o: wipe::Secret<Vec<u8>>,
+    o: Vec<u8>,
+}
+
+impl Drop for SeedParts {
+    fn drop(&mut self) {
+        if wipe::ENABLED {
+            wipe::wipe_vec(&mut self.o_bytes);
+            wipe::wipe_vec(&mut self.o);
+        }
+    }
 }
 
 fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
     let mut h = Shake256::default();
     h.update(seed);
     let mut reader = h.finalize_xof();
-    let mut pk_seed = [0u8; PK_SEED_BYTES];
-    reader.read(&mut pk_seed);
-    let mut o_bytes = wipe::Secret::new(vec![0u8; p.o_bytes()]);
-    reader.read(&mut o_bytes);
-    let mut o = wipe::Secret::new(vec![0u8; p.v() * p.o()]);
-    gf16::decode(&o_bytes, &mut o);
+    // made first and filled in place, so that its drop wipes `O` whatever happens after
+    let mut parts = SeedParts {
+        pk_seed: [0u8; PK_SEED_BYTES],
+        o_bytes: vec![0u8; p.o_bytes()],
+        o: vec![0u8; p.v() * p.o()],
+    };
+    reader.read(&mut parts.pk_seed);
+    reader.read(&mut parts.o_bytes);
+    gf16::decode(&parts.o_bytes, &mut parts.o);
     // the public seed is part of the public key, derived from the secret seed (ctgrind)
-    ctgrind::public(&mut pk_seed);
-    SeedParts {
-        pk_seed,
-        o_bytes,
-        o,
-    }
+    ctgrind::public(&mut parts.pk_seed);
+    parts
 }
 
 /// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`. Where
@@ -452,6 +469,35 @@ fn expand_p1_p2_vecs<const L: usize, const MB: usize>(
     (p1, p2)
 }
 
+/// Keeps the buffer of `bytes` bytes that the caller allocates next in glibc's heap on Linux.
+/// glibc's `malloc` maps a block of `M_MMAP_THRESHOLD` bytes or more afresh, 128 KiB unless the
+/// program set it, and when it frees such a block it raises that threshold to the block's size and
+/// the threshold of trimming the heap to twice that (`mallopt(3)`, "dynamic mmap threshold"). So
+/// the first expansion of a key of MAYO_1, whose `P1 ‖ L` or `P1 ‖ P2` takes 155,200 bytes, mapped
+/// its buffer afresh, and the second took a new one from the heap, each with every page of it
+/// faulted in. One block of `bytes` bytes taken and given back untouched maps no page but the one
+/// of its header and raises both thresholds, so that the buffer comes from the heap from the first
+/// call on, where the space that an earlier call freed serves it. Once for each size above the
+/// largest so far, since the thresholds only rise. Elsewhere it does nothing. Not inlined:
+/// `tools/doit` reads it with the functions of public data (its atomic operation on a size).
+#[inline(never)]
+fn keep_heap(bytes: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        /// The largest size that a block given back raised the thresholds above, glibc's default
+        /// threshold to start with.
+        static KEPT: AtomicUsize = AtomicUsize::new(128 * 1024 - 1);
+        if KEPT.load(Ordering::Relaxed) < bytes && KEPT.fetch_max(bytes, Ordering::Relaxed) < bytes
+        {
+            // `black_box`: the compiler may remove an allocation that nothing uses
+            drop(core::hint::black_box(Vec::<u8>::with_capacity(bytes)));
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let _ = bytes;
+}
+
 /// `P1 ‖ P2` as m-vectors of `L` limbs in one buffer, as an expanded public key holds them
 /// ([`P12`]) and an expanded secret key before `P2` becomes `L` ([`P1Store::Limbs`]): the stream
 /// in one pass, written into the limbs in place where an m-vector is its limbs without padding
@@ -464,6 +510,7 @@ fn expand_p12<const L: usize, const MB: usize>(
     pk_seed: &[u8; PK_SEED_BYTES],
 ) -> Vec<u64> {
     let n = triangle(p.v()) + p.v() * p.o();
+    keep_heap(8 * L * n);
     let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
     if MB == 8 * L {
         let mut p12 = Vec::with_capacity(n * L);
@@ -912,9 +959,9 @@ impl SecretKey {
         })
     }
 
-    /// The compact encoding, the seed, in a buffer wiped on drop.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.seed().to_vec())
+    /// The compact encoding, the seed, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
+        SecretBytes::new(self.seed().to_vec())
     }
 
     /// The secret seed `seed_sk`.
@@ -978,9 +1025,9 @@ impl SecretKey {
             return ExpandedSecretKey {
                 params: *p,
                 seed: self.seed,
-                o_bytes: core::mem::take(&mut *parts.o_bytes),
+                o_bytes: core::mem::take(&mut parts.o_bytes),
                 o_mats: o_matrices(p, &parts.o),
-                o: core::mem::take(&mut *parts.o),
+                o: core::mem::take(&mut parts.o),
                 p1: P1Store::Packed(packed),
                 l: core::mem::take(&mut *l),
             };
@@ -1024,9 +1071,9 @@ impl SecretKey {
         ExpandedSecretKey {
             params: *p,
             seed: self.seed,
-            o_bytes: core::mem::take(&mut *parts.o_bytes),
+            o_bytes: core::mem::take(&mut parts.o_bytes),
             o_mats: o_matrices(p, &parts.o),
-            o: core::mem::take(&mut *parts.o),
+            o: core::mem::take(&mut parts.o),
             p1: P1Store::Limbs {
                 buf: core::mem::take(&mut *buf),
                 p1_len,
@@ -1215,6 +1262,7 @@ impl ExpandedSecretKey {
         // apart where the expansion keeps `P1` packed
         let limbs = || {
             let p1_len = triangle(p.v()) * mvl;
+            keep_heap(8 * (p1_len + p.v() * p.o() * mvl));
             let mut buf = vec![0u64; p1_len + p.v() * p.o() * mvl];
             with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
                 let (p1, l) = buf.split_at_mut(p1_len);
@@ -1250,10 +1298,10 @@ impl ExpandedSecretKey {
         })
     }
 
-    /// The encoding `seed_sk ‖ O ‖ P1 ‖ L`, in a buffer wiped on drop.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+    /// The encoding `seed_sk ‖ O ‖ P1 ‖ L`, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
         let p = &self.params;
-        let mut out = Zeroizing::new(vec![0u8; p.esk_bytes()]);
+        let mut out = SecretBytes::new(vec![0u8; p.esk_bytes()]);
         let (seed, rest) = out.split_at_mut(p.sk_seed_bytes());
         let (o_bytes, rest) = rest.split_at_mut(p.o_bytes());
         let (p1, l) = rest.split_at_mut(p.p1_bytes());

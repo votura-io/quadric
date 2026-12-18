@@ -107,8 +107,11 @@ PUBLIC = [
     (r"<quadric_mayo::Signature(?: as [^>]*)?>::.*", "signatures, public"),
     (r"quadric_mayo::(?:avx2|gfni|matrix|neon)::sps(?:_in|_fixed_in|_in_sha3)?(?:::<[^>]*>)?",
      "S P Sᵀ of verification, on a public key and signature"),
-    (r"quadric_mayo::matrix::sum_bins::<[^>]*>|quadric_mayo::gf16::multiply_bins::<[^>]*>",
-     "the sums of the bins of the portable S P Sᵀ of verification, on public data"),
+    (r"quadric_mayo::matrix::sum_bins::<[^>]*>|quadric_mayo::gf16::multiply_bins::<[^>]*>"
+     r"|quadric_mayo::matrix::gather_row::<[^>]*>",
+     "the bins of the portable S P Sᵀ of verification, gathered and summed, on public data"),
+    (r"quadric_mayo::keep_heap",
+     "glibc's thresholds raised once for each size of a buffer of P1 (the parameter set's sizes)"),
     (r"quadric_mayo::avx2::multabs_public(?:::<[^>]*>)?",
      "the tables of a public signature's elements"),
     (r"quadric_mayo::matrix::compute_rhs_public::<[^>]*>",
@@ -245,9 +248,15 @@ INDIRECT_ALLOWED = [
      "R_X86_64_RELATIVE fills) of the comparison without an early exit, in every build from 0.2.7 "
      "on, its address held in a register"),
     (r"<quadric_mayo::ExpandedSecretKey as "
-     r"(?:core::ops::drop::Drop>::drop|zeroize::Zeroize>::zeroize)",
+     r"(?:core::ops::drop::Drop>::drop|zeroize::Zeroize>::zeroize)"
+     r"|core::ptr::drop_glue::<quadric_mayo::ExpandedSecretKey>",
      "the toolkit's wipe of the buffers (memset from side-channel-toolkit 0.2.3 on, its fill_raw "
-     "before), its address held in a register"),
+     "before, and from 0.2.5 on inlined with the drop into the drop glue), its address held in a "
+     "register"),
+    (r"core::ptr::drop_glue::<quadric_mayo::SeedParts>"
+     r"|<quadric_mayo::SeedParts as core::ops::drop::Drop>::drop",
+     "with LTO, the toolkit's wipe of O and its bytes (memset, from 0.3.0 on), its address held "
+     "in a register"),
     (r"quadric_mayo::p3_of_rows::<[^>]*>|quadric_mayo::avx2::back_substitution_in",
      "with LTO, the memset of the toolkit's wipe (side-channel-toolkit 0.2.3: memset, then an "
      "empty asm block that takes the bytes) at the drops of buffers, its address held in a "

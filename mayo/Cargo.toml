@@ -1,6 +1,6 @@
 [package]
 name = "quadric-mayo"
-version = "0.2.7"
+version = "0.3.0"
 description = "The MAYO signature scheme of the NIST round-3 submission (MAYO_1, MAYO_2, MAYO_3, MAYO_5), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-mayo"
 readme = "README.md"
@@ -36,7 +36,7 @@ rand_core = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
-side-channel-toolkit = { version = "0.2.3", default-features = false, features = ["alloc"] }
+side-channel-toolkit = { version = "0.2.5", default-features = false, features = ["alloc"] }
 # The traits of the `signature` crate 3.0 (`Signer`, `RandomizedSigner`, `Verifier`, `Keypair`,
 # `SignatureEncoding`), with the feature `signature`.
 signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
@@ -64,8 +64,8 @@ constant-time = []
 ctgrind = ["side-channel-toolkit/ctgrind"]
 # The wiping of secrets that happens by itself: on drop (the secret keys and the temporaries of
 # key generation, expansion and signing), on the stack after key generation, expansion and
-# signing, and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the `Zeroizing`
-# buffers that the API returns wipe either way.
+# signing, and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the encodings of
+# secret keys that the API returns (`SecretBytes`) wipe either way.
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
 # Off by default. The traits of the `signature` crate 3.0 for the keys and signatures, re-exported
 # as `quadric_mayo::signature`.
@@ -105,7 +105,11 @@ required-features = ["signature"]
 # products, and AES-128-CTR on AES-NI) on any.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_mayo_backend, values("portable", "aesni", "neon", "avx2", "sse2"))']
+check-cfg = [
+    'cfg(quadric_mayo_backend, values("portable", "aesni", "neon", "avx2", "sse2"))',
+    # the probes of the repository's `tools/sites` (`src/probes.rs`)
+    'cfg(quadric_mayo_probes)',
+]
 
 [package.metadata.docs.rs]
 features = ["signature"]

@@ -95,26 +95,28 @@ instantiated in it), those of the driver that the crate's code inlines into, and
 `side-channel-toolkit` and `zeroize`, which handle secrets for it, and of `shake`, `keccak` and
 `sponge-cursor`, which hash the secret seed on AArch64 (with the SHA-3 instructions where the target
 or the processor has them). Functions that hold public data only are left out by name, each with its
-reason (`PUBLIC` in the script): verification (its sums of bins included), public keys and
-signatures (the encoding of the public key from `P3` included), the expansion of `P1` and `P2` from
-the public seed (whole, and a piece at a time by key generation's reader of their rows of MAYO_1 and
-MAYO_2, `StreamRows`, whose methods are not inlined into the products, and the rows of a pass of
-`W`, `matrix::w_pass_rows`, these functions kept out of line so that no function on secrets holds
-them), `t` and `Λ` from the hash of the message and the salt, AES-128-CTR (whose keys and IVs are
-public, and the `aes` crate's key schedule, which it instantiates in core's `try_map`), CPUID and
-the features of AArch64, and the driver's `main`, which reads its arguments and prints what `run`
-returns (`run`, never inlined, holds the operations). Every pattern matches a whole name, each
-alternative from its start to its end. Each build must read the functions that compute on secrets,
-each instance by its name (`REQUIRED`, `A64_REQUIRED_ALL`, `A64_REQUIRED`): signing for the four
-parameter sets, key generation, the expansion of a secret key, the portable products, right-hand
-side and linear system, the Keccak permutation, on x86-64 the GFNI and AVX2 products (those of key
-generation and of the expansion where a build for a CPU without GFNI keeps them), the AVX2 sums of
-the linear system, echelon form and solution, and on AArch64 the NEON products (with `EOR3`, and on
-Linux with two `EOR` too), echelon form and back substitution, as far as each is a function of its
-own in the build. With LTO the portable products, the right-hand side, the linear system's blocks
-and the columns of `O` are inlined into signing and key generation (`LTO_INLINED`), which the audit
-reads with them. On x86 (x86-64 and i686) SHAKE256 runs on the crate's own Keccak: the `shake` and
-`keccak` crates are not in those builds, so no secret reaches them there.
+reason (`PUBLIC` in the script): verification (its gathers and sums of bins included), public keys
+and signatures (the encoding of the public key from `P3` included), the expansion of `P1` and `P2`
+from the public seed (whole, and a piece at a time by key generation's reader of their rows of
+MAYO_1 and MAYO_2, `StreamRows`, whose methods are not inlined into the products, and the rows of a
+pass of `W`, `matrix::w_pass_rows`, these functions kept out of line so that no function on secrets
+holds them), glibc's thresholds raised once for each size of those buffers (`keep_heap`, out of
+line, its atomic operation on a size), `t` and `Λ` from the hash of the message and the salt,
+AES-128-CTR (whose keys and IVs are public, and the `aes` crate's key schedule, which it
+instantiates in core's `try_map`), CPUID and the features of AArch64, and the driver's `main`, which
+reads its arguments and prints what `run` returns (`run`, never inlined, holds the operations).
+Every pattern matches a whole name, each alternative from its start to its end. Each build must read
+the functions that compute on secrets, each instance by its name (`REQUIRED`, `A64_REQUIRED_ALL`,
+`A64_REQUIRED`): signing for the four parameter sets, key generation, the expansion of a secret key,
+the portable products, right-hand side and linear system, the Keccak permutation, on x86-64 the GFNI
+and AVX2 products (those of key generation and of the expansion where a build for a CPU without GFNI
+keeps them), the AVX2 sums of the linear system, echelon form and solution, and on AArch64 the NEON
+products (with `EOR3`, and on Linux with two `EOR` too), echelon form and back substitution, as far
+as each is a function of its own in the build. With LTO the portable products, the right-hand side,
+the linear system's blocks and the columns of `O` are inlined into signing and key generation
+(`LTO_INLINED`), which the audit reads with them. On x86 (x86-64 and i686) SHAKE256 runs on the
+crate's own Keccak: the `shake` and `keccak` crates are not in those builds, so no secret reaches
+them there.
 
 ## What it allows that the lists do not name
 

@@ -100,3 +100,11 @@ fn mayo_3() {
 fn mayo_5() {
     run(Params::MAYO_5, include_str!("kat/MAYO_5.kat"), "MAYO-5");
 }
+
+/// The probes of the repository's `tools/sites` (`--cfg quadric_mayo_probes`), kept in this test's
+/// program, which the tool checks on riscv64.
+#[cfg(quadric_mayo_probes)]
+#[test]
+fn probes_are_linked() {
+    core::hint::black_box(quadric_mayo::probes::keep());
+}

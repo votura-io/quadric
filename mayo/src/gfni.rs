@@ -1002,7 +1002,11 @@ enum PsP1 {}
 enum PsP3 {}
 
 /// `acc[(r − r0)·o + j] += Σ_{c ≥ r} P1[r][c] O[c][j]` (`P1_times_O`) for rows `r0..r1` of `P1`,
-/// whose entries `p1` holds.
+/// whose entries `p1` holds. Not inlined into [`p3_upper_in`], as the AVX2 backend's: inlined, its
+/// inner loop reloaded its bound and the mask of the last limb from the stack, the registers taken
+/// by the loops over the passes and pieces (MAYO_3: 83 instructions an iteration against 0.2.6's
+/// 79, under Intel's SDE).
+#[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 fn p1_times_o<const L: usize, const ZP: usize, const OP: usize>(
     p: &Params,
@@ -1079,6 +1083,22 @@ fn t_times_w<const L: usize, const ZP: usize, const NP: usize, const ADD: bool>(
             flush::<L, ZP, NP, ADD>(&t, acc.as_mut_ptr().add(c), o, outs);
         }
     }
+}
+
+/// `acc (+)= Oᵀ W` of key generation (`Ot_times_P1O_P2`, [`t_times_w`]) for rows `b0..b1` of `W`.
+/// Not inlined into [`p3_upper_in`], as [`p1_times_o`], where signing keeps [`t_times_w`] inlined.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+fn ot_times_w<const L: usize, const ZP: usize, const OP: usize, const ADD: bool>(
+    p: &Params,
+    w: &[[u64; L]],
+    b0: usize,
+    b1: usize,
+    bo: &[[u64; OP]],
+    od: usize,
+    acc: &mut [[u64; L]],
+) {
+    t_times_w::<L, ZP, OP, ADD>(p, w, b0, b1, bo, od, acc);
 }
 
 /// `L = (P1 + P1ᵀ) O + P2` in place of `P2` (`P1P1t_times_O`): row `r` takes `P1[c][r]` down
@@ -2398,9 +2418,9 @@ fn p3_upper_in<const L: usize, const ZP: usize, const OP: usize>(
         }
         // the first pass stores the sums, the others add to them
         if b0 == 0 {
-            t_times_w::<L, ZP, OP, false>(p, w, b0, b1, &bo, od, &mut full);
+            ot_times_w::<L, ZP, OP, false>(p, w, b0, b1, &bo, od, &mut full);
         } else {
-            t_times_w::<L, ZP, OP, true>(p, w, b0, b1, &bo, od, &mut full);
+            ot_times_w::<L, ZP, OP, true>(p, w, b0, b1, &bo, od, &mut full);
         }
         b0 = b1;
     }

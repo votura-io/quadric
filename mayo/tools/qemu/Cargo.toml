@@ -29,3 +29,9 @@ sha2 = { version = "0.10", default-features = false }
 [features]
 constant-time = ["quadric-mayo/constant-time"]
 zeroize = ["quadric-mayo/zeroize"]
+
+# The probes of the repository's `tools/sites` (`--cfg quadric_mayo_probes`), which the program
+# keeps when built with the cfg.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(quadric_mayo_probes)']

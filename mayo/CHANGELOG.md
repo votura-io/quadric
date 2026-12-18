@@ -3,6 +3,118 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- `SecretKey::to_bytes` and `ExpandedSecretKey::to_bytes` return `SecretBytes`, a type of this
+  crate, instead of zeroize's `Zeroizing<Vec<u8>>`, so this version is 0.3.0. `SecretBytes` holds
+  the same bytes and wipes them over their whole allocation when it is dropped, whatever the
+  features, by side-channel-toolkit's `wipe` (`memset` and an optimization barrier where the target
+  has inline assembly, volatile writes of eight bytes elsewhere), where `Zeroizing` wrote them one
+  byte at a time: dropping the 842,739 bytes of an expanded secret key of MAYO_5 takes 16.5 to 17.1
+  µs, where it took 136.5 to 137.7 µs (the wipe and the release of the allocation, medians of 41
+  rounds in each of three runs on an AMD EPYC Milan, side-channel-toolkit 0.2.3 against zeroize
+  1.9.2, 2026-12-17). It reads as a slice of bytes and changes in place (`Deref<Target = [u8]>`,
+  `DerefMut`, `AsRef<[u8]>`, `AsMut<[u8]>`), clones, implements `Zeroize` and `ZeroizeOnDrop`, and
+  shows its length alone in `Debug`. Code that passed the result where a `&[u8]` goes, indexed it or
+  called `to_vec` compiles as before, code that compared two of them with `==` compares their slices
+  (`*a == *b`, which stops at the first difference, as before), and code that took the `Vec` out of
+  the `Zeroizing` copies the bytes with `to_vec`. The encodings are the same bytes.
+
+### Added
+
+- CI's job `sites` (the repository's `tools/sites`) checks the code of bare-metal 32-bit Arm and
+  riscv64 on every push: the programs of the job `qemu`, built again with line tables, must have
+  their conditional branches, `IT` blocks, divisions, long multiplications, indexed loads and
+  stores, jumps and calls through a register and calls of the runtime's arithmetic on the source
+  lines of `tools/sites/sites.json`, which hold a reading of each by line and class (988, each with
+  its reason: loops, bounds, lengths, sizes, parameters, public values, the declassified rank test
+  and the results that comparisons return, rustc 1.100.1), and `src/probes.rs`, compiled only with
+  `--cfg quadric_mayo_probes` (declared in `check-cfg`), gives side-channel-toolkit's `ct-asmcheck`
+  ten kernels on secrets, which must show no branch, address or division on a secret, and three
+  leaks planted on purpose, which must each show one, in every build. Undoing `gf16::opaque_other`
+  in `y − A r` makes the check fail on `thumbv6m-none-eabi` (a call of `__aeabi_lmul` on the secret
+  bits). No build without the cfg changes.
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.5 (0.2.3 before). Of what this crate uses, only its
+  `wipe` compiles to other code: `wipe` is inlined into its callers, so that a wipe of a length
+  known at compile time becomes a few stores, and `wipe_stack` writes the stack with a block of
+  assembly of its own and calls nothing (one `rep stosb` on x86 and x86-64, pairs of words on
+  AArch64, words and single bytes on 32-bit Arm and RISC-V), where in 0.2.3 and 0.2.4 the fill that
+  it called left a frame of saved registers below the area on AArch64. `ctgrind` and `dit` compile
+  as before. The inlined wipes move code between functions: the drop of `ExpandedSecretKey` calls
+  `memset` from its drop glue now (four calls through a register that holds the GOT slot of
+  `memset`, which `tools/doit` admits there as it admitted them in the drop itself), the counts of
+  such calls moved in the functions that the audit already admits, and 8 lines of
+  `tools/sites/sites.json` came new or with other counts, each read and given its reason (988 lines
+  by class). CI's job `sites` takes `ct-asmcheck` from side-channel-toolkit 0.2.5, which finds the
+  probes of this crate clean and the planted leaks on every target. The tests and the known answers
+  (also on rustc 1.95 and on i686), the known answers under QEMU (the three boards, riscv64 and
+  32-bit Arm Linux), ctgrind under Memcheck on x86-64 and arm64, and the stack test on x86-64,
+  AArch64 Linux and macOS pass with it (2026-12-18).
+
+- Key generation with GFNI and AVX-512 calls the products of each pass, `P1 O` and `Oᵀ W`, as
+  functions of their own (`gfni::p1_times_o`, `gfni::ot_times_w`), as the AVX2 backend has since
+  0.2.7. Inlined into 0.2.7's loops over passes and pieces, the inner loop of `P1 O` reloaded its
+  bound and the mask of the last limb from the stack in every iteration: 83 instructions an
+  iteration where 0.2.6's took 79, 8,716 more a key generation of MAYO_3 and 2,954 of MAYO_1
+  (Intel's SDE 10.13.1 as a Sapphire Rapids, 2026-12-18), so that 0.2.7's key generation of MAYO_1
+  and MAYO_3 took 1.015 to 1.017 times 0.2.6's time on an AMD EPYC 9B14. Now MAYO_3's products
+  execute 0.2.6's instructions within 0.2 %, and MAYO_1's 1.8 % more, from its nine pieces. On a
+  Google Cloud c3d-standard-8 (AMD EPYC 9B14, 2026-12-18, rustc 1.100.1, glibc's thresholds raised,
+  one program that alternates the versions call by call, six rounds) key generation takes 0.983,
+  0.983, 0.967 and 0.993 times 0.2.7's time for MAYO_1, MAYO_2, MAYO_3 and MAYO_5, and 1.000, 0.994,
+  0.981 and 0.983 times 0.2.6's (with every function aligned to 64 bytes 1.000, 0.993, 0.983 and
+  0.982, with `constant-time` 1.001, 0.996, 0.981 and 0.985), every cell with GFNI 0.966 to 1.009
+  times 0.2.7's time, against 0.986 to 1.008 for the tree against itself.
+- `O` and its bytes, which key generation, `SecretKey::public_key` and signing with a compact key
+  derive from the secret seed, are wiped over their whole allocations by side-channel-toolkit's
+  `wipe_vec` (`memset`), where a `wipe::Secret` wiped them with zeroize's writes of one byte at a
+  time: their drop takes 129, 178, 195 and 294 ns for MAYO_1, MAYO_2, MAYO_3 and MAYO_5 (960 to
+  2,556 bytes and their release, medians on an AMD EPYC Milan, 2026-12-18), where it took 328, 454,
+  508 and 785 ns, and key generation takes 0.984 to 0.993 times 0.2.7's time on an Apple M4 with
+  every function aligned to 64 bytes.
+- Verification on processors without AVX2 and on i686, whose `S P Sᵀ` is the portable one, gathers
+  each row of `P` into the bins in a function of its own (`matrix::gather_row`). 0.2.7 allocated the
+  bins through `matrix::zeroed` instead of `vec!` (for the audit), and inlined into `sps` the gather
+  then kept the pointer to the row's column on the stack on i686, a store and a load for each set:
+  34,658 more instructions a verification of MAYO_3 (Callgrind) and 1.059 times 0.2.6's time, 1.072
+  with every function aligned to 64 bytes, so not a matter of the code's placement. On an AMD EPYC
+  Milan (2026-12-18, rustc 1.100.1, glibc's thresholds raised, one program that alternates the
+  versions call by call, six rounds) verification with an expanded key on i686 takes 0.953, 0.894,
+  0.890 and 0.875 times 0.2.7's time for MAYO_1, MAYO_2, MAYO_3 and MAYO_5 (with every function
+  aligned 0.966, 0.879, 0.896 and 0.870) and 0.948, 0.870, 0.944 and 0.891 times 0.2.6's, with a
+  compact key 0.929 to 0.970 times 0.2.7's, and on x86-64 with SSE2 alone
+  (`--cfg quadric_mayo_backend="sse2"`) 0.902, 0.948, 0.973 and 0.981 times 0.2.7's, where the tree
+  against itself gives 0.974 to 1.006 in these cells. Masking each nibble below 16, so that its
+  bound needs no test, made MAYO_3 and MAYO_5 faster still but MAYO_1 6 to 14 % slower on i686, and
+  was left out.
+- On Linux with glibc an expansion of a key (`SecretKey::expand`, `PublicKey::expand`,
+  `ExpandedSecretKey::from_bytes`) takes its buffer of `P1 ‖ L` or `P1 ‖ P2` from the heap from the
+  first call on: before it allocates the buffer, it takes and gives back an untouched block of that
+  size, once for each size, which raises glibc's thresholds of `mmap` and of trimming above it
+  (`mallopt(3)`, the dynamic threshold), as quadric-mqom's signing does. 0.2.7 mapped the 155,200
+  bytes of MAYO_1's buffer afresh in the first call, and the second call took them from a heap grown
+  after the threshold rose, the pages faulted in twice. With glibc's defaults, after a key
+  generation in a fresh process, the first expansion of a secret key of MAYO_1 takes 128 µs and the
+  second 60 µs (0.2.7: 171 and 112, 0.2.6: 77 and 57, from the heap that its larger key generation
+  left), the first expansion of its public key 82 µs and the second 11 µs (0.2.7: 113 and 66), and
+  without a key generation before, the first expansion of a secret key decoded from its bytes 191 µs
+  and the second 55 µs (0.2.7: 196 and 139) (medians of ten rounds of fresh processes on an AMD EPYC
+  Milan under a load average of about 100, 2026-12-18, where an earlier run of ten rounds, with the
+  block taken at every call, gave 114 and 44 µs against 0.2.7's 142 and 100). The page faults move
+  to the first signing with the expanded key, which finds the heap that the key generation left
+  taken (132 µs and 24 faults, 0.2.7: 113 and 13), and a key generation, an expansion and a signing
+  with the expanded key take 363 µs together, against 381 for 0.2.7 and 382 for 0.2.6. The steady
+  state, MAYO_2 (whose buffer is below 128 KiB), MAYO_3 and MAYO_5 with AVX2 (whose `P1` stays
+  packed and `L` apart) and glibc's raised thresholds do not change, and MAYO_3 and MAYO_5 with the
+  products of AArch64 and the portable ones take their buffers this way too (not measured). The
+  program's other allocations between 128 KiB and that size then come from the heap as well, as
+  after any free of such a mapped block.
+
 ## [0.2.7] - 2026-12-17
 
 ### Added
