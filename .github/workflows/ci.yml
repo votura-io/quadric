@@ -643,6 +643,43 @@ jobs:
             uov-aarch64) python3 uov/tools/doit/doit.py --aarch64 ;;
           esac
 
+  # The targets without an instruction audit, bare-metal 32-bit Arm and riscv64 (tools/sites): the
+  # programs of the job `qemu` built again with line tables, whose conditional branches, `IT`
+  # blocks, divisions, long multiplications, loads and stores at an index in a register and calls of
+  # the runtime's arithmetic must come from the source lines recorded and read in
+  # `<crate>/tools/sites/sites.json`, and the crate's probes (`src/probes.rs`), which
+  # side-channel-toolkit's `ct-asmcheck` checks for branches, addresses and divisions on secrets.
+  # With the rustc of the records, pinned, and every week also with the latest stable rustc after
+  # `cargo update`, without blocking: a failure there is a change in the compiler to read.
+  sites:
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.toolchain == 'stable' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [mayo, mqom, qruov, uov]
+        target: [thumbv6m-none-eabi, thumbv7m-none-eabi, thumbv7em-none-eabihf, riscv64gc-unknown-linux-musl]
+        toolchain: ${{ github.event_name == 'schedule' && fromJSON('["1.100.1", "stable"]') || fromJSON('["1.100.1"]') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          targets: ${{ matrix.target }}
+          components: llvm-tools
+      - name: addr2line (the crate's, which reads the inlined calls of 32-bit Arm and RISC-V) and ct-asmcheck
+        run: |
+          cargo install addr2line --version 0.27.1 --features bin --locked --root "$RUNNER_TEMP/tools"
+          cargo install side-channel-toolkit --version 0.2.5 --features asmcheck --bin ct-asmcheck --locked --root "$RUNNER_TEMP/tools"
+      - name: cargo update
+        if: matrix.toolchain == 'stable'
+        run: cargo update
+      - name: sites and probes (${{ matrix.crate }}, ${{ matrix.target }})
+        run: |
+          python3 tools/sites/sites.py ${{ matrix.crate }} --targets ${{ matrix.target }} \
+            --toolchain ${{ matrix.toolchain }} --probes \
+            --addr2line "$RUNNER_TEMP/tools/bin/addr2line" --asmcheck "$RUNNER_TEMP/tools/bin/ct-asmcheck"
+
   # The paths of AVX-512 with GFNI and VAES, which the runners need not have, under Intel's
   # Software Development Emulator 10.13.1 as a Sapphire Rapids (`-spr`), and for quadric-mqom also
   # as an Alder Lake (`-adl`: GFNI and VAES on 256-bit registers) in both memory modes. On pushes
