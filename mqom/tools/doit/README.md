@@ -111,7 +111,9 @@ C library must be one that `policy.json` allows (copies and fills, the allocator
 `bcmp` from the comparison of public keys only), and every call that leaves the program is pinned in
 `doit.lock.json` by its callee, its caller and the number of its sites (`CALL bcmp <...>::eq`), so
 that a new one, a comparison of secrets by `bcmp` among them, is a finding until a reviewer accepts
-it with `--bless`.
+it with `--bless`. The copies of a function that share its name (one a codegen unit, the findings
+give the later ones their address) are pinned under the name, their sites summed, since their
+addresses move with the program's layout, which differs between machines.
 
 Every instruction of those functions must be on Intel's list (under any of objdump's names for it,
 string instructions by their size: the list names instructions as Intel's XED does, where `MOVSD`

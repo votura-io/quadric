@@ -1198,7 +1198,7 @@ def audit_build(policy, listed, target, cpu, features, mode, keep=None, variant=
         n_ins = sum(len(funcs[f][0]) for f in audited)
         return {
             "build": name, "functions": len(audited), "instructions": n_ins,
-            "findings": findings, "counts": counts, "seconds": time.time() - t0,
+            "findings": findings, "counts": by_name(counts), "seconds": time.time() - t0,
             "outside": outside, "audited": sorted(audited), "used": used,
         }
     finally:
@@ -1556,11 +1556,24 @@ def a64_audit_build(policy, dit, target, mode, kind, keep=None):
                 counts[f"CALL {c} {f}"] = n
         return {
             "build": name, "functions": len(audited), "instructions": n_ins,
-            "findings": findings, "counts": counts, "seconds": time.time() - t0,
+            "findings": findings, "counts": by_name(counts), "seconds": time.time() - t0,
             "outside": [], "audited": sorted(audited_names), "used": used, "tables": n_tables,
         }
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def by_name(counts):
+    """`counts` with the copies of a function that share its name under the name, their counts
+    summed. The second and later copies (one a codegen unit) are named with their address, which
+    moves with the program's layout, and the layout differs between machines: in CI's builds the
+    copies of the drop glue that calls `memset` since side-channel-toolkit 0.2.5 sat 0x60 to 0xe0
+    bytes below ours, the same shift for every copy of a build."""
+    out = {}
+    for key, n in counts.items():
+        key = re.sub(r" @[0-9a-f]+$", "", key)
+        out[key] = out.get(key, 0) + n
+    return out
 
 
 def compare_lock(lock, r):

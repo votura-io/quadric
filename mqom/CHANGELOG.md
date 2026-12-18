@@ -53,7 +53,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   length of the big tree's height in the test of the public challenge (`BSR`) is now in
   `ggm::BigTree::is_valid_challenge`, without a line, admitted there as `tools/doit/policy.json`
   admits it elsewhere, and 36 lines of `tools/sites/sites.json` came new or with other counts, each
-  read and given its reason (2,733 lines by class). CI's job `sites` takes `ct-asmcheck` from
+  read and given its reason (2,733 lines by class). Drop glue now calls `memset` itself, in several
+  copies of one name in a build, which `tools/doit` told apart by their addresses, and those differ
+  between machines (in CI's builds they sat 0x60 to 0xe0 bytes below ours): the audit now pins the
+  copies of a name together, their sites summed. CI's job `sites` takes `ct-asmcheck` from
   side-channel-toolkit 0.2.5, which finds the probes of this crate clean and the planted leaks on
   every target. The tests and the known answers (also on rustc 1.95 and on i686), the known answers
   under QEMU (the three boards, riscv64 and 32-bit Arm Linux), ctgrind under Memcheck on x86-64 and
