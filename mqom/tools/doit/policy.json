@@ -319,9 +319,9 @@
         "mq.rs:expand_as",
         "mq.rs:keygen_masks",
         "mq.rs:public_values",
+        "mq.rs:public_values_gf16",
         "mq.rs:public_values_masked",
         "mq.rs:read",
-        "mq.rs:row_planes",
         "piop.rs:compute_alpha",
         "piop.rs:equations_per_pass",
         "rijndael.rs:each_group",
@@ -358,7 +358,7 @@
       ]
     },
     {
-      "reason": "The bit lengths of public indexes and parameters: the height of the big tree (params::big_tree_height), the nodes and walks of the trees (ggm::changed_bit, ggm::BigTree::walk_known and derive_piece), the window of the commitments (blc::Window::new). The grinding on the bitsliced cipher has its own exception below. Since the repository's lock takes side-channel-toolkit 0.2.3, the builds with fat LTO inline the height of the big tree (`usize::BITS - (leaves - 1).leading_zeros()` of leaves = tau * N, BigTree::shape) into the test of the challenge, blc::is_valid_challenge, where the frame of ggm.rs that it comes through has no line.",
+      "reason": "The bit lengths of public indexes and parameters: the height of the big tree (params::big_tree_height), the nodes and walks of the trees (ggm::changed_bit, ggm::BigTree::walk_known and derive_piece), the window of the commitments (blc::Window::new). The grinding on the bitsliced cipher has its own exception below. Since the repository's lock takes side-channel-toolkit 0.2.3, the builds with fat LTO inline the height of the big tree (`usize::BITS - (leaves - 1).leading_zeros()` of leaves = tau * N, BigTree::shape) into the test of the challenge, blc::is_valid_challenge, where the frame of ggm.rs that it comes through has no line. Since it takes side-channel-toolkit 0.2.5, whose wipe is inlined, every x86 build has it without a line in ggm::BigTree::is_valid_challenge, the shape of the challenge's tree (the challenge, public: the verifier derives it from the signature).",
       "mnemonics": [
         "LZCNT",
         "BSR",
@@ -373,12 +373,13 @@
         "blc.rs:is_valid_challenge"
       ],
       "unattributed": [
+        "<quadric_mqom::ggm::BigTree>::is_valid_challenge",
         "<quadric_mqom::ggm::BigTree>::derive_piece::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>",
         "<quadric_mqom::ggm::BigTree>::walk_known::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}>"
       ]
     },
     {
-      "reason": "Masks of public lengths, bounds and indexes: of slices, chunks and steps, of the sort of the hidden leaves (the challenge), of the challenge's and the grinding's bits (public), and the program's own sizes. Since 0.1.7 also the counter of the rounds of the bitsliced cipher (rounds_of_width, inlined into sse2::encrypt_states), in general registers while the state is in vector registers.",
+      "reason": "Masks of public lengths, bounds and indexes: of slices, chunks and steps, of the sort of the hidden leaves (the challenge), of the challenge's and the grinding's bits (public), and the program's own sizes. Since 0.1.7 also the counter of the rounds of the bitsliced cipher (rounds_of_width, inlined into sse2::encrypt_states), in general registers while the state is in vector registers. Since 0.2.0 the counts of the chunks of the low-memory mode's key generation over GF(16) (a length divided by 16 or 32 in KeygenX::accumulate, the iterators over the chunks of 32 bytes of double_masks inlined into public_values).",
       "mnemonics": [
         "BZHI",
         "BEXTR"
@@ -389,6 +390,8 @@
         "blc.rs:place_half",
         "ggm.rs:sensitive_nodes",
         "lib.rs:challenge_of",
+        "mq.rs:accumulate",
+        "mq.rs:double_masks",
         "mq.rs:expand_as",
         "mq.rs:packed",
         "mq.rs:rows_in",
@@ -398,6 +401,19 @@
         "mqom_doit_driver::run",
         "quadric_mqom::mq::gfni_low::transposed::<1>",
         "quadric_mqom::mq::gfni_low::transposed::<2>"
+      ]
+    },
+    {
+      "reason": "The masks of public lengths in KeygenX::accumulate of the low-memory mode's key generation (the counts of its chunks of 16 or 32 bytes, a length masked to 59 or 60 bits by BZHI before the bound of the loop, in the builds with BMI2), which the line tables give to the closures that slice the planes and load the sums, a line of barrier::opaque among them: the sums and the masks are in vector registers and in other general registers, which no BZHI takes. Admitted in that function alone.",
+      "mnemonics": [
+        "BZHI"
+      ],
+      "sites": [
+        "barrier.rs:opaque",
+        "mq.rs:accumulate_avx2"
+      ],
+      "symbols": [
+        "<quadric_mqom::mq::KeygenX>::accumulate"
       ]
     },
     {
@@ -971,7 +987,6 @@
           "blc.rs:walk_leaves",
           "mq.rs:encrypt_counters",
           "mq.rs:read",
-          "mq.rs:row_planes",
           "piop.rs:compute_alpha",
           "piop.rs:equations_per_pass",
           "piop.rs:recompute_alpha0",

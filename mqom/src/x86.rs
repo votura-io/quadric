@@ -105,10 +105,8 @@ pub(crate) mod v128 {
         /// `¬a ∧ b` (`PANDN`), as `_mm_andnot_si128`.
         andnot: "pandn", "vpandn";
         /// The low bytes of `a` and `b` interleaved (`PUNPCKLBW`).
-        #[cfg(not(quadric_mqom_memory = "low"))]
         unpacklo_epi8: "punpcklbw", "vpunpcklbw";
         /// The high bytes of `a` and `b` interleaved (`PUNPCKHBW`).
-        #[cfg(not(quadric_mqom_memory = "low"))]
         unpackhi_epi8: "punpckhbw", "vpunpckhbw";
         /// The low 32-bit words of `a` and `b` interleaved (`PUNPCKLDQ`).
         unpacklo_epi32: "punpckldq", "vpunpckldq";
@@ -252,6 +250,10 @@ pub(crate) mod v256 {
         /// `a ∧ b` (`VPAND`).
         #[cfg(quadric_mqom_memory = "low")]
         and: "vpand";
+        /// The bytes of `a` at the indices of the bytes of `b`, within each 128-bit lane
+        /// (`VPSHUFB`), as `_mm256_shuffle_epi8(a, b)`.
+        #[cfg(quadric_mqom_memory = "low")]
+        shuffle_epi8: "vpshufb";
     }
 
     /// `a ∧ [p]`, the thirty-two bytes at `p` (`VPAND` with a memory operand): the AND of a
@@ -268,6 +270,45 @@ pub(crate) mod v256 {
                 "vpand {r}, {a}, ymmword ptr [{p}]",
                 r = lateout(ymm_reg) r,
                 a = in(ymm_reg) a,
+                p = in(reg) p.as_ptr(),
+                options(pure, readonly, nostack, preserves_flags),
+            );
+        }
+        r
+    }
+
+    /// `a` shifted right by `N` bytes (`VPSRLDQ`), which LLVM may otherwise take as `VUNPCKHPD`
+    /// (for eight bytes).
+    #[cfg(quadric_mqom_memory = "low")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn srli_si128<const N: i32>(a: __m128i) -> __m128i {
+        let r: __m128i;
+        // SAFETY: one instruction of AVX (this function's) on registers.
+        unsafe {
+            asm!(
+                "vpsrldq {r}, {a}, {n}",
+                r = lateout(xmm_reg) r,
+                a = in(xmm_reg) a,
+                n = const N,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        r
+    }
+
+    /// The sixteen bytes at `p` (`VMOVDQU`), which LLVM may otherwise load by `VMOVUPD`.
+    #[cfg(quadric_mqom_memory = "low")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(crate) fn loadu128(p: &[u8; 16]) -> __m128i {
+        let r: __m128i;
+        // SAFETY: sixteen readable bytes at `p` (no alignment needed), one instruction of AVX (this
+        // function's).
+        unsafe {
+            asm!(
+                "vmovdqu {r}, xmmword ptr [{p}]",
+                r = lateout(xmm_reg) r,
                 p = in(reg) p.as_ptr(),
                 options(pure, readonly, nostack, preserves_flags),
             );
@@ -314,7 +355,6 @@ pub(crate) mod v256 {
 
     /// The low 32-bit word of `a` (`VMOVD`), which LLVM may otherwise take as `VEXTRACTPS` or,
     /// for 16 bits of it, `VMOVW`.
-    #[cfg(not(quadric_mqom_memory = "low"))]
     #[target_feature(enable = "avx2")]
     #[inline]
     pub(crate) fn cvtsi128_si32(a: __m128i) -> u32 {
@@ -409,7 +449,6 @@ mod tests {
                 let (ul64, uh64) = (_mm_unpacklo_epi64(a, b), _mm_unpackhi_epi64(a, b));
                 assert_eq!(words(v128::unpacklo_epi64(a, b)), words(ul64));
                 assert_eq!(words(v128::unpackhi_epi64(a, b)), words(uh64));
-                #[cfg(not(quadric_mqom_memory = "low"))]
                 {
                     use core::arch::x86_64::{_mm_unpackhi_epi8, _mm_unpacklo_epi8};
                     let (ul8, uh8) = (_mm_unpacklo_epi8(a, b), _mm_unpackhi_epi8(a, b));
@@ -450,11 +489,30 @@ mod tests {
             let (lo, hi) = (_mm_set_epi64x(p, q), _mm_set_epi64x(r, s));
             let joined = _mm256_set_m128i(hi, lo);
             assert_eq!(words256(v256::set_m128i(hi, lo)), words256(joined));
-            #[cfg(not(quadric_mqom_memory = "low"))]
             {
                 use core::arch::x86_64::_mm_cvtsi128_si32;
                 assert_eq!(words(v256::xor128(lo, hi)), words(_mm_xor_si128(lo, hi)));
                 assert_eq!(v256::cvtsi128_si32(lo), _mm_cvtsi128_si32(lo) as u32);
+            }
+            #[cfg(quadric_mqom_memory = "low")]
+            {
+                use core::arch::x86_64::{_mm_srli_si128, _mm256_shuffle_epi8};
+                // indices with the top bit set give zero
+                let idx = _mm256_set_epi64x(q ^ r, s, p, r ^ 0x0f0f);
+                let shuffled = _mm256_shuffle_epi8(a, idx);
+                assert_eq!(words256(v256::shuffle_epi8(a, idx)), words256(shuffled));
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&p.to_le_bytes());
+                bytes[8..].copy_from_slice(&q.to_le_bytes());
+                assert_eq!(words(v256::loadu128(&bytes)), words(_mm_set_epi64x(q, p)));
+                assert_eq!(
+                    words(v256::srli_si128::<8>(lo)),
+                    words(_mm_srli_si128::<8>(lo))
+                );
+                assert_eq!(
+                    words(v256::srli_si128::<1>(hi)),
+                    words(_mm_srli_si128::<1>(hi))
+                );
             }
         }
     }

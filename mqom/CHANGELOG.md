@@ -3,6 +3,123 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- `SecretKey::to_bytes` returns `SecretBytes`, a type of this crate, instead of zeroize's
+  `Zeroizing<Vec<u8>>`, so this version is 0.2.0. `SecretBytes` holds the same bytes and wipes them
+  over their whole allocation when it is dropped, whatever the features, by side-channel-toolkit's
+  `wipe` (`memset` and an optimization barrier where the target has inline assembly, volatile writes
+  of eight bytes elsewhere), where `Zeroizing` wrote them one byte at a time: the largest encoding
+  of a secret key has 192 bytes (MQOM3-L5-gf16-fast-ot), whose drop is too short to time on an AMD
+  EPYC Milan either way (2026-12-17). It reads as a slice of bytes and changes in place
+  (`Deref<Target = [u8]>`, `DerefMut`, `AsRef<[u8]>`, `AsMut<[u8]>`), clones, implements `Zeroize`
+  and `ZeroizeOnDrop`, and shows its length alone in `Debug`. Code that passed the result where a
+  `&[u8]` goes, indexed it or called `to_vec` compiles as before, code that compared two of them
+  with `==` compares their slices (`*a == *b`, which stops at the first difference, as before), and
+  code that took the `Vec` out of the `Zeroizing` copies the bytes with `to_vec`. The encodings are
+  the same bytes.
+
+### Added
+
+- CI's job `sites` (the repository's `tools/sites`) checks on every push the reading of the code
+  that 32-bit Arm and riscv64 run (README, "Side channels"): the programs of the job `qemu` for
+  `thumbv6m-none-eabi`, `thumbv7m-none-eabi`, `thumbv7em-none-eabihf` and
+  `riscv64gc-unknown-linux-musl`, with and without `constant-time`, in both memory modes, built
+  again with line tables, whose conditional branches, `IT` blocks, divisions, long multiplications,
+  loads and stores at an index in a register, jumps through a register and calls of the runtime's
+  arithmetic must come from the 2,733 lines by class of `tools/sites/sites.json` (1,287 lines of the
+  crate's source among them), each read and given its reason (rustc 1.100.1). The reading found no
+  site that takes a secret: `mul8`'s branches and `IT` blocks serve verification alone,
+  `xtime_word`'s calls of `__aeabi_lmul` multiply the public equations' coefficients, the S-box and
+  the products of the key expansion take public keys, and the `min` and `max` take lengths. Probes
+  of the kernels on secrets (`src/probes.rs`, compiled only with `--cfg quadric_mqom_probes`, a
+  module hidden from the API) pass side-channel-toolkit's `ct-asmcheck` in the 16 builds, which
+  finds the three leaks planted among them on every target. With 0.1.8's barrier of `xtime_word_rt`
+  undone, the job fails with the calls of `__aeabi_lmul` that it had removed (`thumbv6m-none-eabi`,
+  2026-12-17).
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.5 (0.2.3 before). Of what this crate uses, only its
+  `wipe` compiles to other code: `wipe` is inlined into its callers, so that a wipe of a length
+  known at compile time becomes a few stores, and `wipe_stack` writes the stack with a block of
+  assembly of its own and calls nothing (one `rep stosb` on x86 and x86-64, pairs of words on
+  AArch64, words and single bytes on 32-bit Arm and RISC-V), where in 0.2.3 and 0.2.4 the fill that
+  it called left a frame of saved registers below the area on AArch64. `ctgrind` and `dit` compile
+  as before. The inlined wipes move the calls of `memset`, `bzero`, `free` and `memcpy` that
+  `tools/doit/doit.lock.json` pins between functions (`wipe_stack` calls no fill any more), the bit
+  length of the big tree's height in the test of the public challenge (`BSR`) is now in
+  `ggm::BigTree::is_valid_challenge`, without a line, admitted there as `tools/doit/policy.json`
+  admits it elsewhere, and 36 lines of `tools/sites/sites.json` came new or with other counts, each
+  read and given its reason (2,733 lines by class). CI's job `sites` takes `ct-asmcheck` from
+  side-channel-toolkit 0.2.5, which finds the probes of this crate clean and the planted leaks on
+  every target. The tests and the known answers (also on rustc 1.95 and on i686), the known answers
+  under QEMU (the three boards, riscv64 and 32-bit Arm Linux), ctgrind under Memcheck on x86-64 and
+  arm64, and the stack test on x86-64, AArch64 Linux and macOS pass with it, in both memory modes
+  (2026-12-18).
+
+- The low-memory mode's key generation over GF(16) takes 0.61 to 0.99 times the time of 0.1.8's
+  mode. The masks of the bits of the products `x_j·x_k` of a group of rows (up to 1 KiB of an
+  equation's stream, as before) are formed once for a pass of up to 16 equations, whose PRGs advance
+  side by side, and each equation's stream meets them as in the default build: ANDs and XORs 16 or
+  32 bytes a step, or with GFNI one `VGF2P8MULB` and one `VPXOR` for 32 bytes. 0.1.8 met each row of
+  each equation with the masks of the bits of x and then took sixteen masked sums a row. A row's
+  masks come from its table `x_j·v` (v < 16), formed from the masks of the bits of `x_j` and
+  constant tables, then by `CMTST` and `TBL` on NEON, `VPSHUFB` on AVX2 and `VGF2P8MULB` with GFNI,
+  and by shifts and masks in words of 64 bits elsewhere (`(t << 8) − t` behind `barrier::opaque_arm`
+  on 32-bit Arm, so that nothing is multiplied by 255 there). Over GF(2) a row meets a single plane
+  and a single masked sum, and the mode keeps 0.1.8's way, its algorithm written for GF(2) alone:
+  planes of products with four equations a pass had taken 1.01 to 1.07 times its time on an AMD EPYC
+  of the Milan generation. Calls of both versions alternated in one program, the inputs paired, the
+  medians of three passes of 60, 24 and 16 calls at levels 1, 3 and 5 (two passes with the portable
+  cfg and on i686), 2026-12-18, this version over 0.1.8: - the Apple M4: over GF(16) 0.682 to 0.936,
+  over GF(2) 0.909 to 0.970, the default build's key generation, which this version does not change,
+  0.983 to 1.026, and 0.1.8 against itself in the mode 0.994 to 1.041 (load average 3.3 to 5.3,
+  another session's check running beside) - an AMD EPYC Milan with AVX2: over GF(16) 0.749 to 0.958,
+  over GF(2) 0.989 to 0.998, the default build 0.990 to 1.020, 0.1.8 against itself 0.994 to 1.021,
+  over GF(16) with the portable cfg 0.874 to 0.986 and on i686 0.837 to 0.976 (load average 89 to
+  95, GF(2) there below) - an AMD EPYC 9B14 (Zen 4) with GFNI: over GF(16) 0.610 to 0.901, over
+  GF(2) 0.991 to 1.009, the default build 0.985 to 1.012, 0.1.8 against itself 0.986 to 1.004  Over
+  GF(2) on i686 the first runs gave 1.001 to 1.011, where Cachegrind counted 0.21 to 0.33 % more
+  instructions a call than 0.1.8 (0.13 to 0.19 % with the portable cfg on x86-64), from the loop
+  over the chunks of the plane (`enumerate` and `take`). Over a slice of the chunks it counts 0.20
+  to 0.33 % fewer than 0.1.8 on i686 and 0.04 to 0.11 % fewer with the portable cfg, and takes 1.001
+  to 1.005 of 0.1.8's time on i686 (0.1.8 against itself 0.996 to 1.004), 0.994 to 0.999 with every
+  function aligned to 64 bytes (1.000 to 1.001), and 0.989 to 0.996 with the portable cfg (0.994 to
+  1.000), aligned 0.996 to 1.001 (0.999 to 1.000), two passes of 240, 96 and 64 calls (README). Over
+  the default build's key generation (the median of the passes' ratios), the mode's takes over
+  GF(16) 1.01 to 1.11 on the M4 (0.1.8: 1.12 to 1.60), on the EPYC Milan 0.86 to 1.07 with AVX2
+  (1.06 to 1.39), 1.05 to 1.14 with the portable cfg (1.09 to 1.25) and 0.98 to 1.01 on i686 (1.02
+  to 1.20), and 1.10 to 1.35 on the AMD EPYC 9B14, whose default build has GFNI too (1.26 to 2.05).
+  The heap pays for it: key generation over GF(16) takes 14.5 to 17.8 KiB in the mode with NEON and
+  AVX2 (15.1 to 18.5 with the words of 64 bits), where 0.1.8 took 2.1 to 3.4 KiB (over GF(2) the
+  same 2.1 to 2.8 KiB), most of it the PRGs of a pass, up to 16 (560 bytes each on x86-64 and
+  AArch64), and the four planes of a group (1,056 bytes each). That is below the mode's signing,
+  24.5 to 67.5 KiB (README), so that a device that signs in the mode has that memory already, but
+  above the default build's key generation of L1-gf16-fast (14.2 KiB). In an earlier tree of this
+  version on the M4, passes of eight equations took 11.0 to 12.5 KiB and 6.6 to 9.5 % more time at
+  level 1 (0.7 to 3.9 % at levels 3 and 5), and passes of 24 up to 23.1 KiB for at most 2.3 % less
+  time. The stack is 80 to 96 bytes deeper (5,104 bytes on the M4, 6,512 on the EPYC Milan) and 16
+  shallower with the portable cfg (4,016). The keys are the same bytes: the known answers pass in
+  the mode (all 100 vectors a file on the EPYC, the boards of QEMU and riscv64 and 32-bit Arm by
+  hand), and a new test checks the public values of every instance against their definition, over
+  GF(16) by every kernel of the processor (under Intel SDE as an Alder Lake and a Sapphire Rapids
+  for GFNI too).
+- The audit (`tools/doit`): the division of the passes of key generation (`public_values_gf16`,
+  public) and the masks of public lengths that LLVM takes `BZHI` for in `KeygenX::accumulate` and
+  `double_masks` (builds with BMI2) are admitted at their sites, those in `accumulate` alone where
+  the line tables give them to `barrier::opaque`, the site of 0.1.8's `row_planes` is gone, and the
+  pinned calls of `bzero`, `calloc`, `free`, `memcpy` and `memset` follow the new buffers, the same
+  counts in two directories whose Cargo homes have 19 and 77 characters. The new kernels compute on
+  secrets by instructions on Intel's list or covered by DIT only: `VPSHUFB`, `VGF2P8MULB`, `VPAND`,
+  `VPXOR`, `VPBROADCASTB`, with `VMOVDQU`, `VPSRLDQ` and `VMOVD` in assembly where LLVM had taken
+  `VMOVUPD` and `VUNPCKHPD`, and on NEON `TBL`, `CMTST`, `LD1R`, `AND`, `EOR` and `ST1`. The site
+  records of `tools/sites` hold the new lines of the boards and riscv64, 155 read, none on a secret,
+  and a probe of the step of the words of 64 bits (`quadric_mqom_probe_product_masks`) passes
+  `ct-asmcheck` on every target of the check in the mode.
+
 ## [0.1.8] - 2026-12-17
 
 ### Added

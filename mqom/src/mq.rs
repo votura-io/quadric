@@ -773,7 +773,6 @@ fn keygen_masks(base: Base, n: usize, kb: usize, x: &[u8], chunks: usize) -> wip
 /// AArch64 Linux), which DIT does not cover, where the copy of a 128-bit register is `ORR`
 /// (vector) (C7.2.256), which it does. The masks past the last sixteen (none for the instances,
 /// whose n is a multiple of 16) are doubled one by one.
-#[cfg(not(quadric_mqom_memory = "low"))]
 #[inline(always)]
 fn double_masks(out: &mut [u8], m: &[u8]) {
     debug_assert_eq!(out.len(), 2 * m.len());
@@ -816,12 +815,8 @@ fn double_masks(out: &mut [u8], m: &[u8]) {
 
 /// Sixteen bytes doubled into 32 (`b_0, b_0, b_1, b_1, …`) by `PUNPCKLBW` and `PUNPCKHBW` in
 /// assembly ([`crate::x86::v128`]): with AVX-512 VBMI LLVM took `VPERMB` for the loops of
-/// [`double_masks`] and [`spread_masks`], which Intel's list does not name.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "sse2",
-    not(quadric_mqom_memory = "low")
-))]
+/// [`double_masks`] and `spread_masks`, which Intel's list does not name.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[inline(always)]
 fn double16(out: &mut [u8; 32], m: &[u8; 16]) {
     use crate::x86::v128;
@@ -1826,104 +1821,155 @@ fn transposed_of<const W: usize>(
 }
 
 /// `ŷ_i = xᵀÂ_i x + b̂_iᵀx` for every packed equation `i`, serialized: the key generation of the
-/// low-memory mode, which reads each equation row by row from its PRG ([`Prg`]), as the package's
-/// memory-efficient key generation (`MEMORY_EFFICIENT_KEYGEN`) does. Row j gives
-/// `t_j = Σ_{k ≤ j} lift(x_k)·Â_i[j][k]`, and `ŷ_i = Σ_j lift(x_j)·(t_j + b̂_i[j])`. With
-/// `lift(v) = Σ_c v_c·lift(ρᶜ)` by the bits `v_c` of `v`, `t_j = Σ_c lift(ρᶜ)·T_{j,c}` for the
-/// masked sums `T_{j,c} = Σ_k (x_{k,c} ? Â_i[j][k] : 0)`, ANDs of the row with planes of masks of
-/// the bits of x that serve every row. Since lift embeds GF(16) into GF(256)
-/// (`lift(ρᶜ)·lift(ρᵈ) = lift(ρᶜ⁺ᵈ)`), `ŷ_i` is the sum of
-/// `Σ_{c,d} lift(ρᶜ⁺ᵈ)·Σ_j (x_{j,d} ? T_{j,c} : 0)` and `Σ_d lift(ρᵈ)·Σ_j (x_{j,d} ? b̂_i[j] : 0)`,
-/// and the sums of `ρ⁴ = ρ + 1`, `ρ⁵ = ρ² + ρ` and `ρ⁶ = ρ³ + ρ²` join those of the four
-/// `lift(ρᵇ)`, which [`fold_masked`] multiplies and folds into one element. Over GF(2) a single
-/// plane serves, `lift(x_k) = x_k`. The rows come a group of up to [`ROW_GROUP`] bytes at a time,
-/// encrypted in place ([`Prg`]) and each read where it lies, and the seeds of the equations four at
-/// a time. The masks, their planes and the group take under 3 KiB. On x86-64 with AVX2 the sums
-/// take 32 bytes a register (`Rows::sums_avx2_gf2`, `Rows::sums_avx2_gf16`). No branch and no
-/// address depends on x.
+/// low-memory mode, which reads each equation from its PRG a group of whole rows at a time
+/// ([`Prg`]) and never holds more of it, as the package's memory-efficient key generation
+/// (`MEMORY_EFFICIENT_KEYGEN`) does. Over the stream `s` of an equation (row `j` of the triangle
+/// with its `j + 1` first entries, then `b̂_i`), `ŷ_i = Σ_p lift(z_p)·s_p`, with `z_p = x_j·x_k` at
+/// entry `k` of row `j` and `z_p = x_j` at entry `j` of `b̂_i`, and `lift(z) = Σ_b z_b·lift(ρᵇ)` by
+/// the bits `z_b` of `z` (`z` itself over GF(2)): `ŷ_i = Σ_b lift(ρᵇ)·Σ_p (z_b(p) ? s_p : 0)`,
+/// ANDs of the stream with planes of masks and XORs, folded into one element at the end
+/// ([`fold_masked`]), as in the default build, which keeps those planes for a whole triangle.
+///
+/// Over GF(16) the planes of a group of rows ([`KeygenX::planes_of`]) serve the equations of a
+/// pass ([`KEYGEN_PASS`] at most, the passes as even as they divide), whose PRGs advance side by
+/// side: the masks of a row are formed once a pass, and each equation is ANDs and XORs over its
+/// stream, sixteen or 32 bytes a step ([`KeygenX::accumulate`]), where 0.1.8 took sixteen masked
+/// sums of each row of each equation. The planes of `b̂` are formed once. With GFNI (x86-64) a
+/// single plane, `lift(x_j)·lift(x_k)`, serves by `VGF2P8MULB`, as in the default build. Over GF(2)
+/// a row meets a single plane and a single masked sum, and the equations go one at a time, each row
+/// against the masks of the `x_k` and then under that of `x_j` ([`RowsGf2`]), as in 0.1.8: there
+/// the planes of the products, with four equations a pass, took 1.01 to 1.07 times as long on an
+/// AMD EPYC of the Milan generation. No branch and no address depends on x.
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) fn public_values(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
-    let (n, ext, base, kb) = (params.n(), params.ext(), params.base(), params.ext_bytes());
-    let bits = params.base_bits();
+    match params.base() {
+        Base::Gf2 => public_values_gf2(params, mseed_eq, x),
+        Base::Gf16 => public_values_gf16(Kernel::of(), params, mseed_eq, x),
+    }
+}
+
+/// [`public_values`] over GF(16) by the kernel `kernel`, which the processor has.
+#[cfg(quadric_mqom_memory = "low")]
+fn public_values_gf16(kernel: Kernel, params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
+    let (n, ext, kb) = (params.n(), params.ext(), params.ext_bytes());
+    let (lambda, m_hat) = (params.lambda(), params.m_hat());
     debug_assert_eq!(n % 16, 0, "n is a multiple of 16");
+    debug_assert_eq!(params.base(), Base::Gf16);
     let width = n * kb;
-    // xm[c·n + k] the mask of bit c of x_k, computed over arrays as in the default build, so that
-    // a row broadcasts masks loaded from memory
+    let keys = KeygenX::new(kernel, n, kb, x);
+    let cap = width.max(ROW_GROUP);
+    // a plane: a group's bytes, then 32 zeros, into which the last register of its last row may
+    // store and which the last register of the stream reads
+    let stride = cap + 32;
+    let mut planes = wipe::Scratch::zeroed(keys.planes * stride);
+    // the stream of a group, then the rest of its last block of the PRG (λ is 32 bytes at most)
+    let mut group = vec![0u8; stride];
+    let mut y = vec![0u8; m_hat * kb];
+    // the fewest passes of at most KEYGEN_PASS equations, as even as they divide
+    let pass = m_hat.div_ceil(m_hat.div_ceil(KEYGEN_PASS));
+    // the sums of each equation of a pass, secret
+    let mut sums = wipe::SecretVec::from_vec(vec![[[0u8; 16]; 4]; pass]);
+    let mut first = 0;
+    while first < m_hat {
+        let count = (m_hat - first).min(pass);
+        let seeds = equation_seeds_from(lambda, mseed_eq, first, count);
+        let mut prgs: Vec<Prg> = seeds.iter().map(|seed| Prg::new(seed)).collect();
+        sums.fill([[0; 16]; 4]);
+        for (j0, j1, len) in row_groups(n, kb, cap) {
+            keys.planes_of(j0, j1, len, &mut planes, stride);
+            for (prg, s) in prgs.iter_mut().zip(sums.iter_mut()) {
+                prg.read(&mut group, len);
+                keys.accumulate(&group, len, &planes, stride, s);
+            }
+        }
+        for (i, (prg, s)) in (first..).zip(prgs.iter_mut().zip(sums.iter_mut())) {
+            prg.read(&mut group, width);
+            keys.accumulate(&group, width, &keys.bp, width, s);
+            ext.set(&mut y, i, keys.fold(s));
+        }
+        first += count;
+    }
+    y
+}
+
+/// [`public_values`] over GF(2): the equations one at a time, the seeds four at a time, as the
+/// XOF derives them at once (AVX2, or twice two with the SHA-3 instructions of AArch64), each
+/// equation's rows against the plane of the masks of the `x_k` ([`RowsGf2::value`]). The masks,
+/// their plane and the group take under 3 KiB.
+#[cfg(quadric_mqom_memory = "low")]
+fn public_values_gf2(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
+    let (n, ext, base, kb) = (params.n(), params.ext(), params.base(), params.ext_bytes());
+    debug_assert_eq!(n % 16, 0, "n is a multiple of 16");
+    debug_assert_eq!(base, Base::Gf2);
+    let width = n * kb;
+    // xm[k] the mask of x_k, computed over arrays as in the default build, so that a row
+    // broadcasts masks loaded from memory
     let xm = {
         let mut xs = wipe::Scratch::zeroed(n);
         for (k, v) in xs.iter_mut().enumerate() {
             *v = base.get(x, k);
         }
-        let mut xm = wipe::Scratch::zeroed(bits * n);
-        for (c, m) in xm.chunks_exact_mut(n).enumerate() {
-            bit_masks(m, &xs, c);
-        }
+        let mut xm = wipe::Scratch::zeroed(n);
+        bit_masks(&mut xm, &xs, 0);
         xm
     };
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let avx2 = crate::field::avx2::available();
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-    let avx2 = false;
-    let planes = row_planes(&xm, n, kb, avx2);
-    let rows = Rows {
+    let plane = row_plane(&xm, kb);
+    let rows = RowsGf2 {
         n,
         kb,
         cap: width.max(ROW_GROUP),
-        planes: &planes,
+        plane: &plane,
         xm: &xm,
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        avx2,
+        avx2: crate::field::avx2::available(),
     };
     // the bytes past a group: the rest of its last block of the PRG (under λ), and the last
     // sixteen bytes of a row loaded whole
     let mut group = vec![0u8; rows.cap + 32];
     let (lambda, m_hat) = (params.lambda(), params.m_hat());
     let mut y = vec![0u8; m_hat * kb];
-    // the seeds of the equations four at a time, as the XOF runs them at once (AVX2, or twice two
-    // with the SHA-3 instructions of AArch64)
     for first in (0..m_hat).step_by(4) {
         let seeds = equation_seeds_from(lambda, mseed_eq, first, (m_hat - first).min(4));
         for (i, seed) in (first..).zip(&seeds) {
             let mut prg = Prg::new(seed);
-            let v = match base {
-                Base::Gf2 => rows.value::<1>(&mut prg, &mut group),
-                Base::Gf16 => rows.value::<4>(&mut prg, &mut group),
-            };
-            ext.set(&mut y, i, v);
+            ext.set(&mut y, i, rows.value(&mut prg, &mut group));
         }
     }
     y
 }
 
-/// The planes of masks of the bits of x over the bytes of a row, for [`Rows::value`]: in plane `c`
-/// the `kb` bytes of element `k` all the mask of bit `c` of `x_k` (`xm[c·n + k]`). The planes come
-/// one after the other (byte `p` of plane `c` at `c·width + p`), except for the AVX2 kernels: the
-/// one plane of GF(2) padded with zeros to a multiple of 32 bytes, and the four of GF(16)
-/// interleaved by chunks of sixteen bytes (chunk `q` of plane `c` at `64q + 16c`), so that one
-/// load of 32 bytes takes a chunk of two planes. Secret masks at public places.
+/// The plane of the masks of x over the bytes of a row, for [`RowsGf2`]: the `kb` bytes of element
+/// `k` all the mask of `x_k` (`xm[k]`), then zeros up to a multiple of 32 bytes, which the last
+/// register of the AVX2 kernel reads. Secret masks at public places.
 #[cfg(quadric_mqom_memory = "low")]
-fn row_planes(xm: &[u8], n: usize, kb: usize, avx2: bool) -> wipe::Scratch {
-    let (width, bits) = (n * kb, xm.len() / n);
-    let (pad, interleaved) = (avx2 && bits == 1, avx2 && bits == 4);
-    let len = if pad {
-        width.next_multiple_of(32)
-    } else {
-        bits * width
-    };
-    let mut planes = wipe::Scratch::zeroed(len);
-    for (c, m) in xm.chunks_exact(n).enumerate() {
-        for (k, &v) in m.iter().enumerate() {
-            for p in kb * k..kb * (k + 1) {
-                let at = if interleaved {
-                    64 * (p / 16) + 16 * c + p % 16
-                } else {
-                    c * width + p
-                };
-                planes[at] = v;
-            }
+fn row_plane(xm: &[u8], kb: usize) -> wipe::Scratch {
+    let width = xm.len() * kb;
+    let mut plane = wipe::Scratch::zeroed(width.next_multiple_of(32));
+    for (k, &v) in xm.iter().enumerate() {
+        for p in kb * k..kb * (k + 1) {
+            plane[p] = v;
         }
     }
-    planes
+    plane
+}
+
+/// The groups of rows of a triangle of `n` rows, `kb` bytes an entry, each `(first, end, bytes)`:
+/// whole rows, at most `cap` bytes (the rows grow, so a group holds at least one). Public: it
+/// depends on n and the field alone.
+#[cfg(quadric_mqom_memory = "low")]
+fn row_groups(n: usize, kb: usize, cap: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut j = 0;
+    core::iter::from_fn(move || {
+        if j == n {
+            return None;
+        }
+        let (first, mut len) = (j, 0);
+        while j < n && len + (j + 1) * kb <= cap {
+            len += (j + 1) * kb;
+            j += 1;
+        }
+        Some((first, j, len))
+    })
 }
 
 /// `seed_eq[i] = XOF_0(mseed_eq, i)` (λ bytes, `i` on two bytes, little endian) for the packed
@@ -2010,6 +2056,15 @@ fn encrypt_counters(cipher: &Cipher, block: &mut u64, out: &mut [u8]) {
     *block += (out.len() / lambda) as u64;
 }
 
+/// The equations of a pass of the low-memory key generation over GF(16) at most, whose PRGs advance
+/// side by side and share the planes of each group of rows ([`public_values`]): each takes a
+/// [`Prg`] (560 bytes on x86-64 and AArch64) and its sums (64), and more of them form the planes
+/// fewer times. With 16, key generation over GF(16) takes 14.5 to 17.8 KiB of heap with NEON and
+/// AVX2 (15.1 to 18.5 with the words of 64 bits), under the 24.5 KiB and more that the mode's
+/// signing takes (README).
+#[cfg(quadric_mqom_memory = "low")]
+const KEYGEN_PASS: usize = 16;
+
 /// `TAIL[16 − r..32 − r]`: `r` bytes of ones, then zeros, the mask of the last `r` bytes of a row
 /// in its last chunk of sixteen (the bytes past it belong to the next row).
 #[cfg(quadric_mqom_memory = "low")]
@@ -2024,7 +2079,7 @@ const TAIL: [u8; 32] = {
 };
 
 /// `TAIL32[32 − r..64 − r]`: `r` bytes of ones, then zeros, the mask of the last `r` bytes of a row
-/// in its last chunk of 32 ([`Rows::sums_avx2_gf2`]).
+/// in its last chunk of 32 (`RowsGf2::sums_avx2`).
 #[cfg(all(
     quadric_mqom_memory = "low",
     target_arch = "x86_64",
@@ -2040,32 +2095,32 @@ const TAIL32: [u8; 64] = {
     t
 };
 
-/// The masks of x that one equation of the low-memory key generation meets, `n` unknowns and `kb`
-/// bytes an element.
+/// The masks of x that one equation of the low-memory key generation over GF(2) meets, `n`
+/// unknowns and `kb` bytes an element.
 #[cfg(quadric_mqom_memory = "low")]
-struct Rows<'a> {
+struct RowsGf2<'a> {
     n: usize,
     kb: usize,
     /// The bytes of a group of rows, at least a row's.
     cap: usize,
-    /// The planes of [`row_planes`].
-    planes: &'a [u8],
+    /// The plane of [`row_plane`].
+    plane: &'a [u8],
+    /// `xm[j]`, the mask of `x_j`.
     xm: &'a [u8],
-    /// Whether the AVX2 kernels serve, the planes laid out for them.
+    /// Whether the AVX2 kernel serves.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     avx2: bool,
 }
 
 #[cfg(quadric_mqom_memory = "low")]
-impl Rows<'_> {
-    /// `ŷ_i` of the equation of `prg`, `P` planes (one for GF(2), four for GF(16)): the sums of
-    /// its rows and of `b̂_i` against the planes, then [`fold_masked`] of a stream of ones with the
-    /// `P` sums as its planes, which multiplies them by the `lift(ρᵇ)` and folds them into one
-    /// element. The sums are secret and on the stack, which key generation overwrites once it
-    /// returns (with the feature `zeroize`).
-    fn value<const P: usize>(&self, prg: &mut Prg, group: &mut [u8]) -> u16 {
+impl RowsGf2<'_> {
+    /// `ŷ_i` of the equation of `prg`: the sum of its rows, each under the mask of `x_j`, and of
+    /// `b̂_i` against the plane, then [`fold_masked`] of a stream of ones with the sum as its
+    /// plane, which folds it into one element. The sum is secret and on the stack, which key
+    /// generation overwrites once it returns (with the feature `zeroize`).
+    fn value(&self, prg: &mut Prg, group: &mut [u8]) -> u16 {
         debug_assert_eq!(group.len(), self.cap + 32);
-        let mut sums = [0u8; 64];
+        let mut sum = [0u8; 16];
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
@@ -2073,20 +2128,14 @@ impl Rows<'_> {
         ))]
         // SAFETY: NEON is in the target.
         unsafe {
-            self.sums_neon::<P>(prg, group, &mut sums);
+            self.sums_neon(prg, group, &mut sum);
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if self.avx2 {
             // SAFETY: the processor has AVX2 (`avx2::available`).
-            unsafe {
-                if P == 1 {
-                    self.sums_avx2_gf2(prg, group, &mut sums);
-                } else {
-                    self.sums_avx2_gf16(prg, group, &mut sums);
-                }
-            }
+            unsafe { self.sums_avx2(prg, group, &mut sum) };
         } else {
-            self.sums::<P>(prg, group, &mut sums);
+            self.sums(prg, group, &mut sum);
         }
         #[cfg(not(any(
             all(
@@ -2096,77 +2145,35 @@ impl Rows<'_> {
             ),
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
-        self.sums::<P>(prg, group, &mut sums);
-        fold_masked::<P>(&[0xff; 16], &sums[..16 * P], self.kb)
+        self.sums(prg, group, &mut sum);
+        fold_masked::<1>(&[0xff; 16], &sum, self.kb)
     }
 
-    /// The groups of rows of an equation, each `(first, end, bytes)`: whole rows, at
-    /// most `cap` bytes (the rows grow, so a group holds at least one). Public: it depends on n
-    /// and the field alone.
-    fn groups(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-        let mut j = 0;
-        core::iter::from_fn(move || {
-            if j == self.n {
-                return None;
-            }
-            let (first, mut len) = (j, 0);
-            while j < self.n && len + (j + 1) * self.kb <= self.cap {
-                len += (j + 1) * self.kb;
-                j += 1;
-            }
-            Some((first, j, len))
-        })
-    }
-
-    /// The sums of [`Rows::value`] by words of 64 bits, sixteen bytes a chunk: `v[e]` collects the
-    /// terms of `lift(ρᵉ)`, and `out` receives the `P` sums of the four `lift(ρᵇ)` (one over
-    /// GF(2)). Each row is read in place in its group, the bytes past its end in its last chunk
-    /// masked out ([`TAIL`]). The masks of the bits of `x_j` widen by a sign extension.
+    /// The sum of [`RowsGf2::value`] by words of 64 bits, sixteen bytes a chunk. Each row is read
+    /// in place in its group, the bytes past its end in its last chunk masked out ([`TAIL`]). The
+    /// mask of `x_j` widens by a sign extension. On x86-64 and x86 in general registers
+    /// ([`crate::barrier::opaque`]): on x86 LLVM vectorized such loops with SSE2's `ANDPS` and
+    /// `SHUFPS`, outside Intel's list.
     #[cfg(not(all(
         target_arch = "aarch64",
         target_feature = "neon",
         target_endian = "little"
     )))]
-    fn sums<const P: usize>(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 64]) {
+    fn sums(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 16]) {
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
         let word = |b: &[u8]| u64::from_le_bytes(*b.first_chunk::<8>().expect("eight bytes"));
-        // on x86-64 and x86 the words of the rows in general registers, as in `add` below
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         let word = |b: &[u8]| crate::barrier::opaque(word(b));
-        let pl: [&[[u8; 16]]; P] =
-            core::array::from_fn(|c| self.planes[c * width..(c + 1) * width].as_chunks::<16>().0);
-        /// `t[c]` plus chunk `q` of a row (`s0`, `s1`) against chunk `q` of plane `c`.
-        #[inline(always)]
-        fn add<const P: usize>(
-            mut t: [[u64; 2]; P],
-            s: [u64; 2],
-            pl: &[&[[u8; 16]]; P],
-            q: usize,
-        ) -> [[u64; 2]; P] {
-            // on x86-64 and x86 the words in general registers: on x86 LLVM vectorized them with
-            // SSE2's `ANDPS` and `SHUFPS`, outside Intel's list
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            let word = |b: &[u8]| {
-                crate::barrier::opaque(u64::from_le_bytes(b.try_into().expect("eight bytes")))
-            };
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-            let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("eight bytes"));
-            for (tc, pc) in t.iter_mut().zip(pl) {
-                let (m0, m1) = pc[q].split_at(8);
-                tc[0] ^= s[0] & word(m0);
-                tc[1] ^= s[1] & word(m1);
-            }
-            t
-        }
-        let mut v = [[0u64; 2]; 7];
-        for (first, end, len) in self.groups() {
+        let (pl, _) = self.plane[..width].as_chunks::<16>();
+        let mut v = [0u64; 2];
+        for (first, end, len) in row_groups(n, kb, self.cap) {
             prg.read(group, len);
             let mut at = 0;
-            for j in first..end {
+            for (j, &mask) in (first..end).zip(&self.xm[first..end]) {
                 let row = (j + 1) * kb;
-                let mut t = [[0u64; 2]; P];
-                for q in 0..row.div_ceil(16) {
+                let mut t = [0u64; 2];
+                for (q, p) in pl[..row.div_ceil(16)].iter().enumerate() {
                     let chunk = &group[at + 16 * q..at + 16 * q + 16];
                     let mut s = [word(chunk), word(&chunk[8..])];
                     let rest = row - 16 * q;
@@ -2175,172 +2182,106 @@ impl Rows<'_> {
                         let tail = &TAIL[16 - rest..];
                         s = [s[0] & word(tail), s[1] & word(&tail[8..])];
                     }
-                    t = add(t, s, &pl, q);
+                    t[0] ^= s[0] & word(p);
+                    t[1] ^= s[1] & word(&p[8..]);
                 }
-                for d in 0..P {
-                    // the mask of bit d of x_j: 0 or all ones
-                    let m = i64::from(self.xm[d * n + j] as i8) as u64;
-                    // on x86-64 and x86 in general registers, as in `add` above
-                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-                    let m = crate::barrier::opaque(m);
-                    for (c, tc) in t.iter().enumerate() {
-                        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-                        let tc = [
-                            crate::barrier::opaque(m & tc[0]),
-                            crate::barrier::opaque(m & tc[1]),
-                        ];
-                        #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-                        let tc = [m & tc[0], m & tc[1]];
-                        v[c + d][0] ^= tc[0];
-                        v[c + d][1] ^= tc[1];
-                    }
-                }
+                // the mask of x_j: 0 or all ones
+                let m = i64::from(mask as i8) as u64;
+                // on x86-64 and x86 in general registers, as the words above
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                let m = crate::barrier::opaque(m);
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                let t = [
+                    crate::barrier::opaque(m & t[0]),
+                    crate::barrier::opaque(m & t[1]),
+                ];
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+                let t = [m & t[0], m & t[1]];
+                v[0] ^= t[0];
+                v[1] ^= t[1];
                 at += row;
             }
         }
         prg.read(group, width);
-        for (q, chunk) in group[..width].as_chunks::<16>().0.iter().enumerate() {
-            let (s0, s1) = (word(chunk), word(&chunk[8..]));
-            for (vd, pd) in v.iter_mut().zip(&pl) {
-                vd[0] ^= s0 & word(&pd[q]);
-                vd[1] ^= s1 & word(&pd[q][8..]);
-            }
+        for (chunk, p) in group[..width].as_chunks::<16>().0.iter().zip(pl) {
+            v[0] ^= word(chunk) & word(p);
+            v[1] ^= word(&chunk[8..]) & word(&p[8..]);
         }
-        let xor = |a: [u64; 2], b: [u64; 2]| [a[0] ^ b[0], a[1] ^ b[1]];
-        // ρ⁴ = ρ + 1, ρ⁵ = ρ² + ρ, ρ⁶ = ρ³ + ρ²
-        let sums: [[u64; 2]; 4] = if P == 4 {
-            [
-                xor(v[0], v[4]),
-                xor(xor(v[1], v[4]), v[5]),
-                xor(xor(v[2], v[5]), v[6]),
-                xor(v[3], v[6]),
-            ]
-        } else {
-            [v[0], [0; 2], [0; 2], [0; 2]]
-        };
-        let (outs, _) = out.as_chunks_mut::<8>();
-        for (o, s) in outs.iter_mut().zip(sums.as_flattened()) {
-            *o = s.to_le_bytes();
-        }
+        out[..8].copy_from_slice(&v[0].to_le_bytes());
+        out[8..].copy_from_slice(&v[1].to_le_bytes());
     }
 
-    /// `Rows::sums` on NEON: `LD1` of the rows, of the tail masks and of the planes, `AND` and
-    /// `EOR`, the masks of the bits of `x_j` broadcast from memory by `LD1R`, and the sums stored
-    /// by `ST1`, data-independent-time instructions (DDI 0487 M.d, C7.2.204, C7.2.11, C7.2.43,
-    /// C7.2.206, C7.2.365): no bit of x passes through a general register.
+    /// `RowsGf2::sums` on NEON: `LD1` of the rows, of the tail masks and of the plane, `AND` and
+    /// `EOR`, the mask of `x_j` broadcast from memory by `LD1R`, and the sum stored by `ST1`,
+    /// data-independent-time instructions (DDI 0487 M.d, C7.2.204, C7.2.11, C7.2.43, C7.2.206,
+    /// C7.2.365): no bit of x passes through a general register.
     #[cfg(all(
         target_arch = "aarch64",
         target_feature = "neon",
         target_endian = "little"
     ))]
     #[target_feature(enable = "neon")]
-    unsafe fn sums_neon<const P: usize>(
-        &self,
-        prg: &mut Prg,
-        group: &mut [u8],
-        out: &mut [u8; 64],
-    ) {
+    unsafe fn sums_neon(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 16]) {
         use core::arch::aarch64::{
             uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_dup_u8, vld1q_u8, vst1q_u8,
         };
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
-        let pl: [&[[u8; 16]]; P] =
-            core::array::from_fn(|c| self.planes[c * width..(c + 1) * width].as_chunks::<16>().0);
+        let (pl, _) = self.plane[..width].as_chunks::<16>();
         let load = |s: &[u8]| -> uint8x16_t {
             let s = &s[..16];
             // SAFETY: sixteen bytes.
             unsafe { vld1q_u8(s.as_ptr()) }
         };
-        /// `t[c]` plus chunk `q` of a row (`s`) against chunk `q` of plane `c`.
-        #[inline(always)]
-        fn add<const P: usize>(
-            mut t: [uint8x16_t; P],
-            s: uint8x16_t,
-            pl: &[&[[u8; 16]]; P],
-            q: usize,
-        ) -> [uint8x16_t; P] {
-            for (tc, pc) in t.iter_mut().zip(pl) {
-                // SAFETY: NEON is in the target (the kernel's cfg), and the load is of sixteen
-                // bytes.
-                *tc = unsafe { veorq_u8(*tc, vandq_u8(s, vld1q_u8(pc[q].as_ptr()))) };
-            }
-            t
-        }
-        // v[e] collects the terms of lift(ρᵉ)
-        let mut v = [vdupq_n_u8(0); 7];
-        for (first, end, len) in self.groups() {
+        let mut v = vdupq_n_u8(0);
+        for (first, end, len) in row_groups(n, kb, self.cap) {
             prg.read(group, len);
             let mut at = 0;
-            for j in first..end {
+            for (j, mask) in (first..end).zip(&self.xm[first..end]) {
                 let row = (j + 1) * kb;
                 let (full, rest) = (row / 16, row % 16);
-                let mut t = [vdupq_n_u8(0); P];
+                let mut t = vdupq_n_u8(0);
                 let (chunks, _) = group[at..at + 16 * full].as_chunks::<16>();
-                for (q, chunk) in chunks.iter().enumerate() {
-                    t = add(t, load(chunk), &pl, q);
+                for (chunk, p) in chunks.iter().zip(pl) {
+                    t = veorq_u8(t, vandq_u8(load(chunk), load(p)));
                 }
                 if rest != 0 {
                     let s = vandq_u8(load(&group[at + 16 * full..]), load(&TAIL[16 - rest..]));
-                    t = add(t, s, &pl, full);
+                    t = veorq_u8(t, vandq_u8(s, load(&pl[full])));
                 }
                 // SAFETY: one byte of the mask array.
-                let m: [uint8x16_t; P] =
-                    core::array::from_fn(|d| unsafe { vld1q_dup_u8(&self.xm[d * n + j]) });
-                for (c, tc) in t.iter().enumerate() {
-                    for (d, md) in m.iter().enumerate() {
-                        v[c + d] = veorq_u8(v[c + d], vandq_u8(*md, *tc));
-                    }
-                }
+                let m = unsafe { vld1q_dup_u8(mask) };
+                v = veorq_u8(v, vandq_u8(m, t));
                 at += row;
             }
         }
         prg.read(group, width);
-        for (q, chunk) in group[..width].as_chunks::<16>().0.iter().enumerate() {
-            let s = load(chunk);
-            for (vd, pd) in v.iter_mut().zip(&pl) {
-                *vd = veorq_u8(*vd, vandq_u8(s, load(&pd[q])));
-            }
+        for (chunk, p) in group[..width].as_chunks::<16>().0.iter().zip(pl) {
+            v = veorq_u8(v, vandq_u8(load(chunk), load(p)));
         }
-        let (outs, _) = out.as_chunks_mut::<16>();
-        // SAFETY: sixteen bytes each.
-        unsafe {
-            if P == 4 {
-                // ρ⁴ = ρ + 1, ρ⁵ = ρ² + ρ, ρ⁶ = ρ³ + ρ²
-                let sums = [
-                    veorq_u8(v[0], v[4]),
-                    veorq_u8(veorq_u8(v[1], v[4]), v[5]),
-                    veorq_u8(veorq_u8(v[2], v[5]), v[6]),
-                    veorq_u8(v[3], v[6]),
-                ];
-                for (o, s) in outs.iter_mut().zip(sums) {
-                    vst1q_u8(o.as_mut_ptr(), s);
-                }
-            } else {
-                vst1q_u8(outs[0].as_mut_ptr(), v[0]);
-            }
-        }
+        // SAFETY: sixteen bytes.
+        unsafe { vst1q_u8(out.as_mut_ptr(), v) };
     }
 
-    /// [`Rows::sums`] on AVX2 over GF(2), the one plane padded with zeros to a multiple of 32
-    /// bytes ([`row_planes`]): each row 32 bytes a step, the bytes past its end in its last step
-    /// masked out ([`TAIL32`]), against the plane by `VPAND` and `VPXOR`, then under the mask of
-    /// `x_j` broadcast to every byte (`VPBROADCASTB`). The two halves of the sum fold together at
-    /// the end, the elements lying alike in both. No branch and no address depends on x. The ANDs
-    /// and XORs are single instructions in assembly ([`crate::x86::v256`]): a chain of loads, ANDs
-    /// and XORs, which the compiler may give the floating-point `VANDPS` and `VXORPS`, outside
-    /// Intel's list.
+    /// `RowsGf2::sums` on AVX2, the plane padded with zeros to a multiple of 32 bytes
+    /// ([`row_plane`]): each row 32 bytes a step, the bytes past its end in its last step masked
+    /// out (`TAIL32`), against the plane by `VPAND` and `VPXOR`, then under the mask of `x_j`
+    /// broadcast to every byte (`VPBROADCASTB`). The two halves of the sum fold together at the
+    /// end, the elements lying alike in both. No branch and no address depends on x. The ANDs and
+    /// XORs are single instructions in assembly ([`crate::x86::v256`]): a chain of loads, ANDs and
+    /// XORs, which the compiler may give the floating-point `VANDPS` and `VXORPS`, outside Intel's
+    /// list.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx2")]
-    fn sums_avx2_gf2(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 64]) {
+    fn sums_avx2(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 16]) {
         use crate::x86::v256::{and, and_load, xor, xor128};
-        use core::arch::x86_64::{_mm_storeu_si128, _mm256_set1_epi8, _mm256_setzero_si256};
-        use rows_avx2::{halves, load32};
+        use core::arch::x86_64::{_mm256_set1_epi8, _mm256_setzero_si256};
+        use keygen_avx2::{halves, load32, store16};
         let (n, kb) = (self.n, self.kb);
         let width = n * kb;
-        let (plane, _) = self.planes.as_chunks::<32>();
+        let (plane, _) = self.plane.as_chunks::<32>();
         let mut u = _mm256_setzero_si256();
-        for (first, end, len) in self.groups() {
+        for (first, end, len) in row_groups(n, kb, self.cap) {
             prg.read(group, len);
             let mut at = 0;
             for (j, &mask) in (first..end).zip(&self.xm[first..end]) {
@@ -2370,120 +2311,691 @@ impl Rows<'_> {
             u = xor(u, and_load(load32(s), p));
         }
         let [lo, hi] = halves(u);
-        // SAFETY: sixteen bytes.
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), xor128(lo, hi)) };
-    }
-
-    /// [`Rows::sums`] on AVX2 over GF(16), the four planes interleaved by chunks of sixteen bytes
-    /// ([`row_planes`]): each chunk of a row, in both halves of a register (`VBROADCASTI128`),
-    /// meets chunk `q` of planes 0 and 1 by one load and of planes 2 and 3 by another, so that
-    /// `T_{j,0}` and `T_{j,1}` share a register, as `T_{j,2}` and `T_{j,3}` do. Under the masks of
-    /// the bits of `x_j` broadcast to every byte (`VPBROADCASTB`), each pair goes into the sums
-    /// `U_{d,c} = Σ_j (x_{j,d} ? T_{j,c} : 0)`, eight registers: eight `VPAND` and eight `VPXOR` a
-    /// row, half as many as with sixteen bytes a register. At the end `v[e]` of [`Rows::sums`] is
-    /// the sum of the `U_{d,c}` with `c + d = e`. No branch and no address depends on x. The ANDs
-    /// and XORs in assembly, as in [`Rows::sums_avx2_gf2`].
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    #[target_feature(enable = "avx2")]
-    fn sums_avx2_gf16(&self, prg: &mut Prg, group: &mut [u8], out: &mut [u8; 64]) {
-        use crate::x86::v256::{and, and_load, xor, xor128};
-        use core::arch::x86_64::{
-            _mm_setzero_si128, _mm_storeu_si128, _mm256_set1_epi8, _mm256_setzero_si256,
-        };
-        use rows_avx2::{both16, halves};
-        let (n, kb) = (self.n, self.kb);
-        let width = n * kb;
-        // quads[q]: chunk q of planes 0 and 1, then of planes 2 and 3
-        let (pairs, _) = self.planes.as_chunks::<32>();
-        let (quads, _) = pairs.as_chunks::<2>();
-        let mut ua = [_mm256_setzero_si256(); 4];
-        let mut ub = [_mm256_setzero_si256(); 4];
-        for (first, end, len) in self.groups() {
-            prg.read(group, len);
-            let mut at = 0;
-            for j in first..end {
-                let row = (j + 1) * kb;
-                let (full, rest) = (row / 16, row % 16);
-                let (mut a, mut b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-                let (chunks, _) = group[at..at + 16 * full].as_chunks::<16>();
-                for (s, [p01, p23]) in chunks.iter().zip(quads) {
-                    let s = both16(s);
-                    a = xor(a, and_load(s, p01));
-                    b = xor(b, and_load(s, p23));
-                }
-                if rest != 0 {
-                    let s = group[at + 16 * full..]
-                        .first_chunk()
-                        .expect("sixteen bytes");
-                    let tail = TAIL[16 - rest..].first_chunk().expect("sixteen bytes");
-                    let s = and(both16(s), both16(tail));
-                    let [p01, p23] = &quads[full];
-                    a = xor(a, and_load(s, p01));
-                    b = xor(b, and_load(s, p23));
-                }
-                for (d, (uda, udb)) in ua.iter_mut().zip(ub.iter_mut()).enumerate() {
-                    // the mask of bit d of x_j: 0 or all ones
-                    let m = _mm256_set1_epi8(self.xm[d * n + j] as i8);
-                    *uda = xor(*uda, and(m, a));
-                    *udb = xor(*udb, and(m, b));
-                }
-                at += row;
-            }
-        }
-        // b̂_i against the planes: its terms of lift(ρᵈ), d < 4
-        prg.read(group, width);
-        let (mut ba, mut bb) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-        let (chunks, _) = group[..width].as_chunks::<16>();
-        for (s, [p01, p23]) in chunks.iter().zip(quads) {
-            let s = both16(s);
-            ba = xor(ba, and_load(s, p01));
-            bb = xor(bb, and_load(s, p23));
-        }
-        let [b0, b1] = halves(ba);
-        let [b2, b3] = halves(bb);
-        let mut v = [
-            b0,
-            b1,
-            b2,
-            b3,
-            _mm_setzero_si128(),
-            _mm_setzero_si128(),
-            _mm_setzero_si128(),
-        ];
-        for (d, (uda, udb)) in ua.iter().zip(&ub).enumerate() {
-            let [u0, u1] = halves(*uda);
-            let [u2, u3] = halves(*udb);
-            for (c, u) in [u0, u1, u2, u3].into_iter().enumerate() {
-                v[c + d] = xor128(v[c + d], u);
-            }
-        }
-        // ρ⁴ = ρ + 1, ρ⁵ = ρ² + ρ, ρ⁶ = ρ³ + ρ²
-        let sums = [
-            xor128(v[0], v[4]),
-            xor128(xor128(v[1], v[4]), v[5]),
-            xor128(xor128(v[2], v[5]), v[6]),
-            xor128(v[3], v[6]),
-        ];
-        let (outs, _) = out.as_chunks_mut::<16>();
-        for (o, s) in outs.iter_mut().zip(sums) {
-            // SAFETY: sixteen bytes.
-            unsafe { _mm_storeu_si128(o.as_mut_ptr().cast(), s) };
-        }
+        store16(out, xor128(lo, hi));
     }
 }
 
-/// The loads of the AVX2 kernels of the low-memory key generation ([`Rows::sums_avx2_gf2`],
-/// [`Rows::sums_avx2_gf16`]).
+/// The low bit of each byte of a word.
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+
+/// `ρᵈ·v` in GF(16) for d < 4 and v < 16, twice (both halves of a register of AVX2): under the
+/// masks of the bits `x_{j,d}` of `x_j` their sum is the table `x_j·v` of a row
+/// (`KeygenX::rows_neon`, `KeygenX::rows_avx2`).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    any(
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )
+))]
+const RHO_TABLES: [[u8; 32]; 4] = {
+    let mut t = [[0u8; 32]; 4];
+    let mut v = 0;
+    while v < 16 {
+        let mut r = v as u8;
+        let mut d = 0;
+        while d < 4 {
+            t[d][v] = r;
+            t[d][16 + v] = r;
+            // r·ρ = (r << 1) mod ρ⁴ + ρ + 1
+            r = ((r << 1) & 0xf) ^ if r & 8 != 0 { 0x3 } else { 0 };
+            d += 1;
+        }
+        v += 1;
+    }
+    t
+};
+
+/// The masks of bit `b` of the values u < 16 (`0xff` where it is set), twice, which `VPSHUFB` reads
+/// at the entries of a row's table (`KeygenX::rows_avx2`).
 #[cfg(all(
     quadric_mqom_memory = "low",
     target_arch = "x86_64",
     target_feature = "sse2"
 ))]
-mod rows_avx2 {
-    use core::arch::x86_64::{
-        __m128i, __m256i, _mm_loadu_si128, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
-        _mm256_extracti128_si256, _mm256_loadu_si256,
+const BIT_TABLES: [[u8; 32]; 4] = {
+    let mut t = [[0u8; 32]; 4];
+    let mut b = 0;
+    while b < 4 {
+        let mut u = 0;
+        while u < 16 {
+            if (u >> b) & 1 == 1 {
+                t[b][u] = 0xff;
+                t[b][16 + u] = 0xff;
+            }
+            u += 1;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// The code that forms and applies the planes of the low-memory key generation over GF(16).
+#[cfg(quadric_mqom_memory = "low")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kernel {
+    /// Words of 64 bits in general registers.
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    Words,
+    /// NEON, sixteen bytes a register.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    Neon,
+    /// AVX2, 32 bytes a register (detected at run time).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Avx2,
+    /// AVX2 and GFNI: one plane of the products `lift(x_j)·lift(x_k)`.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Gfni,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl Kernel {
+    /// The kernel of this processor.
+    fn of() -> Self {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let kernel = Self::Neon;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let kernel = if crate::x86::gfni() {
+            Self::Gfni
+        } else if crate::field::avx2::available() {
+            Self::Avx2
+        } else {
+            Self::Words
+        };
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        let kernel = Self::Words;
+        kernel
+    }
+
+    /// Every kernel of this processor, for the tests.
+    #[cfg(test)]
+    fn all() -> Vec<Self> {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        let all = vec![Self::Neon];
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        let all = {
+            let mut all = vec![Self::Words];
+            if crate::field::avx2::available() {
+                all.push(Self::Avx2);
+            }
+            if crate::x86::gfni() {
+                all.push(Self::Gfni);
+            }
+            all
+        };
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        let all = vec![Self::Words];
+        all
+    }
+
+    /// Whether this is `Kernel::Gfni`.
+    fn is_gfni(self) -> bool {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            self == Self::Gfni
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            false
+        }
+    }
+
+    /// Whether this is `Kernel::Words` (never on NEON).
+    fn is_words(self) -> bool {
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        )))]
+        {
+            self == Self::Words
+        }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ))]
+        {
+            false
+        }
+    }
+}
+
+/// What x gives the low-memory key generation over GF(16), secret and wiped on drop, and the kernel
+/// that forms and applies its planes ([`public_values`]).
+#[cfg(quadric_mqom_memory = "low")]
+struct KeygenX {
+    kernel: Kernel,
+    n: usize,
+    kb: usize,
+    /// The planes of a group: four, one with GFNI.
+    planes: usize,
+    /// `xm[d·n + j]`, the mask of bit `d` of `x_j`, which the rows broadcast.
+    xm: wipe::Scratch,
+    /// What the rows read, `kb` bytes for each `x_k` (`n·kb` bytes a plane): on NEON and AVX2 the
+    /// values `x_k`, the indices into the tables of a row, with GFNI `lift(x_k)`, and in words of
+    /// 64 bits the four planes of `ρᵈ·x_k`.
+    xk: wipe::Scratch,
+    /// The planes of `b̂`, `n·kb` bytes each: the masks of the bits of the `x_j`, `kb` bytes each,
+    /// or with GFNI `lift(x_j)`.
+    bp: wipe::Scratch,
+}
+
+#[cfg(quadric_mqom_memory = "low")]
+impl KeygenX {
+    fn new(kernel: Kernel, n: usize, kb: usize, x: &[u8]) -> Self {
+        let width = n * kb;
+        let mut xs = wipe::Scratch::zeroed(n);
+        for (k, v) in xs.iter_mut().enumerate() {
+            *v = Base::Gf16.get(x, k);
+        }
+        // computed over arrays as in the default build, so that a row broadcasts masks loaded
+        // from memory
+        let mut xm = wipe::Scratch::zeroed(4 * n);
+        for d in 0..4 {
+            bit_masks(&mut xm[d * n..(d + 1) * n], &xs, d);
+        }
+        // the n bytes of `v` into `out`, each `kb` times
+        let spread = |out: &mut [u8], v: &[u8]| {
+            if kb == 1 {
+                out.copy_from_slice(v);
+            } else {
+                double_masks(out, v);
+            }
+        };
+        let planes = if kernel.is_gfni() { 1 } else { 4 };
+        let mut xk = wipe::Scratch::zeroed(if kernel.is_words() { 4 * width } else { width });
+        let mut bp = wipe::Scratch::zeroed(planes * width);
+        if kernel.is_gfni() {
+            // from x itself, as the default build lifts it: each element through a general
+            // register (`Base::get`), where LLVM vectorized the lift of an array with AVX's
+            // floating-point logic (`VANDPS`, `VORPS`) for processors with AVX but not AVX2
+            let mut lx = wipe::Scratch::zeroed(n);
+            for (k, l) in lx.iter_mut().enumerate() {
+                *l = crate::field::lift16_rt(Base::Gf16.get(x, k));
+            }
+            spread(&mut xk, &lx);
+            spread(&mut bp, &lx);
+        } else {
+            if kernel.is_words() {
+                // xr[d·n + k] = ρᵈ·x_k, as the default build's key generation forms them
+                let mut xr = wipe::Scratch::zeroed(4 * n);
+                xr[..n].copy_from_slice(&xs);
+                for d in 1..4 {
+                    let (done, next) = xr.split_at_mut(d * n);
+                    for (r, &v) in next[..n].iter_mut().zip(&done[(d - 1) * n..]) {
+                        // v·ρ = (v << 1) mod x⁴ + x + 1
+                        // through a barrier where the target has AVX but not AVX2 (`VANDPS`,
+                        // `VXORPS`)
+                        *r = crate::barrier::opaque_avx1_u8(
+                            ((v << 1) & 0xf) ^ (0u8.wrapping_sub(v >> 3) & 0x3),
+                        );
+                    }
+                }
+                for d in 0..4 {
+                    spread(&mut xk[d * width..(d + 1) * width], &xr[d * n..(d + 1) * n]);
+                }
+            } else {
+                spread(&mut xk, &xs);
+            }
+            for d in 0..4 {
+                spread(&mut bp[d * width..(d + 1) * width], &xm[d * n..(d + 1) * n]);
+            }
+        }
+        Self {
+            kernel,
+            n,
+            kb,
+            planes,
+            xm,
+            xk,
+            bp,
+        }
+    }
+
+    /// The planes of the rows `first..end` of a group (`len` bytes) into `planes`, plane `b` at
+    /// `b·stride`, in the layout of the stream (row `j` after the rows before it), then 32 zeros
+    /// past `len` in each: the last register of a row may store past the row's end, into the next
+    /// row, which is formed after it, and past the group's end, which the zeros then cover.
+    fn planes_of(&self, first: usize, end: usize, len: usize, planes: &mut [u8], stride: usize) {
+        match self.kernel {
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )))]
+            Kernel::Words => self.rows_words(first, end, planes, stride),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            // SAFETY: NEON is in the target.
+            Kernel::Neon => unsafe { self.rows_neon(first, end, planes, stride) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: the processor has AVX2 (`Kernel::of`).
+            Kernel::Avx2 => unsafe { self.rows_avx2(first, end, planes, stride) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: the processor has AVX2 and GFNI (`Kernel::of`).
+            Kernel::Gfni => unsafe { self.rows_gfni(first, end, planes) },
+        }
+        for b in 0..self.planes {
+            planes[b * stride + len..][..32].fill(0);
+        }
+    }
+
+    /// `sums[b] ⊕= Σ_c (stream[c] & plane_b[c])` over the chunks `c` of sixteen bytes (32 with
+    /// AVX2 and GFNI, whose halves then fold together) that cover the first `len` bytes of
+    /// `stream`, plane `b` at `b·stride` of `planes`, zero past `len` up to the end of the last
+    /// chunk. With GFNI `sums[0] ⊕= Σ_c stream[c]·plane[c]`, the products of GF(256).
+    fn accumulate(
+        &self,
+        stream: &[u8],
+        len: usize,
+        planes: &[u8],
+        stride: usize,
+        sums: &mut [[u8; 16]; 4],
+    ) {
+        match self.kernel {
+            #[cfg(not(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            )))]
+            Kernel::Words => accumulate_words(stream, len, planes, stride, sums),
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                target_endian = "little"
+            ))]
+            // SAFETY: NEON is in the target.
+            Kernel::Neon => unsafe { accumulate_neon(stream, len, planes, stride, sums) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: the processor has AVX2 (`Kernel::of`).
+            Kernel::Avx2 => unsafe { accumulate_avx2(stream, len, planes, stride, sums) },
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            // SAFETY: the processor has AVX2 and GFNI (`Kernel::of`).
+            Kernel::Gfni => unsafe { accumulate_gfni(stream, len, planes, &mut sums[0]) },
+        }
+    }
+
+    /// `ŷ_i` from the sums of its equation: `Σ_b lift(ρᵇ)·fold(sums[b])` ([`fold_masked`] of a
+    /// stream of ones with the sums as its planes), or with GFNI the fold of the sum of products.
+    fn fold(&self, sums: &[[u8; 16]; 4]) -> u16 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if self.kernel == Kernel::Gfni {
+            // SAFETY: the processor has AVX2 (`Kernel::of`).
+            return unsafe { keygen_avx2::fold_gfni(&sums[0], self.kb) };
+        }
+        fold_masked::<4>(&[0xff; 16], sums.as_flattened(), self.kb)
+    }
+
+    /// [`KeygenX::planes_of`] in words of 64 bits, eight bytes of a row a step:
+    /// `z = ⊕_d (x_{j,d} ? ρᵈ·x_k : 0)` and the masks of its bits by shifts (`product_masks`). On
+    /// x86 the words stay in general registers ([`crate::barrier::opaque`]), where LLVM vectorized
+    /// such loops with SSE2's `ANDPS` and `SHUFPS`, outside Intel's list.
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    fn rows_words(&self, first: usize, end: usize, planes: &mut [u8], stride: usize) {
+        let (n, kb) = (self.n, self.kb);
+        let width = n * kb;
+        let word = |s: &[u8]| {
+            let w = u64::from_le_bytes(*s.first_chunk::<8>().expect("eight bytes"));
+            crate::barrier::opaque(w)
+        };
+        // the mask of a bit of x_j, 0 or all ones
+        let mask = |m: u8| crate::barrier::opaque(i64::from(m as i8) as u64);
+        let mut at = 0;
+        for j in first..end {
+            let row = (j + 1) * kb;
+            let m: [u64; 4] = core::array::from_fn(|d| mask(self.xm[d * n + j]));
+            for w in (0..row).step_by(8) {
+                let xr: [u64; 4] = core::array::from_fn(|d| word(&self.xk[d * width + w..]));
+                for (b, v) in product_masks(&m, xr).into_iter().enumerate() {
+                    planes[b * stride + at + w..][..8].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            at += row;
+        }
+    }
+
+    /// [`KeygenX::planes_of`] on NEON, sixteen bytes of a row a step. The table of a row,
+    /// `T[v] = x_j·v` for v < 16, is `⊕_d (x_{j,d} ? ρᵈ·v : 0)` from the masks of the bits of
+    /// `x_j` broadcast by `LD1R` and the constant tables of `ρᵈ·v` (`AND`, `EOR`), the tables of
+    /// the masks of the bits of its entries come by `CMTST`, and the masks of the bits of
+    /// `z = x_j·x_k` are then `TBL` of those at the values `x_k`, stored by `ST1`:
+    /// data-independent-time instructions (DDI 0487 M.d, C7.2.206, C7.2.204, C7.2.11, C7.2.43,
+    /// C7.2.38, C7.2.397, C7.2.365). No bit of x passes through a general register.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[target_feature(enable = "neon")]
+    unsafe fn rows_neon(&self, first: usize, end: usize, planes: &mut [u8], stride: usize) {
+        use core::arch::aarch64::{
+            uint8x16_t, vandq_u8, vdupq_n_u8, veorq_u8, vld1q_dup_u8, vld1q_u8, vqtbl1q_u8,
+            vst1q_u8, vtstq_u8,
+        };
+        let (n, kb) = (self.n, self.kb);
+        let load = |s: &[u8]| -> uint8x16_t {
+            let s = &s[..16];
+            // SAFETY: sixteen bytes.
+            unsafe { vld1q_u8(s.as_ptr()) }
+        };
+        let mut at = 0;
+        for j in first..end {
+            let row = (j + 1) * kb;
+            let mut t = vdupq_n_u8(0);
+            for (d, r) in RHO_TABLES.iter().enumerate() {
+                // SAFETY: one byte of the mask array.
+                let m = unsafe { vld1q_dup_u8(&self.xm[d * n + j]) };
+                t = veorq_u8(t, vandq_u8(m, load(r)));
+            }
+            let tables: [uint8x16_t; 4] = core::array::from_fn(|b| vtstq_u8(t, vdupq_n_u8(1 << b)));
+            for v in (0..row).step_by(16) {
+                let idx = load(&self.xk[v..]);
+                for (b, tb) in tables.iter().enumerate() {
+                    let o = &mut planes[b * stride + at + v..][..16];
+                    // SAFETY: sixteen bytes.
+                    unsafe { vst1q_u8(o.as_mut_ptr(), vqtbl1q_u8(*tb, idx)) };
+                }
+            }
+            at += row;
+        }
+    }
+
+    /// [`KeygenX::planes_of`] on AVX2, 32 bytes of a row a step: the table of a row as on NEON
+    /// (`KeygenX::rows_neon`), from the masks of the bits of `x_j` broadcast by `VPBROADCASTB`
+    /// and the constant tables (`VPAND`, `VPXOR`), the masks of the bits of its entries by
+    /// `VPSHUFB` of constant tables, and the masks of the bits of `z = x_j·x_k` by `VPSHUFB` of
+    /// those at the values `x_k`, both halves of each table alike. The ANDs, XORs and shuffles are
+    /// single instructions in assembly ([`crate::x86::v256`]).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[target_feature(enable = "avx2")]
+    fn rows_avx2(&self, first: usize, end: usize, planes: &mut [u8], stride: usize) {
+        use crate::x86::v256::{and_load, shuffle_epi8, xor};
+        use core::arch::x86_64::{__m256i, _mm256_set1_epi8, _mm256_setzero_si256};
+        use keygen_avx2::{load32, store32};
+        let (n, kb) = (self.n, self.kb);
+        let mut at = 0;
+        for j in first..end {
+            let row = (j + 1) * kb;
+            let mut t = _mm256_setzero_si256();
+            for (d, r) in RHO_TABLES.iter().enumerate() {
+                t = xor(t, and_load(_mm256_set1_epi8(self.xm[d * n + j] as i8), r));
+            }
+            let tables: [__m256i; 4] =
+                core::array::from_fn(|b| shuffle_epi8(load32(&BIT_TABLES[b]), t));
+            for v in (0..row).step_by(32) {
+                let idx = load32(self.xk[v..].first_chunk().expect("32 bytes"));
+                for (b, tb) in tables.iter().enumerate() {
+                    store32(&mut planes[b * stride + at + v..], shuffle_epi8(*tb, idx));
+                }
+            }
+            at += row;
+        }
+    }
+
+    /// [`KeygenX::planes_of`] with GFNI: the products `lift(x_j)·lift(x_k)`, 32 bytes of a row a
+    /// step, by `VGF2P8MULB` of the values `lift(x_k)` and `lift(x_j)` broadcast (`VPBROADCASTB`),
+    /// as the default build's key generation forms them.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[target_feature(enable = "avx2,gfni")]
+    fn rows_gfni(&self, first: usize, end: usize, planes: &mut [u8]) {
+        use core::arch::x86_64::{_mm256_gf2p8mul_epi8, _mm256_set1_epi8};
+        use keygen_avx2::{load32, store32};
+        let kb = self.kb;
+        let mut at = 0;
+        for j in first..end {
+            let row = (j + 1) * kb;
+            let l = _mm256_set1_epi8(self.xk[j * kb] as i8);
+            for v in (0..row).step_by(32) {
+                let lx = load32(self.xk[v..].first_chunk().expect("32 bytes"));
+                store32(&mut planes[at + v..], _mm256_gf2p8mul_epi8(lx, l));
+            }
+            at += row;
+        }
+    }
+}
+
+/// The masks of the four bits of `z = ⊕_d (m_d & xr_d)`, eight elements of GF(16) in the bytes of a
+/// word: the step of `KeygenX::rows_words`, `m_d` the mask of bit `d` of `x_j` and `xr_d` eight
+/// values `ρᵈ·x_k`, so that `z` holds the products `x_j·x_k` (`byte_masks`).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+#[inline(always)]
+pub(crate) fn product_masks(m: &[u64; 4], xr: [u64; 4]) -> [u64; 4] {
+    let mut z = 0;
+    for (&md, x) in m.iter().zip(xr) {
+        z ^= md & x;
+    }
+    [z, z >> 1, z >> 2, z >> 3].map(|t| byte_masks(t & LOW_BITS))
+}
+
+/// Each byte of `t`, 0 or 1, into 0 or `0xff`, without a borrow between bytes: `(t << 8) − t`, the
+/// shift hidden from the optimizer on 32-bit Arm (`crate::barrier::opaque_arm`), where LLVM
+/// would otherwise multiply by 255 (`__aeabi_lmul` on ARMv6-M, `UMULL` on ARMv7-M).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+#[inline(always)]
+fn byte_masks(t: u64) -> u64 {
+    #[cfg(target_arch = "arm")]
+    let s = crate::barrier::opaque_arm(t << 8);
+    #[cfg(not(target_arch = "arm"))]
+    let s = t << 8;
+    s.wrapping_sub(t)
+}
+
+/// [`KeygenX::accumulate`] in words of 64 bits, sixteen bytes of the stream a step, on x86 in
+/// general registers ([`crate::barrier::opaque`]).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))
+))]
+fn accumulate_words(
+    stream: &[u8],
+    len: usize,
+    planes: &[u8],
+    stride: usize,
+    sums: &mut [[u8; 16]; 4],
+) {
+    let word = |s: &[u8]| {
+        crate::barrier::opaque(u64::from_le_bytes(
+            *s.first_chunk::<8>().expect("eight bytes"),
+        ))
     };
+    let chunks = len.div_ceil(16);
+    let (ss, _) = stream[..16 * chunks].as_chunks::<16>();
+    let [p0, p1, p2, p3]: [&[[u8; 16]]; 4] =
+        core::array::from_fn(|b| planes[b * stride..][..16 * chunks].as_chunks::<16>().0);
+    let mut acc: [[u64; 2]; 4] =
+        core::array::from_fn(|b| [word(&sums[b][..]), word(&sums[b][8..])]);
+    // the chunks of the stream and of the four planes side by side, no index to check
+    for ((s, q0), (q1, (q2, q3))) in ss.iter().zip(p0).zip(p1.iter().zip(p2.iter().zip(p3))) {
+        let (s0, s1) = (word(&s[..]), word(&s[8..]));
+        for (a, q) in acc.iter_mut().zip([q0, q1, q2, q3]) {
+            a[0] ^= s0 & word(&q[..]);
+            a[1] ^= s1 & word(&q[8..]);
+        }
+    }
+    for (o, a) in sums.iter_mut().zip(&acc) {
+        o[..8].copy_from_slice(&a[0].to_le_bytes());
+        o[8..].copy_from_slice(&a[1].to_le_bytes());
+    }
+}
+
+/// [`KeygenX::accumulate`] on NEON, sixteen bytes of the stream a step: `LD1`, `AND`, `EOR`, `ST1`
+/// (DDI 0487 M.d, C7.2.204, C7.2.11, C7.2.43, C7.2.365).
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[target_feature(enable = "neon")]
+unsafe fn accumulate_neon(
+    stream: &[u8],
+    len: usize,
+    planes: &[u8],
+    stride: usize,
+    sums: &mut [[u8; 16]; 4],
+) {
+    use core::arch::aarch64::{uint8x16_t, vandq_u8, veorq_u8, vld1q_u8, vst1q_u8};
+    let chunks = len.div_ceil(16);
+    let (ss, _) = stream[..16 * chunks].as_chunks::<16>();
+    let [p0, p1, p2, p3]: [&[[u8; 16]]; 4] =
+        core::array::from_fn(|b| planes[b * stride..][..16 * chunks].as_chunks::<16>().0);
+    // SAFETY: loads and stores of sixteen bytes.
+    unsafe {
+        let mut acc: [uint8x16_t; 4] = core::array::from_fn(|b| vld1q_u8(sums[b].as_ptr()));
+        // the chunks of the stream and of the four planes side by side, no index to check
+        for ((s, q0), (q1, (q2, q3))) in ss.iter().zip(p0).zip(p1.iter().zip(p2.iter().zip(p3))) {
+            let s = vld1q_u8(s.as_ptr());
+            for (a, q) in acc.iter_mut().zip([q0, q1, q2, q3]) {
+                *a = veorq_u8(*a, vandq_u8(s, vld1q_u8(q.as_ptr())));
+            }
+        }
+        for (o, a) in sums.iter_mut().zip(acc) {
+            vst1q_u8(o.as_mut_ptr(), a);
+        }
+    }
+}
+
+/// [`KeygenX::accumulate`] on AVX2, 32 bytes of the stream a step (`VPAND` with a memory operand
+/// and `VPXOR` in assembly, `crate::x86::v256`), the halves of each sum folded together at the
+/// end.
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "avx2")]
+fn accumulate_avx2(
+    stream: &[u8],
+    len: usize,
+    planes: &[u8],
+    stride: usize,
+    sums: &mut [[u8; 16]; 4],
+) {
+    use crate::x86::v256::{and_load, xor, xor128};
+    use core::arch::x86_64::__m256i;
+    use keygen_avx2::{halves, load16_low, load32, store16};
+    let chunks = len.div_ceil(32);
+    let (ss, _) = stream[..32 * chunks].as_chunks::<32>();
+    let [p0, p1, p2, p3]: [&[[u8; 32]]; 4] =
+        core::array::from_fn(|b| planes[b * stride..][..32 * chunks].as_chunks::<32>().0);
+    let mut acc: [__m256i; 4] = core::array::from_fn(|b| load16_low(&sums[b]));
+    // the chunks of the stream and of the four planes side by side, no index to check
+    for ((s, q0), (q1, (q2, q3))) in ss.iter().zip(p0).zip(p1.iter().zip(p2.iter().zip(p3))) {
+        let s = load32(s);
+        for (a, q) in acc.iter_mut().zip([q0, q1, q2, q3]) {
+            *a = xor(*a, and_load(s, q));
+        }
+    }
+    for (o, a) in sums.iter_mut().zip(acc) {
+        let [lo, hi] = halves(a);
+        store16(o, xor128(lo, hi));
+    }
+}
+
+/// [`KeygenX::accumulate`] with GFNI, 32 bytes of the stream a step: `VGF2P8MULB` of the stream
+/// and the products of x, `VPXOR` in assembly, the halves of the sum folded together at the end.
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "avx2,gfni")]
+fn accumulate_gfni(stream: &[u8], len: usize, planes: &[u8], sum: &mut [u8; 16]) {
+    use crate::x86::v256::{xor, xor128};
+    use core::arch::x86_64::_mm256_gf2p8mul_epi8;
+    use keygen_avx2::{halves, load16_low, load32, store16};
+    let chunks = len.div_ceil(32);
+    let (ss, _) = stream[..32 * chunks].as_chunks::<32>();
+    let (zs, _) = planes[..32 * chunks].as_chunks::<32>();
+    let mut acc = load16_low(sum);
+    for (s, z) in ss.iter().zip(zs) {
+        acc = xor(acc, _mm256_gf2p8mul_epi8(load32(s), load32(z)));
+    }
+    let [lo, hi] = halves(acc);
+    store16(sum, xor128(lo, hi));
+}
+
+/// The loads, stores and folds of the AVX2 and GFNI kernels of the low-memory key generation.
+#[cfg(all(
+    quadric_mqom_memory = "low",
+    target_arch = "x86_64",
+    target_feature = "sse2"
+))]
+mod keygen_avx2 {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm_storeu_si128, _mm256_castsi256_si128,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_storeu_si256, _mm256_zextsi128_si256,
+    };
+
+    use crate::x86::v256::{cvtsi128_si32, loadu128, srli_si128, xor128};
 
     /// 32 bytes into a register.
     #[target_feature(enable = "avx2")]
@@ -2493,12 +3005,29 @@ mod rows_avx2 {
         unsafe { _mm256_loadu_si256(s.as_ptr().cast()) }
     }
 
-    /// Sixteen bytes into both halves of a register.
+    /// A register into the first 32 bytes of `out`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    pub(super) fn both16(s: &[u8; 16]) -> __m256i {
+    pub(super) fn store32(out: &mut [u8], v: __m256i) {
+        let out = out.first_chunk_mut::<32>().expect("32 bytes");
+        // SAFETY: 32 writable bytes.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), v) };
+    }
+
+    /// Sixteen bytes into the low half of a register, the high half zero.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn load16_low(s: &[u8; 16]) -> __m256i {
         // SAFETY: sixteen readable bytes.
-        unsafe { _mm256_broadcastsi128_si256(_mm_loadu_si128(s.as_ptr().cast())) }
+        unsafe { _mm256_zextsi128_si256(_mm_loadu_si128(s.as_ptr().cast())) }
+    }
+
+    /// A register of sixteen bytes into `out`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn store16(out: &mut [u8; 16], v: __m128i) {
+        // SAFETY: sixteen writable bytes.
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), v) };
     }
 
     /// The low half of a register and its high half.
@@ -2506,6 +3035,89 @@ mod rows_avx2 {
     #[inline]
     pub(super) fn halves(y: __m256i) -> [__m128i; 2] {
         [_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y)]
+    }
+
+    /// The element of a sum of products with GFNI: the XOR of its sixteen bytes over GF(256), of
+    /// its eight even bytes and of its eight odd ones over GF(2¹⁶) (`VMOVDQU`, `VPSRLDQ`, `VPXOR`
+    /// and `VMOVD` in assembly, `crate::x86::v256`): LLVM took `VUNPCKHPD` for the shift by
+    /// eight bytes where the target has no AVX of its own, outside Intel's list.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn fold_gfni(sum: &[u8; 16], kb: usize) -> u16 {
+        // `VMOVDQU` in assembly: LLVM loaded the sum by `VMOVUPD`, outside Intel's list
+        let v = loadu128(sum);
+        let v = xor128(v, srli_si128::<8>(v));
+        let v = xor128(v, srli_si128::<4>(v));
+        let v = xor128(v, srli_si128::<2>(v));
+        let e = if kb == 1 {
+            xor128(v, srli_si128::<1>(v))
+        } else {
+            v
+        };
+        let w = cvtsi128_si32(e) as u16;
+        if kb == 1 { w & 0xff } else { w }
+    }
+}
+
+#[cfg(all(test, quadric_mqom_memory = "low"))]
+mod keygen_tests {
+    use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+
+    /// `ŷ` by its definition, entry by entry, each equation's stream read whole from its PRG.
+    fn reference(params: &Params, mseed_eq: &[u8], x: &[u8]) -> Vec<u8> {
+        let (n, ext, base, kb) = (params.n(), params.ext(), params.base(), params.ext_bytes());
+        let (lambda, m_hat) = (params.lambda(), params.m_hat());
+        let len = (n * (n + 1) / 2 + n) * kb;
+        let lx: Vec<u16> = (0..n).map(|k| base.lift(base.get(x, k))).collect();
+        let mut y = vec![0u8; m_hat * kb];
+        for (i, seed) in equation_seeds_from(lambda, mseed_eq, 0, m_hat)
+            .iter()
+            .enumerate()
+        {
+            let mut s = vec![0u8; len + 32];
+            Prg::new(seed).read(&mut s, len);
+            let (mut acc, mut p) = (0u16, 0);
+            for j in 0..n {
+                for k in 0..=j {
+                    acc ^= ext.mul(ext.mul(lx[j], lx[k]), ext.get(&s, p));
+                    p += 1;
+                }
+            }
+            for &l in &lx {
+                acc ^= ext.mul(l, ext.get(&s, p));
+                p += 1;
+            }
+            ext.set(&mut y, i, acc);
+        }
+        y
+    }
+
+    /// The low-memory key generation against the definition, for every instance, on random x and
+    /// seeds: over GF(16) by every kernel of the processor.
+    #[test]
+    fn public_values_match_the_definition() {
+        let mut rng = StdRng::seed_from_u64(20);
+        for &params in Params::ALL {
+            for _ in 0..2 {
+                let mut mseed_eq = vec![0u8; 2 * params.lambda()];
+                rng.fill(&mut mseed_eq[..]);
+                let mut x = vec![0u8; params.x_bytes()];
+                rng.fill(&mut x[..]);
+                let want = reference(&params, &mseed_eq, &x);
+                assert_eq!(
+                    public_values(&params, &mseed_eq, &x),
+                    want,
+                    "{}",
+                    params.name()
+                );
+                if params.base() == Base::Gf16 {
+                    for kernel in Kernel::all() {
+                        let got = public_values_gf16(kernel, &params, &mseed_eq, &x);
+                        assert_eq!(got, want, "{} {kernel:?}", params.name());
+                    }
+                }
+            }
+        }
     }
 }
 

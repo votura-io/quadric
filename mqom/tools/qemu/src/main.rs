@@ -295,6 +295,9 @@ fn run(params: Params, text: &str, drawn: &[([u8; 48], alloc::vec::Vec<u8>)], co
 
 #[entry]
 fn main() -> ! {
+    // the probes of `tools/sites`, kept in the program with `--cfg quadric_mqom_probes`
+    #[cfg(quadric_mqom_probes)]
+    core::hint::black_box(quadric_mqom::probes::keep());
     // SAFETY: the PSRAM holds nothing else (`memory.x`), and this runs once, before any
     // allocation.
     unsafe { (*ALLOCATOR.heap.get()).init(HEAP_START as *mut u8, HEAP_SIZE) };

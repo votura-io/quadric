@@ -250,9 +250,9 @@ use rand_core::CryptoRng;
 use side_channel_toolkit::{ctgrind, wipe};
 #[cfg(feature = "constant-time")]
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
-use zeroize::{Zeroize, Zeroizing};
 
 mod barrier;
 mod blc;
@@ -269,7 +269,13 @@ mod keccak4;
 mod mq;
 mod params;
 mod piop;
+/// Functions for side-channel-toolkit's `ct-asmcheck` (the repository's `tools/sites`), only with
+/// `--cfg quadric_mqom_probes`: not part of the API.
+#[cfg(quadric_mqom_probes)]
+#[doc(hidden)]
+pub mod probes;
 mod rijndael;
+mod secret_bytes;
 #[cfg(feature = "signature")]
 mod traits;
 #[cfg(all(
@@ -281,6 +287,7 @@ mod xof;
 mod xor;
 
 pub use crate::params::Params;
+pub use crate::secret_bytes::SecretBytes;
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
 /// callers can name its traits and wrappers without depending on it.
 pub use rand_core;
@@ -945,11 +952,12 @@ impl SecretKey {
         })
     }
 
-    /// The encoding `pk ‖ x`.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(self.public.bytes.clone());
+    /// The encoding `pk ‖ x`, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
+        let mut out = Vec::with_capacity(self.public.bytes.len() + self.x.len());
+        out.extend_from_slice(&self.public.bytes);
         out.extend_from_slice(&self.x);
-        out
+        SecretBytes::new(out)
     }
 
     /// The instance.

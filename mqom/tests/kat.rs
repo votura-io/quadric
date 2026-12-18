@@ -82,3 +82,11 @@ kat! {
     l5_gf16_fast_ct: L5_GF16_FAST_CT, "cat5_gf16_fast_ct";
     l5_gf16_fast_ot: L5_GF16_FAST_OT, "cat5_gf16_fast_ot";
 }
+
+/// The probes of the repository's `tools/sites`, linked into this test's program on riscv64 with
+/// `--cfg quadric_mqom_probes`.
+#[cfg(quadric_mqom_probes)]
+#[test]
+fn probes_are_linked() {
+    core::hint::black_box(quadric_mqom::probes::keep());
+}

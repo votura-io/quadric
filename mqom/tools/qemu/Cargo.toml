@@ -34,4 +34,4 @@ zeroize = ["quadric-mqom/zeroize"]
 # program names in its first line.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_mqom_memory, values("low"))']
+check-cfg = ['cfg(quadric_mqom_memory, values("low"))', 'cfg(quadric_mqom_probes)']

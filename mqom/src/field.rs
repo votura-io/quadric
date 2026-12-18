@@ -364,11 +364,12 @@ pub(crate) const fn times_xi5_word(x: u64) -> u64 {
     xtime_word(xtime_word(xtime_word(xtime_word(xtime_word(x)))))
 }
 
-/// The word of eight copies of `v`: a scalar broadcast to the eight lanes of a word (outside
-/// NEON, whose broadcasts load from memory).
+/// The word of eight copies of `v`: a scalar broadcast to the eight lanes of a word, for the
+/// scalar sums of the AVX2 code (`avx2`), its only user.
 #[cfg(all(
     quadric_mqom_memory = "low",
-    not(all(target_arch = "aarch64", target_feature = "neon"))
+    target_arch = "x86_64",
+    target_feature = "sse2"
 ))]
 #[inline(always)]
 pub(crate) const fn splat_byte(v: u8) -> u64 {
