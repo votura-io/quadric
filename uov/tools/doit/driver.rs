@@ -7,11 +7,10 @@ use std::hint::black_box;
 
 use quadric_uov::{
     CompressedPublicKey, CompressedSecretKey, Error, KeyPair, Params, PublicKey, SALT_BYTES,
-    SK_SEED_BYTES, SecretKey, Signature,
+    SK_SEED_BYTES, SecretBytes, SecretKey, Signature,
     field::{self, MulTable},
     field16, keygen_from_seed,
 };
-use zeroize::Zeroizing;
 
 #[inline(never)]
 fn doit_keygen(p: &Params, seed: &[u8; SK_SEED_BYTES]) -> KeyPair {
@@ -48,7 +47,7 @@ fn doit_csk_expand(csk: &CompressedSecretKey) -> SecretKey {
 }
 
 #[inline(never)]
-fn doit_csk_bytes(csk: &CompressedSecretKey) -> Zeroizing<Vec<u8>> {
+fn doit_csk_bytes(csk: &CompressedSecretKey) -> SecretBytes {
     csk.to_bytes()
 }
 
@@ -63,7 +62,7 @@ fn doit_csk_public_key(csk: &CompressedSecretKey) -> CompressedPublicKey {
 }
 
 #[inline(never)]
-fn doit_sk_bytes(sk: &SecretKey) -> Zeroizing<Vec<u8>> {
+fn doit_sk_bytes(sk: &SecretKey) -> SecretBytes {
     sk.to_bytes()
 }
 

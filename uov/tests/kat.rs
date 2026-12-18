@@ -228,3 +228,11 @@ fn uov_v_pkc_skc() {
         "OV(256,259,96)-pkc-skc",
     );
 }
+
+/// The probes of the repository's `tools/sites`, linked into this test's program when it is built
+/// with `--cfg quadric_uov_probes`, for side-channel-toolkit's `ct-asmcheck` on riscv64.
+#[cfg(quadric_uov_probes)]
+#[test]
+fn probes_are_linked() {
+    core::hint::black_box(quadric_uov::probes::keep());
+}

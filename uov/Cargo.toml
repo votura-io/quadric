@@ -1,6 +1,6 @@
 [package]
 name = "quadric-uov"
-version = "0.2.7"
+version = "0.3.0"
 description = "The UOV signature scheme of the NIST round-3 specification (uov-Ip, uov-Is, uov-III, uov-V in the classic, pkc and pkc-skc formats), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-uov"
 readme = "README.md"
@@ -36,7 +36,7 @@ rand_core = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
-side-channel-toolkit = { version = "0.2.3", default-features = false, features = ["alloc"] }
+side-channel-toolkit = { version = "0.2.5", default-features = false, features = ["alloc"] }
 # The traits of the `signature` crate 3.0 (`RandomizedSigner`, `Verifier`, `Keypair`,
 # `SignatureEncoding`), with the feature `signature`.
 signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
@@ -70,8 +70,8 @@ constant-time = []
 ctgrind = ["side-channel-toolkit/ctgrind"]
 # The wiping of secrets that happens by itself: on drop (the secret key and the temporaries of
 # signing), on the stack after key generation, the expansion of a seed and signing, and in the
-# SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the `Zeroizing` buffers that the API
-# returns wipe either way.
+# SHAKE sponge. Explicit calls of `Zeroize::zeroize` and the encodings of secret keys that the
+# API returns (`SecretBytes`) wipe either way.
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
 # Off by default. The traits of the `signature` crate 3.0 for the keys and signatures, re-exported
 # as `quadric_uov::signature`.
@@ -116,7 +116,11 @@ path = "tools/doit/driver.rs"
 # the constant-time check of these paths on processors that have more.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_uov_backend, values("portable", "sse2", "ssse3", "avx2"))']
+check-cfg = [
+    'cfg(quadric_uov_backend, values("portable", "sse2", "ssse3", "avx2"))',
+    # the probes of the repository's tools/sites (src/probes.rs)
+    'cfg(quadric_uov_probes)',
+]
 
 [package.metadata.docs.rs]
 features = ["signature"]

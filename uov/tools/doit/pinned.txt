@@ -2,7 +2,7 @@
 # functions.txt match (`checked`), function by function and in number, in each build of the audit
 # of tools/doit/doit.py: <build> | <what> | <count> | <function>. The audit fails when a build has
 # one more, one less, none where some were, or the same in another function, so that a change of
-# the code or of the compiler (these are rustc 1.100.1's, 2026-12-17) is looked at before this file
+# the code or of the compiler (these are rustc 1.100.1's, 2026-12-18) is looked at before this file
 # follows it: `python3 uov/tools/doit/doit.py --pin` prints the current ones in this form.
 x86-64 default | DIV | 2 |
   <quadric_uov::gf256::Backend>::dot_multi::<quadric_uov::gf256::Gf16Packed>
@@ -2126,14 +2126,15 @@ i686 default | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256::MulTa
 i686 default | MOVSD_XMM memory | 22 | <quadric_uov::CompressedPublicKey>::verify
 i686 default | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::from_bytes
 i686 default | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::public_key
-i686 default | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686 default | MOVSD_XMM memory | 14 | <quadric_uov::CompressedSecretKey>::sign_inner
 i686 default | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::sign_with_salt
 i686 default | MOVSD_XMM memory | 8 | <quadric_uov::CompressedSecretKey>::to_bytes
 i686 default | MOVSD_XMM memory | 2 | <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::finish
 i686 default | MOVSD_XMM memory | 2 | <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
 i686 default | MOVSD_XMM memory | 12 | <quadric_uov::PublicKey>::eval
+i686 default | MOVSD_XMM memory | 4 | <quadric_uov::SecretKey as zeroize::Zeroize>::zeroize
 i686 default | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_bytes
-i686 default | MOVSD_XMM memory | 24 | <quadric_uov::SecretKey>::from_seed_inner
+i686 default | MOVSD_XMM memory | 20 | <quadric_uov::SecretKey>::from_seed_inner
 i686 default | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::public_key
 i686 default | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::sign_with_salt
 i686 default | MOVSD_XMM memory | 10 | <quadric_uov::SecretKey>::to_bytes
@@ -2143,6 +2144,7 @@ i686 default | MOVSD_XMM memory | 6 | <quadric_uov::Signature>::to_bytes
 i686 default | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as core::clone::Clone>::clone
 i686 default | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
 i686 default | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686 default | MOVSD_XMM memory | 4 | core::ptr::drop_glue::<quadric_uov::SecretKey>
 i686 default | MOVSD_XMM memory | 12 | doit::doit_compressed
 i686 default | MOVSD_XMM memory | 12 | doit::doit_csk_clone
 i686 default | MOVSD_XMM memory | 48 | doit::doit_pair_clone
@@ -2150,7 +2152,7 @@ i686 default | MOVSD_XMM memory | 24 | doit::doit_sk_clone
 i686 default | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
 i686 default | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
 i686 default | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
-i686 default | MOVSD_XMM memory | 32 | quadric_uov::keygen_inner
+i686 default | MOVSD_XMM memory | 28 | quadric_uov::keygen_inner
 i686 default | MOVSD_XMM memory | 2 | quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
 i686 default | MOVSD_XMM memory | 15 | quadric_uov::sign_core::<quadric_uov::gf256::Gf16Packed,
   <quadric_uov::CompressedSecretKey>::sign_inner::{closure#0}>
@@ -2214,7 +2216,7 @@ i686 constant-time | MOVSD_XMM memory | 2 | <alloc::vec::Vec<quadric_uov::gf256:
 i686 constant-time | MOVSD_XMM memory | 22 | <quadric_uov::CompressedPublicKey>::verify
 i686 constant-time | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::from_bytes
 i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::public_key
-i686 constant-time | MOVSD_XMM memory | 18 | <quadric_uov::CompressedSecretKey>::sign_inner
+i686 constant-time | MOVSD_XMM memory | 14 | <quadric_uov::CompressedSecretKey>::sign_inner
 i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::CompressedSecretKey>::sign_with_salt
 i686 constant-time | MOVSD_XMM memory | 8 | <quadric_uov::CompressedSecretKey>::to_bytes
 i686 constant-time | MOVSD_XMM memory | 2 |
@@ -2222,8 +2224,9 @@ i686 constant-time | MOVSD_XMM memory | 2 |
 i686 constant-time | MOVSD_XMM memory | 2 |
   <quadric_uov::Evaluation<quadric_uov::gf256::Gf256>>::new
 i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::PublicKey>::eval
+i686 constant-time | MOVSD_XMM memory | 4 | <quadric_uov::SecretKey as zeroize::Zeroize>::zeroize
 i686 constant-time | MOVSD_XMM memory | 16 | <quadric_uov::SecretKey>::from_bytes
-i686 constant-time | MOVSD_XMM memory | 24 | <quadric_uov::SecretKey>::from_seed_inner
+i686 constant-time | MOVSD_XMM memory | 20 | <quadric_uov::SecretKey>::from_seed_inner
 i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::public_key
 i686 constant-time | MOVSD_XMM memory | 12 | <quadric_uov::SecretKey>::sign_with_salt
 i686 constant-time | MOVSD_XMM memory | 10 | <quadric_uov::SecretKey>::to_bytes
@@ -2234,6 +2237,7 @@ i686 constant-time | MOVSD_XMM memory | 4 | <quadric_uov::aligned::Aligned as
   core::clone::Clone>::clone
 i686 constant-time | MOVSD_XMM memory | 2 | <quadric_uov::aligned::Aligned>::with_capacity
 i686 constant-time | MOVSD_XMM memory | 2 | <quadric_uov::sponge::x86::Shake256Reader>::read
+i686 constant-time | MOVSD_XMM memory | 4 | core::ptr::drop_glue::<quadric_uov::SecretKey>
 i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_compressed
 i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_csk_clone
 i686 constant-time | MOVSD_XMM memory | 48 | doit::doit_pair_clone
@@ -2241,7 +2245,7 @@ i686 constant-time | MOVSD_XMM memory | 24 | doit::doit_sk_clone
 i686 constant-time | MOVSD_XMM memory | 12 | doit::doit_sk_compressed
 i686 constant-time | MOVSD_XMM memory | 8 | quadric_uov::expand_p1_p2
 i686 constant-time | MOVSD_XMM memory | 5 | quadric_uov::expand_seed
-i686 constant-time | MOVSD_XMM memory | 32 | quadric_uov::keygen_inner
+i686 constant-time | MOVSD_XMM memory | 28 | quadric_uov::keygen_inner
 i686 constant-time | MOVSD_XMM memory | 2 |
   quadric_uov::matrix::solve::<quadric_uov::gf256::Gf16Packed>
 i686 constant-time | MOVSD_XMM memory | 15 |

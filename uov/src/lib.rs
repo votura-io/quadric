@@ -205,6 +205,11 @@ mod matrix;
 mod opaque;
 mod params;
 mod prng;
+mod secret_bytes;
+// The probes of the repository's `tools/sites` (its README), only with `--cfg quadric_uov_probes`.
+#[cfg(quadric_uov_probes)]
+#[doc(hidden)]
+pub mod probes;
 mod sponge;
 #[cfg(feature = "signature")]
 mod traits;
@@ -213,13 +218,14 @@ use side_channel_toolkit::{ctgrind, wipe};
 
 use rand_core::CryptoRng;
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::aligned::Aligned;
 use crate::gf256::Field;
 pub use crate::params::{MAX_ATTEMPTS, PK_SEED_BYTES, Params, SALT_BYTES, SK_SEED_BYTES, triangle};
+pub use crate::secret_bytes::SecretBytes;
 use crate::sponge::{Shake256, Shake256Reader};
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take,
 /// re-exported so that callers can name its traits and wrappers without depending on it.
@@ -690,14 +696,14 @@ impl SecretKey {
         })
     }
 
-    /// The classic and pkc format `sk_seed ‖ O ‖ P1 ‖ S`, in a buffer wiped on drop.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+    /// The classic and pkc format `sk_seed ‖ O ‖ P1 ‖ S`, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
         let mut out = Vec::with_capacity(self.params.expanded_sk_bytes());
         out.extend_from_slice(&self.seed);
         out.extend_from_slice(&self.o);
         out.extend_from_slice(&self.p1);
         out.extend_from_slice(&self.s);
-        Zeroizing::new(out)
+        SecretBytes::new(out)
     }
 
     /// The secret seed, the pkc-skc format.
@@ -900,9 +906,9 @@ impl CompressedSecretKey {
         Ok(Self::new(params, bytes.try_into().expect("32 bytes")))
     }
 
-    /// The pkc-skc format, the seed, in a buffer wiped on drop.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.seed.to_vec())
+    /// The pkc-skc format, the seed, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
+        SecretBytes::new(self.seed.to_vec())
     }
 
     /// The secret seed.

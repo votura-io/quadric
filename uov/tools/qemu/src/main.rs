@@ -361,6 +361,10 @@ fn run(
 
 #[entry]
 fn main() -> ! {
+    // the probes of the repository's tools/sites, linked when the program is built with
+    // `--cfg quadric_uov_probes`, for side-channel-toolkit's ct-asmcheck (never run)
+    #[cfg(quadric_uov_probes)]
+    core::hint::black_box(quadric_uov::probes::keep());
     // SAFETY: the PSRAM holds nothing else (`memory.x`), and this runs once, before any
     // allocation.
     unsafe { (*ALLOCATOR.heap.get()).init(HEAP_START as *mut u8, HEAP_SIZE) };

@@ -3,6 +3,60 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- `SecretKey::to_bytes` and `CompressedSecretKey::to_bytes` return `SecretBytes`, a type of this
+  crate, instead of zeroize's `Zeroizing<Vec<u8>>`, so this version is 0.3.0. `SecretBytes` holds
+  the same bytes and wipes them over their whole allocation when it is dropped, whatever the
+  features, by side-channel-toolkit's `wipe` (`memset` and an optimization barrier where the target
+  has inline assembly, volatile writes of eight bytes elsewhere), where `Zeroizing` wrote them one
+  byte at a time: dropping the 2,801,024 bytes of a secret key of uov-V takes 65 to 68 µs, where it
+  took 887 to 890 µs (the wipe and the release of the allocation, medians of 41 rounds in each of
+  three runs on an AMD EPYC Milan, side-channel-toolkit 0.2.3 against zeroize 1.9.2, 2026-12-17). It
+  reads as a slice of bytes and changes in place (`Deref<Target = [u8]>`, `DerefMut`, `AsRef<[u8]>`,
+  `AsMut<[u8]>`), clones, implements `Zeroize` and `ZeroizeOnDrop`, and shows its length alone in
+  `Debug`. Code that passed the result where a `&[u8]` goes, indexed it or called `to_vec` compiles
+  as before, code that compared two of them with `==` compares their slices (`*a == *b`, which stops
+  at the first difference, as before), and code that took the `Vec` out of the `Zeroizing` copies
+  the bytes with `to_vec`. The encodings are the same bytes.
+
+### Added
+
+- CI's job `sites` (the repository's `tools/sites`, README, "What is tested" and "Side channels"):
+  the bare-metal programs of the job `qemu` for `thumbv6m-none-eabi`, `thumbv7m-none-eabi` and
+  `thumbv7em-none-eabihf` and the known answers for `riscv64gc-unknown-linux-musl`, built again with
+  line tables, with and without `constant-time`, may have their conditional branches, `IT` blocks,
+  divisions, long multiplications, jumps through a register, indexed loads and stores and calls of
+  the runtime's arithmetic and comparisons only at the lines of `tools/sites/sites.json`: 590 lines
+  by class, each read with its reason (181 sizes of allocations, 129 loops, 111 lengths, 98 checks
+  of bounds, 31 parameters of the sets, 16 public values, 11 constants, 3 values revealed on
+  purpose, and 10 lines on secrets that the builds without `constant-time` have by design). Probes
+  of the kernels on secrets (`src/probes.rs`, compiled only with `--cfg quadric_uov_probes`, which
+  `tools/qemu` and a test of `tests/kat.rs` then link) pass side-channel-toolkit's `ct-asmcheck` on
+  the four targets, 10 without `constant-time` and 16 with it, and three probes with a leak planted
+  on purpose fail it. Without the optimization barrier of `opaque::mask` the check fails, with new
+  branches at the masks of the products.
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.5 (0.2.3 before). Of what this crate uses, only its
+  `wipe` compiles to other code: `wipe` is inlined into its callers, so that a wipe of a length
+  known at compile time becomes a few stores, and `wipe_stack` writes the stack with a block of
+  assembly of its own and calls nothing (one `rep stosb` on x86 and x86-64, pairs of words on
+  AArch64, words and single bytes on 32-bit Arm and RISC-V), where in 0.2.3 and 0.2.4 the fill that
+  it called left a frame of saved registers below the area on AArch64. `ctgrind` and `dit` compile
+  as before. The inlined wipes move code between functions: the pins of the two i686 builds of the
+  audit move four memory forms of `MOVSD` from each of `sign_inner`, `SecretKey::from_seed_inner`
+  and `keygen_inner` into the wipe of `SecretKey` (`zeroize` and its drop), and 16 lines of
+  `tools/sites/sites.json` came new or with other counts, each read and given its reason (590 lines
+  by class). CI's job `sites` takes `ct-asmcheck` from side-channel-toolkit 0.2.5, which finds the
+  probes of this crate clean and the planted leaks on every target. The tests and the known answers
+  (also on rustc 1.95 and on i686), the known answers under QEMU (the three boards, riscv64 and
+  32-bit Arm Linux), ctgrind under Memcheck on x86-64 and arm64, and the stack test on x86-64,
+  AArch64 Linux and macOS pass with it (2026-12-18).
+
 ## [0.2.7] - 2026-12-17
 
 ### Added

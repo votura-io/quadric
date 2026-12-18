@@ -1,5 +1,11 @@
 # quadric-uov
 
+[![crates.io](https://img.shields.io/crates/v/quadric-uov.svg)](https://crates.io/crates/quadric-uov)
+[![docs.rs](https://docs.rs/quadric-uov/badge.svg)](https://docs.rs/quadric-uov)
+[![CI](https://github.com/votura-io/quadric/actions/workflows/ci.yml/badge.svg)](https://github.com/votura-io/quadric/actions/workflows/ci.yml)
+![MSRV 1.95](https://img.shields.io/badge/rustc-1.95+-blue.svg)
+![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
+
 The UOV (unbalanced oil and vinegar) signature scheme in the version of round 3 of NIST's call
 for additional digital signature schemes (the UOV specification, version 3.0), in Rust, for its
 four parameter sets: uov-Ip $`(n, m) = (119, 45)`$, uov-III $`(193, 72)`$ and uov-V
@@ -12,7 +18,7 @@ signature schemes. Version 0.2, not audited.
 
 ```toml
 [dependencies]
-quadric-uov = "0.2"
+quadric-uov = "0.3"
 ```
 
 ## Usage
@@ -133,6 +139,16 @@ random and defines no deterministic signing.
   with a Cortex-M4), with and without `constant-time`, in CI: the forms of the products, the masks
   and the barriers that these targets take (Side channels), which run nowhere else. All 100 vectors
   of every file passed in user mode as well (2026-12-16).
+* **The sites of these targets** (`tools/sites/sites.json`, the repository's `tools/sites`): CI's
+  job `sites` builds the programs of the job `qemu` for `thumbv6m-none-eabi`, `thumbv7m-none-eabi`,
+  `thumbv7em-none-eabihf` and `riscv64gc-unknown-linux-musl` again with line tables, with and
+  without `constant-time`, on every push, and fails on a conditional branch, an `IT` block, a
+  division, a long multiplication, a jump through a register, an indexed load or store or a call of
+  the runtime's routines that divide, multiply, shift or compare at a line of the source that the
+  records do not hold with the reason that it was read (590 lines by class, rustc 1.100.1). The
+  probes of the kernels that take secrets (`src/probes.rs`, compiled only with
+  `--cfg quadric_uov_probes`) must pass side-channel-toolkit's `ct-asmcheck` there, with and
+  without `constant-time`, and three probes with a leak planted on purpose must fail it.
 * **Backends** (unit test): `Backend::selected` against the dispatch of the products, with each
   `--cfg quadric_uov_backend`. A key pair clones and prints without its secrets.
 
@@ -393,6 +409,23 @@ long multiplication in the library. No Arm build has an `SDIV`, a call of `__aea
 64-bit division) or one of `__aeabi_lmul` in the library, riscv64's `divu` and `remu` divide the
 same lengths, and its multiplications there are of sizes and indices.
 
+CI's job `sites` checks that reading on every push (the repository's `tools/sites`) and extends it
+to the conditional branches, the `IT` blocks, the jumps through a register, the indexed loads and
+stores and the calls of the runtime's routines that divide, multiply, shift or compare: a new one
+at a line of the source that `tools/sites/sites.json` does not hold with the reason that it was
+read fails the job. All 590 lines by class were read (2026-12-17 and 18). In the builds with
+`constant-time` none takes a secret, apart from three that act on a value revealed on purpose:
+whether a linear system is singular, twice, and whether two secret keys are equal, the result of
+their comparison. Without the feature ten more take secrets, as Features says: the comparisons of
+secret keys with early exits (`memcmp` on 32-bit Arm, `bcmp` on riscv64), the elimination's search
+for a nonzero pivot, and the lookups of the portable products. Probes of the kernels that take
+secrets (`src/probes.rs`, compiled only with `--cfg quadric_uov_probes`) must pass
+side-channel-toolkit's `ct-asmcheck`, which follows secrets through the registers, the flags and
+the stack of a function, on each of these targets, with and without `constant-time`: the products
+and inverses of both fields, the tables of a scalar, the test of a pivot, the masked addition of
+the elimination and `subtle`'s comparison, and with `constant-time` the products and scalings of
+vectors. The checker must find the leaks of three probes that plant one.
+
 Signing retries exactly when a linear system is singular, which reveals the number of attempts,
 as in the reference. Memcheck checks the build that it runs, on the inputs that it runs: it does
 not see instructions whose time depends on their operands, or the microarchitecture.
@@ -433,9 +466,8 @@ object reaches.
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
   temporaries of signing, the overwriting of the stack after key generation, the expansion of a
   seed and signing, and the sponge (this crate's on x86-64 and 32-bit x86, `shake/zeroize`
-  elsewhere). Explicit calls (`Zeroize::zeroize`) and the
-  `Zeroizing` encodings that the API returns wipe either way, so that no type depends on the
-  feature.
+  elsewhere). Explicit calls (`Zeroize::zeroize`) and the encodings of secret keys that the API
+  returns (`SecretBytes`) wipe either way, so that no type depends on the feature.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
 * `signature` (off by default): the traits of the `signature` crate 3.0 (see Usage), with the
