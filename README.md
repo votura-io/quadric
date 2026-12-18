@@ -1,13 +1,5 @@
 # quadric
 
-[![quadric-mayo](https://img.shields.io/crates/v/quadric-mayo.svg?label=quadric-mayo)](https://crates.io/crates/quadric-mayo)
-[![docs.rs](https://docs.rs/quadric-mayo/badge.svg)](https://docs.rs/quadric-mayo)
-[![quadric-mqom](https://img.shields.io/crates/v/quadric-mqom.svg?label=quadric-mqom)](https://crates.io/crates/quadric-mqom)
-[![docs.rs](https://docs.rs/quadric-mqom/badge.svg)](https://docs.rs/quadric-mqom)
-[![quadric-qruov](https://img.shields.io/crates/v/quadric-qruov.svg?label=quadric-qruov)](https://crates.io/crates/quadric-qruov)
-[![docs.rs](https://docs.rs/quadric-qruov/badge.svg)](https://docs.rs/quadric-qruov)
-[![quadric-uov](https://img.shields.io/crates/v/quadric-uov.svg?label=quadric-uov)](https://crates.io/crates/quadric-uov)
-[![docs.rs](https://docs.rs/quadric-uov/badge.svg)](https://docs.rs/quadric-uov)
 [![CI](https://github.com/votura-io/quadric/actions/workflows/ci.yml/badge.svg)](https://github.com/votura-io/quadric/actions/workflows/ci.yml)
 ![MSRV 1.95](https://img.shields.io/badge/rustc-1.95+-blue.svg)
 ![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
