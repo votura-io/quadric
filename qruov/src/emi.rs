@@ -439,6 +439,29 @@ static Q7_L10: Tables<23, 10> = Tables {
 )]
 const MAX_ROWS: usize = 23;
 
+/// Whether `planes` planes of `n` bytes, the first at 0 and each `stride` bytes after the one
+/// before it, lie within `len` bytes: no plane, or the last one ending at or before `len`, the
+/// arithmetic checked for overflow. The SIMD kernels of the transform (the `combine` and
+/// `combine_pair` of SSE2, AVX2 and NEON, and AVX2's `transform`, `evaluate3` and `interpolate3`)
+/// assert it of their planes themselves, so that each is sound as a safe function whatever its
+/// caller checked.
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(
+        target_arch = "x86",
+        target_feature = "sse2",
+        not(quadric_qruov_backend = "portable")
+    )
+))]
+fn planes_fit(len: usize, planes: usize, stride: usize, n: usize) -> bool {
+    planes == 0
+        || (planes - 1)
+            .checked_mul(stride)
+            .and_then(|start| start.checked_add(n))
+            .is_some_and(|end| end <= len)
+}
+
 /// The transform of an instance: its tables as slices, and the folds of its reductions.
 #[derive(Clone, Copy)]
 pub(crate) struct Emi {
@@ -809,8 +832,12 @@ mod neon {
         vsubq_u16, vuzp1q_u8,
     };
 
-    use super::Emi;
+    use super::{Emi, planes_fit};
 
+    /// [`super::Emi::combine`] on NEON for the rows of `w` (`cols` entries each) into the planes of
+    /// `out` (`out_stride` apart), `n` elements, a multiple of 16: the sums in 16-bit lanes
+    /// (`UMLAL`), folded before each batch of products but the first, then twice, and with `full`
+    /// once more and reduced below q. It asserts the bounds of its loads and stores itself.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine(
         emi: &Emi,
@@ -824,8 +851,12 @@ mod neon {
         n: usize,
         full: bool,
     ) {
-        // SAFETY: NEON is in the target (the cfg), and the caller checked that every load (plane
-        // c below `cols`, element below `n`) and store (row below `rows`) is in bounds.
+        assert_eq!(n % 16, 0);
+        assert!(planes_fit(input.len(), cols, in_stride, n));
+        assert!(planes_fit(out.len(), w.len() / cols, out_stride, n));
+        // SAFETY: NEON is in the target (the cfg). Each load reads 16 bytes of plane c below
+        // `cols` at an element k with k + 16 ≤ n, within `input`, and each store 16 bytes of a row
+        // below `w.len() / cols` there, within `out` (all asserted above).
         unsafe {
             let q = vdupq_n_u16(emi.q);
             let right = vdupq_n_s16(-(emi.bits as i16));
@@ -902,7 +933,7 @@ mod neon {
 
     /// [`super::Emi::combine_pair`] on NEON: the even and the odd sums in their own 16-bit lanes
     /// (`UMLAL`), each folded and reduced below q, then `e + o` and `e + q − o` reduced by `SUB`
-    /// and `UMIN`, narrowed by `UZP1`.
+    /// and `UMIN`, narrowed by `UZP1`. It asserts the bounds of its loads and stores itself.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine_pair(
         emi: &Emi,
@@ -914,8 +945,12 @@ mod neon {
         minus: &mut [u8],
     ) {
         let n = plus.len();
-        // SAFETY: NEON is in the target (the cfg), and the caller checked that every load (plane
-        // below `w.len()`, element below `n`) and store (element below `n`) is in bounds.
+        assert_eq!(n % 16, 0);
+        assert_eq!(minus.len(), n);
+        assert!(planes_fit(input.len(), w.len(), in_stride, n));
+        // SAFETY: NEON is in the target (the cfg). Each load reads 16 bytes of plane c below
+        // `w.len()` at an element k with k + 16 ≤ n, within `input`, and each store 16 bytes at k
+        // of `plus` and `minus` (n bytes each), all asserted above.
         unsafe {
             let q = vdupq_n_u16(emi.q);
             let right = vdupq_n_s16(-(emi.bits as i16));
@@ -1129,6 +1164,55 @@ mod portable {
     }
 }
 
+/// The probes of this module for the repository's `tools/sites` ([`crate::probes`]): [`sub_mod16`]
+/// and [`add_mod16`] for each q, the differences P2 − W′ and the sums Zᵀ + Z of key generation, on
+/// 16 secret bytes read through the probes' pointers. Not the portable evaluation
+/// ([`portable::combine`], [`portable::combine_pair`]): LLVM does not inline it, and the checker
+/// then takes the transform's constants, which it reads through `&Emi`, as secret and follows its
+/// checks of bounds into the panic handler, findings of its model and not of the code (2026-12-17).
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub(crate) mod probes {
+    /// The probes of the differences and sums of key generation (P2 − W′, Zᵀ + Z) for one q.
+    macro_rules! mod16_probes {
+        ($($sub:ident, $add:ident: $q:literal;)*) => {$(
+            /// [`super::sub_mod16`]: `a − b mod q` on 16 secret bytes below q.
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $sub(ab: &[[u8; 16]; 2], out: &mut [u8; 16]) {
+                super::sub_mod16($q, &ab[0], &ab[1], out);
+            }
+
+            /// [`super::add_mod16`]: `a + b mod q` on 16 secret bytes below q.
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $add(ab: &[[u8; 16]; 2], out: &mut [u8; 16]) {
+                super::add_mod16($q, &ab[0], &ab[1], out);
+            }
+        )*};
+    }
+
+    mod16_probes! {
+        quadric_qruov_probe_emi_sub_mod16_q7, quadric_qruov_probe_emi_add_mod16_q7: 7;
+        quadric_qruov_probe_emi_sub_mod16_q31, quadric_qruov_probe_emi_add_mod16_q31: 31;
+        quadric_qruov_probe_emi_sub_mod16_q127, quadric_qruov_probe_emi_add_mod16_q127: 127;
+    }
+
+    /// The addresses of this module's probes.
+    pub(crate) fn keep() -> usize {
+        [
+            quadric_qruov_probe_emi_sub_mod16_q7 as *const (),
+            quadric_qruov_probe_emi_add_mod16_q7 as *const (),
+            quadric_qruov_probe_emi_sub_mod16_q31 as *const (),
+            quadric_qruov_probe_emi_add_mod16_q31 as *const (),
+            quadric_qruov_probe_emi_sub_mod16_q127 as *const (),
+            quadric_qruov_probe_emi_add_mod16_q127 as *const (),
+        ]
+        .iter()
+        .fold(0, |a, &p| a ^ core::hint::black_box(p as usize))
+    }
+}
+
 /// [`Emi::combine`] and [`Emi::combine_pair`] on x86-64 without AVX2 and on 32-bit x86 with SSE2
 /// (but with `--cfg quadric_qruov_backend="portable"`): the sums and the folds of the portable
 /// code on two registers of eight 16-bit lanes, by the SSE2 instructions named (`PUNPCKLBW`,
@@ -1153,11 +1237,11 @@ mod sse2 {
         _mm_storeu_si128, _mm_sub_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
     };
 
-    use super::Emi;
+    use super::{Emi, planes_fit};
 
-    /// [`super::Emi::combine`] of one row `w` into `out` (its assertions made, n elements, a
-    /// multiple of 16): the sums in two registers, folded before each batch of products but the
-    /// first, then twice, and with `full` once more and reduced below q.
+    /// [`super::Emi::combine`] of one row `w` into `out` (n elements, a multiple of 16): the sums
+    /// in two registers, folded before each batch of products but the first, then twice, and with
+    /// `full` once more and reduced below q. It asserts the bounds of its loads itself.
     pub(super) fn combine(
         emi: &Emi,
         w: &[u8],
@@ -1168,9 +1252,11 @@ mod sse2 {
         full: bool,
     ) {
         let n = out.len();
+        assert_eq!(n % 16, 0);
+        assert!(planes_fit(input.len(), w.len(), in_stride, n));
         // SAFETY: SSE2, which the target has. Each load reads 16 bytes at c·in_stride + 16k with
-        // c below w.len() and 16k + 16 ≤ n, within `input` (the caller asserts its length), each
-        // store 16 bytes at 16k of `out` (n bytes, a multiple of 16).
+        // c below w.len() and 16k + 16 ≤ n, within `input` (asserted above), each store 16 bytes
+        // at 16k of `out` (n bytes).
         unsafe {
             let q = _mm_set1_epi16(emi.q as i16);
             let shift = _mm_cvtsi32_si128(emi.bits as i32);
@@ -1213,8 +1299,8 @@ mod sse2 {
         }
     }
 
-    /// [`super::Emi::combine_pair`] (its assertions made): the even and the odd sums in two
-    /// registers each.
+    /// [`super::Emi::combine_pair`]: the even and the odd sums in two registers each. It asserts
+    /// the bounds of its loads and stores itself.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine_pair(
         emi: &Emi,
@@ -1226,9 +1312,12 @@ mod sse2 {
         minus: &mut [u8],
     ) {
         let n = plus.len();
+        assert_eq!(n % 16, 0);
+        assert_eq!(minus.len(), n);
+        assert!(planes_fit(input.len(), w.len(), in_stride, n));
         // SAFETY: SSE2, which the target has. Each load reads 16 bytes at c·in_stride + 16k with
-        // c below w.len() and 16k + 16 ≤ n, within `input` (the caller asserts its length), each
-        // store 16 bytes at 16k of `plus` and `minus` (n bytes each, a multiple of 16).
+        // c below w.len() and 16k + 16 ≤ n, within `input`, each store 16 bytes at 16k of `plus`
+        // and `minus` (n bytes each), all asserted above.
         unsafe {
             let q = _mm_set1_epi16(emi.q as i16);
             let shift = _mm_cvtsi32_si128(emi.bits as i32);
@@ -1296,7 +1385,7 @@ mod avx2 {
 
     use core::mem::MaybeUninit;
 
-    use super::{Emi, EvalGroup};
+    use super::{Emi, EvalGroup, planes_fit};
     use crate::simd::Avx2Token;
 
     /// `x ↦ (x & q) + (x >> k)` on 16-bit lanes.
@@ -1334,7 +1423,8 @@ mod avx2 {
         }
     }
 
-    /// One row `w` of [`Emi::combine`] into `out`.
+    /// One row `w` of [`Emi::combine`] into `out` (n elements, a multiple of 16). It asserts the
+    /// bounds of its loads and stores itself.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine(
@@ -1348,8 +1438,11 @@ mod avx2 {
         full: bool,
     ) {
         let n = out.len();
-        // SAFETY: AVX2 (this function's feature), and the caller checked that every load (plane
-        // below `w.len()`, element below `n`) and store is in bounds.
+        assert_eq!(n % 16, 0);
+        assert!(planes_fit(input.len(), w.len(), in_stride, n));
+        // SAFETY: AVX2 (this function's feature). Each load reads 16 bytes of plane c below
+        // `w.len()` at an element k with k + 16 ≤ n, within `input`, and each store 16 bytes at k
+        // of `out` (n bytes), all asserted above.
         unsafe {
             let q = _mm256_set1_epi16(emi.q as i16);
             let shift = _mm_cvtsi32_si128(emi.bits as i32);
@@ -1401,8 +1494,8 @@ mod avx2 {
         n: usize,
     ) {
         assert!(n >= 32 && q < 128);
-        assert!(input.len() >= 2 * in_stride + n);
-        assert!(out.len() >= 4 * out_stride + n);
+        assert!(planes_fit(input.len(), 3, in_stride, n));
+        assert!(planes_fit(out.len(), 5, out_stride, n));
         let (i, o) = (input.as_ptr(), out.as_mut_ptr());
         // SAFETY: AVX2 (this function's feature). Every load is of 32 bytes of planes 0 to 2 at an
         // element below n − 32, every store of 32 bytes of planes 0 to 4 there (asserted).
@@ -1540,8 +1633,8 @@ mod avx2 {
     ) {
         let rows_out = if EVALUATE { 5 } else { 3 };
         assert!(n >= 32 && emi.planes == 5 && emi.interp.len() == 15 && emi.q < 128);
-        assert!(input.len() >= 4 * in_stride + n);
-        assert!(out.len() >= (rows_out - 1) * out_stride + n);
+        assert!(planes_fit(input.len(), 5, in_stride, n));
+        assert!(planes_fit(out.len(), rows_out, out_stride, n));
         let w = &emi.interp[..5];
         let (i, o) = (input.as_ptr(), out.as_mut_ptr());
         // SAFETY: AVX2 (this function's feature). Every load is of 32 bytes of planes 0 to 4 at an
@@ -1768,8 +1861,8 @@ mod avx2 {
         let rows = w.len() / cols;
         assert!(n >= 32 && (1..=2 * MAX_PAIRS).contains(&cols) && rows <= MAX_ROWS);
         assert_eq!(w.len(), rows * cols);
-        assert!(input.len() >= (cols - 1) * in_stride + n);
-        assert!(out.len() >= (rows - 1) * out_stride + n);
+        assert!(planes_fit(input.len(), cols, in_stride, n));
+        assert!(planes_fit(out.len(), rows, out_stride, n));
         for g in groups {
             match *g {
                 EvalGroup::Single(r) => assert!(r < rows),
@@ -1880,7 +1973,7 @@ mod avx2 {
     }
 
     /// [`Emi::combine_pair`]: the even and the odd sums apart, each reduced below q, then their
-    /// sum and their difference.
+    /// sum and their difference. It asserts the bounds of its loads and stores itself.
     #[target_feature(enable = "avx2")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn combine_pair(
@@ -1894,8 +1987,12 @@ mod avx2 {
         minus: &mut [u8],
     ) {
         let n = plus.len();
-        // SAFETY: AVX2 (this function's feature), and the caller checked that every load (plane
-        // below `w.len()`, element below `n`) and store is in bounds.
+        assert_eq!(n % 16, 0);
+        assert_eq!(minus.len(), n);
+        assert!(planes_fit(input.len(), w.len(), in_stride, n));
+        // SAFETY: AVX2 (this function's feature). Each load reads 16 bytes of plane c below
+        // `w.len()` at an element k with k + 16 ≤ n, within `input`, and each store 16 bytes at k
+        // of `plus` and `minus` (n bytes each), all asserted above.
         unsafe {
             let q = _mm256_set1_epi16(emi.q as i16);
             let shift = _mm_cvtsi32_si128(emi.bits as i32);
@@ -2104,7 +2201,8 @@ macro_rules! with_ell {
 /// `out = a − b mod q` elementwise for 16 bytes below q: `a + q − b` (below 2q) less q where that
 /// does not wrap. On secrets: NEON on AArch64 (`ADD`, `SUB` and `UMIN`, data-independent-time
 /// instructions, DDI 0487 M.d C7.2.2, C7.2.392, C7.2.422), SSE2 on x86-64 (`PADDB`, `PSUBB`,
-/// `PMINUB`), scalar code elsewhere: no branch, and no horizontal sum, so no `FMOV`.
+/// `PMINUB`), scalar code elsewhere, which ends with `below_q8`: no branch, and no horizontal
+/// sum, so no `FMOV`.
 #[inline(always)]
 fn sub_mod16(q: u8, a: &[u8; 16], b: &[u8; 16], out: &mut [u8; 16]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -2137,8 +2235,32 @@ fn sub_mod16(q: u8, a: &[u8; 16], b: &[u8; 16], out: &mut [u8; 16]) {
         all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        let d = x + (q - y);
-        *o = d.min(d.wrapping_sub(q));
+        *o = below_q8(x + (q - y), q);
+    }
+}
+
+/// `d mod q` for `d < 2q`, the last step of the portable code of [`sub_mod16`] and
+/// [`add_mod16`]: `min(d, d − q)` on 32-bit x86, whose `CMOV` is on Intel's list, and on the other
+/// targets d − q with q added back under a mask unknown to the compiler
+/// ([`crate::barrier::opaque_u32_other`]), where Thumb-1 and RISC-V without Zicond made the `min`
+/// a branch and Thumb-2 an `IT` block on the comparison of these sums of secrets (P2 − W′ and
+/// Zᵀ + Z of key generation).
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "x86_64", target_feature = "sse2")
+)))]
+#[inline(always)]
+fn below_q8(d: u8, q: u8) -> u8 {
+    #[cfg(target_arch = "x86")]
+    {
+        d.min(d.wrapping_sub(q))
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        let e = u32::from(d).wrapping_sub(u32::from(q));
+        // all ones where d < q (e wrapped), zero otherwise
+        let keep = crate::barrier::opaque_u32_other(0u32.wrapping_sub(e >> 31));
+        e.wrapping_add(u32::from(q) & keep) as u8
     }
 }
 
@@ -2176,8 +2298,7 @@ fn add_mod16(q: u8, a: &[u8; 16], b: &[u8; 16], out: &mut [u8; 16]) {
         all(target_arch = "x86_64", target_feature = "sse2")
     )))]
     for ((o, &x), &y) in out.iter_mut().zip(a).zip(b) {
-        let d = x + y;
-        *o = d.min(d.wrapping_sub(q));
+        *o = below_q8(x + y, q);
     }
 }
 
@@ -2924,6 +3045,135 @@ mod tests {
                     assert_eq!(mine, want, "{} terms {terms} element {e}", params.name());
                 }
             }
+        }
+    }
+
+    /// [`below_q8`], the last step of the portable code of [`sub_mod16`] and [`add_mod16`], is the
+    /// remainder of every sum below 2q.
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2")
+    )))]
+    #[test]
+    fn below_q8_is_the_remainder() {
+        for q in [7u8, 31, 127] {
+            for d in 0..2 * q {
+                assert_eq!(below_q8(d, q), d % q, "{d} mod {q}");
+            }
+        }
+    }
+
+    /// The SIMD kernels of `combine` and `combine_pair` check the bounds of their planes
+    /// themselves, not only through their callers' assertions: an input one byte short, a length
+    /// that is not a multiple of 16, a second output of another length or an output one byte
+    /// short of its last row panics, and the planes that just fit run.
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            target_arch = "x86",
+            target_feature = "sse2",
+            not(quadric_qruov_backend = "portable")
+        )
+    ))]
+    #[test]
+    fn simd_kernels_check_their_bounds() {
+        use std::boxed::Box;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        type Row<'a> = Box<dyn Fn(&[u8], &mut [u8]) + 'a>;
+        type Pair<'a> = Box<dyn Fn(&[u8], &mut [u8], &mut [u8]) + 'a>;
+        let params = Params::QRUOV1_Q127_L3_AES;
+        let emi = Emi::new(&params);
+        let (ell, stride, n) = (params.ell(), 48, 32);
+        let w = &emi.eval[..ell];
+        let fits = (ell - 1) * stride + n;
+        let input = vec![1u8; fits];
+        let mut rows: Vec<(&str, Row)> = Vec::new();
+        let mut pairs: Vec<(&str, Pair)> = Vec::new();
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            rows.push((
+                "neon",
+                Box::new(|i: &[u8], o: &mut [u8]| {
+                    let n = o.len();
+                    neon::combine(&emi, w, ell, 4, i, stride, o, 0, n, true);
+                }),
+            ));
+            pairs.push((
+                "neon",
+                Box::new(|i: &[u8], p: &mut [u8], m: &mut [u8]| {
+                    neon::combine_pair(&emi, w, 4, i, stride, p, m);
+                }),
+            ));
+            // two rows into planes `stride` apart: the second must fit in `out` too
+            let w2 = &emi.eval[..2 * ell];
+            let mut out = vec![0u8; stride + n];
+            neon::combine(&emi, w2, ell, 4, &input, stride, &mut out, stride, n, true);
+            let short = catch_unwind(AssertUnwindSafe(|| {
+                let o = &mut out[..stride + n - 1];
+                neon::combine(&emi, w2, ell, 4, &input, stride, o, stride, n, true);
+            }));
+            assert!(
+                short.is_err(),
+                "neon: an output one byte short of its last row"
+            );
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2",
+            not(quadric_qruov_backend = "portable")
+        ))]
+        {
+            rows.push((
+                "sse2",
+                Box::new(|i: &[u8], o: &mut [u8]| sse2::combine(&emi, w, 4, i, stride, o, true)),
+            ));
+            pairs.push((
+                "sse2",
+                Box::new(|i: &[u8], p: &mut [u8], m: &mut [u8]| {
+                    sse2::combine_pair(&emi, w, 4, i, stride, p, m);
+                }),
+            ));
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Simd::Avx2(token) = Simd::detect() {
+            rows.push((
+                "avx2",
+                Box::new(move |i: &[u8], o: &mut [u8]| {
+                    // SAFETY: the token proves AVX2.
+                    unsafe { avx2::combine(token, &emi, w, 4, i, stride, o, true) }
+                }),
+            ));
+            pairs.push((
+                "avx2",
+                Box::new(move |i: &[u8], p: &mut [u8], m: &mut [u8]| {
+                    // SAFETY: the token proves AVX2.
+                    unsafe { avx2::combine_pair(token, &emi, w, 4, i, stride, p, m) }
+                }),
+            ));
+        }
+        for (name, f) in &rows {
+            let mut out = vec![0u8; n];
+            f(&input, &mut out);
+            let short = catch_unwind(AssertUnwindSafe(|| f(&input[..fits - 1], &mut out)));
+            assert!(short.is_err(), "{name}: an input one byte short");
+            let mut out24 = vec![0u8; 24];
+            let odd = catch_unwind(AssertUnwindSafe(|| f(&input, &mut out24)));
+            assert!(odd.is_err(), "{name}: 24 elements");
+        }
+        for (name, f) in &pairs {
+            let (mut plus, mut minus) = (vec![0u8; n], vec![0u8; n]);
+            f(&input, &mut plus, &mut minus);
+            let short = catch_unwind(AssertUnwindSafe(|| {
+                f(&input[..fits - 1], &mut plus, &mut minus)
+            }));
+            assert!(short.is_err(), "{name}: an input one byte short");
+            let mut half = vec![0u8; n - 16];
+            let other = catch_unwind(AssertUnwindSafe(|| f(&input, &mut plus, &mut half)));
+            assert!(other.is_err(), "{name}: a second output of another length");
+            let (mut p24, mut m24) = (vec![0u8; 24], vec![0u8; 24]);
+            let odd = catch_unwind(AssertUnwindSafe(|| f(&input, &mut p24, &mut m24)));
+            assert!(odd.is_err(), "{name}: 24 elements");
         }
     }
 

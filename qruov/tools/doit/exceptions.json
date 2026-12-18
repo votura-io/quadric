@@ -250,6 +250,9 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 4
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division div": 4
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 2
   },
@@ -437,6 +440,12 @@
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
   },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
+   "move vmovaps": 11
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
+   "move vmovaps": 115
+  },
   "<[u16; 8] as core::default::Default>::default": {
    "move vmovups": 1,
    "zeroing vxorps": 1
@@ -566,6 +575,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -598,11 +611,15 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
@@ -640,10 +657,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 2,
-   "move vmovups": 14
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
@@ -685,15 +698,17 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::dot_of::with_avx512_vnni": {
@@ -714,15 +729,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -737,8 +753,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -772,15 +787,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::simd::x86::dot_vnni": {
    "vnni vpdpbusd": 14
@@ -991,6 +997,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -1023,11 +1033,15 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
@@ -1065,10 +1079,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 2,
-   "move vmovups": 14
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
@@ -1110,15 +1120,17 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::mul_rows_of::with_avx512": {
@@ -1132,15 +1144,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -1155,8 +1168,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -1190,15 +1202,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -1386,6 +1389,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -1418,11 +1425,15 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
@@ -1460,10 +1471,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 2,
-   "move vmovups": 14
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -1497,15 +1504,17 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::dot_of::with_avx512_vnni": {
@@ -1523,15 +1532,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -1546,8 +1556,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -1582,15 +1591,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::simd::x86::dot_vnni": {
    "vnni vpdpbusd": 14
@@ -1790,6 +1790,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -1822,11 +1826,15 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
@@ -1864,10 +1872,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 2,
-   "move vmovups": 14
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -1901,15 +1905,17 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::keccak::absorbed": {
@@ -1920,15 +1926,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -1943,8 +1950,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -1979,15 +1985,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -2164,10 +2161,14 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
-   "move vmovups": 11
+   "move vmovups": 13
   },
   "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -2196,15 +2197,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
-   "move vmovups": 22
+   "move vmovups": 26
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -2238,10 +2243,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 1
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
@@ -2280,15 +2281,17 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::dot_of::with_avx512_vnni": {
@@ -2309,15 +2312,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -2332,8 +2336,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -2367,15 +2370,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::simd::x86::dot_vnni": {
    "vnni vpdpbusd": 22
@@ -2572,10 +2566,14 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
-   "move vmovups": 11
+   "move vmovups": 13
   },
   "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -2604,15 +2602,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
-   "move vmovups": 22
+   "move vmovups": 26
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -2646,10 +2648,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 1
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
@@ -2688,15 +2686,17 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::mul_rows_of::with_avx512": {
@@ -2710,15 +2710,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -2733,8 +2734,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -2768,15 +2768,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -2838,394 +2829,6 @@
   }
  },
  "znver4/default": {
-  "<[u64; 25] as core::default::Default>::default": {
-   "move vmovups": 3,
-   "zeroing vxorps": 1
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Stored>::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, <quadric_qruov::solve::Echelon>::kernel_products::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
-   "division div": 6
-  },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>> as core::default::Default>::default::{closure#0}>::{closure#0}>": {
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::ExpandedPublicKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
-   "division div": 4,
-   "move vmovups": 4
-  },
-  "<quadric_qruov::ExpandedPublicKey>::public_key": {
-   "division div": 2,
-   "move vmovups": 8
-  },
-  "<quadric_qruov::ExpandedPublicKey>::verify": {
-   "division div": 4
-  },
-  "<quadric_qruov::ExpandedSecretKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
-   "division div": 4
-  },
-  "<quadric_qruov::ExpandedSecretKey>::secret_key": {
-   "move vmovups": 6
-  },
-  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
-   "division div": 4,
-   "move vmovaps": 1,
-   "move vmovups": 3
-  },
-  "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
-   "move vmovups": 4
-  },
-  "<quadric_qruov::PublicKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::PublicKey>::expand": {
-   "division div": 10,
-   "move vmovaps": 2,
-   "move vmovups": 12
-  },
-  "<quadric_qruov::PublicKey>::from_bytes": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<quadric_qruov::PublicKey>::verify": {
-   "division div": 2
-  },
-  "<quadric_qruov::SecretKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::SecretKey>::expand": {
-   "move vmovups": 4
-  },
-  "<quadric_qruov::SecretKey>::expand_inner": {
-   "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 9
-  },
-  "<quadric_qruov::SecretKey>::from_bytes": {
-   "move vmovups": 6
-  },
-  "<quadric_qruov::SecretKey>::sign_inner": {
-   "move vmovaps": 2,
-   "move vmovups": 10
-  },
-  "<quadric_qruov::SecretKey>::sign_with_randomness": {
-   "move vmovups": 4
-  },
-  "<quadric_qruov::Signature>::from_bytes": {
-   "move vmovups": 4
-  },
-  "<quadric_qruov::emi::Emi>::combine": {
-   "division div": 2,
-   "move vmovaps": 6,
-   "move vmovups": 5,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::emi::Emi>::eval_groups": {
-   "division div": 3,
-   "move vmovups": 2
-  },
-  "<quadric_qruov::emi::Emi>::evaluate": {
-   "division div": 2
-  },
-  "<quadric_qruov::field::Field>::dot": {
-   "vnni vpdpbusd": 10,
-   "vnni vpdpwssd": 39
-  },
-  "<quadric_qruov::field::Field>::mul_rows": {
-   "division div": 24,
-   "vnni vpdpbusd": 26,
-   "vnni vpdpwssd": 115
-  },
-  "<quadric_qruov::field::Field>::permute": {
-   "division div": 4
-  },
-  "<quadric_qruov::field::Field>::phi_rows": {
-   "division div": 2,
-   "move vmovups": 2
-  },
-  "<quadric_qruov::params::Params>::pk_bytes": {
-   "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 7
-  },
-  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
-   "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander>::p1_coeffs": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander>::p2_buffer": {
-   "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::p2_coeffs": {
-   "division div": 4
-  },
-  "<quadric_qruov::solve::Echelon>::new": {
-   "division div": 2,
-   "move vmovups": 8
-  },
-  "<quadric_qruov::solve::Echelon>::solve": {
-   "move vmovups": 4
-  },
-  "quadric_qruov::emi::avx2::transform": {
-   "division div": 2,
-   "jump table": 1
-  },
-  "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
-  },
-  "quadric_qruov::emi::products": {
-   "vnni vpdpwssd": 72
-  },
-  "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
-  },
-  "quadric_qruov::expand_sk": {
-   "division div": 4,
-   "move vmovaps": 2,
-   "move vmovups": 3,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::keccak::absorbed": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::keccak::streams": {
-   "division div": 2
-  },
-  "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovaps": 1,
-   "move vmovups": 9
-  },
-  "quadric_qruov::keygen_from_randomness": {
-   "move vmovups": 8
-  },
-  "quadric_qruov::keygen_inner": {
-   "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 18
-  },
-  "quadric_qruov::layout::transposed_planes": {
-   "move vmovaps": 1,
-   "move vmovups": 1
-  },
-  "quadric_qruov::prg::shake256": {
-   "move vmovups": 4,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::prg::shake256_reader": {
-   "move vmovups": 12,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
-  },
-  "quadric_qruov::qr::evaluate": {
-   "division div": 4
-  },
-  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
-   "division div": 4
-  },
-  "quadric_qruov::qr::features_x86::features::<10, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
-   "move vmovaps": 9,
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
-   "move vmovups": 15,
-   "zeroing vxorps": 2
-  },
-  "quadric_qruov::qr::sign_system": {
-   "division div": 16
-  },
-  "quadric_qruov::qr::sign_system_expanded": {
-   "division div": 4,
-   "move vmovups": 2,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::symmetric::<10>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::symmetric::<3>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::transpose::<10>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::transpose::<3>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::vinegar_part": {
-   "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::simd::x86::dot_vnni": {
-   "vnni vpdpbusd": 22
-  },
-  "quadric_qruov::solve::solve_full_rank": {
-   "division div": 2
-  },
-  "quadric_qruov::vnni::avx512::gemm": {
-   "move vmovaps": 32,
-   "vnni vpdpbusd": 80,
-   "vnni vpdpwssd": 152,
-   "zeroing vxorps": 2
-  },
-  "quadric_qruov::vnni::avx512::ring_row_mat::<false>": {
-   "vnni vpdpbusd": 45,
-   "vnni vpdpwssd": 81
-  },
-  "quadric_qruov::vnni::avx512::ring_row_mat::<true>": {
-   "vnni vpdpbusd": 45,
-   "vnni vpdpwssd": 45
-  },
-  "quadric_qruov::vnni::gemm": {
-   "vnni vpdpwssd": 96
-  },
-  "quadric_qruov::vnni::sign_system": {
-   "division div": 10
-  },
-  "quadric_qruov::vnni::sign_system_avx2::{closure#0}": {
-   "move vmovups": 4,
-   "vnni vpdpwssd": 42,
-   "zeroing vxorps": 2
-  },
-  "quadric_qruov_doit_driver::clone_expanded": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::clone_pair": {
-   "move vmovups": 12
-  },
-  "quadric_qruov_doit_driver::clone_secret": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::decode": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::decode_expanded": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::drop_expanded": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::drop_pair": {
-   "move vmovups": 8
-  },
-  "quadric_qruov_doit_driver::drop_secret": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::keygen_seed": {
-   "move vmovups": 8
-  },
-  "quadric_qruov_doit_driver::sign_expanded_randomness": {
-   "move vmovups": 6
-  },
-  "quadric_qruov_doit_driver::sign_expanded_rng": {
-   "move vmovups": 4
-  },
-  "quadric_qruov_doit_driver::sign_randomness": {
-   "move vmovups": 6
-  },
-  "quadric_qruov_doit_driver::sign_rng": {
-   "move vmovups": 4
-  }
- },
- "znver4/constant-time": {
   "<[u64; 25] as core::default::Default>::default": {
    "move vmovups": 3,
    "zeroing vxorps": 1
@@ -3337,6 +2940,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 6
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 4,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -3368,15 +2975,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 9
+   "move vmovaps": 2,
+   "move vmovups": 8
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 6
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 4,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
-   "move vmovups": 10
+   "move vmovups": 6
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 4
@@ -3397,8 +3008,14 @@
   "<quadric_qruov::emi::Emi>::evaluate": {
    "division div": 2
   },
+  "<quadric_qruov::field::Field>::dot": {
+   "vnni vpdpbusd": 10,
+   "vnni vpdpwssd": 39
+  },
   "<quadric_qruov::field::Field>::mul_rows": {
-   "division div": 18
+   "division div": 24,
+   "vnni vpdpbusd": 26,
+   "vnni vpdpwssd": 115
   },
   "<quadric_qruov::field::Field>::permute": {
    "division div": 4
@@ -3409,10 +3026,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 7
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
@@ -3444,15 +3057,20 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
+  },
+  "quadric_qruov::emi::products": {
+   "vnni vpdpwssd": 72
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::keccak::absorbed": {
@@ -3463,15 +3081,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 9
+   "move vmovups": 11,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 8
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 18
+   "move vmovaps": 3,
+   "move vmovups": 17
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -3486,8 +3105,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -3527,14 +3145,381 @@
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
   },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
+  "quadric_qruov::simd::x86::dot_vnni": {
+   "vnni vpdpbusd": 22
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division div": 2
+  },
+  "quadric_qruov::vnni::avx512::gemm": {
+   "move vmovaps": 32,
+   "vnni vpdpbusd": 80,
+   "vnni vpdpwssd": 152,
+   "zeroing vxorps": 2
+  },
+  "quadric_qruov::vnni::avx512::ring_row_mat::<false>": {
+   "vnni vpdpbusd": 45,
+   "vnni vpdpwssd": 81
+  },
+  "quadric_qruov::vnni::avx512::ring_row_mat::<true>": {
+   "vnni vpdpbusd": 45,
+   "vnni vpdpwssd": 45
+  },
+  "quadric_qruov::vnni::gemm": {
+   "vnni vpdpwssd": 96
+  },
+  "quadric_qruov::vnni::sign_system": {
+   "division div": 10
+  },
+  "quadric_qruov::vnni::sign_system_avx2::{closure#0}": {
+   "move vmovups": 4,
+   "vnni vpdpwssd": 42,
+   "zeroing vxorps": 2
+  },
+  "quadric_qruov_doit_driver::clone_expanded": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::clone_pair": {
+   "move vmovups": 12
+  },
+  "quadric_qruov_doit_driver::clone_secret": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::decode": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::drop_expanded": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::drop_pair": {
+   "move vmovups": 8
+  },
+  "quadric_qruov_doit_driver::drop_secret": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::keygen_seed": {
+   "move vmovups": 8
+  },
+  "quadric_qruov_doit_driver::sign_expanded_randomness": {
+   "move vmovups": 6
+  },
+  "quadric_qruov_doit_driver::sign_expanded_rng": {
+   "move vmovups": 4
+  },
+  "quadric_qruov_doit_driver::sign_randomness": {
+   "move vmovups": 6
+  },
+  "quadric_qruov_doit_driver::sign_rng": {
+   "move vmovups": 4
+  }
+ },
+ "znver4/constant-time": {
+  "<[u64; 25] as core::default::Default>::default": {
+   "move vmovups": 3,
+   "zeroing vxorps": 1
+  },
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
    "move vmovups": 2
   },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Stored>::{closure#0}>>>::from_iter": {
    "move vmovups": 2
   },
-  "quadric_qruov::secret_elements": {
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, <quadric_qruov::solve::Echelon>::kernel_products::{closure#0}>>>::from_iter": {
    "move vmovups": 2
+  },
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division div": 6
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division div": 4,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division div": 4,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division div": 4,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>> as core::default::Default>::default::{closure#0}>::{closure#0}>": {
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::ExpandedPublicKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division div": 4,
+   "move vmovups": 4
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division div": 2,
+   "move vmovups": 8
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division div": 4
+  },
+  "<quadric_qruov::ExpandedSecretKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division div": 4
+  },
+  "<quadric_qruov::ExpandedSecretKey>::secret_key": {
+   "move vmovups": 6
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 4,
+   "zeroing vxorps": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division div": 4,
+   "move vmovaps": 1,
+   "move vmovups": 3
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
+   "move vmovups": 4
+  },
+  "<quadric_qruov::PublicKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division div": 10,
+   "move vmovaps": 2,
+   "move vmovups": 12
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division div": 2
+  },
+  "<quadric_qruov::SecretKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::SecretKey>::expand": {
+   "move vmovups": 4
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division div": 4,
+   "move vmovaps": 2,
+   "move vmovups": 8
+  },
+  "<quadric_qruov::SecretKey>::from_bytes": {
+   "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 4,
+   "zeroing vxorps": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "move vmovaps": 2,
+   "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign_with_randomness": {
+   "move vmovups": 4
+  },
+  "<quadric_qruov::Signature>::from_bytes": {
+   "move vmovups": 4
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division div": 2,
+   "move vmovaps": 6,
+   "move vmovups": 5,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::emi::Emi>::eval_groups": {
+   "division div": 3,
+   "move vmovups": 2
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division div": 2
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division div": 18
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division div": 4
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division div": 2,
+   "move vmovups": 2
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division div": 4
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander>::p2_buffer": {
+   "division div": 4
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division div": 4
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division div": 2,
+   "move vmovups": 8
+  },
+  "<quadric_qruov::solve::Echelon>::solve": {
+   "move vmovups": 4
+  },
+  "quadric_qruov::emi::avx2::transform": {
+   "division div": 2,
+   "jump table": 1
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division div": 12,
+   "move vmovups": 2
+  },
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16,
+   "move vmovups": 2
+  },
+  "quadric_qruov::expand_sk": {
+   "division div": 4,
+   "move vmovaps": 2,
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::keccak::absorbed": {
+   "move vmovups": 2
+  },
+  "quadric_qruov::keccak::streams": {
+   "division div": 2
+  },
+  "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovaps": 1,
+   "move vmovups": 11,
+   "zeroing vxorps": 2
+  },
+  "quadric_qruov::keygen_from_randomness": {
+   "move vmovups": 8
+  },
+  "quadric_qruov::keygen_inner": {
+   "division div": 2,
+   "move vmovaps": 3,
+   "move vmovups": 17
+  },
+  "quadric_qruov::layout::transposed_planes": {
+   "move vmovaps": 1,
+   "move vmovups": 1
+  },
+  "quadric_qruov::prg::shake256": {
+   "move vmovups": 4,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::prg::shake256_reader": {
+   "move vmovups": 12,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::features_x86::features::<10, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
+   "move vmovaps": 9,
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
+   "move vmovups": 15,
+   "zeroing vxorps": 2
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division div": 16
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division div": 4,
+   "move vmovups": 2,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division div": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -3611,6 +3596,9 @@
    "move vmovups": 6
   },
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
    "move vmovups": 4
   },
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
@@ -3701,6 +3689,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -3733,15 +3725,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
-   "move vmovaps": 3,
-   "move vmovups": 35
+   "move vmovaps": 2,
+   "move vmovups": 34
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -3781,10 +3777,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 13
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -3815,18 +3807,20 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::products": {
    "vnni vpdpwssd": 10
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::keccak::absorbed": {
@@ -3837,15 +3831,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -3860,8 +3855,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -3896,15 +3890,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::simd::x86::dot_vnni": {
    "vnni vpdpbusd": 22
@@ -4006,9 +3991,6 @@
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
    "move vmovups": 4
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
-   "move vmovups": 4
-  },
   "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u8>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u16>>>::new": {
    "move vmovups": 4
   },
@@ -4097,6 +4079,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
@@ -4129,15 +4115,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
-   "move vmovaps": 3,
-   "move vmovups": 35
+   "move vmovaps": 2,
+   "move vmovups": 34
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 8
@@ -4170,10 +4160,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 13
   },
   "<quadric_qruov::prg::Shake256>::permute": {
    "zeroing vxorps": 1
@@ -4208,15 +4194,17 @@
    "jump table": 1
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::keccak::absorbed": {
@@ -4227,15 +4215,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -4250,8 +4239,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -4286,15 +4274,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -4687,6 +4666,9 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 2
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division div": 2
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 1
   },
@@ -4951,9 +4933,6 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 4
   },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
-   "division div": 4
-  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 2
   },
@@ -5180,6 +5159,9 @@
   "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
    "division div": 4
   },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksMut<u8>, core::slice::iter::Chunks<u8>>>::new": {
+   "division div": 4
+  },
   "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
    "division div": 2
   },
@@ -5367,12 +5349,6 @@
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
   },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
-   "move vmovaps": 73
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
-   "move vmovaps": 115
-  },
   "<[u64; 25] as core::default::Default>::default": {
    "move vmovups": 6,
    "zeroing vxorps": 1
@@ -5505,10 +5481,14 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
-   "move vmovups": 11,
+   "move vmovups": 13,
    "processor vpmacsdd": 2
   },
   "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
@@ -5540,15 +5520,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
-   "move vmovups": 22,
+   "move vmovups": 26,
    "processor vpmacsdd": 4
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
@@ -5588,10 +5572,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 13
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -5612,8 +5592,7 @@
   },
   "<quadric_qruov::solve::Echelon>::new": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 16
+   "move vmovups": 8
   },
   "<quadric_qruov::solve::Echelon>::solve": {
    "move vmovups": 4
@@ -5638,13 +5617,15 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::products": {
    "processor vpmadcswd": 8
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::sse2::combine": {
    "processor vpcomltw": 3,
@@ -5657,7 +5638,7 @@
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::dot_of::with_avx2": {
@@ -5688,15 +5669,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -5711,8 +5693,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -5743,15 +5724,6 @@
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2,
    "processor vpmacsdd": 1
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::simd::x86::dot_vnni": {
    "vnni vpdpbusd": 6
@@ -5976,10 +5948,14 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 8
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
    "move vmovaps": 1,
-   "move vmovups": 11,
+   "move vmovups": 13,
    "processor vpmacsdd": 2
   },
   "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
@@ -6011,15 +5987,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 11
+   "move vmovaps": 2,
+   "move vmovups": 10
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 8
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovaps": 2,
-   "move vmovups": 22,
+   "move vmovups": 26,
    "processor vpmacsdd": 4
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
@@ -6059,10 +6039,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 13
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -6083,8 +6059,7 @@
   },
   "<quadric_qruov::solve::Echelon>::new": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 16
+   "move vmovups": 8
   },
   "<quadric_qruov::solve::Echelon>::solve": {
    "move vmovups": 4
@@ -6109,13 +6084,15 @@
    "zeroing vxorps": 5
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::products": {
    "processor vpmadcswd": 8
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::sse2::combine": {
    "processor vpcomltw": 3,
@@ -6128,7 +6105,7 @@
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::dot_of::with_avx2": {
@@ -6152,15 +6129,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovups": 19,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 16
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 2,
-   "move vmovups": 26
+   "move vmovaps": 3,
+   "move vmovups": 25
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -6175,8 +6153,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -6207,15 +6184,6 @@
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2,
    "processor vpmacsdd": 1
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::echelon_of": {
    "move vmovups": 1
@@ -6288,6 +6256,449 @@
   }
  },
  "sandybridge/default": {
+  "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m256i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
+   "move vmovaps": 1
+  },
+  "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
+   "move vmovaps": 1
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
+   "move vmovaps": 73
+  },
+  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
+   "move vmovaps": 115
+  },
+  "<[u16; 4]>::map::<quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}, [u64; 3]>": {
+   "move vmovaps": 19,
+   "move vmovups": 11
+  },
+  "<[u16; 4]>::map::<quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_evex::{closure#0}>::{closure#0}, [u64; 3]>": {
+   "move vmovaps": 19,
+   "move vmovups": 11
+  },
+  "<[u16; 8] as core::default::Default>::default": {
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "<[u64; 25] as core::default::Default>::default": {
+   "move vmovups": 12,
+   "zeroing vxorps": 1
+  },
+  "<[u64; 8] as core::default::Default>::default": {
+   "move vmovups": 4,
+   "zeroing vxorps": 1
+  },
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
+   "move vmovups": 2
+  },
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Stored>::{closure#0}>>>::from_iter": {
+   "move vmovups": 2
+  },
+  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, <quadric_qruov::solve::Echelon>::kernel_products::{closure#0}>>>::from_iter": {
+   "move vmovups": 2
+  },
+  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
+   "division div": 6
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
+   "move vmovups": 10
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
+   "move vmovups": 6
+  },
+  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
+   "move vmovups": 6
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division div": 4,
+   "move vmovups": 8
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division div": 4,
+   "move vmovups": 8
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
+   "division div": 2,
+   "move vmovups": 4
+  },
+  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
+   "division div": 2
+  },
+  "<hybrid_array::Array<core::core_arch::x86::__m128i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<core::core_arch::x86::__m128i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<aes::backends::x86_aes::utils::load_batch_blocks<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}>::{closure#0}>": {
+   "move vmovaps": 8,
+   "move vmovups": 8
+  },
+  "<hybrid_array::Array<core::core_arch::x86::__m512i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<core::core_arch::x86::__m512i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<aes::backends::x86_vaes512::encdec::load<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}>::{closure#0}>": {
+   "move vmovaps": 124
+  },
+  "<hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>>>::try_from_fn::<!, <hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>>>::from_fn<<hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>> as core::default::Default>::default::{closure#0}>::{closure#0}>": {
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>> as core::clone::Clone>::clone::{closure#0}>::{closure#0}>": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
+   "division div": 4,
+   "move vmovups": 12
+  },
+  "<quadric_qruov::ExpandedPublicKey>::public_key": {
+   "division div": 2,
+   "move vmovups": 16
+  },
+  "<quadric_qruov::ExpandedPublicKey>::verify": {
+   "division div": 4,
+   "move vmovaps": 13,
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::ExpandedSecretKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
+   "division div": 4,
+   "move vmovups": 12
+  },
+  "<quadric_qruov::ExpandedSecretKey>::secret_key": {
+   "move vmovups": 16
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 12,
+   "zeroing vxorps": 2
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
+   "division div": 4,
+   "move vmovaps": 6,
+   "move vmovups": 25
+  },
+  "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
+   "move vmovups": 16
+  },
+  "<quadric_qruov::PublicKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::PublicKey>::expand": {
+   "division div": 10,
+   "move vmovaps": 8,
+   "move vmovups": 23
+  },
+  "<quadric_qruov::PublicKey>::from_bytes": {
+   "division div": 2,
+   "move vmovups": 12
+  },
+  "<quadric_qruov::PublicKey>::verify": {
+   "division div": 2,
+   "move vmovaps": 13,
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::SecretKey as core::fmt::Debug>::fmt": {
+   "move vmovups": 2
+  },
+  "<quadric_qruov::SecretKey>::expand": {
+   "move vmovups": 16
+  },
+  "<quadric_qruov::SecretKey>::expand_inner": {
+   "division div": 4,
+   "move vmovaps": 2,
+   "move vmovups": 16
+  },
+  "<quadric_qruov::SecretKey>::from_bytes": {
+   "move vmovups": 16
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 12,
+   "zeroing vxorps": 2
+  },
+  "<quadric_qruov::SecretKey>::sign_inner": {
+   "move vmovaps": 12,
+   "move vmovups": 50
+  },
+  "<quadric_qruov::SecretKey>::sign_with_randomness": {
+   "move vmovups": 16
+  },
+  "<quadric_qruov::Signature>::from_bytes": {
+   "move vmovups": 12
+  },
+  "<quadric_qruov::emi::Emi>::combine": {
+   "division div": 2,
+   "move vmovaps": 1,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::emi::Emi>::eval_groups": {
+   "division div": 3,
+   "move vmovups": 2
+  },
+  "<quadric_qruov::emi::Emi>::evaluate": {
+   "division div": 2
+  },
+  "<quadric_qruov::field::Field>::mul_rows": {
+   "division div": 6
+  },
+  "<quadric_qruov::field::Field>::permute": {
+   "division div": 4
+  },
+  "<quadric_qruov::field::Field>::phi_rows": {
+   "division div": 2,
+   "move vmovaps": 6,
+   "move vmovups": 16,
+   "zeroing vxorps": 1
+  },
+  "<quadric_qruov::params::Params>::pk_bytes": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
+   "division div": 4
+  },
+  "<quadric_qruov::qr::Expander>::p1_buffer": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander>::p1_coeffs": {
+   "division div": 2
+  },
+  "<quadric_qruov::qr::Expander>::p2_buffer": {
+   "division div": 4
+  },
+  "<quadric_qruov::qr::Expander>::p2_coeffs": {
+   "division div": 4
+  },
+  "<quadric_qruov::solve::Echelon>::new": {
+   "division div": 2,
+   "move vmovups": 10
+  },
+  "<quadric_qruov::solve::Echelon>::solve": {
+   "move vmovups": 4
+  },
+  "aes::backends::x86_vaes256::encdec::broadcast_keys::<11>::{closure#0}": {
+   "move vmovaps": 2
+  },
+  "aes::backends::x86_vaes512::encdec::load::<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}": {
+   "move vmovaps": 1,
+   "move vmovups": 1
+  },
+  "quadric_qruov::emi::avx2::evaluate3": {
+   "move vmovups": 8
+  },
+  "quadric_qruov::emi::avx2::transform": {
+   "division div": 2,
+   "jump table": 1,
+   "move vmovaps": 12,
+   "move vmovups": 12
+  },
+  "quadric_qruov::emi::expanded_matrices": {
+   "division div": 12,
+   "move vmovups": 2
+  },
+  "quadric_qruov::emi::public_p3_with": {
+   "division div": 16,
+   "move vmovups": 2
+  },
+  "quadric_qruov::expand_sk": {
+   "division div": 4,
+   "move vmovaps": 2,
+   "move vmovups": 1,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::field::dot_of::with_avx512_vnni": {
+   "vnni vpdpbusd": 6
+  },
+  "quadric_qruov::field::mul_rows_of::with_avx2": {
+   "division div": 6
+  },
+  "quadric_qruov::field::mul_rows_of::with_avx512": {
+   "division div": 6
+  },
+  "quadric_qruov::field::mul_rows_of::with_avx512_vnni": {
+   "division div": 6,
+   "vnni vpdpbusd": 26
+  },
+  "quadric_qruov::keccak::absorbed": {
+   "move vmovups": 2
+  },
+  "quadric_qruov::keccak::streams": {
+   "division div": 4
+  },
+  "quadric_qruov::keccak::x4::streams_with::<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}": {
+   "move vmovups": 2
+  },
+  "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovaps": 1,
+   "move vmovups": 37,
+   "zeroing vxorps": 2
+  },
+  "quadric_qruov::keygen_from_randomness": {
+   "move vmovups": 32
+  },
+  "quadric_qruov::keygen_inner": {
+   "division div": 2,
+   "move vmovaps": 10,
+   "move vmovups": 38
+  },
+  "quadric_qruov::layout::transposed_planes": {
+   "move vmovaps": 1,
+   "move vmovups": 1
+  },
+  "quadric_qruov::prg::shake256": {
+   "move vmovaps": 13,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::prg::shake256_reader": {
+   "move vmovaps": 26,
+   "move vmovups": 13,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::column_phis": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::evaluate": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
+   "division div": 4
+  },
+  "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
+   "move vmovaps": 14,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::sign_system": {
+   "division div": 16
+  },
+  "quadric_qruov::qr::sign_system_expanded": {
+   "division div": 4,
+   "move vmovaps": 4,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::qr::symmetric::<10>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::symmetric::<3>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::transpose::<10>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::transpose::<3>": {
+   "division div": 2
+  },
+  "quadric_qruov::qr::vinegar_part": {
+   "division div": 2
+  },
+  "quadric_qruov::simd::x86::dot_vnni": {
+   "vnni vpdpbusd": 6
+  },
+  "quadric_qruov::solve::solve_full_rank": {
+   "division div": 2
+  },
+  "quadric_qruov::vnni::avx512::gemm::with_vnni": {
+   "move vmovaps": 8,
+   "vnni vpdpbusd": 16,
+   "vnni vpdpwssd": 12,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::vnni::avx512::gemm::without": {
+   "move vmovaps": 24,
+   "zeroing vxorps": 1
+  },
+  "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<false>": {
+   "vnni vpdpbusd": 15,
+   "vnni vpdpwssd": 2
+  },
+  "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<true>": {
+   "vnni vpdpbusd": 15,
+   "vnni vpdpwssd": 1
+  },
+  "quadric_qruov::vnni::sign_system_avx2": {
+   "division div": 10
+  },
+  "quadric_qruov_doit_driver::clone_expanded": {
+   "move vmovups": 12
+  },
+  "quadric_qruov_doit_driver::clone_pair": {
+   "move vmovups": 40
+  },
+  "quadric_qruov_doit_driver::clone_secret": {
+   "move vmovups": 12
+  },
+  "quadric_qruov_doit_driver::decode": {
+   "move vmovups": 16
+  },
+  "quadric_qruov_doit_driver::decode_expanded": {
+   "move vmovups": 16
+  },
+  "quadric_qruov_doit_driver::drop_expanded": {
+   "move vmovaps": 8,
+   "move vmovups": 8
+  },
+  "quadric_qruov_doit_driver::drop_pair": {
+   "move vmovaps": 16,
+   "move vmovups": 16
+  },
+  "quadric_qruov_doit_driver::drop_secret": {
+   "move vmovaps": 8,
+   "move vmovups": 8
+  },
+  "quadric_qruov_doit_driver::keygen_seed": {
+   "move vmovups": 32
+  },
+  "quadric_qruov_doit_driver::sign_expanded_randomness": {
+   "move vmovaps": 2,
+   "move vmovups": 18
+  },
+  "quadric_qruov_doit_driver::sign_expanded_rng": {
+   "move vmovups": 16
+  },
+  "quadric_qruov_doit_driver::sign_randomness": {
+   "move vmovaps": 2,
+   "move vmovups": 18
+  },
+  "quadric_qruov_doit_driver::sign_rng": {
+   "move vmovups": 16
+  }
+ },
+ "sandybridge/constant-time": {
   "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m256i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
    "move vmovaps": 1
   },
@@ -6441,10 +6852,14 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 16
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 12,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 4,
-   "move vmovaps": 7,
-   "move vmovups": 26
+   "move vmovaps": 6,
+   "move vmovups": 25
   },
   "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
    "move vmovups": 16
@@ -6475,15 +6890,19 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 17
+   "move vmovaps": 2,
+   "move vmovups": 16
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 16
   },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 12,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::SecretKey>::sign_inner": {
-   "move vmovaps": 14,
-   "move vmovups": 52
+   "move vmovaps": 12,
+   "move vmovups": 50
   },
   "<quadric_qruov::SecretKey>::sign_with_randomness": {
    "move vmovups": 16
@@ -6518,10 +6937,6 @@
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 2
   },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 24,
-   "move vmovups": 2
-  },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 2
   },
@@ -6542,462 +6957,10 @@
   },
   "<quadric_qruov::solve::Echelon>::new": {
    "division div": 2,
-   "move vmovups": 6
-  },
-  "<quadric_qruov::solve::Echelon>::solve": {
-   "move vmovups": 4
-  },
-  "aes::backends::soft::fixslice::utils::broadcast::<u16>": {
-   "move vmovups": 2
-  },
-  "aes::backends::x86_vaes256::encdec::broadcast_keys::<11>::{closure#0}": {
-   "move vmovaps": 2
-  },
-  "aes::backends::x86_vaes512::encdec::load::<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}": {
-   "move vmovaps": 1,
-   "move vmovups": 1
-  },
-  "quadric_qruov::emi::avx2::evaluate3": {
-   "move vmovups": 8
-  },
-  "quadric_qruov::emi::avx2::transform": {
-   "division div": 2,
-   "jump table": 1,
-   "move vmovaps": 12,
-   "move vmovups": 12
-  },
-  "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
-  },
-  "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
-  },
-  "quadric_qruov::expand_sk": {
-   "division div": 4,
-   "move vmovaps": 2,
-   "move vmovups": 3,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::field::dot_of::with_avx512_vnni": {
-   "vnni vpdpbusd": 6
-  },
-  "quadric_qruov::field::mul_rows_of::with_avx2": {
-   "division div": 6
-  },
-  "quadric_qruov::field::mul_rows_of::with_avx512": {
-   "division div": 6
-  },
-  "quadric_qruov::field::mul_rows_of::with_avx512_vnni": {
-   "division div": 6,
-   "vnni vpdpbusd": 26
-  },
-  "quadric_qruov::keccak::absorbed": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::keccak::streams": {
-   "division div": 4
-  },
-  "quadric_qruov::keccak::x4::streams_with::<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovaps": 1,
-   "move vmovups": 33
-  },
-  "quadric_qruov::keygen_from_randomness": {
-   "move vmovups": 32
-  },
-  "quadric_qruov::keygen_inner": {
-   "division div": 2,
-   "move vmovaps": 9,
-   "move vmovups": 39
-  },
-  "quadric_qruov::layout::transposed_planes": {
-   "move vmovaps": 1,
-   "move vmovups": 1
-  },
-  "quadric_qruov::prg::shake256": {
-   "move vmovaps": 13,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::prg::shake256_reader": {
-   "move vmovaps": 26,
-   "move vmovups": 13,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
-  },
-  "quadric_qruov::qr::evaluate": {
-   "division div": 4
-  },
-  "quadric_qruov::qr::evaluate_with::<quadric_qruov::qr::Stored>": {
-   "division div": 4
-  },
-  "quadric_qruov::qr::features_x86::features::<3, true, side_channel_toolkit::wipe::SecretVec<u8>>": {
-   "move vmovaps": 14,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::sign_system": {
-   "division div": 16
-  },
-  "quadric_qruov::qr::sign_system_expanded": {
-   "division div": 4,
-   "move vmovaps": 4,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::qr::symmetric::<10>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::symmetric::<3>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::transpose::<10>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::transpose::<3>": {
-   "division div": 2
-  },
-  "quadric_qruov::qr::vinegar_part": {
-   "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::simd::x86::dot_vnni": {
-   "vnni vpdpbusd": 6
-  },
-  "quadric_qruov::solve::solve_full_rank": {
-   "division div": 2
-  },
-  "quadric_qruov::vnni::avx512::gemm::with_vnni": {
-   "move vmovaps": 8,
-   "vnni vpdpbusd": 16,
-   "vnni vpdpwssd": 12,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::vnni::avx512::gemm::without": {
-   "move vmovaps": 24,
-   "zeroing vxorps": 1
-  },
-  "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<false>": {
-   "vnni vpdpbusd": 15,
-   "vnni vpdpwssd": 2
-  },
-  "quadric_qruov::vnni::avx512::ring_row_mat::with_vnni::<true>": {
-   "vnni vpdpbusd": 15,
-   "vnni vpdpwssd": 1
-  },
-  "quadric_qruov::vnni::sign_system_avx2": {
-   "division div": 10
-  },
-  "quadric_qruov_doit_driver::clone_expanded": {
-   "move vmovups": 12
-  },
-  "quadric_qruov_doit_driver::clone_pair": {
-   "move vmovups": 40
-  },
-  "quadric_qruov_doit_driver::clone_secret": {
-   "move vmovups": 12
-  },
-  "quadric_qruov_doit_driver::decode": {
-   "move vmovups": 16
-  },
-  "quadric_qruov_doit_driver::decode_expanded": {
-   "move vmovups": 16
-  },
-  "quadric_qruov_doit_driver::drop_expanded": {
-   "move vmovaps": 8,
-   "move vmovups": 8
-  },
-  "quadric_qruov_doit_driver::drop_pair": {
-   "move vmovaps": 16,
-   "move vmovups": 16
-  },
-  "quadric_qruov_doit_driver::drop_secret": {
-   "move vmovaps": 8,
-   "move vmovups": 8
-  },
-  "quadric_qruov_doit_driver::keygen_seed": {
-   "move vmovups": 32
-  },
-  "quadric_qruov_doit_driver::sign_expanded_randomness": {
-   "move vmovaps": 2,
-   "move vmovups": 18
-  },
-  "quadric_qruov_doit_driver::sign_expanded_rng": {
-   "move vmovups": 16
-  },
-  "quadric_qruov_doit_driver::sign_randomness": {
-   "move vmovaps": 2,
-   "move vmovups": 18
-  },
-  "quadric_qruov_doit_driver::sign_rng": {
-   "move vmovups": 16
-  }
- },
- "sandybridge/constant-time": {
-  "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m256i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
-   "move vmovaps": 1
-  },
-  "<&mut core::array::drain::Drain<core::core_arch::x86::__m128i, <core::ops::try_trait::NeverShortCircuit<core::core_arch::x86::__m512i>>::wrap_mut_1<core::core_arch::x86::__m128i, aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut": {
-   "move vmovaps": 1
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes256::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m256i>": {
-   "move vmovaps": 73
-  },
-  "<[core::core_arch::x86::__m128i; 11]>::map::<aes::backends::x86_vaes512::encdec::broadcast_keys<11>::{closure#0}, core::core_arch::x86::__m512i>": {
-   "move vmovaps": 115
-  },
-  "<[u16; 4]>::map::<quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}, [u64; 3]>": {
-   "move vmovaps": 19,
-   "move vmovups": 11
-  },
-  "<[u16; 4]>::map::<quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_evex::{closure#0}>::{closure#0}, [u64; 3]>": {
-   "move vmovaps": 19,
-   "move vmovups": 11
-  },
-  "<[u16; 8] as core::default::Default>::default": {
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "<[u64; 25] as core::default::Default>::default": {
-   "move vmovups": 12,
-   "zeroing vxorps": 1
-  },
-  "<[u64; 8] as core::default::Default>::default": {
-   "move vmovups": 4,
-   "zeroing vxorps": 1
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter::SpecFromIter<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Stored>::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<alloc::vec::Vec<u8> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<u8, core::iter::adapters::map::Map<core::ops::range::Range<usize>, <quadric_qruov::solve::Echelon>::kernel_products::{closure#0}>>>::from_iter": {
-   "move vmovups": 2
-  },
-  "<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<u8, <alloc::vec::Vec<u8>>::extend_trusted<core::iter::adapters::map::Map<core::ops::range::Range<usize>, quadric_qruov::qr::evaluate_with<quadric_qruov::qr::Expander>::{closure#0}>>::{closure#0}>::{closure#0}>": {
-   "division div": 6
-  },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
    "move vmovups": 10
   },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::Iter<u8>>, core::slice::iter::Iter<u8>>>::new": {
-   "move vmovups": 6
-  },
-  "<core::iter::adapters::zip::Zip<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>> as core::iter::adapters::zip::ZipImpl<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u32>, core::slice::iter::Iter<u32>>, core::slice::iter::Iter<u32>>>::new": {
-   "move vmovups": 6
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 8
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 2]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExact<u8>, core::slice::iter::IterMut<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 10]>, core::slice::iter::Iter<[u8; 10]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<[u8; 3]>, core::slice::iter::Iter<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::ChunksExactMut<u8>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 4,
-   "move vmovups": 8
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::Iter<u16>, core::slice::iter::ChunksExactMut<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 10]>, core::slice::iter::ChunksExact<[u8; 10]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<[u8; 3]>, core::slice::iter::ChunksExact<[u8; 3]>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::iter::adapters::zip::Zip<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>> as core::iter::adapters::zip::ZipImpl<core::slice::iter::IterMut<u64>, core::slice::iter::ChunksExact<u8>>>::new": {
-   "division div": 2,
-   "move vmovups": 4
-  },
-  "<core::slice::iter::Chunks<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksExact<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksExactMut<[u8; 10]> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<core::slice::iter::ChunksMut<u8> as core::iter::adapters::zip::TrustedRandomAccessNoCoerce>::size": {
-   "division div": 2
-  },
-  "<hybrid_array::Array<core::core_arch::x86::__m128i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<core::core_arch::x86::__m128i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<aes::backends::x86_aes::utils::load_batch_blocks<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}>::{closure#0}>": {
-   "move vmovaps": 8,
-   "move vmovups": 8
-  },
-  "<hybrid_array::Array<core::core_arch::x86::__m512i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<core::core_arch::x86::__m512i, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<aes::backends::x86_vaes512::encdec::load<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>::{closure#0}>::{closure#0}>": {
-   "move vmovaps": 124
-  },
-  "<hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>>>::try_from_fn::<!, <hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>>>::from_fn<<hybrid_array::Array<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>, typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>> as core::default::Default>::default::{closure#0}>::{closure#0}>": {
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::try_from_fn::<!, <hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>::from_fn<<hybrid_array::Array<u8, typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>> as core::clone::Clone>::clone::{closure#0}>::{closure#0}>": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::ExpandedPublicKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::ExpandedPublicKey>::from_bytes": {
-   "division div": 4,
-   "move vmovups": 12
-  },
-  "<quadric_qruov::ExpandedPublicKey>::public_key": {
-   "division div": 2,
-   "move vmovups": 16
-  },
-  "<quadric_qruov::ExpandedPublicKey>::verify": {
-   "division div": 4,
-   "move vmovaps": 13,
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::ExpandedSecretKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::ExpandedSecretKey>::from_bytes": {
-   "division div": 4,
-   "move vmovups": 12
-  },
-  "<quadric_qruov::ExpandedSecretKey>::secret_key": {
-   "move vmovups": 16
-  },
-  "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
-   "division div": 4,
-   "move vmovaps": 7,
-   "move vmovups": 26
-  },
-  "<quadric_qruov::ExpandedSecretKey>::sign_with_randomness": {
-   "move vmovups": 16
-  },
-  "<quadric_qruov::PublicKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::PublicKey>::expand": {
-   "division div": 10,
-   "move vmovaps": 8,
-   "move vmovups": 23
-  },
-  "<quadric_qruov::PublicKey>::from_bytes": {
-   "division div": 2,
-   "move vmovups": 12
-  },
-  "<quadric_qruov::PublicKey>::verify": {
-   "division div": 2,
-   "move vmovaps": 13,
-   "move vmovups": 1,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::SecretKey as core::fmt::Debug>::fmt": {
-   "move vmovups": 2
-  },
-  "<quadric_qruov::SecretKey>::expand": {
-   "move vmovups": 16
-  },
-  "<quadric_qruov::SecretKey>::expand_inner": {
-   "division div": 4,
-   "move vmovaps": 3,
-   "move vmovups": 17
-  },
-  "<quadric_qruov::SecretKey>::from_bytes": {
-   "move vmovups": 16
-  },
-  "<quadric_qruov::SecretKey>::sign_inner": {
-   "move vmovaps": 14,
-   "move vmovups": 52
-  },
-  "<quadric_qruov::SecretKey>::sign_with_randomness": {
-   "move vmovups": 16
-  },
-  "<quadric_qruov::Signature>::from_bytes": {
-   "move vmovups": 12
-  },
-  "<quadric_qruov::emi::Emi>::combine": {
-   "division div": 2,
-   "move vmovaps": 1,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::emi::Emi>::eval_groups": {
-   "division div": 3,
-   "move vmovups": 2
-  },
-  "<quadric_qruov::emi::Emi>::evaluate": {
-   "division div": 2
-  },
-  "<quadric_qruov::field::Field>::mul_rows": {
-   "division div": 6
-  },
-  "<quadric_qruov::field::Field>::permute": {
-   "division div": 4
-  },
-  "<quadric_qruov::field::Field>::phi_rows": {
-   "division div": 2,
-   "move vmovaps": 6,
-   "move vmovups": 16,
-   "zeroing vxorps": 1
-  },
-  "<quadric_qruov::params::Params>::pk_bytes": {
-   "division div": 2
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 24,
-   "move vmovups": 2
-  },
-  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p2": {
-   "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::p1_buffer": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander>::p1_coeffs": {
-   "division div": 2
-  },
-  "<quadric_qruov::qr::Expander>::p2_buffer": {
-   "division div": 4
-  },
-  "<quadric_qruov::qr::Expander>::p2_coeffs": {
-   "division div": 4
-  },
-  "<quadric_qruov::solve::Echelon>::new": {
-   "division div": 2,
-   "move vmovups": 6
-  },
   "<quadric_qruov::solve::Echelon>::solve": {
    "move vmovups": 4
-  },
-  "aes::backends::soft::fixslice::utils::broadcast::<u16>": {
-   "move vmovups": 2
   },
   "aes::backends::x86_vaes256::encdec::broadcast_keys::<11>::{closure#0}": {
    "move vmovaps": 2
@@ -7016,15 +6979,17 @@
    "move vmovups": 12
   },
   "quadric_qruov::emi::expanded_matrices": {
-   "division div": 12
+   "division div": 12,
+   "move vmovups": 2
   },
   "quadric_qruov::emi::public_p3_with": {
-   "division div": 16
+   "division div": 16,
+   "move vmovups": 2
   },
   "quadric_qruov::expand_sk": {
    "division div": 4,
    "move vmovaps": 2,
-   "move vmovups": 3,
+   "move vmovups": 1,
    "zeroing vxorps": 1
   },
   "quadric_qruov::field::mul_rows_of::with_avx2": {
@@ -7044,15 +7009,16 @@
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
    "move vmovaps": 1,
-   "move vmovups": 33
+   "move vmovups": 37,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 32
   },
   "quadric_qruov::keygen_inner": {
    "division div": 2,
-   "move vmovaps": 9,
-   "move vmovups": 39
+   "move vmovaps": 10,
+   "move vmovups": 38
   },
   "quadric_qruov::layout::transposed_planes": {
    "move vmovaps": 1,
@@ -7068,8 +7034,7 @@
    "zeroing vxorps": 1
   },
   "quadric_qruov::qr::column_phis": {
-   "division div": 4,
-   "move vmovups": 2
+   "division div": 4
   },
   "quadric_qruov::qr::evaluate": {
    "division div": 4
@@ -7103,15 +7068,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move vmovups": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move vmovups": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 2
@@ -7271,6 +7227,9 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move movsd": 22
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move movsd": 24
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move movsd": 18
@@ -7288,10 +7247,13 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 2,
-   "move movsd": 26
+   "move movsd": 24
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move movsd": 22
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move movsd": 24
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move movsd": 18
@@ -7321,9 +7283,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move movsd": 8
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -7366,13 +7325,13 @@
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
-   "move movsd": 6
+   "move movsd": 4
   },
   "quadric_qruov::keccak::streams": {
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move movsd": 2
+   "move movsd": 10
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
@@ -7423,15 +7382,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 1
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move movsd": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move movsd": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move movsd": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 1
@@ -7540,6 +7490,9 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move movsd": 22
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move movsd": 24
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move movsd": 18
@@ -7557,10 +7510,13 @@
   },
   "<quadric_qruov::SecretKey>::expand_inner": {
    "division div": 2,
-   "move movsd": 26
+   "move movsd": 24
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move movsd": 22
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move movsd": 24
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move movsd": 18
@@ -7590,9 +7546,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move movsd": 8
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -7635,13 +7588,13 @@
   },
   "quadric_qruov::expand_sk": {
    "division div": 2,
-   "move movsd": 6
+   "move movsd": 4
   },
   "quadric_qruov::keccak::streams": {
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move movsd": 2
+   "move movsd": 10
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
@@ -7692,15 +7645,6 @@
   },
   "quadric_qruov::qr::vinegar_part": {
    "division div": 1
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::public_sampler>": {
-   "move movsd": 2
-  },
-  "quadric_qruov::salted_hash::<quadric_qruov::sample::secret>": {
-   "move movsd": 2
-  },
-  "quadric_qruov::secret_elements": {
-   "move movsd": 2
   },
   "quadric_qruov::solve::solve_full_rank": {
    "division div": 1
@@ -7827,6 +7771,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 6
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move vmovups": 4
@@ -7857,6 +7805,10 @@
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovups": 4
@@ -7890,9 +7842,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 8
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -7939,15 +7888,16 @@
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovups": 8
+   "move vmovups": 10,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 8
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
-   "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovaps": 2,
+   "move vmovups": 16
   },
   "quadric_qruov::layout::transpose_square": {
    "move vmovaps": 1,
@@ -8159,6 +8109,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 6
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move vmovups": 4
@@ -8189,6 +8143,10 @@
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovups": 4
@@ -8222,9 +8180,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 8
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -8271,15 +8226,16 @@
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovups": 8
+   "move vmovups": 10,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 8
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
-   "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovaps": 2,
+   "move vmovups": 16
   },
   "quadric_qruov::layout::transpose_square": {
    "move vmovaps": 1,
@@ -8506,6 +8462,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 6
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move vmovups": 8
@@ -8536,6 +8496,10 @@
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovups": 8
@@ -8569,10 +8533,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 3
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -8618,15 +8578,16 @@
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovups": 8
+   "move vmovups": 10,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 8
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
-   "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovaps": 2,
+   "move vmovups": 16
   },
   "quadric_qruov::layout::transpose_square": {
    "move vmovaps": 1,
@@ -8853,6 +8814,10 @@
   "<quadric_qruov::ExpandedSecretKey>::secret_key": {
    "move vmovups": 6
   },
+  "<quadric_qruov::ExpandedSecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
+  },
   "<quadric_qruov::ExpandedSecretKey>::sign_inner": {
    "division div": 2,
    "move vmovups": 8
@@ -8883,6 +8848,10 @@
   },
   "<quadric_qruov::SecretKey>::from_bytes": {
    "move vmovups": 6
+  },
+  "<quadric_qruov::SecretKey>::sign::<quadric_qruov_doit_driver::Rng>": {
+   "move vmovups": 6,
+   "zeroing vxorps": 2
   },
   "<quadric_qruov::SecretKey>::sign_inner": {
    "move vmovups": 8
@@ -8916,10 +8885,6 @@
   },
   "<quadric_qruov::params::Params>::pk_bytes": {
    "division div": 1
-  },
-  "<quadric_qruov::prg::PublicPrg>::new": {
-   "move vmovaps": 1,
-   "move vmovups": 3
   },
   "<quadric_qruov::qr::Expander as quadric_qruov::qr::Matrices>::p1": {
    "division div": 1
@@ -8965,15 +8930,16 @@
    "division div": 1
   },
   "quadric_qruov::keygen::<quadric_qruov_doit_driver::Rng>": {
-   "move vmovups": 8
+   "move vmovups": 10,
+   "zeroing vxorps": 2
   },
   "quadric_qruov::keygen_from_randomness": {
    "move vmovups": 8
   },
   "quadric_qruov::keygen_inner": {
    "division div": 1,
-   "move vmovaps": 1,
-   "move vmovups": 17
+   "move vmovaps": 2,
+   "move vmovups": 16
   },
   "quadric_qruov::layout::transpose_square": {
    "move vmovaps": 1,

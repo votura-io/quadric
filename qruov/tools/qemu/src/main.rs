@@ -393,6 +393,9 @@ fn run(params: Params, text: &str, drawn: &[([u8; 48], alloc::vec::Vec<u8>)], co
 
 #[entry]
 fn main() -> ! {
+    // the library's probes, which the repository's tools/sites checks in this program
+    #[cfg(quadric_qruov_probes)]
+    core::hint::black_box(quadric_qruov::probes::keep());
     // SAFETY: the PSRAM holds nothing else (`memory.x`), and this runs once, before any
     // allocation.
     unsafe { (*ALLOCATOR.heap.get()).init(HEAP_START as *mut u8, HEAP_SIZE) };

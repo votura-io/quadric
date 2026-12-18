@@ -527,6 +527,32 @@ impl Echelon {
     }
 }
 
+/// The probes of this module for the repository's `tools/sites` ([`crate::probes`]): the masks of
+/// the elimination of signing ([`nonzero`], [`equal`], [`less`]) on secret words read through the
+/// probe's pointer. Not [`echelon_with`] as a whole: its rows on the probe's stack, which it indexes
+/// by counters that the checker does not bound, make the checker take the whole stack as secret,
+/// and its checks of bounds lead it into the panic handler, findings of its model and not of the
+/// code (2026-12-17).
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub(crate) mod probes {
+    use super::{equal, less, nonzero};
+
+    /// [`nonzero`] of the first word, [`equal`] and [`less`] of the first two.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn quadric_qruov_probe_solve_masks(ab: &[u32; 2], out: &mut [u32; 3]) {
+        let (a, b) = (ab[0] & 0x7fff_ffff, ab[1] & 0x7fff_ffff);
+        *out = [nonzero(a), equal(a, b), less(a, b)];
+    }
+
+    /// The addresses of this module's probes.
+    pub(crate) fn keep() -> usize {
+        core::hint::black_box(quadric_qruov_probe_solve_masks as *const () as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

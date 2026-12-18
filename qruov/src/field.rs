@@ -472,6 +472,160 @@ fn fold_at(x: u32, c: u32) -> u32 {
     (y >> c) + (y & mask)
 }
 
+/// The probes of this module for the repository's `tools/sites` ([`crate::probes`]): the
+/// reductions and the operations of F_q for q = 7, 31 and 127, inlined into each probe, the
+/// field's constants computed at compile time and the operands read through the pointers that the
+/// probes take. Not the products of the ring ([`Field::mul_ring`]): LLVM does not always inline
+/// them, and the checker then takes the field's constants, which they read through `&self`, as
+/// secret (it takes every value read through a pointer so) and follows their checks of bounds into
+/// the panic handler, findings of its model and not of the code.
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub(crate) mod probes {
+    use super::{Field, MAX_ELL, fold_width};
+    use crate::params::Params;
+    use crate::simd::Simd;
+
+    /// [`Field::new`] at compile time.
+    const fn field(params: &Params) -> Field {
+        let (ell, fe) = (params.ell(), params.fe());
+        let mut perm = [0u8; MAX_ELL];
+        let mut t = 0;
+        while t < ell {
+            perm[t] = (if t < fe { fe - 1 - t } else { ell + fe - 1 - t }) as u8;
+            t += 1;
+        }
+        Field {
+            q: params.q(),
+            bits: params.q_bits(),
+            fold: fold_width(params.q_bits()),
+            m16: (1 << 16) / params.q(),
+            ell,
+            fc: params.fc(),
+            fe,
+            perm,
+            simd: Simd::Portable,
+        }
+    }
+
+    /// F_7 and its ring for ℓ = 10.
+    pub(crate) const Q7: Field = field(&Params::QRUOV1_Q7_L10_AES);
+    /// F_31 and its ring for ℓ = 10.
+    pub(crate) const Q31: Field = field(&Params::QRUOV1_Q31_L10_AES);
+    /// F_127 and its ring for ℓ = 3.
+    pub(crate) const Q127: Field = field(&Params::QRUOV1_Q127_L3_AES);
+
+    /// The probes of one field, exported as `quadric_qruov_probe_field_<operation>_<field>`.
+    macro_rules! probes {
+        ($($m:ident: $field:ident;)*) => {$(
+            pub(crate) mod $m {
+                use super::$field as F;
+
+                /// [`Field::reduce`](super::Field::reduce).
+                #[unsafe(export_name = concat!("quadric_qruov_probe_field_reduce_", stringify!($m)))]
+                pub extern "C" fn reduce(x: &u32, out: &mut u8) {
+                    *out = F.reduce(*x);
+                }
+
+                /// [`Field::reduce_opaque`](super::Field::reduce_opaque).
+                #[unsafe(export_name = concat!(
+                    "quadric_qruov_probe_field_reduce_opaque_", stringify!($m)
+                ))]
+                pub extern "C" fn reduce_opaque(x: &u32, out: &mut u8) {
+                    *out = F.reduce_opaque(*x);
+                }
+
+                /// [`Field::reduce16`](super::Field::reduce16) of the low 16 bits.
+                #[unsafe(export_name = concat!(
+                    "quadric_qruov_probe_field_reduce16_", stringify!($m)
+                ))]
+                pub extern "C" fn reduce16(x: &u32, out: &mut u8) {
+                    *out = F.reduce16(*x & 0xffff);
+                }
+
+                /// [`Field::reduce16_opaque`](super::Field::reduce16_opaque) of the low 16 bits.
+                #[unsafe(export_name = concat!(
+                    "quadric_qruov_probe_field_reduce16_opaque_", stringify!($m)
+                ))]
+                pub extern "C" fn reduce16_opaque(x: &u32, out: &mut u8) {
+                    *out = F.reduce16_opaque(*x & 0xffff);
+                }
+
+                /// [`Field::reduce_small`](super::Field::reduce_small).
+                #[unsafe(export_name = concat!(
+                    "quadric_qruov_probe_field_reduce_small_", stringify!($m)
+                ))]
+                pub extern "C" fn reduce_small(x: &u16, out: &mut u8) {
+                    *out = F.reduce_small(*x);
+                }
+
+                /// `Field::below_q`, the masked subtraction of the reductions.
+                #[unsafe(export_name = concat!(
+                    "quadric_qruov_probe_field_below_q_", stringify!($m)
+                ))]
+                pub extern "C" fn below_q(r: &u32, out: &mut u8) {
+                    *out = super::Field::below_q(*r, F.q());
+                }
+
+                /// [`Field::sub`](super::Field::sub), as signing's differences.
+                #[unsafe(export_name = concat!("quadric_qruov_probe_field_sub_", stringify!($m)))]
+                pub extern "C" fn sub(ab: &[u8; 2], out: &mut u8) {
+                    *out = F.sub(ab[0], ab[1]);
+                }
+
+                /// [`Field::neg`](super::Field::neg).
+                #[unsafe(export_name = concat!("quadric_qruov_probe_field_neg_", stringify!($m)))]
+                pub extern "C" fn neg(a: &u8, out: &mut u8) {
+                    *out = F.neg(*a);
+                }
+
+                /// [`Field::mul`](super::Field::mul).
+                #[unsafe(export_name = concat!("quadric_qruov_probe_field_mul_", stringify!($m)))]
+                pub extern "C" fn mul(ab: &[u8; 2], out: &mut u8) {
+                    *out = F.mul(ab[0], ab[1]);
+                }
+
+                /// [`Field::inv`](super::Field::inv), of a secret, by a public exponent.
+                #[unsafe(export_name = concat!("quadric_qruov_probe_field_inv_", stringify!($m)))]
+                pub extern "C" fn inv(a: &u8, out: &mut u8) {
+                    *out = F.inv(*a);
+                }
+
+                /// The addresses of this field's probes ([`crate::probes::keep`]).
+                pub(crate) fn keep() -> usize {
+                    [
+                        reduce as *const (),
+                        reduce_opaque as *const (),
+                        reduce16 as *const (),
+                        reduce16_opaque as *const (),
+                        reduce_small as *const (),
+                        below_q as *const (),
+                        sub as *const (),
+                        neg as *const (),
+                        mul as *const (),
+                        inv as *const (),
+                    ]
+                    .iter()
+                    .fold(0, |a, &p| a ^ core::hint::black_box(p as usize))
+                }
+            }
+        )*};
+    }
+
+    probes! {
+        q7: Q7;
+        q31: Q31;
+        q127: Q127;
+    }
+
+    /// The addresses of the probes of every field.
+    pub(crate) fn keep() -> usize {
+        q7::keep() ^ q31::keep() ^ q127::keep()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

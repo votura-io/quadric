@@ -240,9 +240,9 @@ use rand_core::CryptoRng;
 use side_channel_toolkit::{ctgrind, wipe};
 #[cfg(feature = "constant-time")]
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 #[cfg(feature = "zeroize")]
 use zeroize::ZeroizeOnDrop;
-use zeroize::{Zeroize, Zeroizing};
 
 mod barrier;
 mod emi;
@@ -252,8 +252,17 @@ mod layout;
 mod pack;
 mod params;
 mod prg;
+/// The probes of the repository's `tools/sites` for side-channel-toolkit's `ct-asmcheck` on the
+/// targets without an instruction audit, built only with `--cfg quadric_qruov_probes`.
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[doc(hidden)]
+pub mod probes;
 mod qr;
 mod sample;
+mod secret_bytes;
 mod simd;
 mod solve;
 #[cfg(feature = "signature")]
@@ -262,6 +271,7 @@ mod traits;
 mod vnni;
 
 pub use crate::params::{Params, Prg};
+pub use crate::secret_bytes::SecretBytes;
 /// `rand_core` 0.10, whose [`CryptoRng`] key generation and signing take, re-exported so that
 /// callers can name its traits and wrappers without depending on it.
 pub use rand_core;
@@ -801,9 +811,9 @@ impl SecretKey {
         })
     }
 
-    /// The encoding, the seed.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.seed.clone())
+    /// The encoding, the seed, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
+        SecretBytes::new(self.seed.clone())
     }
 
     /// The instance.
@@ -1063,9 +1073,9 @@ impl ExpandedSecretKey {
         })
     }
 
-    /// The encoding.
-    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.bytes.clone())
+    /// The encoding, in bytes wiped on drop ([`SecretBytes`]).
+    pub fn to_bytes(&self) -> SecretBytes {
+        SecretBytes::new(self.bytes.clone())
     }
 
     /// The instance.

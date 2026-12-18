@@ -98,3 +98,14 @@ kat! {
     qruov5_q7_l10_aes: QRUOV5_Q7_L10_AES, "5q7L10-aes";
     qruov5_q7_l10_shake: QRUOV5_Q7_L10_SHAKE, "5q7L10-shake";
 }
+
+/// The library's probes linked into this test's program, which the repository's `tools/sites`
+/// checks on riscv64 (`--cfg quadric_qruov_probes`).
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+#[test]
+fn probes_are_linked() {
+    core::hint::black_box(quadric_qruov::probes::keep());
+}

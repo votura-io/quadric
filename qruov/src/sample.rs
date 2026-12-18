@@ -1277,6 +1277,58 @@ pub(crate) fn secret(buf: &mut [u8], n: usize, q: u8) {
     }
 }
 
+/// The probes of this module for the repository's `tools/sites` ([`crate::probes`]): the masks of
+/// the sampler of secret bytes, read through the probes' pointers. [`secret`] itself allocates,
+/// and the checker would follow the allocator, whose state it takes as secret. Not the rounds of
+/// its compaction and expansion (`compact_round`, `expand_round`): where LLVM does not inline them
+/// into a probe, as on riscv64 once Cargo's hashes of the crate changed with its version, their
+/// checks of bounds lead the checker into the standard library's panic handler, findings of its
+/// model and not of the code (2026-12-17). The records of `tools/sites` hold their code in the
+/// operations.
+#[cfg(all(
+    quadric_qruov_probes,
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))
+))]
+pub(crate) mod probes {
+    use super::{is_q, moves};
+
+    /// [`moves`] of an element in the round of bit 2.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn quadric_qruov_probe_sample_moves(e: &u32, out: &mut u32) {
+        *out = moves(*e, 2);
+    }
+
+    /// [`is_q`] for q = 7.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn quadric_qruov_probe_sample_is_q_q7(x: &u8, out: &mut u32) {
+        *out = is_q(*x, 7);
+    }
+
+    /// [`is_q`] for q = 31.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn quadric_qruov_probe_sample_is_q_q31(x: &u8, out: &mut u32) {
+        *out = is_q(*x, 31);
+    }
+
+    /// [`is_q`] for q = 127.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn quadric_qruov_probe_sample_is_q_q127(x: &u8, out: &mut u32) {
+        *out = is_q(*x, 127);
+    }
+
+    /// The addresses of this module's probes.
+    pub(crate) fn keep() -> usize {
+        [
+            quadric_qruov_probe_sample_moves as *const (),
+            quadric_qruov_probe_sample_is_q_q7 as *const (),
+            quadric_qruov_probe_sample_is_q_q31 as *const (),
+            quadric_qruov_probe_sample_is_q_q127 as *const (),
+        ]
+        .iter()
+        .fold(0, |a, &p| a ^ core::hint::black_box(p as usize))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

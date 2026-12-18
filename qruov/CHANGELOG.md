@@ -3,6 +3,108 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- `SecretKey::to_bytes` and `ExpandedSecretKey::to_bytes` return `SecretBytes`, a type of this
+  crate, instead of zeroize's `Zeroizing<Vec<u8>>`, so this version is 0.2.0. `SecretBytes` holds
+  the same bytes and wipes them over their whole allocation when it is dropped, whatever the
+  features, by side-channel-toolkit's `wipe` (`memset` and an optimization barrier where the target
+  has inline assembly, volatile writes of eight bytes elsewhere), where `Zeroizing` wrote them one
+  byte at a time: dropping the 26,639,758 bytes of an expanded secret key of
+  qruov5q7l10v1490m190shake takes 1.06 to 1.49 ms, where it took 9.45 to 9.53 ms (the wipe and the
+  release of the allocation, medians of 41 rounds in each of three runs on an AMD EPYC Milan,
+  side-channel-toolkit 0.2.3 against zeroize 1.9.2, 2026-12-17). It reads as a slice of bytes and
+  changes in place (`Deref<Target = [u8]>`, `DerefMut`, `AsRef<[u8]>`, `AsMut<[u8]>`), clones,
+  implements `Zeroize` and `ZeroizeOnDrop`, and shows its length alone in `Debug`. Code that passed
+  the result where a `&[u8]` goes, indexed it or called `to_vec` compiles as before, code that
+  compared two of them with `==` compares their slices (`*a == *b`, which stops at the first
+  difference, as before), and code that took the `Vec` out of the `Zeroizing` copies the bytes with
+  `to_vec`. The encodings are the same bytes.
+
+### Added
+
+- CI's job `sites` (the repository's `tools/sites`) checks on every push the reading of the code
+  that bare-metal 32-bit Arm and riscv64 run (README, "Side channels"): the programs of the job
+  `qemu` for `thumbv6m-none-eabi`, `thumbv7m-none-eabi`, `thumbv7em-none-eabihf` and
+  `riscv64gc-unknown-linux-musl`, with and without `constant-time`, built again with line tables,
+  whose conditional branches, `IT` blocks, divisions, long multiplications, loads and stores at an
+  index in a register, jumps through a register and calls of the runtime's arithmetic must come from
+  the 1,223 lines by class of `tools/sites/sites.json`, each read and given its reason (rustc
+  1.100.1): loops, bounds, lengths, sizes, the instance's parameters, public values and constants,
+  the declassified rank of L and the results of comparisons, and in the builds without
+  `constant-time` alone the comparison of secret keys with an early exit (`memcmp`). Probes of the
+  kernels on secrets (`src/probes.rs` and a module `probes` in `field.rs`, `sample.rs`, `emi.rs` and
+  `solve.rs`, compiled only with `--cfg quadric_qruov_probes`, hidden from the API): the reductions
+  and operations of `Field` for q = 7, 31 and 127, the masks of the sampler of secret bytes, the
+  masks of the elimination and the sums and differences modulo q of key generation, 41 functions
+  that pass side-channel-toolkit's `ct-asmcheck` in the 8 builds, which finds the three leaks
+  planted among them on every target. With the barriers of `Field::below_q` and of the last
+  reduction of the portable evaluation undone, the job fails with branches on the sign of the
+  difference at their lines (`thumbv6m-none-eabi`, and riscv64 for the evaluation), and 21 of the
+  probes fail on `thumbv6m-none-eabi` (2026-12-17). The probes change no build without the cfg.
+
+### Changed
+
+- The requirement of side-channel-toolkit is 0.2.5 (0.2.3 before). Of what this crate uses, only its
+  `wipe` compiles to other code: `wipe` is inlined into its callers, so that a wipe of a length
+  known at compile time becomes a few stores, and `wipe_stack` writes the stack with a block of
+  assembly of its own and calls nothing (one `rep stosb` on x86 and x86-64, pairs of words on
+  AArch64, words and single bytes on 32-bit Arm and RISC-V), where in 0.2.3 and 0.2.4 the fill that
+  it called left a frame of saved registers below the area on AArch64. `ct`'s `Mask`, `ctgrind` and
+  `dit` compile as before. The toolkit's countermeasures against faults (`fault`), which this crate
+  never calls, are assembly from 0.2.5 on, in the toolkit's object file, which the audit reads whole
+  in its builds without LTO, and `release` holds `LODS`, which Intel's list does not hold:
+  `tools/doit/policy.json` lists that module with the functions that no secret of this crate
+  reaches. The inlined wipes move the audit's counts of moves, zeroing instructions and public
+  divisions between functions, and 20 lines of `tools/sites/sites.json` came new or with other
+  counts, each read and given its reason (1,223 lines by class). CI's job `sites` takes
+  `ct-asmcheck` from side-channel-toolkit 0.2.5, which finds the probes of this crate clean and the
+  planted leaks on every target. The tests and the known answers (also on rustc 1.95 and on i686),
+  the known answers under QEMU (the three boards, riscv64 and 32-bit Arm Linux), ctgrind under
+  Memcheck on x86-64 and arm64, and the stack test on x86-64, AArch64 Linux and macOS pass with it
+  (2026-12-18).
+
+- The SIMD kernels of the transform's sums, `combine` and `combine_pair` of SSE2 (x86-64 without
+  AVX2, and 32-bit x86), AVX2 and NEON in `emi.rs`, assert the bounds of their loads and stores
+  themselves: a length that is a multiple of 16, two outputs of one length for a pair, and every
+  plane that they read or write within its slice, the arithmetic checked for overflow. They are safe
+  functions whose `unsafe` blocks rested on the assertions of their callers, `Emi::combine` and
+  `Emi::combine_pair`, which hold at every call, so no build read or wrote out of bounds, but a new
+  caller could have. AVX2's `transform`, `evaluate3` and `interpolate3` asserted their bounds
+  themselves, but with products and sums that could wrap for a stride near `usize::MAX`, and now
+  assert them through the same checked arithmetic. A unit test runs each kernel on planes that just
+  fit and checks that an input one byte short, a length of 24, a second output of another length
+  and, on NEON, an output one byte short of its last row panic. With them, what LLVM inlines into
+  `PublicPrg::new`, which expands the AES key of the public seed, changed in the builds for
+  processors with AVX and without AVX2 (`-C target-cpu=sandybridge`): it held moves alone and now
+  holds `VANDPS` and `VXORPS`, which are not on Intel's list, so the audit
+  (`tools/doit/policy.json`) lists it with the other functions of the public seed, as it lists
+  `PublicPrg::fill`. Key generation, which runs these kernels, takes 0.985 to 1.006 times 0.1.8's
+  time on an AMD EPYC Milan with AVX2, with SSE2 alone (`--cfg quadric_qruov_backend="sse2"`) and on
+  i686, where this version against itself gives 0.985 to 1.013 (eight instances, both versions in
+  one program with the calls alternated, every function aligned to 64 bytes, four layouts of the
+  heap, rustc 1.100.1, 2026-12-18), and on an Apple M4 0.998 to 1.008 times the time of the same
+  tree without the checks, in two runs.
+
+### Fixed
+
+- Key generation branched on secrets on the targets other than x86, x86-64 and AArch64 in 0.1.8,
+  whose README said otherwise (0.1.3 to 0.1.7 have one or both of these reductions and made no claim
+  for these targets): the portable code of `sub_mod16` and `add_mod16`, which brings the byte
+  differences `Gᵀ = P2ᵀ − W'ᵀ` and sums `Zᵀ + Z` of each plane below q, ended with `min(d, d − q)`,
+  which LLVM made a branch on `thumbv6m-none-eabi` and `riscv64gc-unknown-linux-musl`, an `IT` block
+  on `thumbv7m-none-eabi` and `thumbv7em-none-eabihf` and conditional moves on
+  `armv7-unknown-linux-musleabihf`, with and without `constant-time` (rustc 1.100.1). The reading of
+  0.1.8 missed it, and that of the job `sites` (above) found it. On these targets the subtraction of
+  q now takes a mask through `barrier::opaque_u32_other`, as `Field::below_q` does, and no branch,
+  `IT` block or conditional instruction is left there. 32-bit x86 keeps the `min`, a `CMOV`, and the
+  release builds of x86-64, i686 and AArch64 compile as before (compared function by function, with
+  and without `constant-time`). A unit test checks the new reduction against the remainder on every
+  input below 2q for q = 7, 31 and 127, and the first two vectors of each file of known answers pass
+  under QEMU on the three bare-metal targets and riscv64.
+
 ## [0.1.8] - 2026-12-17
 
 ### Added

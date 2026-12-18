@@ -1,5 +1,11 @@
 # quadric-qruov
 
+[![crates.io](https://img.shields.io/crates/v/quadric-qruov.svg)](https://crates.io/crates/quadric-qruov)
+[![docs.rs](https://docs.rs/quadric-qruov/badge.svg)](https://docs.rs/quadric-qruov)
+[![CI](https://github.com/votura-io/quadric/actions/workflows/ci.yml/badge.svg)](https://github.com/votura-io/quadric/actions/workflows/ci.yml)
+![MSRV 1.95](https://img.shields.io/badge/rustc-1.95+-blue.svg)
+![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
+
 The QR-UOV signature scheme in the version of round 3 of NIST's call for additional digital
 signature schemes (the QR-UOV specification, version 3.0, August 31, 2026), in Rust, for its 30
 instances: the six main parameter sets (q = 127, ℓ = 3 and ℓ = 10) and the nine additional ones
@@ -12,7 +18,7 @@ signature schemes. Version 0.1, not audited.
 
 ```toml
 [dependencies]
-quadric-qruov = "0.1"
+quadric-qruov = "0.2"
 ```
 
 ## Usage
@@ -226,6 +232,18 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   masks and the barriers that these targets take (Side channels), which run nowhere else. The
   second vector of `qruov1q7l10v740m100shake` signs with L of rank below m (the kernel's path), and
   17 signatures of the first 20 vectors of the six files of q = 7 do.
+* **The instructions of these targets on secrets** (the repository's `tools/sites`): the
+  bare-metal program of `tools/qemu` for `thumbv6m-none-eabi`, `thumbv7m-none-eabi` and
+  `thumbv7em-none-eabihf` and the test of known answers for `riscv64gc-unknown-linux-musl`, with
+  and without `constant-time`, built again with line tables, whose conditional branches, `IT`
+  blocks, divisions, long multiplications, loads and stores at an index in a register, jumps
+  through a register and calls of the runtime's arithmetic must come from the 1,223 lines by class
+  that `tools/sites/sites.json` records, each with its reason, and the probes of the kernels on
+  secrets (`src/probes.rs`, compiled only with `--cfg quadric_qruov_probes`), 41 functions in which
+  side-channel-toolkit's `ct-asmcheck` must find no branch, address or division on a secret while
+  it finds the three leaks planted beside them (see Side channels). CI runs it on every push with
+  rustc 1.100.1, pinned, and every week, without blocking, with the latest stable rustc after
+  `cargo update`.
 * **The backend** (unit test): `Backend::selected` against the dispatch of the products,
   recomputed from the processor's features and the build's cfg, with each
   `--cfg quadric_qruov_backend` in CI, and against the standard library's detection where the
@@ -604,15 +622,22 @@ the instructions whose time may depend on their operands were read in the builds
 and without `constant-time`: the bare-metal programs for `thumbv6m-none-eabi`, `thumbv7m-none-eabi`
 and `thumbv7em-none-eabihf` and the known answers for `riscv64gc-unknown-linux-musl` and
 `armv7-unknown-linux-musleabihf` (rustc 1.100.1, built again with line tables, 2026-12-17), each
-instruction by its source line. Where the instruction set has no conditional select (Thumb-1 for
-ARMv6-M, RISC-V without Zicond) LLVM makes a select a branch, and on Thumb-2 an `IT` block, whose
-instructions the technical reference manuals of the Cortex-M3 and M4 give no timing for when their
-condition fails: it made the masked subtractions of q in the reductions, the selections of the
-sampler of secret bytes and the last reduction of the portable evaluation of key generation branches
-on `thumbv6m-none-eabi`, and the latter on riscv64 too. So the masks pass optimization barriers on
-these targets (`barrier::opaque_u32_other`), and no branch, `IT` block or conditional instruction of
-the library depends on a secret since: those left test lengths, indices, the round of the sampler,
-the dimensions of the instance and the declassified rank. No load takes its address from a secret. A
+instruction by its source line. CI's job `sites` checks that reading on every push for the four
+targets other than armv7 (What is tested, above): a site of these instructions on a line that was
+not read and recorded with its reason fails it. Where the instruction set has no conditional select
+(Thumb-1 for ARMv6-M, RISC-V without Zicond) LLVM makes a select a branch, on Thumb-2 an `IT`
+block, whose instructions the technical reference manuals of the Cortex-M3 and M4 give no timing
+for when their condition fails, and on armv7 an instruction with a condition of its own: it made
+the masked subtractions of q in the reductions, the selections of the sampler of secret bytes and
+the last reduction of the portable evaluation of key generation branches on `thumbv6m-none-eabi`,
+and the latter on riscv64 too, and the `min` that brings the sums and differences of bytes of key
+generation's portable code below q (`sub_mod16`, `add_mod16`) a branch on `thumbv6m-none-eabi` and
+riscv64, an `IT` block on `thumbv7m-none-eabi` and `thumbv7em-none-eabihf` and conditional moves on
+armv7, which the first reading missed and the job's found (0.1.8 has it). So the masks pass
+optimization barriers on these targets (`barrier::opaque_u32_other`), and no branch, `IT` block or
+conditional instruction of the library depends on a secret since: those left test lengths, indices,
+the round of the sampler, the dimensions of the instance, public values, the declassified rank and
+the result of a comparison of secret keys. No load takes its address from a secret. A
 `UDIV` takes 2 to 12 cycles by its operands on Cortex-M3 and Cortex-M4, and a `UMULL` 3 to 5 on
 Cortex-M3, which ends it early by the size of its operands, where `MUL` takes one cycle and `MLA`
 and `MLS` two (every multiplication one on Cortex-M4: table 3-1 of their technical reference
@@ -659,7 +684,8 @@ assumes at most 2⁶¹ signatures per key. Signing again with fresh randomness s
 * `zeroize`: the wiping that happens by itself. It covers the drop of the secret key and of the
   temporaries, the overwriting of the stack after key generation and signing, and the SHAKE
   sponges (this crate's SHAKE256 and the `shake` crate's, `shake/zeroize`). Explicit calls
-  (`Zeroize::zeroize`) and the `Zeroizing` encodings that the API returns wipe either way.
+  (`Zeroize::zeroize`) and the encodings of secret keys that the API returns (`SecretBytes`) wipe
+  either way.
 * `ctgrind`: side-channel-toolkit's Valgrind client requests, for `tests/ctgrind.rs`. Without it
   the hooks compile to nothing.
 * `signature`: the traits of the `signature` crate 3.0, re-exported as `quadric_qruov::signature`.

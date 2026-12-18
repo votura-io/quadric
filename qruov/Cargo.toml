@@ -1,6 +1,6 @@
 [package]
 name = "quadric-qruov"
-version = "0.1.8"
+version = "0.2.0"
 description = "The QR-UOV signature scheme of the NIST round-3 specification (version 3.0, the 30 instances), byte compatible with the reference implementation"
 documentation = "https://docs.rs/quadric-qruov"
 readme = "README.md"
@@ -40,7 +40,7 @@ rand_core = { version = "0.10", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 # Arm's DIT (with the feature `constant-time`), the hooks of the constant-time check under
 # Valgrind (`ctgrind`) and the wiping of secrets (`wipe`).
-side-channel-toolkit = { version = "0.2.3", default-features = false, features = ["alloc"] }
+side-channel-toolkit = { version = "0.2.5", default-features = false, features = ["alloc"] }
 # The traits of the `signature` crate 3.0 (`RandomizedSigner`, `Verifier`, `Keypair`,
 # `SignatureEncoding`), with the feature `signature`.
 signature = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "rand_core"] }
@@ -60,7 +60,7 @@ constant-time = ["dep:subtle"]
 ctgrind = ["side-channel-toolkit/ctgrind"]
 # The wiping of secrets that happens by itself: on drop (the secret key and the temporaries of
 # key generation and signing), and in the SHAKE sponge. Explicit calls of `Zeroize::zeroize` and
-# the `Zeroizing` buffers that the API returns wipe either way.
+# the encodings of secret keys that the API returns (`SecretBytes`) wipe either way.
 zeroize = ["shake/zeroize", "side-channel-toolkit/zeroize"]
 # Off by default. The traits of the `signature` crate 3.0 for the keys and signatures, re-exported
 # as `quadric_qruov::signature`.
@@ -101,7 +101,11 @@ required-features = ["signature"]
 # comparisons of those paths.
 [lints.rust.unexpected_cfgs]
 level = "warn"
-check-cfg = ['cfg(quadric_qruov_backend, values("portable", "sse2", "avx2"))']
+check-cfg = [
+    'cfg(quadric_qruov_backend, values("portable", "sse2", "avx2"))',
+    # the probes of the repository's tools/sites (src/probes.rs)
+    'cfg(quadric_qruov_probes)',
+]
 
 [package.metadata.docs.rs]
 features = ["signature"]

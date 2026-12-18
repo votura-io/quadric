@@ -29,3 +29,8 @@ sha2 = { version = "0.10", default-features = false }
 [features]
 constant-time = ["quadric-qruov/constant-time"]
 zeroize = ["quadric-qruov/zeroize"]
+
+# `--cfg quadric_qruov_probes` (the repository's tools/sites) links the library's probes.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(quadric_qruov_probes)']

@@ -373,6 +373,7 @@
     "quadric_qruov::prg::aesni::expand_key",
     "<aes::backends::x86_vaes256::Aes<11>>::encrypt::<cipher::block::ctx::BlocksCtx<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UInt<typenum::uint::UTerm, typenum::bit::B1>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>, typenum::bit::B0>>>",
     "<quadric_qruov::prg::PublicPrg>::fill",
+    "<quadric_qruov::prg::PublicPrg>::new",
     "aes::backends::soft::fixslice::aes128::encrypt::<u32>",
     "<quadric_qruov::qr::Expander>::new",
     "<quadric_qruov::qr::Expander>::hold",
@@ -426,6 +427,13 @@
     "<quadric_qruov_doit_driver::Rng as rand_core::TryRng>::try_(?:next_u32|next_u64|fill_bytes)"
    ],
    "reason": "The driver's stand-in for the caller's generator: a generator is the caller's code, out of the audit's reach, so its functions are never inlined into the generic functions that call them."
+  },
+  {
+   "patterns": [
+    "side_channel_toolkit::fault::.*",
+    "<side_channel_toolkit::fault::[^>]*>::.*"
+   ],
+   "reason": "side-channel-toolkit's countermeasures against faults (its module `fault`), which this crate never calls: it uses `ct`, `ctgrind`, `dit` and `wipe` alone. From side-channel-toolkit 0.2.5 on they are assembly of the toolkit's object file, which the audit reads whole in the builds without LTO, and `release` holds LODS, which Intel's list does not hold. No secret of this crate reaches them."
   }
  ],
  "required": [

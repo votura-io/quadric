@@ -14,9 +14,10 @@ use core::convert::Infallible;
 
 use quadric_qruov::rand_core::{TryCryptoRng, TryRng};
 use quadric_qruov::{
-    ExpandedSecretKey, KeyPair, Params, SecretKey, Signature, keygen, keygen_from_randomness,
+    ExpandedSecretKey, KeyPair, Params, SecretBytes, SecretKey, Signature, keygen,
+    keygen_from_randomness,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 /// The number of a function of the driver, unknown to the compiler: two functions whose bodies are
 /// equal (the comparisons of the two kinds of keys, for one) would otherwise become one under
@@ -127,7 +128,7 @@ pub fn secret_key_of(esk: &ExpandedSecretKey) -> SecretKey {
 
 /// The encodings of secret keys and back.
 #[inline(never)]
-pub fn encode(sk: &SecretKey) -> Zeroizing<Vec<u8>> {
+pub fn encode(sk: &SecretKey) -> SecretBytes {
     mark(9);
     sk.to_bytes()
 }
@@ -141,7 +142,7 @@ pub fn decode(params: &Params, bytes: &[u8]) -> Option<SecretKey> {
 
 /// See [`encode`].
 #[inline(never)]
-pub fn encode_expanded(esk: &ExpandedSecretKey) -> Zeroizing<Vec<u8>> {
+pub fn encode_expanded(esk: &ExpandedSecretKey) -> SecretBytes {
     mark(11);
     esk.to_bytes()
 }
