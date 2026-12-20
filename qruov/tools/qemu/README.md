@@ -3,7 +3,7 @@
 The tests and known answers of quadric-qruov on targets other than x86 and AArch64, where its code
 takes other forms: the folds of the reduction of 32 bits (`src/field.rs`), the optimization
 barriers of the masks (`src/barrier.rs`, `opaque_u32_other`), and the portable evaluation of key
-generation and products (README, "Side channels"). CI's job `qemu` runs both kinds below with QEMU
+generation and products (`docs/side-channels.md`). CI's job `qemu` runs both kinds below with QEMU
 8.2 from Ubuntu 24.04's packages (`qemu-user-static`, `qemu-system-arm`), with and without
 `constant-time`. The package leaves `tools/qemu` out.
 

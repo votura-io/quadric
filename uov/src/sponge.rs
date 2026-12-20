@@ -3,7 +3,7 @@
 //!
 //! On x86-64 and 32-bit x86 the sponge and its permutation are this crate's (`crate::f1600`): the
 //! `shake` crate adds the input to the state by loops that LLVM vectorizes, with `VXORPS` where the
-//! target has AVX, which Intel does not list (README, "Side channels"), and from version 0.2.3 on
+//! target has AVX, which Intel does not list (`docs/side-channels.md`), and from version 0.2.3 on
 //! the `keccak` crate under it dispatches at run time to code that this crate's audit does not see.
 //! This sponge adds the input a lane of eight bytes at a time through an optimization barrier
 //! ([`crate::opaque`]). Every position and length is public. Elsewhere this is the `shake` crate.

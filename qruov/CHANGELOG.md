@@ -7,6 +7,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ### Changed
 
+- The README is shorter, as crates' READMEs are: what is tested and where the known answers come
+  from, the side channels in full and the performance moved, word for word but for their
+  cross-references, now links, to `docs/testing.md`, `docs/side-channels.md` and
+  `docs/performance.md`, which it links and which the package includes.
 - The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
   adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
   runs for this crate's single stream of SHAKE128 of the public seed, block-buffer 0.12.3,
@@ -39,6 +43,12 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   The records of `tools/sites` are the same, and CI's job `sites` takes `ct-asmcheck` from
   side-channel-toolkit 0.2.6, which finds the probes of this crate clean and the planted leaks on
   every target (2026-12-20).
+
+### Fixed
+
+- The README gave the version as 0.1. It gives none now.
+- The audit's policy no longer calls the admission of the memory forms of SSE2's `movsd`
+  provisional: it is settled since 2026-12-14.
 
 ## [0.2.0] - 2026-12-19
 

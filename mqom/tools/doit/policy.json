@@ -294,7 +294,7 @@
   },
   "exceptions": [
     {
-      "reason": "The memory forms of SSE2's move of a scalar double (MOVSD_XMM in Intel's naming): `movsd xmm, QWORD PTR [m]` and `movsd QWORD PTR [m], xmm`, LLVM's moves of eight bytes on x86 (32-bit) with SSE2 (pieces of copies of memory, which no barrier or listed instruction replaces there) and of a few loads on x86-64. The legacy encoding of VMOVSD, which Intel lists: admitted under the judgment of the plain moves (allowed.moves), provisionally, until the user confirms it before a release, and counted per build. The register form `movsd xmm, xmm` merges into its destination (a blend) and stays a finding, as does CMPSD_XMM: no audited build has either.",
+      "reason": "The memory forms of SSE2's move of a scalar double (MOVSD_XMM in Intel's naming): `movsd xmm, QWORD PTR [m]` and `movsd QWORD PTR [m], xmm`, LLVM's moves of eight bytes on x86 (32-bit) with SSE2 (pieces of copies of memory, which no barrier or listed instruction replaces there) and of a few loads on x86-64. The legacy encoding of VMOVSD, which Intel lists: admitted under the judgment of the plain moves (allowed.moves) and counted per build. The register form `movsd xmm, xmm` merges into its destination (a blend) and stays a finding, as does CMPSD_XMM: no audited build has either.",
       "mnemonics": [
         "MOVSD_XMM"
       ],

@@ -14,7 +14,7 @@
 # marks the exceptions whose functions and numbers in each build must also be those of
 # pinned.txt, so that any change fails until someone looks at it (`doit.py --pin`). Jumps, calls
 # of the functions of the binary and returns need no entry: the audit follows the calls and
-# checks the instructions, not the conditions of the branches (README, "Side channels").
+# checks the instructions, not the conditions of the branches (`docs/side-channels.md`).
 #
 # Instructions that compute nothing.
 NOP | . | * | does nothing: its memory operand, if any, is not accessed
@@ -23,7 +23,7 @@ ENDBR64 | . | * | marks the targets of indirect branches (CET), computes nothing
 INT3 | . | * | the padding between functions, never executed
 UD2 | . | * | the trap after a call that does not return, never executed
 #
-# Plain moves and the zeroing idiom (README, "Side channels"): Intel lists MOVUPS, MOVAPS and the
+# Plain moves and the zeroing idiom (`docs/side-channels.md`): Intel lists MOVUPS, MOVAPS and the
 # VEX and EVEX encodings of the integer moves (VMOVDQU, VMOVDQU8 to 64, VMOVDQA), but not the VEX
 # and EVEX encodings of MOVUPS and MOVAPS, which LLVM picks to copy a vector of any type. They copy
 # bits without computing on them: a judgment, as Intel does not list them, for their forms without
@@ -68,7 +68,7 @@ call free | . | * | the same, frees a buffer
 call getauxval | . | * | reads the processor's features from the auxiliary vector (Linux), which
   LTO inlines from the detection of the features: no secret
 #
-# Divisions, of public lengths alone (README, "Side channels"), pinned.
+# Divisions, of public lengths alone (`docs/side-channels.md`), pinned.
 pin DIV | ^<quadric_uov::gf256::Backend>::dot_multi::<.*>$ | * | the number of outputs of
   `dot_multi`, the length of the sums over the length of one
 pin DIV | ^quadric_uov::gf256::x86::k(128|256|256g|512)::dot_multi::<.*>$ | * | the same in the
@@ -93,7 +93,7 @@ pin DIV | ^quadric_uov::sign_core::<.*>$ | * | the rows of the linear system (`c
 # instructions of AMD alone, which Intel's list does not hold. For `core2` it copies values of 72 to
 # 88 bytes (a compressed secret key with its seed, a signature, a compressed public key, the state
 # of the public map) by `rep movsq`, which Intel does not list: a copy whose count and addresses are
-# public here, but not one of the moves that the README admits.
+# public here, but not one of the moves that `docs/side-channels.md` admits.
 pin VPCOMEQB | . | bdver2 | XOP's compare for equality, left out of the claim (above)
 pin VPCOMNEQB | . | bdver2 | XOP's compare for inequality, the same
 pin VPCOMLTB | . | bdver2 | XOP's signed compare, the same

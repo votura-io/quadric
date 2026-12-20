@@ -1,9 +1,9 @@
 //! A value in general registers, hidden from the compiler, on x86-64 and on 32-bit x86: code on
 //! words of secrets stays in general registers (`XOR`, `AND`, `MOV`), where the compiler could
 //! otherwise vectorize it with instructions outside Intel's list of data-operand-independent-timing
-//! instructions (`VXORPS`, `SHUFPS`, `MOVLPS`, `VPSCATTERQQ` and others, the README's side
-//! channels), and a mask the compiler cannot see stays an `AND`, where `(x >> k) & 1` could
-//! become BMI's `BEXTR`. No instruction: an empty `asm!` with the value in its registers, one of
+//! instructions (`VXORPS`, `SHUFPS`, `MOVLPS`, `VPSCATTERQQ` and others, `docs/side-channels.md`),
+//! and a mask the compiler cannot see stays an `AND`, where `(x >> k) & 1` could become BMI's
+//! `BEXTR`. No instruction: an empty `asm!` with the value in its registers, one of
 //! 64 bits on x86-64 and two of 32 bits on x86. On other targets the value itself, so that their
 //! code does not change.
 

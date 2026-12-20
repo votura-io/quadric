@@ -4,7 +4,7 @@ The crates' instruction audits (`<crate>/tools/doit`) hold the instructions that
 apply to secrets to Intel's and Arm's lists of data-independent timing. Bare-metal 32-bit Arm
 (`thumbv6m-none-eabi`, `thumbv7m-none-eabi`, `thumbv7em-none-eabihf`) and
 `riscv64gc-unknown-linux-musl` have no such list beyond what their manuals give, which the crates'
-READMEs cite ("Side channels"): a `UDIV` takes 2 to 12 cycles by its operands on the Cortex-M3 and
+`docs/side-channels.md` cite: a `UDIV` takes 2 to 12 cycles by its operands on the Cortex-M3 and
 M4, a `UMULL`, `SMULL`, `UMLAL` or `SMLAL` ends early by the size of its operands on the Cortex-M3
 (technical reference manuals ARM 100165_0201 and 100166_0001, table 3-1), the instructions of an
 `IT` block whose condition fails have no timing there, ARMv6-M has no division and no multiplication

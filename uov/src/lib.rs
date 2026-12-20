@@ -98,11 +98,11 @@
 //! ([`dit`](side_channel_toolkit::dit)), under which Arm requires the time of every
 //! data-independent-time instruction not to depend on its data (DDI 0487 M.d, section B1.5.6).
 //! Every instruction that these operations apply to secrets is one, `TBL` included, as the audit of
-//! the AArch64 assembly of the release builds with `constant-time` shows (`tools/doit`, README,
-//! "Side channels"). Others (`UDIV`, `FMOV`, branches) appear only on public values. Without the
-//! feature, the pivot search, the comparison of secret keys and the portable products run in
-//! variable time, and no guard sets DIT. Signing retries a vinegar vector exactly when its linear
-//! system is singular, which reveals the number of attempts, as in the reference.
+//! the AArch64 assembly of the release builds with `constant-time` shows (`tools/doit`,
+//! `docs/side-channels.md`). Others (`UDIV`, `FMOV`, branches) appear only on public values.
+//! Without the feature, the pivot search, the comparison of secret keys and the portable products
+//! run in variable time, and no guard sets DIT. Signing retries a vinegar vector exactly when its
+//! linear system is singular, which reveals the number of attempts, as in the reference.
 //!
 //! The secrets are wiped on drop, the buffers by `memset` and an empty block of inline assembly
 //! that keeps the writes, and key generation, the expansion of a seed and signing overwrite the
@@ -114,7 +114,7 @@
 //! AVX2. On x86-64 the instructions applied to secrets are checked instead, against Intel's list of
 //! data operand independent timing instructions, in the builds for ten target processors with and
 //! without the feature `constant-time`, of which the README leaves `bdver2` and `core2` out of the
-//! claim (`tools/doit`, README, "Side channels"). The tests and the known answers run on riscv64
+//! claim (`tools/doit`, `docs/side-channels.md`). The tests and the known answers run on riscv64
 //! and 32-bit Arm under QEMU too (`tools/qemu`), where the portable path takes the forms of other
 //! targets.
 //!

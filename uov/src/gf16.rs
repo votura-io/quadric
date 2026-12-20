@@ -415,7 +415,7 @@ pub(crate) fn unpack_append(out: &mut Vec<u8>, packed: &[u8]) {
 /// packed side at a time, by `PAND`, `PSRLW`, `POR` and the byte interleaves
 /// `PUNPCKLBW` and `PUNPCKHBW` or the saturating `PACKUSWB`. The loops of bytes, as elsewhere, LLVM
 /// vectorized with AVX-512 VBMI's byte permutes where the target has them (`znver4`,
-/// `sapphirerapids`), which Intel does not list (README, "Side channels"): the interleaves and the
+/// `sapphirerapids`), which Intel does not list (`docs/side-channels.md`): the interleaves and the
 /// packs here take their operands and give their results through optimization barriers, so that
 /// LLVM cannot merge them into such a permute.
 #[cfg(all(

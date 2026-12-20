@@ -31,7 +31,7 @@ pub const fn xtime(a: u8) -> u8 {
 /// no carry leaves its four bits), and the reduction by $`x^8 = x^4 + x^3 + x + 1`$ two more:
 /// `IMUL`, shifts and logic, all on Intel's list, with no test of a single bit. The loop of masks
 /// of the bits of `b` that other targets run (below) LLVM vectorized there with SSE4a's `INSERTQ`
-/// (`znver3`), which Intel does not list (README, "Side channels"). This form takes less time than
+/// (`znver3`), which Intel does not list (`docs/side-channels.md`). This form takes less time than
 /// the loop: 4.4 to 4.9 against 5.6 ns a product on an AMD EPYC Milan (two binaries). On the
 /// targets other than x86 and AArch64 each mask of the loop passes through an optimization
 /// barrier: knowing a mask all zeros or all ones, LLVM may make `a & mask` a select, which Thumb-1
@@ -2408,7 +2408,7 @@ mod x86 {
     /// `a ⊕ b` where a sum is added to the bytes loaded from memory (`dot_kernels!`), by `VPXOR`
     /// written out where the target has AVX: LLVM moves an exclusive or of vectors whose values
     /// all come from memory (loads and spilled sums) to the floating point domain, `VXORPS`,
-    /// which Intel does not list (README, "Side channels"), and an `asm!` it cannot move. Without
+    /// which Intel does not list (`docs/side-channels.md`), and an `asm!` it cannot move. Without
     /// AVX the code of SSSE3 has the legacy encodings, whose `XORPS` Intel lists.
     #[inline(always)]
     fn xor128(a: __m128i, b: __m128i) -> __m128i {

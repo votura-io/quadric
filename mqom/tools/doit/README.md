@@ -153,12 +153,12 @@ frames the first time a run asks for them, so that a place depended on the other
 and the audit stops (exit 2) if the second and third answers differ. The exceptions as of version
 0.1.8:
 
-* everywhere, the memory forms of SSE2's `movsd` (`MOVSD_XMM`: `movsd xmm, QWORD PTR [m]` and
-  `movsd QWORD PTR [m], xmm`), LLVM's moves of eight-byte pieces of copies on i686 with SSE2, which
-  no barrier or listed instruction replaces there, and of a few loads on x86-64: the legacy encoding
-  of `VMOVSD`, which Intel lists, admitted under the judgment of the plain moves, provisionally
-  until the user confirms it before a release. Its register form `movsd xmm, xmm`, which merges into
-  its destination (a blend), and `CMPSD_XMM` stay findings: no audited build has them.
+* everywhere, the memory forms of SSE2's `movsd` (`MOVSD_XMM`: `movsd xmm, QWORD PTR [m]` and `movsd
+  QWORD PTR [m], xmm`), LLVM's moves of eight-byte pieces of copies on i686 with SSE2, which no
+  barrier or listed instruction replaces there, and of a few loads on x86-64: the legacy encoding of
+  `VMOVSD`, which Intel lists, admitted under the judgment of the plain moves. Its register form
+  `movsd xmm, xmm`, which merges into its destination (a blend), and `CMPSD_XMM` stay findings: no
+  audited build has them.
 * `DIV` of lengths, counts and indexes by public sizes.
 * `TZCNT` and `BSF` of public indexes (the Gray code of the leaves, of the 256 multiples and, in the
   low-memory mode, of the 16 multiples of each half of a byte).

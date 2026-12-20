@@ -52,7 +52,8 @@ I686_TARGET = "i686-unknown-linux-gnu"
 # SSSE3) keeps to the list, and so does `sandybridge` (AVX without AVX2), whose float-domain logic
 # on 256 bits (`VANDPS`, `VXORPS`, `VORPS`, `VSHUFPS`) the crate's barriers keep off its secrets
 # (`gf16::opaque_avx1`). `core2` and `bdver2` take instructions that the list does not hold, which
-# PROCESSOR_ALLOWED pins in their builds alone (below): the README leaves the two out of its claim.
+# PROCESSOR_ALLOWED pins in their builds alone (below): `docs/side-channels.md` leaves the two out
+# of its claim.
 CPUS = ["x86-64", "x86-64-v3", "x86-64-v4", "znver3", "znver4", "sapphirerapids", "amdfam10",
         "sandybridge", "core2", "bdver2"]
 I686 = ["i686", "i686-znver3", "i686-haswell"]
@@ -282,7 +283,7 @@ INDIRECT_ALLOWED = [
      "`matrix::WholeRows` for MAYO_3 and MAYO_5) through its table of methods: fixed targets"),
 ]
 
-# Two processors that the README leaves out of its claim ("Side channels"): the instructions below
+# Two processors that `docs/side-channels.md` leaves out of its claim: the instructions below
 # are not judged, only allowed in the builds for them, in any audited function, and pinned per
 # build by function and count in allowed.json as DIV is, so that the audit still checks the rest
 # of these builds and fails when these change (2026-12-16). For `bdver2` (AMD's processors with
@@ -291,7 +292,7 @@ INDIRECT_ALLOWED = [
 # instructions of AMD alone, which Intel's list does not hold. For `core2` it copies values of 72
 # bytes or more (keys' seeds and encodings, m-vectors of MAYO_5, rows) by `rep movsq`, which the
 # list does not hold either (it holds REP MOVSB, REP MOVSD and REP MOVSW): a copy whose count and
-# addresses are public here, but not one of the moves that the README admits.
+# addresses are public here, but not one of the moves that `docs/side-channels.md` admits.
 PROCESSOR_ALLOWED = [
     ("bdver2", {"vpcomeqb", "vpcomneqb", "vpcomltb", "vpcomgtb", "vpcomleb", "vpcomgeb",
                 "vpcomequb", "vpcomnequb", "vpcomltub", "vpcomgtub", "vpshlb", "vpshlw", "vpshld",

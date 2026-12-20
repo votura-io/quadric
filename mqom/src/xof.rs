@@ -45,9 +45,9 @@ use sponge::{Shake128Reader, Shake256Reader};
 /// data-operand-independent-timing instructions does not name, and the `keccak` crate from version
 /// 0.2.3 on picks AVX2, AVX-512 and BMI permutations of its own at run time, which the crate's
 /// audit would not see. On AArch64 the `keccak` crate's permutation, inlined with fat LTO on macOS,
-/// cleared the upper halves of its registers by `FMOV` (register), which DIT does not cover (the
-/// README's side channels). On these targets the crate does not depend on the `shake` and `keccak`
-/// crates at all.
+/// cleared the upper halves of its registers by `FMOV` (register), which DIT does not cover
+/// (`docs/side-channels.md`). On these targets the crate does not depend on the `shake` and
+/// `keccak` crates at all.
 #[cfg(any(
     target_arch = "x86_64",
     target_arch = "x86",

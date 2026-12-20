@@ -3,6 +3,21 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The README is shorter, as crates' READMEs are: what is tested and where the known answers come
+  from, the side channels in full and the performance moved, word for word but for their
+  cross-references, now links, to `docs/testing.md`, `docs/side-channels.md` and
+  `docs/performance.md`, which it links and which the package includes.
+
+### Fixed
+
+- The README gave the version as 0.2, and its text on the tests 996 lines of
+  `tools/sites/sites.json`, where the records of 0.3.1 hold 998. It gives no version now, and
+  `docs/testing.md` the 998.
+
 ## [0.3.1] - 2026-12-20
 
 ### Changed

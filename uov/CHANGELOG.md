@@ -7,6 +7,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
 ### Changed
 
+- The README is shorter, as crates' READMEs are: what is tested and where the known answers come
+  from, the side channels in full and the performance moved, word for word but for their
+  cross-references, now links, to `docs/testing.md`, `docs/side-channels.md` and
+  `docs/performance.md`, which it links and which the package includes.
 - The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
   adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
   runs for this crate off x86, block-buffer 0.12.3, hybrid-array 0.4.16, cpufeatures 0.3.2 and rand
@@ -30,6 +34,10 @@ versioning](https://semver.org). Before 1.0, a minor version may break the API.
   of the instruction audits are otherwise the same, with Cargo homes of 19 and 109 characters, and
   CI's job `sites` takes `ct-asmcheck` from side-channel-toolkit 0.2.6, which finds the probes of
   this crate clean and the planted leaks on every target (2026-12-20).
+
+### Fixed
+
+- The README gave the version as 0.2. It gives none now.
 
 ## [0.3.0] - 2026-12-19
 

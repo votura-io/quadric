@@ -2,10 +2,10 @@
 
 The tests and known answers of quadric-uov on targets other than x86 and AArch64, where its
 constant-time code takes other forms (the products by constants written as shifts, the masks and
-the optimization barriers of `src/opaque.rs`) and its default code the portable tables (README,
-"Side channels"). CI's job `qemu` runs both kinds below with QEMU 8.2 from Ubuntu 24.04's packages
-(`qemu-user-static`, `qemu-system-arm`), with and without `constant-time`. The package leaves
-`tools/qemu` out.
+the optimization barriers of `src/opaque.rs`) and its default code the portable tables
+(`docs/side-channels.md`). CI's job `qemu` runs both kinds below with QEMU 8.2 from Ubuntu 24.04's
+packages (`qemu-user-static`, `qemu-system-arm`), with and without `constant-time`. The package
+leaves `tools/qemu` out.
 
 ## Linux in user mode
 

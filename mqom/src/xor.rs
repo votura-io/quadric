@@ -5,7 +5,7 @@
 //! part word by the word that ends the string, under a mask: left to it, LLVM turns these loops
 //! into vector code, and where the target has AVX it may take `VXORPS` for them (on x86, SSE2's
 //! `MOVLPS` and `SHUFPS`), which Intel's list of data-operand-independent-timing instructions does
-//! not name (the README's side channels). Elsewhere the plain loops.
+//! not name (`docs/side-channels.md`). Elsewhere the plain loops.
 
 #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
 use core::arch::x86::{_mm_loadu_si128, _mm_storeu_si128};

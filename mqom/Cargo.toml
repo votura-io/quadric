@@ -17,6 +17,7 @@ include = [
     "/benches",
     "/tools/kat",
     "/docs/katex-header.html",
+    "/docs/*.md",
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE",
@@ -73,9 +74,9 @@ shake = { version = "0.1", default-features = false }
 rand = { version = "0.10", features = ["std", "std_rng"] }
 sha2 = "0.10"
 
-# The benchmark (`benches/mqom.rs`), on the targets whose speed the README measures: criterion's
-# `alloca` compiles C for the target, and the tests of riscv64 and 32-bit Arm Linux under QEMU
-# (`tools/qemu/README.md`) build without a C compiler for theirs.
+# The benchmark (`benches/mqom.rs`), on the targets whose speed `docs/performance.md` measures:
+# criterion's `alloca` compiles C for the target, and the tests of riscv64 and 32-bit Arm Linux
+# under QEMU (`tools/qemu/README.md`) build without a C compiler for theirs.
 [target.'cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64"))'.dev-dependencies]
 criterion = "0.8"
 

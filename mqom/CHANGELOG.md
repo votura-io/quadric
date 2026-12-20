@@ -3,6 +3,26 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The README is shorter, as crates' READMEs are: what is tested and where the known answers come
+  from, the side channels in full, the low-memory mode and the performance moved, word for word but
+  for their cross-references, now links, to `docs/testing.md`, `docs/side-channels.md`,
+  `docs/low-memory.md` and `docs/performance.md`, which it links and which the package includes.
+
+### Fixed
+
+- The README gave the version as 0.1. It gives none now.
+- The crate's documentation gave the x86 audit as 44 builds on six target CPUs: the claim covers 52
+  on eight, as the README said (of the 60 builds of the audit, `core2` and `bdver2` are left out of
+  it).
+- The text of the low-memory mode gave the heap of its signing as up to 67.5 KiB, where its table
+  gives 67.2.
+- `docs/side-channels.md`, the audit's README and its policy no longer call the admission of the
+  memory forms of SSE2's `movsd` provisional: it is settled since 2026-12-14.
+
 ## [0.2.1] - 2026-12-20
 
 ### Changed

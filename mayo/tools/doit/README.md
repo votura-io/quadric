@@ -192,8 +192,8 @@ On x86:
   `VPPERM`) and SSE4a's `INSERTQ` and `EXTRQ`, instructions of AMD alone, in the AVX2 elimination
   and the portable products (`INSERTQ`, which has no VEX form, is not counted as legacy SSE beside
   256-bit code). The rest of these builds is audited as any other, so that a new kind of instruction
-  still fails, and the README leaves the two processors out of its claim. Admitting `REP MOVSQ` as
-  a move, or these instructions as data-independent, would be a judgment of its own.
+  still fails, and `docs/side-channels.md` leaves the two processors out of its claim. Admitting
+  `REP MOVSQ` as a move, or these instructions as data-independent, would be a judgment of its own.
 - The spellings of listed instructions under other names: `MOVABS` (`MOV` with a 64-bit immediate),
   `CMOVA`, `CMOVAE`, `CMOVE`, `CMOVNE` and the same `SET` forms (`CMOVNBE`, `CMOVNB`, `CMOVZ`,
   `CMOVNZ`), objdump's `VPCMPLTUB` and similar for `VPCMPUB` with an immediate, and its string

@@ -86,7 +86,7 @@
 //! compiler that ran it built them, every instruction that takes a secret is on Intel's list of
 //! instructions whose time does not depend on their data operands, but for plain moves in other
 //! encodings, zeroing idioms, `DIV` and `BZHI` on lengths, and jumps and calls through registers to
-//! fixed or public targets (the README's side channels). Intel describes that timing for its
+//! fixed or public targets (`docs/side-channels.md`). Intel describes that timing for its
 //! processors from Ice Lake on with its DOIT mode enabled (`IA32_UARCH_MISC_CTL[DOITM]`, set by
 //! privileged software), where the GFNI backend runs (Intel's processors with AVX-512 and GFNI),
 //! and lets software assume it on earlier ones, where the AVX2 and SSE2 code also run. The list

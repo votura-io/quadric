@@ -93,19 +93,19 @@
 //! On x86-64 the feature `constant-time` plays the part of DIT: with it, every instruction that
 //! the code applies to secrets is on Intel's list of data-operand-independent-timing instructions,
 //! or a move or zeroing idiom that the audit admits as the listed ones (`VMOVUPS`, `VMOVAPS`, the
-//! zeroing `VXORPS`, and `MOVSD` to and from memory on i686 without AVX, see the README), in the
-//! AVX2 paths and in those of AVX-512 (detected at run time with the feature `std`). Intel
-//! describes that timing on the processors that enumerate its DOIT mode (Ice Lake and later) only
-//! with that mode enabled, which privileged software sets and this crate does not check, and lets
-//! software assume it on the processors before. The AVX2 code runs on both kinds, and so does the
-//! AVX-512 code (F, BW and VL: Skylake-SP, Cascade Lake and Cooper Lake have them). The list says
-//! nothing of AMD's processors. Without the feature the code on secrets has no branch and no
-//! address that depends on them either, but takes `VPDPBUSD` (AVX-512 VNNI) for its products of
-//! bytes where the processor has it (key generation's products by S' and signing's by the vinegar
-//! variables), an instruction not on that list, whose timing Intel does not describe. The
-//! instructions not on the list in the other code serve public values only: `VPDPBUSD` in the dot
-//! products of verification, `VPCOMPRESSB` and `VPEXPANDB` (VBMI2) in the rejection sampling of P1,
-//! P2 and verification's hash. The repository's audit (`tools/doit/audit.py`) checks this in
+//! zeroing `VXORPS`, and `MOVSD` to and from memory on i686 without AVX, see
+//! `docs/side-channels.md`), in the AVX2 paths and in those of AVX-512 (detected at run time with
+//! the feature `std`). Intel describes that timing on the processors that enumerate its DOIT mode
+//! (Ice Lake and later) only with that mode enabled, which privileged software sets and this crate
+//! does not check, and lets software assume it on the processors before. The AVX2 code runs on both
+//! kinds, and so does the AVX-512 code (F, BW and VL: Skylake-SP, Cascade Lake and Cooper Lake have
+//! them). The list says nothing of AMD's processors. Without the feature the code on secrets has no
+//! branch and no address that depends on them either, but takes `VPDPBUSD` (AVX-512 VNNI) for its
+//! products of bytes where the processor has it (key generation's products by S' and signing's by
+//! the vinegar variables), an instruction not on that list, whose timing Intel does not describe.
+//! The instructions not on the list in the other code serve public values only: `VPDPBUSD` in the
+//! dot products of verification, `VPCOMPRESSB` and `VPEXPANDB` (VBMI2) in the rejection sampling of
+//! P1, P2 and verification's hash. The repository's audit (`tools/doit/audit.py`) checks this in
 //! twenty release builds, x86-64 for six target processors (`-C target-cpu=x86-64`,
 //! `x86-64-v3`, `x86-64-v4`, `znver3`, `znver4`, `sapphirerapids`), i686 for three (the
 //! default, `znver3`, `haswell`) and x86-64 for the default processor with one codegen unit and

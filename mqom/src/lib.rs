@@ -118,22 +118,24 @@
 //! builds of the crate's AArch64 audit (`tools/doit --aarch64`: macOS and Linux with
 //! `constant-time`, both memory modes, the release build with the processor's paths and with the
 //! portable backend, and one codegen unit with fat LTO, rustc 1.100.1) no instruction outside Arm's
-//! list of data-independent-time instructions touches a secret (the README gives the audit). With
-//! the feature `constant-time`, key generation, signing and pre-signatures run with Arm's DIT set
-//! where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys compare without
-//! an early exit (on x86-64 and x86 in every build). The grinding works on public values: its
-//! number of trials, which the signature shows, depends on nothing secret (spec, section 4.5).
+//! list of data-independent-time instructions touches a secret (`docs/side-channels.md` gives the
+//! audit). With the feature `constant-time`, key generation, signing and pre-signatures run with
+//! Arm's DIT set where the processor has it ([`dit`](side_channel_toolkit::dit)), and secret keys
+//! compare without an early exit (on x86-64 and x86 in every build). The grinding works on public
+//! values: its number of trials, which the signature shows, depends on nothing secret (spec,
+//! section 4.5).
 //!
 //! On x86-64 and 32-bit x86 no instruction outside Intel's list of data-operand-independent-timing
-//! instructions takes a secret in the 44 builds of the crate's audit (`tools/doit`: six target CPUs
-//! of x86-64 and three of i686, with and without `constant-time`, both memory modes, the default
-//! CPUs with fat LTO too, Cargo.lock's dependencies): where the compiler took the floating-point
-//! twins of integer operations
+//! instructions takes a secret in the 52 builds of the crate's audit (`tools/doit`: eight target
+//! CPUs of x86-64 and three of i686, with and without `constant-time`, both memory modes, the
+//! default CPUs with fat LTO too, Cargo.lock's dependencies): where the compiler took the
+//! floating-point twins of integer operations
 //! (`VXORPS`, `VSHUFPS` and others), merged shuffles into `VPERMB`, vectorized stores into
 //! `VPSCATTERQQ` or fused a shift and a mask into `BEXTR`, the crate gives it single instructions
 //! in assembly, keeps the values or the masks in general registers, and on x86-64 and x86 hashes
-//! with a SHAKE of its own. The README gives the builds, what the audit does not cover, the allowed
-//! moves and the exceptions on public values, and the conditions of Intel's list.
+//! with a SHAKE of its own. `docs/side-channels.md` gives the builds, what the audit does not
+//! cover, the allowed moves and the exceptions on public values, and the conditions of Intel's
+//! list.
 //!
 //! The secrets (x, the trees, the shares, the lines) are wiped on drop, and key generation and
 //! signing overwrite the stack below their frames, with the feature `zeroize`, on by default
@@ -197,9 +199,9 @@
 //! equation row by row as well, as the package's memory-efficient key generation does, each row
 //! against planes of masks of the bits of x that serve every row (the lift of GF(16) into the
 //! extension being a field embedding, the products `x_j·x_k` need no masks of their own). The keys
-//! and the signatures are the same bytes, the signatures made more slowly (the README gives the
-//! memory and the time of each instance). The completion of a pre-signature is the same in both
-//! modes.
+//! and the signatures are the same bytes, the signatures made more slowly (`docs/low-memory.md`
+//! gives the memory and the time of each instance). The completion of a pre-signature is the same
+//! in both modes.
 
 #![cfg_attr(not(test), no_std)]
 

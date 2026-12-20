@@ -1,12 +1,12 @@
-//! Optimization barriers against the instructions that Intel does not list (README, "Side
-//! channels"). On x86-64, LLVM may turn code on secrets into such instructions where the target has
-//! them, whatever the source says: AVX-512 VBMI's byte permutes for loops that gather or interleave
-//! bytes, BMI1's `BEXTR` for a shift and a mask, SSE4a's `INSERTQ`, `VXORPS` for an exclusive or
-//! of vectors loaded from memory. An empty `asm!` that takes a value in a register and gives it
-//! back hides the value from the pattern selection and the vectorizers, at the cost of the
-//! register alone, and `tools/doit/doit.py` checks that no such instruction is left. On targets
-//! other than x86-64 and 32-bit x86 [`byte`], [`word`] and `xmm` are the identity, and the code
-//! around them compiles as before.
+//! Optimization barriers against the instructions that Intel does not list
+//! (`docs/side-channels.md`). On x86-64, LLVM may turn code on secrets into such instructions where
+//! the target has them, whatever the source says: AVX-512 VBMI's byte permutes for loops that
+//! gather or interleave bytes, BMI1's `BEXTR` for a shift and a mask, SSE4a's `INSERTQ`, `VXORPS`
+//! for an exclusive or of vectors loaded from memory. An empty `asm!` that takes a value in a
+//! register and gives it back hides the value from the pattern selection and the vectorizers, at
+//! the cost of the register alone, and `tools/doit/doit.py` checks that no such instruction is
+//! left. On targets other than x86-64 and 32-bit x86 [`byte`], [`word`] and `xmm` are the identity,
+//! and the code around them compiles as before.
 //!
 //! On the targets other than x86-64, 32-bit x86 and AArch64 the fields multiply by shifts, AND and
 //! XOR only, as an integer product may take a time that depends on its operands there (early
