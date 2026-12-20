@@ -111,15 +111,20 @@ PUBLIC = [
      r"|quadric_mayo::matrix::gather_row::<[^>]*>",
      "the bins of the portable S P Sᵀ of verification, gathered and summed, on public data"),
     (r"quadric_mayo::keep_heap",
-     "glibc's thresholds raised once for each size of a buffer of P1 (the parameter set's sizes)"),
+     "glibc's thresholds raised once for each size (the parameter set's sizes)"),
+    (r"<quadric_mayo::(?:KeyHeap|NextOp)>::(?:before|heap)"
+     r"|quadric_mayo::(?:key_heap_release|key_heap_threshold|kept|sign_heap|verify_heap"
+     r"|products|key_generated|generated|gfni::sign_heap|gfni::verify_heap)",
+     "the sizes of an expanded key's buffers and of the heap of the operation after it, the hole "
+     "below the buffers, whether a key generation ran (a flag) and glibc's thresholds raised from "
+     "them (KeyHeap)"),
     (r"quadric_mayo::avx2::multabs_public(?:::<[^>]*>)?",
      "the tables of a public signature's elements"),
     (r"quadric_mayo::matrix::compute_rhs_public::<[^>]*>",
      "the right-hand side of verification"),
     (r"quadric_mayo::target_and_lambda(?:_into)?::<[^>]*>",
      "t and Λ, from the hash of the message and the salt"),
-    (r"quadric_mayo::expand_p1_(?:p2(?:_packed|_vecs)?|packed_p2(?:_vecs)?)::<[^>]*>"
-     r"|quadric_mayo::expand_p12::<[^>]*>",
+    (r"quadric_mayo::expand_p1_(?:p2(?:_packed|_vecs)?|packed_p2(?:_vecs)?)::<[^>]*>",
      "P1 and P2, from the public seed (not inlined into the functions on secrets)"),
     (r"quadric_mayo::public_key::<[^>]*>",
      "the encoding of the public key, from the public seed and P3 (not inlined into key "

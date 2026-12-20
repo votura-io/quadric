@@ -100,8 +100,12 @@ and signatures (the encoding of the public key from `P3` included), the expansio
 from the public seed (whole, and a piece at a time by key generation's reader of their rows of
 MAYO_1 and MAYO_2, `StreamRows`, whose methods are not inlined into the products, and the rows of a
 pass of `W`, `matrix::w_pass_rows`, these functions kept out of line so that no function on secrets
-holds them), glibc's thresholds raised once for each size of those buffers (`keep_heap`, out of
-line, its atomic operation on a size), `t` and `Λ` from the hash of the message and the salt,
+holds them), glibc's thresholds raised once for each size (`keep_heap`, out of line, its atomic
+operation on a size), the sizes of an expanded key's buffers and of the heap of the operation after
+it, from which the hole below the buffers and the thresholds come (`KeyHeap::before`,
+`key_heap_release` and what they call, among them the products of the processor and GFNI's
+buffers, `products`, `gfni::sign_heap` and `gfni::verify_heap`), the flag that key generation sets
+for the hole (`key_generated`, `generated`), `t` and `Λ` from the hash of the message and the salt,
 AES-128-CTR (whose keys and IVs are public, and the `aes` crate's key schedule, which it
 instantiates in core's `try_map`), CPUID and the features of AArch64, and the driver's `main`, which
 reads its arguments and prints what `run` returns (`run`, never inlined, holds the operations).

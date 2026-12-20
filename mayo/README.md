@@ -136,8 +136,8 @@ randomized function takes the caller's generator, a `CryptoRng` of `rand_core` 0
   the programs of the job `qemu` again with line tables (rustc 1.100.1) and holds the source lines
   of their conditional branches, `IT` blocks, divisions, long multiplications, loads and stores at
   an index in a register, jumps and calls through a register and calls of the runtime's arithmetic
-  to those of `tools/sites/sites.json`, each read with its reason (988 lines by class in the eight
-  builds, 2026-12-18), so that a compiler or a change of the code that brings a new one fails until
+  to those of `tools/sites/sites.json`, each read with its reason (996 lines by class in the eight
+  builds, 2026-12-19), so that a compiler or a change of the code that brings a new one fails until
   it is read: undoing `gf16::opaque_other` in `y − A r` makes it fail (a call of `__aeabi_lmul` on
   the secret bits on `thumbv6m`). The job also builds the probes of `src/probes.rs`, which compile
   only with `--cfg quadric_mayo_probes`, and side-channel-toolkit's `ct-asmcheck` must find no
@@ -588,35 +588,45 @@ signing and verification with compact keys, of MAYO_1, MAYO_3 and MAYO_5) stayed
 of one operation, and of a service's round (a key pair, a signature with the compact key and its
 verification with the compact key), took the same time under both settings. Since 0.2.7 key
 generation of MAYO_1 and MAYO_2 reads `P1` and `P2` a piece at a time and an expanded secret key
-holds `P1 ‖ L` in one buffer where `P1` is in whole limbs (CHANGELOG): with the defaults every cell
+held `P1 ‖ L` in one buffer where `P1` is in whole limbs (CHANGELOG): with the defaults every cell
 of the benchmark takes 0.976 to 1.008 times its time with the thresholds raised (three runs of each
 setting, alternated, 2026-12-16, where 0.2.6's key generation of MAYO_1 took 1.82 times), and from
 the tenth call of a fresh process on, key generation of MAYO_1 and MAYO_2 takes 0.998 and 1.008
 times its time with them, without a page fault (0.2.6: 1.87 and 1.52, 8 and 1 page faults a call).
-The first calls of a fresh process pay for the heap that they find. Since 0.3.0 an expansion of a
-key takes its buffer of `P1 ‖ L` or `P1 ‖ P2` from the heap from the first call on, glibc's
-thresholds raised above the buffer's size first by an untouched block of that size taken and given
-back, once for each size, where 0.2.7 mapped MAYO_1's 155,200 bytes afresh in the first call and
-took them from a grown heap in the second (CHANGELOG): with the defaults, after a key generation,
-the first expansion of a secret key of MAYO_1 takes 128 µs and the second 60 µs (0.2.7: 171 and 112,
-0.2.6: 77 and 57, from the heap that its larger key generation had left), and of its public key 82
-and 11 µs (0.2.7: 113 and 66), in ten rounds of fresh processes on 2026-12-18 whose first calls vary
-by about 10 % from run to run. The page faults move to the first signing with the expanded key, so
-that a key generation, an expansion and a signing with the expanded key take 0.95 to 1.00 times
-0.2.7's time over the four parameter sets, and a key generation then a signing with the compact key
-0.90 to 1.03 times, with page faults within 3 % of 0.2.7's and 0.2.6's. Key generation allocates the
-public key's bytes before its matrices, so that the space that they leave stays in one piece for an
-expansion after it: allocated after them, behind the products, which free `W` when they return,
-those bytes split it, and with the thresholds raised the first expansion of MAYO_3 and MAYO_5 after
-a key generation grew the heap by 368 and 692 KiB, with 77 and 173 page faults (0.2.6: 16 and 29),
-in a log of the allocations on the AVX2 path. The columns: this crate with AVX2 and VAES, the same
-with the detection of AVX2 switched off (the portable products, with AES-NI), which processors
-without AVX2 run, the `oqs` crate 0.11.0 (liboqs 0.13.0, MAYO-C of round 2 with AVX2 and AES through
-OpenSSL, measured on 2026-12-09 with the same method but under another load, so that the ratios to
-it are rougher than those within one run), and the round-3 package's `avx2` build with its CMake
-defaults (`-march=native`, so VAES there too), the medians of 200 calls of each function
-(`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO> <scratch>`). Round 2 has other parameters for MAYO_1
-and MAYO_2.
+The first calls of a fresh process pay for the heap that they find: with glibc's defaults a page of
+the heap that no call has written yet faults in when it is first written, about 2 µs on the EPYC.
+Since 0.3.1 an expanded key holds `P1` and `L`, or `P1` and `P2`, in two buffers, each of MAYO_1's
+under glibc's threshold of `mmap`. After a key generation in the process (a flag that key generation
+sets), and until a key of that size has been dropped, its expansion, or its decoding, takes them
+from above a block as large as the heap that the signing or verification after it takes on this
+processor (GFNI's own buffers with GFNI), which then finds the space that the key generation freed,
+as with 0.2.7, whose expansion mapped its one buffer afresh. glibc's thresholds rise when such a key
+is dropped, so that the next expansion finds its pages (CHANGELOG). 0.3.0 took that space for the
+expanded key instead, after it raised glibc's thresholds by a block of the buffer's size taken and
+given back, and the signing after it took fresh pages. In ratios to 0.2.7's time paired by round
+(each version once a round in a fresh process, 40 rounds on core 66 of the EPYC and 80 on CPU 3 of
+an AMD EPYC 9B14 with GFNI, 2026-12-19, where a second build of this version's code took 0.971 to
+1.051 and 0.964 to 1.022 times its time), after a key generation MAYO_1's first signing with an
+expanded key takes 1.02 on both (0.3.0: 1.23 and 1.27), its first verification with an expanded
+public key 0.94 and 1.02 (1.43 and 1.59), a key generation, an expansion and a signing in one
+process 1.00 and 1.01 (1.05 and 1.08), and every first call and such sequence of the four parameter
+sets 0.93 to 1.04 on the EPYC and 0.95 to 1.05 with GFNI (0.71 to 1.43 and 0.73 to 1.59), the
+highest there MAYO_1's decoding and signing and MAYO_2's first expansions, whose time on the 9B14
+moves with where the buffers begin in their pages (CHANGELOG). Second calls take 0.14 to 1.09 and
+0.15 to 1.02, among them the second expansions of a decoded secret and public key 0.44 and 0.14 on
+the EPYC (0.43 and 0.13), MAYO_2's second decoding 0.41 (1.00) and the second verification with an
+expanded public key 1.09 (1.00). Key generation allocates the public key's bytes before its
+matrices, so that the space that they leave stays in one piece for the calls after it: allocated
+after them, behind the products, which free `W` when they return, those bytes split it, and with the
+thresholds raised the first expansion of MAYO_3 and MAYO_5 after a key generation grew the heap by
+368 and 692 KiB, with 77 and 173 page faults (0.2.6: 16 and 29), in a log of the allocations on the
+AVX2 path. The columns: this crate with AVX2 and VAES, the same with the detection of AVX2 switched
+off (the portable products, with AES-NI), which processors without AVX2 run, the `oqs` crate 0.11.0
+(liboqs 0.13.0, MAYO-C of round 2 with AVX2 and AES through OpenSSL, measured on 2026-12-09 with the
+same method but under another load, so that the ratios to it are rougher than those within one run),
+and the round-3 package's `avx2` build with its CMake defaults (`-march=native`, so VAES there too),
+the medians of 200 calls of each function (`BUILD=avx2 sh tools/bench/bench_ref.sh <MAYO>
+<scratch>`). Round 2 has other parameters for MAYO_1 and MAYO_2.
 
 | x86-64, the NIST API | this crate | with AVX2 off | oqs (round 2) | MAYO-C AVX2 (round 3) |
 |---|---|---|---|---|

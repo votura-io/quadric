@@ -411,9 +411,10 @@ fn expand_seed(p: &Params, seed: &[u8]) -> SeedParts {
 
 /// `P1` and `P2` as m-vectors of `L` limbs: `AES-128-CTR(seed_pk, P1_bytes + P2_bytes)`. Where
 /// an m-vector is its limbs without padding (`MB = 8 L`, MAYO_1 and MAYO_2), the stream is written
-/// into the limbs in place, and otherwise unpacked ([`expand_p1_p2_unpacked`]). Not inlined, as
-/// [`expand_p12`]: its one caller is now signing with a compact key, into which LLVM inlined it,
-/// and `tools/doit` reads it with the functions of public data.
+/// into the limbs in place, as MAYO-C's `expand_P1_P2` writes it into one buffer (here two), and
+/// otherwise unpacked ([`expand_p1_p2_unpacked`]). `P1` is allocated first, then `P2`. For signing
+/// with a compact key and the expansions of keys in whole limbs. Not inlined: LLVM inlined it into
+/// signing with a compact key, and `tools/doit` reads it with the functions of public data.
 #[inline(never)]
 fn expand_p1_p2<const L: usize, const MB: usize>(
     p: &Params,
@@ -469,25 +470,19 @@ fn expand_p1_p2_vecs<const L: usize, const MB: usize>(
     (p1, p2)
 }
 
-/// Keeps the buffer of `bytes` bytes that the caller allocates next in glibc's heap on Linux.
+/// Raises glibc's thresholds of `mmap` and of trimming the heap to `bytes` and twice that (Linux).
 /// glibc's `malloc` maps a block of `M_MMAP_THRESHOLD` bytes or more afresh, 128 KiB unless the
 /// program set it, and when it frees such a block it raises that threshold to the block's size and
-/// the threshold of trimming the heap to twice that (`mallopt(3)`, "dynamic mmap threshold"). So
-/// the first expansion of a key of MAYO_1, whose `P1 ‖ L` or `P1 ‖ P2` takes 155,200 bytes, mapped
-/// its buffer afresh, and the second took a new one from the heap, each with every page of it
-/// faulted in. One block of `bytes` bytes taken and given back untouched maps no page but the one
-/// of its header and raises both thresholds, so that the buffer comes from the heap from the first
-/// call on, where the space that an earlier call freed serves it. Once for each size above the
-/// largest so far, since the thresholds only rise. Elsewhere it does nothing. Not inlined:
-/// `tools/doit` reads it with the functions of public data (its atomic operation on a size).
+/// the threshold of trimming the heap to twice that (`mallopt(3)`, "dynamic mmap threshold"). One
+/// block of `bytes` bytes taken and given back untouched maps no page but the one of its header
+/// and raises both thresholds ([`KeyHeap`] says when and why). Once for each size above the largest
+/// so far, since the thresholds only rise. Elsewhere it does nothing. Not inlined: `tools/doit`
+/// reads it with the functions of public data (its atomic operation on a size).
 #[inline(never)]
 fn keep_heap(bytes: usize) {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        /// The largest size that a block given back raised the thresholds above, glibc's default
-        /// threshold to start with.
-        static KEPT: AtomicUsize = AtomicUsize::new(128 * 1024 - 1);
+        use core::sync::atomic::Ordering;
         if KEPT.load(Ordering::Relaxed) < bytes && KEPT.fetch_max(bytes, Ordering::Relaxed) < bytes
         {
             // `black_box`: the compiler may remove an allocation that nothing uses
@@ -498,37 +493,258 @@ fn keep_heap(bytes: usize) {
     let _ = bytes;
 }
 
-/// `P1 ‖ P2` as m-vectors of `L` limbs in one buffer, as an expanded public key holds them
-/// ([`P12`]) and an expanded secret key before `P2` becomes `L` ([`P1Store::Limbs`]): the stream
-/// in one pass, written into the limbs in place where an m-vector is its limbs without padding
-/// (`MB = 8 L`, MAYO_1 and MAYO_2), as MAYO-C's `expand_P1_P2` writes it, and otherwise read
-/// sixteen m-vectors at a time and unpacked as [`expand_p1_p2_unpacked`] does. Not inlined into
-/// the expansion of a secret key: `tools/doit` reads it with the functions of public data.
+/// The largest size that a block given back raised glibc's thresholds above ([`keep_heap`]), its
+/// default threshold to start with.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static KEPT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(MMAP_THRESHOLD - 1);
+
+/// Whether [`keep_heap`] raised glibc's thresholds to `bytes` or more in this process, as the
+/// drop of an expanded key of that size does. Always off glibc.
+fn kept(bytes: usize) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return KEPT.load(core::sync::atomic::Ordering::Relaxed) >= bytes;
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = bytes;
+        true
+    }
+}
+
+/// Whether a key generation ran in this process ([`key_generated`]).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+static GENERATED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Records that a key generation ran in this process, for [`KeyHeap`]: the space that it freed is
+/// the next operation's. Off glibc it does nothing. Not inlined: `tools/doit` reads it with the
+/// functions of public data (its atomic operations on a flag).
 #[inline(never)]
-fn expand_p12<const L: usize, const MB: usize>(
-    p: &Params,
-    pk_seed: &[u8; PK_SEED_BYTES],
-) -> Vec<u64> {
-    let n = triangle(p.v()) + p.v() * p.o();
-    keep_heap(8 * L * n);
-    let mut ctr = prng::Ctr::new(pk_seed, &[0u8; 16]);
-    if MB == 8 * L {
-        let mut p12 = Vec::with_capacity(n * L);
-        ctr.fill_limbs(&mut p12, n * L);
-        return p12;
+fn key_generated() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use core::sync::atomic::Ordering;
+        if !GENERATED.load(Ordering::Relaxed) {
+            GENERATED.store(true, Ordering::Relaxed);
+        }
     }
-    // sixteen m-vectors are `MB` whole blocks, so each pass but the last ends on a block
-    let mut chunk = [[0u8; MB]; 16];
-    let mut p12 = Vec::with_capacity(n);
-    let mut left = n;
-    while left > 0 {
-        let count = left.min(16);
-        let bytes = &mut chunk.as_flattened_mut()[..count * MB];
-        ctr.fill(bytes);
-        gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut p12);
-        left -= count;
+}
+
+/// Whether a key generation ran in this process ([`key_generated`]). Always off glibc.
+fn generated() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return GENERATED.load(core::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    true
+}
+
+/// Whether the allocator is glibc's (Linux with the GNU C library), whose thresholds [`KeyHeap`]
+/// and [`keep_heap`] work with.
+const GLIBC: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
+
+/// glibc's default threshold of `mmap` (`M_MMAP_THRESHOLD`): a block whose chunk takes this many
+/// bytes or more is mapped afresh, unless the program or the release of such a block raised it.
+const MMAP_THRESHOLD: usize = 128 * 1024;
+
+/// Where an expanded key in whole limbs takes its buffers from glibc's heap (Linux), from its
+/// expansion or decoding to its drop, where the buffers take [`MMAP_THRESHOLD`] bytes or more
+/// together: `P1` and `L` of MAYO_1 (155,200 bytes), and of MAYO_3 and MAYO_5 off AVX2, and `P1`
+/// and `P2` of their public keys. MAYO_2's take less, and AVX2 keeps the `P1` of MAYO_3 and MAYO_5
+/// packed, which glibc maps by `mmap` as 0.2.7 did.
+///
+/// 0.2.7 held each in one buffer, which the first expansion mapped afresh, so that the signing or
+/// verification after it found the heap that a key generation had freed. 0.3.0 raised glibc's
+/// thresholds before the buffer ([`keep_heap`]), so that the first expansion after a key generation
+/// took that space, at the cost of a mapping and its release, and the signing after it faulted in
+/// fresh pages for its own buffers: MAYO_1's first signing with the expanded key took 1.23 times
+/// 0.2.7's time, with 24 page faults against 12, and its first verification with an expanded public
+/// key 1.43 times, with 17 against 6 (ratios paired by round in fresh processes, 40 rounds on an
+/// AMD EPYC Milan, 2026-12-19), and 1.27 and 1.59 times with GFNI on an AMD EPYC 9B14. Now, after a
+/// key generation in the process ([`generated`]), the buffers leave that space to the next
+/// operation: a block of the heap that it takes at most ([`sign_heap`], [`verify_heap`]), the hole,
+/// is taken before them and given back after them, so that they come from above it, as from a fresh
+/// mapping. Without a key generation no freed space waits, and the hole would only push the buffers
+/// up and leave its pages untouched for the next expansion to fault in (17 pages in MAYO_1's second
+/// expansion of a secret key, where 0.3.0 took 1). `P1` of MAYO_1 alone (129,600 bytes) stays under
+/// the threshold, so that its expansion needs no mapping. The thresholds rise when the key is
+/// dropped ([`key_heap_release`]), above the size of the hole, the buffers and the space that glibc
+/// keeps at the top of the heap together, so that its release does not trim the heap and the next
+/// expansion finds its pages again, or before the buffers where one of them takes the threshold or
+/// more (MAYO_3 and MAYO_5 off AVX2). Once they have risen for a key of that size ([`kept`]), its
+/// buffers find mapped pages wherever glibc puts them, and the hole would only push them past those
+/// pages (in the second expansion of MAYO_1 after a signing, 11 page faults where 0.3.0 took none):
+/// it is taken until then only. After a key generation, an expansion that no signing or
+/// verification follows leaves the hole's pages untouched, and the next expansion faults them in
+/// once (6 pages for MAYO_1's secret key, where 0.3.0 took none). Elsewhere, and for smaller keys,
+/// it does nothing.
+struct KeyHeap {
+    /// The block below the buffers, untouched, given back on drop.
+    _hole: Vec<u8>,
+}
+
+/// The operation that the key of a [`KeyHeap`] serves: signing (a secret key) or verification (a
+/// public key), whose heap its hole is for.
+#[derive(Clone, Copy)]
+enum NextOp {
+    Sign,
+    Verify,
+}
+
+impl NextOp {
+    /// The bytes of the heap that the operation takes at most ([`sign_heap`], [`verify_heap`]).
+    fn heap(self, p: &Params) -> usize {
+        match self {
+            Self::Sign => sign_heap(p),
+            Self::Verify => verify_heap(p),
+        }
     }
-    p12.into_flattened()
+}
+
+impl KeyHeap {
+    /// Before the buffers of an expanded key of `p` for `op`: `bytes` in all, the largest
+    /// `largest`. Not inlined: `tools/doit` reads it with the functions of public data (sizes
+    /// only), and off glibc it returns at once.
+    #[inline(never)]
+    fn before(p: &Params, op: NextOp, bytes: usize, largest: usize) -> Self {
+        if !GLIBC || bytes < MMAP_THRESHOLD {
+            return Self { _hole: Vec::new() };
+        }
+        let next = op.heap(p);
+        let threshold = key_heap_threshold(bytes, largest, next);
+        if kept(threshold) {
+            return Self { _hole: Vec::new() };
+        }
+        if largest + 16 >= MMAP_THRESHOLD {
+            keep_heap(threshold);
+        }
+        // without a key generation before, no space that it freed waits for the next operation,
+        // and the hole would only push the buffers up
+        if !generated() {
+            return Self { _hole: Vec::new() };
+        }
+        // `black_box`: the compiler may remove an allocation that nothing uses
+        Self {
+            _hole: core::hint::black_box(Vec::with_capacity(next)),
+        }
+    }
+}
+
+/// The size of the block that [`keep_heap`] takes for a key of `bytes` bytes whose largest buffer
+/// takes `largest` and whose next operation takes up to `next` bytes of the heap: the largest
+/// buffer below it, and twice it above the hole, the buffers, the 128 KiB that glibc keeps at the
+/// top of the heap past a request that grows it (`M_TOP_PAD`), a page and the chunks' headers.
+fn key_heap_threshold(bytes: usize, largest: usize, next: usize) -> usize {
+    (largest + 16).max((next + bytes) / 2 + 68 * 1024)
+}
+
+/// At the drop of an expanded key of `bytes` bytes ([`KeyHeap`]): raises glibc's thresholds
+/// before the buffers go back, once for each size. Not inlined: `tools/doit` reads it with the
+/// functions of public data (sizes only).
+#[inline(never)]
+fn key_heap_release(p: &Params, op: NextOp, bytes: usize, largest: usize) {
+    if GLIBC && bytes >= MMAP_THRESHOLD {
+        keep_heap(key_heap_threshold(bytes, largest, op.heap(p)));
+    }
+}
+
+/// The products that signing and verification run on this processor, whose buffers [`sign_heap`]
+/// and [`verify_heap`] count.
+#[derive(Clone, Copy)]
+enum Products {
+    /// AVX2 without GFNI, or NEON: the tables of the elements.
+    #[cfg(any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(quadric_mayo_backend = "portable")
+        )
+    ))]
+    Tables,
+    /// GFNI with AVX-512: the state of [`gfni`] ([`gfni::sign_heap`], [`gfni::verify_heap`]).
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    Gfni,
+    /// The portable products: their masks, bins and columns.
+    Masks,
+}
+
+/// The products of this processor ([`Products`]), as signing and verification select them.
+#[allow(unreachable_code)]
+fn products() -> Products {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(quadric_mayo_backend = "portable")
+    ))]
+    return Products::Tables;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        if gfni::detect().is_some() {
+            return Products::Gfni;
+        }
+        if avx2::detect().is_some() {
+            return Products::Tables;
+        }
+    }
+    Products::Masks
+}
+
+/// What [`sign_heap`] and [`verify_heap`] add on GFNI, where the blocks that one signing or
+/// verification frees into glibc's cache of small chunks split the hole for the next one: without
+/// it the second verification of MAYO_1 with an expanded key faulted in 14 pages and its second or
+/// third signing 2 (AMD EPYC 9B14, 2026-12-19, by 512 bytes of slack from none to 8 KiB, four calls
+/// in a fresh process: no fault in the later signatures from 4.5 to 6.5 KiB, and in the later
+/// verifications one from 4 KiB on, as with 0.2.7). Of those 6.5 KiB for signing: the decoding of
+/// an expanded key after a key generation, which takes the same hole, took 1.05 times 0.2.7's time
+/// with it and 1.22 with 5.5 KiB, by where its buffers then begin in their pages (the faults the
+/// same), which moves that time by up to 15 % in steps of 4 KiB of the hole on that processor.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+const GFNI_SLACK: (usize, usize) = (6656, 6144);
+
+/// The bytes of the heap that signing with an expanded key takes, at most: `t` and the salt, Λ,
+/// `M` and `V P1 Vᵀ` in whole limbs, `P1 Vᵀ` in whole limbs and the tables of `O` and `V` (AVX2,
+/// NEON) or the masks of the portable products, or GFNI's state in their place, the attempts'
+/// scratch, the solver's rows and the signature, with 4 KiB for the headers of the chunks. The size
+/// of [`KeyHeap`]'s hole for a secret key, as close to the use as it can be, since the part that
+/// signing leaves untouched only pushes the key's buffers up: for MAYO_1 78,001 bytes with AVX2,
+/// where signing took 71,152 (with the headers, AMD EPYC Milan), and 116,337 with GFNI, where it
+/// took 102,880 (`GFNI_SLACK`, AMD EPYC 9B14, 2026-12-19).
+fn sign_heap(p: &Params) -> usize {
+    let (n, m, v, o, k, l) = (p.n(), p.m(), p.v(), p.o(), p.k(), p.m_vec_limbs());
+    let vectors = m + 64 + 8 * l * (n + k * o + k * k);
+    let products = match products() {
+        #[cfg(any(
+            all(target_arch = "x86_64", target_feature = "sse2"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "neon",
+                not(quadric_mayo_backend = "portable")
+            )
+        ))]
+        Products::Tables => 8 * l * v * k + 16 * v * (o.div_ceil(2) + k.div_ceil(2)),
+        Products::Masks => 8 * l * v * k + 32 * v * (o + k),
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Products::Gfni => gfni::sign_heap(p) + GFNI_SLACK.0,
+    };
+    let scratch = k * (p.v_bytes() + v + n) + p.r_bytes() + m * (k * o + 2) + 2 * k * o + 1;
+    let attempt = m * (k * o + 32) + 16 * m + (k * n).div_ceil(2);
+    vectors + products + scratch + attempt + 4096
+}
+
+/// The bytes of the heap that verification with an expanded key takes, at most: `t`, Λ (and its
+/// bytes where an m-vector has padding) and `S P Sᵀ` in whole limbs, `P S` in whole limbs and the
+/// tables of the signature's elements (AVX2, NEON) or the bins and columns of the portable
+/// products, or GFNI's blocks and registers in their place, with 2.5 KiB for the headers. The size
+/// of [`KeyHeap`]'s hole for a public key: for MAYO_1 52,640 bytes with AVX2, where verification
+/// took 49,920 (AMD EPYC Milan), and 81,424 with GFNI, where it took 72,832 (`GFNI_SLACK`, AMD
+/// EPYC 9B14, 2026-12-19).
+fn verify_heap(p: &Params) -> usize {
+    let (n, m, k, l) = (p.n(), p.m(), p.k(), p.m_vec_limbs());
+    let products = match products() {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        Products::Gfni => gfni::verify_heap(p) + GFNI_SLACK.1,
+        _ => 8 * l * n * k + (16 * n * k.div_ceil(2)).max(128 * l * k + n * k),
+    };
+    m + 8 * l * (n + k * k) + products + 2560
 }
 
 /// The rows of `P1` and `P2` of [`matrix::KeygenRows`] from `AES-128-CTR(seed_pk, ·)`, the stream
@@ -731,6 +947,7 @@ pub fn keygen<R: CryptoRng + ?Sized>(params: &Params, rng: &mut R) -> KeyPair {
 pub fn keygen_from_seed(params: &Params, seed: &[u8]) -> Result<KeyPair, Error> {
     let secret = SecretKey::from_bytes(params, seed)?;
     let public = keygen_inner(params, seed);
+    key_generated();
     wipe::wipe_stack_after::<STACK_WIPE>();
     Ok(KeyPair { secret, public })
 }
@@ -977,6 +1194,7 @@ impl SecretKey {
     /// The compact public key of this secret key, recomputed from the seed.
     pub fn public_key(&self) -> PublicKey {
         let public = keygen_inner(&self.params, self.seed());
+        key_generated();
         wipe::wipe_stack_after::<STACK_WIPE>();
         public
     }
@@ -1032,32 +1250,33 @@ impl SecretKey {
                 l: core::mem::take(&mut *l),
             };
         }
-        // P1 ‖ P2 in one buffer (`P1Store::Limbs`), then L = (P1 + P1ᵀ) O + P2 over P2, secret
-        // from there on
-        let mut buf = wipe::Secret::new(expand_p12::<L, MB>(p, &parts.pk_seed));
-        let p1_len = triangle(p.v()) * L;
-        let (p1, l) = buf.split_at_mut(p1_len);
-        let p1 = &*p1;
+        // P1 and P2 (`P1Store::Limbs`), then L = (P1 + P1ᵀ) O + P2 over P2, secret from there on
+        let (p1_len, l_len) = (triangle(p.v()) * L, p.v() * p.o() * L);
+        let heap = KeyHeap::before(p, NextOp::Sign, 8 * (p1_len + l_len), 8 * p1_len);
+        let (p1, p2) = expand_p1_p2::<L, MB>(p, &parts.pk_seed);
+        drop(heap);
+        let mut l = wipe::Secret::new(p2);
+        let p1_ref = &p1[..];
         let portable = |l: &mut [[u64; L]]| {
             let om = wipe::SecretVec::from_vec(matrix::masks(&parts.o));
-            matrix::p1p1t_times_o::<L, O>(p, mvecs::<L>(p1), &om, l);
+            matrix::p1p1t_times_o::<L, O>(p, mvecs::<L>(p1_ref), &om, l);
         };
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
             not(quadric_mayo_backend = "portable")
         ))]
-        neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(p1), &parts.o, mvecs_mut::<L>(l));
+        neon::p1p1t_times_o::<L, R, OP>(p, mvecs::<L>(p1_ref), &parts.o, mvecs_mut::<L>(&mut l));
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         match avx2::detect() {
             Some(simd) => x86_p1p1t_times_o::<L, R4, OP>(
                 simd,
                 p,
-                avx2::P1::Limbs(mvecs::<L>(p1)),
+                avx2::P1::Limbs(mvecs::<L>(p1_ref)),
                 &parts.o,
-                mvecs_mut::<L>(l),
+                mvecs_mut::<L>(&mut l),
             ),
-            None => portable(mvecs_mut::<L>(l)),
+            None => portable(mvecs_mut::<L>(&mut l)),
         }
         #[cfg(not(any(
             all(
@@ -1067,18 +1286,15 @@ impl SecretKey {
             ),
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
-        portable(mvecs_mut::<L>(l));
+        portable(mvecs_mut::<L>(&mut l));
         ExpandedSecretKey {
             params: *p,
             seed: self.seed,
             o_bytes: core::mem::take(&mut parts.o_bytes),
             o_mats: o_matrices(p, &parts.o),
             o: core::mem::take(&mut parts.o),
-            p1: P1Store::Limbs {
-                buf: core::mem::take(&mut *buf),
-                p1_len,
-            },
-            l: Vec::new(),
+            p1: P1Store::Limbs(p1),
+            l: core::mem::take(&mut *l),
         }
     }
 
@@ -1140,9 +1356,9 @@ pub struct ExpandedSecretKey {
     seed: [u8; SK_SEED_BYTES_MAX],
     o_bytes: Vec<u8>,
     o: Vec<u8>,
-    /// `P1`, and `L` after it where `P1` is in whole limbs ([`P1Store::Limbs`]).
+    /// `P1`, in whole limbs or packed ([`P1Store`]).
     p1: P1Store,
-    /// `L` where `P1` is packed (`P1Store::Packed`, on x86-64), else empty: [`Self::l`] reads it.
+    /// `L`, `v·o` m-vectors in whole limbs, apart from `P1` in both layouts ([`KeyHeap`]).
     l: Vec<u64>,
     /// Where the GFNI backend signs, the matrix of each element of `O` (`gfni::o_matrices`), which
     /// signing would otherwise make, and wipe, for each signature. Empty elsewhere. Wiped on drop.
@@ -1174,13 +1390,9 @@ impl ExpandedSecretKey {
         (!self.o_mats.is_empty()).then_some(&self.o_mats[..])
     }
 
-    /// `L`, `v·o` m-vectors in whole limbs: after `P1` in [`P1Store::Limbs`]'s buffer, or apart.
+    /// `L`, `v·o` m-vectors in whole limbs.
     fn l(&self) -> &[u64] {
-        match &self.p1 {
-            P1Store::Limbs { buf, p1_len } => &buf[*p1_len..],
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            P1Store::Packed(_) => &self.l,
-        }
+        &self.l
     }
 }
 
@@ -1189,22 +1401,9 @@ impl Zeroize for ExpandedSecretKey {
         wipe::wipe(&mut self.seed);
         wipe::wipe_vec(&mut self.o_bytes);
         wipe::wipe_vec(&mut self.o);
-        // `L` alone where it follows `P1` in one buffer: `P1` is public, and wiping it too made the
-        // expansion of a secret key of MAYO_1, whose benchmark drops each key, take 1.09 times
-        // 0.2.6's time on an AMD EPYC Milan and 1.12 on an AMD EPYC 9B14 (toolkit 0.2.2)
-        match &mut self.p1 {
-            P1Store::Limbs { buf, p1_len } => {
-                let l = &mut buf[*p1_len..];
-                // SAFETY: the bytes of `l`, valid for writes of its length in bytes, and every byte
-                // value is a valid part of a `u64` (`u8` has alignment 1).
-                let bytes = unsafe {
-                    core::slice::from_raw_parts_mut(l.as_mut_ptr().cast::<u8>(), 8 * l.len())
-                };
-                wipe::wipe(bytes);
-            }
-            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            P1Store::Packed(_) => {}
-        }
+        // `L`, not `P1`: `P1` is public, and wiping it too made the expansion of a secret key of
+        // MAYO_1, whose benchmark drops each key, take 1.09 times 0.2.6's time on an AMD EPYC Milan
+        // and 1.12 on an AMD EPYC 9B14 (toolkit 0.2.2)
         wipe::wipe_vec(&mut self.l);
         wipe::wipe_vec(&mut self.o_mats);
     }
@@ -1212,8 +1411,15 @@ impl Zeroize for ExpandedSecretKey {
 
 impl Drop for ExpandedSecretKey {
     fn drop(&mut self) {
+        // the sizes before the wipe, which empties `L`
+        let sizes = self.p1.limbs().map(|p1| (8 * p1.len(), 8 * self.l.len()));
         if wipe::ENABLED {
             self.zeroize();
+        }
+        // after the wipe, so that a failed allocation in `keep_heap` leaves no secret behind: the
+        // fields go back to the allocator after `drop` returns, with the thresholds raised
+        if let Some((p1, l)) = sizes {
+            key_heap_release(&self.params, NextOp::Sign, p1 + l, p1);
         }
     }
 }
@@ -1258,18 +1464,32 @@ impl ExpandedSecretKey {
         seed[..seed_bytes.len()].copy_from_slice(seed_bytes);
         let mut o = vec![0u8; p.v() * p.o()];
         gf16::decode(o_bytes, &mut o);
-        // `P1 ‖ L` in whole limbs in one buffer, as the expansion makes it, or `P1` packed and `L`
-        // apart where the expansion keeps `P1` packed
+        // `P1` and `L` in whole limbs, as the expansion makes them, or `P1` packed where the
+        // expansion keeps it packed
         let limbs = || {
-            let p1_len = triangle(p.v()) * mvl;
-            keep_heap(8 * (p1_len + p.v() * p.o() * mvl));
-            let mut buf = vec![0u64; p1_len + p.v() * p.o() * mvl];
+            let (p1_len, l_len) = (triangle(p.v()) * mvl, p.v() * p.o() * mvl);
+            let heap = KeyHeap::before(p, NextOp::Sign, 8 * (p1_len + l_len), 8 * p1_len);
             with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
-                let (p1, l) = buf.split_at_mut(p1_len);
-                gf16::unpack_m_vecs::<L, MB>(p1_bytes, mvecs_mut::<L>(p1));
-                gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(l));
-            });
-            (P1Store::Limbs { buf, p1_len }, Vec::new())
+                // `P1`, public and written whole, without zeroing: glibc clears a block of its
+                // heap, which a block mapped afresh, as 0.2.7's, did not need (4.7 % of MAYO_1's
+                // first decoding). `L` zeroed, first where the key takes the threshold of `mmap`
+                // or more ([`KeyHeap`]): where its `calloc` grows the heap glibc does not clear the
+                // fresh pages, and with `P1` first MAYO_1's first decoding and drop took 1.08
+                // times 0.2.7's time against 0.98 on an AMD EPYC 9B14. After `P1` for smaller keys:
+                // MAYO_2's first decoding took 1.00 times 0.2.7's time there against 1.10 with
+                // `L` first, and on an AMD EPYC Milan 1.05 either way, where its second decoding
+                // took 0.40 against 0.90 (2026-12-19).
+                let small = 8 * (p1_len + l_len) < MMAP_THRESHOLD;
+                let mut l = if small { Vec::new() } else { vec![0u64; l_len] };
+                let mut p1 = Vec::with_capacity(p1_len / L);
+                gf16::unpack_m_vecs_into::<L, MB>(p1_bytes, &mut p1);
+                if small {
+                    l = vec![0u64; l_len];
+                }
+                drop(heap);
+                gf16::unpack_m_vecs::<L, MB>(l_bytes, mvecs_mut::<L>(&mut l));
+                (P1Store::Limbs(p1.into_flattened()), l)
+            })
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let (p1, l) = if packed_layout(p) {
@@ -1287,6 +1507,9 @@ impl ExpandedSecretKey {
         };
         #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         let (p1, l) = limbs();
+        // the bytes of `O` after the buffers, as 0.3.0 had them: freed first on drop, into glibc's
+        // cache of small chunks, they keep the buffers from the top of the heap, which then is not
+        // trimmed (MAYO_2's first decoding and drop took 1.14 times 0.2.7's time with them first)
         Ok(Self {
             params: *p,
             seed,
@@ -1309,9 +1532,7 @@ impl ExpandedSecretKey {
         o_bytes.copy_from_slice(&self.o_bytes);
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
             match &self.p1 {
-                P1Store::Limbs { buf, p1_len } => {
-                    gf16::pack_m_vecs::<L, MB>(mvecs::<L>(&buf[..*p1_len]), p1);
-                }
+                P1Store::Limbs(limbs) => gf16::pack_m_vecs::<L, MB>(mvecs::<L>(limbs), p1),
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 P1Store::Packed(packed) => p1.copy_from_slice(&packed[..p1.len()]),
             }
@@ -1784,14 +2005,23 @@ impl PublicKey {
     pub fn expand(&self) -> ExpandedPublicKey {
         let p = &self.params;
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
+            let limbs = || {
+                let (n1, n2) = (triangle(p.v()) * L, p.v() * p.o() * L);
+                let heap = KeyHeap::before(p, NextOp::Verify, 8 * (n1 + n2), 8 * n1);
+                let (p1, p2) = expand_p1_p2::<L, MB>(p, &self.pk_seed);
+                drop(heap);
+                P12::Limbs { p1, p2 }
+            };
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             let p12 = if packed_layout(p) {
                 P12::Packed(expand_p1_p2_packed::<L>(p, &self.pk_seed))
             } else {
-                P12::limbs(expand_p12::<L, MB>(p, &self.pk_seed), triangle(p.v()) * L)
+                limbs()
             };
             #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
-            let p12 = P12::limbs(expand_p12::<L, MB>(p, &self.pk_seed), triangle(p.v()) * L);
+            let p12 = limbs();
+            // `P3` after the buffers, as 0.3.0 had it: freed last on drop, into glibc's cache of
+            // small chunks, it keeps them from the top of the heap, which then is not trimmed
             let mut p3 = Vec::with_capacity(triangle(p.o()));
             gf16::unpack_m_vecs_into::<L, MB>(&self.p3, &mut p3);
             ExpandedPublicKey {
@@ -1817,12 +2047,21 @@ pub struct ExpandedPublicKey {
     p3: Vec<u64>,
 }
 
+impl Drop for ExpandedPublicKey {
+    fn drop(&mut self) {
+        if let Some((p1, p2)) = self.p12.as_limbs() {
+            let (p1, p2) = (8 * p1.len(), 8 * p2.len());
+            key_heap_release(&self.params, NextOp::Verify, p1 + p2, p1);
+        }
+    }
+}
+
 /// `P1` and `P2` of an expanded public key, as the verification of this processor reads them.
 #[derive(Clone, PartialEq, Eq)]
 enum P12 {
-    /// `P1 ‖ P2` in one buffer, as MAYO-C's expanded key holds them, each m-vector in `L` whole
-    /// limbs, its padding zero: `P2` from limb `p2_at` on.
-    Limbs { p12: Vec<u64>, p2_at: usize },
+    /// `P1` and `P2`, each m-vector in `L` whole limbs, its padding zero, in two buffers
+    /// ([`KeyHeap`]), where MAYO-C's expanded key holds them in one.
+    Limbs { p1: Vec<u64>, p2: Vec<u64> },
     /// The bytes of `P1 ‖ P2` as the stream of AES-128-CTR gives them, `MB` bytes an m-vector, then
     /// the zero bytes that the products read past the last one (`avx2::packed_slack`): where an
     /// m-vector has padding (MAYO_3 and MAYO_5) and the processor AVX2, whose products read the
@@ -1832,17 +2071,11 @@ enum P12 {
 }
 
 impl P12 {
-    /// `P1 ‖ P2` in whole limbs, `P2` from limb `p2_at` on.
-    fn limbs(p12: Vec<u64>, p2_at: usize) -> Self {
-        debug_assert!(p2_at <= p12.len());
-        Self::Limbs { p12, p2_at }
-    }
-
     /// `P1` and `P2` in whole limbs, where the key keeps them so.
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     fn as_limbs(&self) -> Option<(&[u64], &[u64])> {
         match self {
-            Self::Limbs { p12, p2_at } => Some(p12.split_at(*p2_at)),
+            Self::Limbs { p1, p2 } => Some((p1, p2)),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Packed(_) => None,
         }
     }
@@ -1851,26 +2084,20 @@ impl P12 {
 /// `P1` of an expanded secret key, as the products of signing on this processor read it.
 #[derive(Clone)]
 enum P1Store {
-    /// `P1 ‖ L`, each m-vector in `L` whole limbs, its padding zero, `P1` the first `p1_len` limbs:
-    /// one allocation, which for MAYO_1 (155,200 bytes) glibc's default `malloc` serves first by
-    /// `mmap` and then from the heap with its thresholds raised above it, where `P1` alone
-    /// (129,600 bytes, just under the 128 KiB threshold of `mmap`) and `L` made the heap grow and
-    /// shrink in every expansion that a key generation did not precede.
-    Limbs { buf: Vec<u64>, p1_len: usize },
+    /// Each m-vector in `L` whole limbs, its padding zero, `L` apart ([`KeyHeap`]).
+    Limbs(Vec<u64>),
     /// The `MB` bytes of each m-vector as the stream gives them, then `avx2::packed_slack` zero
     /// bytes, where [`packed_layout`] holds.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     Packed(Vec<u8>),
 }
 
-/// `P1` alone, which is public: the `L` of [`P1Store::Limbs`] is compared apart, without an early
-/// exit ([`ExpandedSecretKey`]'s comparison).
+/// `P1`, which is public: `L` is compared apart, without an early exit ([`ExpandedSecretKey`]'s
+/// comparison).
 impl PartialEq for P1Store {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Limbs { buf: a, p1_len: n }, Self::Limbs { buf: b, p1_len: k }) => {
-                a[..*n] == b[..*k]
-            }
+            (Self::Limbs(a), Self::Limbs(b)) => a == b,
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             (Self::Packed(a), Self::Packed(b)) => a == b,
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1882,9 +2109,18 @@ impl PartialEq for P1Store {
 impl Eq for P1Store {}
 
 impl P1Store {
+    /// `P1` in whole limbs, where the key keeps it so.
+    fn limbs(&self) -> Option<&[u64]> {
+        match self {
+            Self::Limbs(p1) => Some(p1),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            Self::Packed(_) => None,
+        }
+    }
+
     fn view(&self) -> P1View<'_> {
         match self {
-            Self::Limbs { buf, p1_len } => P1View::Limbs(&buf[..*p1_len]),
+            Self::Limbs(p1) => P1View::Limbs(p1),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             Self::Packed(bytes) => P1View::Packed(bytes),
         }
@@ -1978,12 +2214,15 @@ impl ExpandedPublicKey {
                 gf16::unpack_m_vecs_into::<L, MB>(bytes, &mut vecs);
                 vecs.into_flattened()
             };
-            // P1 ‖ P2 in one buffer of whole limbs
+            // P1 and P2 in whole limbs
             let limbs = || {
-                let mut vecs = Vec::with_capacity((b1.len() + b2.len()) / MB);
-                gf16::unpack_m_vecs_into::<L, MB>(b1, &mut vecs);
-                gf16::unpack_m_vecs_into::<L, MB>(b2, &mut vecs);
-                P12::limbs(vecs.into_flattened(), b1.len() / MB * L)
+                let (n1, n2) = (b1.len() / MB, b2.len() / MB);
+                let heap = KeyHeap::before(p, NextOp::Verify, 8 * L * (n1 + n2), 8 * L * n1);
+                let (mut v1, mut v2) = (Vec::with_capacity(n1), Vec::with_capacity(n2));
+                drop(heap);
+                gf16::unpack_m_vecs_into::<L, MB>(b1, &mut v1);
+                gf16::unpack_m_vecs_into::<L, MB>(b2, &mut v2);
+                P12::Limbs { p1: v1.into_flattened(), p2: v2.into_flattened() }
             };
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             let p12 = if packed_layout(p) {
@@ -2014,8 +2253,7 @@ impl ExpandedPublicKey {
         let (b2, b3) = rest.split_at_mut(p.p2_bytes());
         with_shape!(p, [L = m_vec_limbs, MB = m_bytes] => {
             match &self.p12 {
-                P12::Limbs { p12, p2_at } => {
-                    let (p1, p2) = p12.split_at(*p2_at);
+                P12::Limbs { p1, p2 } => {
                     gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p1), b1);
                     gf16::pack_m_vecs::<L, MB>(mvecs::<L>(p2), b2);
                 }
@@ -2107,22 +2345,19 @@ impl ExpandedPublicKey {
             not(quadric_mayo_backend = "portable")
         ))]
         let mut sps = {
-            let P12::Limbs { p12, p2_at } = &self.p12;
-            let (p1, p2) = p12.split_at(*p2_at);
+            let P12::Limbs { p1, p2 } = &self.p12;
             neon::sps::<L, R, KP>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         let mut sps = match (&self.p12, avx2::detect()) {
-            (P12::Limbs { p12, p2_at }, Some(simd)) => {
-                let (p1, p2) = p12.split_at(*p2_at);
+            (P12::Limbs { p1, p2 }, Some(simd)) => {
                 let p12 = avx2::P12::Limbs(mvecs::<L>(p1), mvecs::<L>(p2));
                 x86_sps::<L, R4, K, KP>(simd, p, p12, p3, s, lambda)
             }
             (P12::Packed(packed), Some(simd)) => {
                 x86_sps::<L, R4, K, KP>(simd, p, avx2::P12::Packed(packed), p3, s, lambda)
             }
-            (P12::Limbs { p12, p2_at }, None) => {
-                let (p1, p2) = p12.split_at(*p2_at);
+            (P12::Limbs { p1, p2 }, None) => {
                 matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
             }
             // not reached: a key is packed only where AVX2 was detected, as it is here
@@ -2143,8 +2378,7 @@ impl ExpandedPublicKey {
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
         let mut sps = {
-            let P12::Limbs { p12, p2_at } = &self.p12;
-            let (p1, p2) = p12.split_at(*p2_at);
+            let P12::Limbs { p1, p2 } = &self.p12;
             matrix::sps::<L, K>(p, mvecs::<L>(p1), mvecs::<L>(p2), p3, s, lambda)
         };
         let mut y = [0u8; M_MAX];
@@ -2219,21 +2453,6 @@ mod tests {
             });
         }
     }
-    /// `P1 ‖ P2` of an expanded public key, in one buffer, are the vectors of `expand_p1_p2`.
-    #[test]
-    fn p12_is_p1_then_p2() {
-        let seed: [u8; PK_SEED_BYTES] = core::array::from_fn(|i| (17 * i + 3) as u8);
-        for &p in Params::ALL {
-            with_shape!(&p, [L = m_vec_limbs, MB = m_bytes] => {
-                let (p1, p2) = expand_p1_p2::<L, MB>(&p, &seed);
-                let p12 = expand_p12::<L, MB>(&p, &seed);
-                assert_eq!(p12.len(), p1.len() + p2.len(), "{}", p.name());
-                assert_eq!(p12[..p1.len()], p1[..], "{}", p.name());
-                assert_eq!(p12[p1.len()..], p2[..], "{}", p.name());
-            });
-        }
-    }
-
     /// The rows of the stream of MAYO_1 and MAYO_2 ([`StreamRows`]) are those of the whole `P1` and
     /// `P2`: the pieces of `P1` from every row, of one row, three and all the rest (MAYO_1's from
     /// the second limb of a block where the first entry is odd), and the rows of `P2` one, two and

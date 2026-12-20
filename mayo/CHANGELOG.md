@@ -3,6 +3,148 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
+  adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
+  runs for this crate off x86, block-buffer 0.12.3, hybrid-array 0.4.16, cpufeatures 0.3.2 and rand
+  0.10.5 among 13 packages. This crate's code is the same. keccak 0.2.4 unrolls the rounds of its
+  software permutation, which moves what LLVM inlines on the boards and riscv64: the sites of
+  `tools/sites/sites.json` moved between builds (986 lines by class with 0.3.0's code, 988 before),
+  and the two whose counts changed were read again from their instructions (the releases of `O` and
+  its bytes at the end of key generation, now on the Thumb-2 boards too, and the bounds of
+  `echelon_form` in each instance of `sample_solution` on riscv64), the records the same with Cargo
+  homes of 19 and 108 characters. The instruction audits of x86 and AArch64 pass with their records
+  unchanged. On an Apple M4 key generation, signing and verification of MAYO_1 and MAYO_2 take 0.998
+  to 1.008 times their time with keccak 0.2.2, against 0.992 to 1.001 for a build against itself (30
+  rounds alternated, 2026-12-19). On x86 this crate runs its own Keccak.
+- The requirement of side-channel-toolkit is 0.2.6 (0.2.5 before). The modules of it that this
+  crate uses, `ct`, `ctgrind`, `dit` and `wipe`, are those of 0.2.5 but for `ctgrind`'s marks for
+  `ct-asmcheck`, which only a build with `--cfg side_channel_toolkit_asmcheck` compiles, so this
+  crate's code is the same: 0.2.6 changes the checker and the countermeasures against faults, which
+  this crate does not use. The records of `tools/sites` and `tools/doit` are the same, with Cargo
+  homes of 19 and 109 characters, and CI's job `sites` takes `ct-asmcheck` from side-channel-toolkit
+  0.2.6, which finds the probes of this crate clean and the planted leaks on every target
+  (2026-12-20).
+
+### Fixed
+
+- The first signing with an expanded secret key of MAYO_1, after a key generation and the expansion
+  in a fresh process on Linux with glibc's default settings, took 1.23 times 0.2.7's time in 0.3.0
+  on an AMD EPYC Milan with AVX2, with 24 page faults against 12, and the first verification with an
+  expanded public key 1.43 times, with 17 against 6, and 1.27 and 1.59 times with GFNI on an AMD
+  EPYC 9B14. In one process a key generation, an expansion and a signing with the expanded key took
+  1.05 times 0.2.7's time on the Milan, a public key decoded, expanded and a verification with it
+  1.08 times, and an expanded secret key decoded and a signing with it 1.09 times. 0.3.0's expansion
+  raised glibc's thresholds of `mmap` and of trimming the heap before it allocated its buffer of
+  `P1 ‖ L` or `P1 ‖ P2` (155,200 bytes for MAYO_1), by a block of that size taken and given back, so
+  that the buffer came from the heap, where it took the space that the key generation had freed: the
+  signing or verification after it then took fresh pages for its own buffers. Such a sequence faults
+  in about as many pages either way, and 0.3.0 had moved them from the expansion to the call after
+  it and added the mapping and its release. Now an expanded key holds `P1` and `L`, or `P1` and
+  `P2`, in two buffers, each of MAYO_1's under glibc's threshold of `mmap` (`P1` 129,600 bytes), so
+  that no expansion maps a block. Key generation (`keygen_from_seed` and `SecretKey::public_key`)
+  sets a flag of the process, on Linux with glibc only. After it, and until a key of that size has
+  been dropped in the process, an expansion, or the decoding of an expanded key, takes a block of
+  the heap as large as the next operation takes at most on this processor before its buffers and
+  gives it back after them (for MAYO_1 78,001 bytes for signing with AVX2 and 116,337 with GFNI,
+  52,640 and 81,424 for verification), so that the buffers come from above the space that the key
+  generation freed, as 0.2.7's mapping did, and the signing or verification finds that space
+  (`KeyHeap` in the source). With GFNI the block counts GFNI's own buffers, as the code allocates
+  them (a log of the heap of each parameter set agrees), and 6.5 and 6 KiB more, which the small
+  blocks that one signing or verification gives back into glibc's cache split off for the next one:
+  a bound without GFNI's own terms left the first verification of MAYO_1 20 KiB short of its 72,832
+  bytes there. Without a key generation in the process no freed space waits for the next operation,
+  and the buffers take the heap as it comes. When such a key is dropped, glibc's thresholds rise
+  above the size of that block, the buffers and the 128 KiB that glibc keeps at the top of the heap
+  together, once for each size, so that the release does not trim the heap and the next expansion
+  finds its pages. MAYO_2, whose buffers take less than 128 KiB together, and MAYO_3 and MAYO_5 with
+  AVX2, whose `P1` stays packed and is mapped as 0.2.7 mapped it, take no block. The decoding of an
+  expanded secret key writes `P1` without clearing it first, which a block of the heap needed and
+  0.2.7's mapping did not, and allocates `L` before `P1` where the key takes the threshold of `mmap`
+  or more and after it for smaller keys.
+- 0.3.0 gave these first calls as sums of the medians of separate processes, one operation each (a
+  key generation, an expansion and a signing with the expanded key 363 µs together for MAYO_1,
+  against 381 for 0.2.7 and 382 for 0.2.6, and over the four parameter sets 0.95 to 1.00 times
+  0.2.7's time in the README), but separate processes do not share their heap. The figures of this
+  version are medians of ratios paired by round: in each round every version made the call in a
+  fresh process on one core, the versions in an order rotated from round to round after a discarded
+  run, and the ratios to 0.2.7's time of that round give the median, since the times of one version
+  alone swung with the machine's load from round to round (MAYO_2's first expansion after a key
+  generation 75 to 148 µs in one run). On the AMD EPYC Milan, shared with other users (core 66, one
+  of eight cores that nothing else ran on, a load average of 97 to 98 over the machine, 40 rounds),
+  and on the AMD EPYC 9B14 (Zen 4, a Google Cloud c3d-standard-8, CPU 3 with nothing else running,
+  80 rounds, with GFNI and with the AVX2 products forced by `--cfg quadric_mayo_backend="avx2"`),
+  2026-12-19, where a second build of this version's code from a path of the same length took 0.971
+  to 1.051, 0.964 to 1.022 and 0.977 to 1.022 times its time over the 84 cells, MAYO_1 takes:
+
+  | MAYO_1, times 0.2.7's time (0.3.0) | Milan, AVX2 | 9B14, GFNI | 9B14, AVX2 |
+  |---|---|---|---|
+  | first signing with the expanded key | 1.02 (1.23) | 1.02 (1.27) | 0.99 (1.24) |
+  | first verification with the expanded public key | 0.94 (1.43) | 1.02 (1.59) | 0.93 (1.50) |
+  | first expansion of the secret key | 0.95 (0.83) | 0.98 (0.80) | 0.98 (0.82) |
+  | first expansion of the public key | 0.93 (0.71) | 0.97 (0.73) | 0.96 (0.74) |
+  | key generation, expansion and signing | 1.00 (1.05) | 1.01 (1.08) | 1.00 (1.07) |
+  | key generation, decoding and signing | 1.02 (1.07) | 1.02 (1.10) | 1.07 (1.10) |
+  | decoding and signing | 1.01 (1.09) | 1.05 (1.11) | 1.05 (1.12) |
+  | secret key decoded, expanded and signing | 0.99 (1.06) | 1.05 (1.09) | 0.99 (1.06) |
+  | public key decoded, expanded and verification | 0.97 (1.08) | 0.99 (1.11) | 0.98 (1.10) |
+  | second expansion of the secret key | 0.59 (0.45) | 0.68 (0.35) | 0.56 (0.48) |
+  | second expansion of the public key | 0.16 (0.20) | 0.36 (0.19) | 0.17 (0.21) |
+  | second expansion of a decoded secret key | 0.44 (0.43) | 0.27 (0.27) | 0.39 (0.39) |
+  | second expansion of a decoded public key | 0.14 (0.13) | 0.15 (0.15) | 0.16 (0.17) |
+  | second decoding | 0.82 (1.01) | 0.87 (0.99) | 0.89 (1.02) |
+  | second verification with the expanded public key | 1.09 (1.00) | 1.00 (1.16) | 1.10 (1.00) |
+
+  MAYO_2's first decoding takes 1.01, 1.01 and 1.01 times 0.2.7's time (1.03, 1.10 and 1.10 with `L`
+  first), and its second one 0.41, 0.29 and 0.33 (0.3.0: 1.00). Over the four parameter sets every
+  first call and sequence takes 0.93 to 1.04 times 0.2.7's time on the Milan (0.3.0: 0.71 to 1.43),
+  0.95 to 1.05 with GFNI (0.73 to 1.59) and 0.93 to 1.07 with AVX2 on the 9B14 (0.74 to 1.50), and
+  every second call 0.14 to 1.09, 0.15 to 1.02 and 0.16 to 1.53, the last MAYO_2's second
+  verification with a compact key, 21 µs, the time of the calls after it, where the second call of
+  0.2.7 and 0.3.0 took 14.
+
+  Above 1.03 on the 9B14: MAYO_1's decoding and signing and its secret key decoded, expanded and a
+  signing (1.05 and 1.05 with GFNI, 1.05 for the first with AVX2), its key generation, decoding and
+  signing with AVX2 (1.07, 0.3.0's code 1.10), and MAYO_2's first expansions of a public and a
+  secret key (1.05 and 1.05 with GFNI, 1.04 and 1.05 with AVX2, where 0.3.0's code takes 0.99 to
+  1.01, two buffers in place of one), its first verification with a decoded public key with GFNI
+  (1.03), and with AVX2 its first verification with an expanded key made from a decoded public key
+  (1.04). On the Milan the highest is MAYO_1's first signing with a decoded expanded key (1.04,
+  0.3.0's code 1.00), within the spread of that machine's two builds. On the 9B14 the time of these
+  first calls moves with where the buffers begin in their pages, the faults the same: MAYO_1's
+  decoding after a key generation took 63 to 74 µs as the hole grew by 512 bytes at a time, in a
+  period of 4 KiB, and MAYO_2's first expansion of a public key 27 to 31 µs as a block before `P1`
+  moved it. Taking the hole without a key generation too brings MAYO_1's first two of them to 1.03
+  and 1.01 with GFNI there, but its second expansions of a decoded secret and public key to 0.65 and
+  0.37 on the Milan (0.44 and 0.14 now). With GFNI the larger hole of verification leaves seven
+  pages that the second expansion of a public key after a key generation faults in when no
+  verification came between them, 0.36 against 0.3.0's 0.19.
+
+  The records: `tools/sites/sites.json` holds 998 lines by class (986 with 0.3.0's code), and the 61
+  that this version's code brought new or with other counts were each read from their instructions
+  and given their reasons: the tests of the sizes of the allocations of `P1`, `L` and the public
+  key's buffers, of the capacities before releases (`KeyHeap`'s block among them), of the size of
+  the key that orders `L` and `P1` in the decoding, the divisions of public lengths by `MB` and `L`
+  (the runtime's on thumbv6m), loop counts, and the comparisons of `P1` and `P2`, which are public,
+  none on a secret. The flag and GFNI's sizes add no site: off glibc, as on the boards and riscv64
+  with musl, the flag is not built, and GFNI's sizes are x86's. The instruction audits of x86 (28
+  builds) and AArch64 (8 builds) find nothing, and against 0.3.0's 2,162 pinned counts 52 changed,
+  22 are gone and 2 are new, all of admitted kinds (indirect calls and jumps, and SSE2's `MOVSD`
+  with memory): the indirect calls that the drop glue of an expanded secret key and its `zeroize`
+  held are counted in its `drop` now. The records are the same with Cargo homes of 19 and 105
+  characters. The steady state is the same: in one program that alternates the calls of this
+  version, of 0.3.0 and of a second copy of this version on the same inputs (two rounds of 300
+  calls, every function of every side aligned to 64 bytes, 2026-12-19), this version takes 0.993 to
+  1.016 times 0.3.0's time on the EPYC Milan with AVX2 (the copy against it 0.987 to 1.006) and
+  0.988 to 1.009 with GFNI on the 9B14 (0.991 to 1.013). The flag and the sizes of the holes add the
+  load of an atomic to each key generation and a few multiplications to an expansion, a decoding and
+  the drop of its key, and change no signing or verification: this layout without them took 0.974 to
+  1.023 times 0.3.0's time with the portable products and 0.954 to 1.012 on an Apple M4 with NEON
+  with every function aligned (the copy 0.974 to 1.027).
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed (breaking)

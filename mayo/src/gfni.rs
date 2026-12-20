@@ -2184,6 +2184,36 @@ impl<'a, const KP: usize, const OP: usize> SignState<'a, KP, OP> {
     }
 }
 
+/// The bytes of the heap that [`SignState`] takes for a signature with an expanded key, whose
+/// matrices of `O` the key keeps: the blocks of `V` (`KP` words a pair of its columns,
+/// [`blocks_of_columns`]), the matrix of each of its elements, `P1 Vᵀ` spread (`v·KP·ZP`
+/// registers), the columns of `A`, the m-vectors of `M` transposed and the matrices of `r`
+/// ([`compute_a_in`], whose `resize` of the last doubles its capacity where `k·o` is not a multiple
+/// of 16). For [`crate::sign_heap`]: 75,200 bytes for MAYO_1, as a log of the heap showed.
+pub(crate) fn sign_heap(p: &Params) -> usize {
+    let (m, v, o, k, l) = (p.m(), p.v(), p.o(), p.k(), p.m_vec_limbs());
+    let (kp, zp, ko) = (k.div_ceil(2), l.div_ceil(4), k * o);
+    let width = ko.div_ceil(16) * 16;
+    let rows = (m + triangle(k)).div_ceil(16) + 1;
+    let rm = if width > ko { (2 * ko).max(width) } else { ko };
+    8 * kp * v.div_ceil(2)
+        + 8 * k * v
+        + 64 * v * kp * zp
+        + 8 * rows * width
+        + 8 * k * (l + 2) * MT_ROW
+        + 8 * rm
+}
+
+/// The bytes of the heap that the products of verification take here, past `t`, Λ and `S P Sᵀ`:
+/// the blocks of the signature's columns of `V` and of `O`, the matrix of each element of `s`, and
+/// `P S` spread (`n·KP·ZP` registers). For [`crate::verify_heap`]: 65,120 bytes for MAYO_1, as a
+/// log of the heap showed.
+pub(crate) fn verify_heap(p: &Params) -> usize {
+    let (n, v, o, k, l) = (p.n(), p.v(), p.o(), p.k(), p.m_vec_limbs());
+    let (kp, zp) = (k.div_ceil(2), l.div_ceil(4));
+    8 * kp * (v.div_ceil(2) + o.div_ceil(2)) + 8 * k * n + 64 * n * kp * zp
+}
+
 /// One attempt of signing, as [`crate::avx2`]'s `m_and_vpv_in` (`compute_M_and_VPV`), into `buf`:
 /// `P1 Vᵀ` spread, `λ` into its column 0, `V P1 Vᵀ` from it, then `M = V L` and `Λ_v O`, or from a
 /// compact key `M = ((P1 + P1ᵀ) Vᵀ)ᵀ O + V P2`. Every m-vector of `M` and `V P1 Vᵀ` is stored
