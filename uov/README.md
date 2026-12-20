@@ -145,7 +145,7 @@ random and defines no deterministic signing.
   without `constant-time`, on every push, and fails on a conditional branch, an `IT` block, a
   division, a long multiplication, a jump through a register, an indexed load or store or a call of
   the runtime's routines that divide, multiply, shift or compare at a line of the source that the
-  records do not hold with the reason that it was read (590 lines by class, rustc 1.100.1). The
+  records do not hold with the reason that it was read (586 lines by class, rustc 1.100.1). The
   probes of the kernels that take secrets (`src/probes.rs`, compiled only with
   `--cfg quadric_uov_probes`) must pass side-channel-toolkit's `ct-asmcheck` there, with and
   without `constant-time`, and three probes with a leak planted on purpose must fail it.
@@ -413,7 +413,7 @@ CI's job `sites` checks that reading on every push (the repository's `tools/site
 to the conditional branches, the `IT` blocks, the jumps through a register, the indexed loads and
 stores and the calls of the runtime's routines that divide, multiply, shift or compare: a new one
 at a line of the source that `tools/sites/sites.json` does not hold with the reason that it was
-read fails the job. All 590 lines by class were read (2026-12-17 and 18). In the builds with
+read fails the job. All 586 lines by class were read (2026-12-17 to 19). In the builds with
 `constant-time` none takes a secret, apart from three that act on a value revealed on purpose:
 whether a linear system is singular, twice, and whether two secret keys are equal, the result of
 their comparison. Without the feature ten more take secrets, as Features says: the comparisons of

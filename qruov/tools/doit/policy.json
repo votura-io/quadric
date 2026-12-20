@@ -359,6 +359,7 @@
     "<&mut core::array::drain::Drain<u16, <core::ops::try_trait::NeverShortCircuit<[u64; 3]>>::wrap_mut_1<u16, quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_avx2::{closure#0}>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut",
     "<&mut core::array::drain::Drain<u16, <core::ops::try_trait::NeverShortCircuit<[u64; 3]>>::wrap_mut_1<u16, quadric_qruov::keccak::x4::streams_with<quadric_qruov::keccak::x4::streams_evex::{closure#0}>::{closure#0}>::{closure#0}> as core::ops::function::FnMut<(usize,)>>::call_mut",
     "<quadric_qruov::prg::Backend>::blocks",
+    "<keccak::Keccak>::with_backend::<<keccak::Keccak>::with_p1600::Closure<24, <shake::Shake<168> as digest::Update>::update::{closure#0}>>",
     "<shake::Shake<168> as digest::Update>::update::{closure#0}",
     "aes::backends::soft::fixslice::aes128::encrypt::<u16>",
     "aes::backends::soft::fixslice::aes128::encrypt::<u64>",
@@ -379,7 +380,15 @@
     "<quadric_qruov::qr::Expander>::hold",
     "<[u16; 88]>::try_map::<core::ops::try_trait::NeverShortCircuit<u64>, <core::ops::try_trait::NeverShortCircuit<u64>>::wrap_mut_1<u16, <u64 as aes::backends::soft::fixslice::word::Word>::broadcast>::{closure#0}>"
    ],
-   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere, whose fixsliced code holds a closure of its own with -C target-cpu=sandybridge) and SHAKE128 (this crate's four-way Keccak, the groups of streams that the expansion holds, the shake crate for one stream). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
+   "reason": "PRG_pk of the public seed: AES-128 in counter mode (this crate's AES-NI and VAES code, the aes crate elsewhere, whose fixsliced code holds a closure of its own with -C target-cpu=sandybridge) and SHAKE128 (this crate's four-way Keccak, the groups of streams that the expansion holds, the shake crate for one stream, which the keccak crate permutes by its own AVX2 or AVX-512 code from 0.2.3 on, where the processor has them). SHAKE256, which the secret seeds go through, is this crate's sponge (prg::Shake256) and audited."
+  },
+  {
+   "names": [
+    "core::core_arch::x86::xsave::_xgetbv",
+    "keccak::x86_avx2::init_get::init_inner",
+    "keccak::x86_avx512::init_get::init_inner"
+   ],
+   "reason": "The keccak crate's detection of AVX2 and AVX-512 (from 0.2.3 on, through cpufeatures): CPUID and XGETBV read the processor's features and its enabled state, no data of this crate."
   },
   {
    "names": [

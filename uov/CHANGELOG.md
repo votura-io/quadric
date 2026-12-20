@@ -3,6 +3,34 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
+  adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
+  runs for this crate off x86, block-buffer 0.12.3, hybrid-array 0.4.16, cpufeatures 0.3.2 and rand
+  0.10.5 among 13 packages. This crate's code is the same. keccak 0.2.4 unrolls the rounds of its
+  software permutation, which moves what LLVM inlines on the boards and riscv64: 15 lines of
+  `tools/sites/sites.json` came new or with other counts (586 lines by class), each read from its
+  instructions and given its reason, none on a secret (the checks of the sizes of `sign_core`'s
+  allocations and the releases of its buffers, the sponge's absorption of the message, the
+  verification with a compressed public key, the `aes` crate's loop over counter blocks), the
+  records the same with Cargo homes of 19 and 108 characters. The instruction audits of x86 and
+  AArch64 pass with their records unchanged. On an Apple M4 key generation, signing and verification
+  of uov-Ip and uov-Is take 0.993 to 1.001 times their time with keccak 0.2.2, against 0.990 to
+  1.004 for a build against itself (30 rounds alternated, 2026-12-19). On x86 this crate runs its
+  own sponge.
+- The repository's `Cargo.lock` takes side-channel-toolkit 0.2.6, which quadric-mayo 0.3.1 and
+  quadric-mqom 0.2.1 require (this crate requires 0.2.5 still). The modules of it that this crate
+  uses, `ctgrind`, `dit` and `wipe`, are those of 0.2.5 but for `ctgrind`'s marks for
+  `ct-asmcheck`, which only a build with `--cfg side_channel_toolkit_asmcheck` compiles, so this
+  crate's code is the same. Six lines of `tools/sites/sites.json` name the toolkit's `wipe.rs` by
+  its path in the registry, which is 0.2.6's now, the same file. The records of `tools/sites` and
+  of the instruction audits are otherwise the same, with Cargo homes of 19 and 109 characters, and
+  CI's job `sites` takes `ct-asmcheck` from side-channel-toolkit 0.2.6, which finds the probes of
+  this crate clean and the planted leaks on every target (2026-12-20).
+
 ## [0.3.0] - 2026-12-19
 
 ### Changed (breaking)

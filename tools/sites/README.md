@@ -80,7 +80,7 @@ site on a secret in a build with `constant-time` is fixed in the code, not recor
 
 ```text
 cargo install addr2line --version 0.27.1 --features bin --locked
-cargo install side-channel-toolkit --version 0.2.5 --features asmcheck --bin ct-asmcheck --locked
+cargo install side-channel-toolkit --version 0.2.6 --features asmcheck --bin ct-asmcheck --locked
 rustup toolchain install 1.100.1 --component llvm-tools --target thumbv6m-none-eabi \
     --target thumbv7m-none-eabi --target thumbv7em-none-eabihf --target riscv64gc-unknown-linux-musl
 python3 tools/sites/sites.py uov                  # the check, as CI runs it per target

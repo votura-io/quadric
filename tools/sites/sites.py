@@ -643,7 +643,7 @@ def main():
     if args.probes or args.probes_only:
         asmcheck = args.asmcheck or shutil.which('ct-asmcheck')
         if not asmcheck:
-            raise SystemExit('no ct-asmcheck: cargo install side-channel-toolkit --version 0.2.5 '
+            raise SystemExit('no ct-asmcheck: cargo install side-channel-toolkit --version 0.2.6 '
                              '--features asmcheck --bin ct-asmcheck --locked')
     sources = Sources()
     # target -> class -> key -> build -> count of sites

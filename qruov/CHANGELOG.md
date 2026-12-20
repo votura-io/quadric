@@ -3,6 +3,43 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
+  adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
+  runs for this crate's single stream of SHAKE128 of the public seed, block-buffer 0.12.3,
+  hybrid-array 0.4.16, cpufeatures 0.3.2 and rand 0.10.5 among 13 packages. This crate's code is the
+  same. Since 0.2.3 keccak permutes one state with AVX2 or AVX-512 code of its own on x86-64, chosen
+  at run time: `tools/doit/policy.json` names its detection of the processor's features (`CPUID`,
+  `XGETBV`) and that permutation of the public seed's stream with the functions of public data, and
+  72 entries of `tools/doit/exceptions.json` moved between functions, all of kinds the audit admits
+  (36 of `VMOVUPS` and 6 of `VMOVAPS`, 27 public divisions, 3 zeroing `VXORPS`), AArch64's records
+  unchanged. On the boards and riscv64, where keccak 0.2.4 unrolls the rounds of its software
+  permutation, 6 lines of `tools/sites/sites.json` came new or with other counts (1,220 lines by
+  class), each read from its instructions and given its reason: the parameters' choice of PRG, the
+  sponge's position, the lengths and `M = m / ℓ` of `sign_system`, and in `sign_with` on riscv64,
+  without a line, the consistency of a salt, which the crate declassifies (Side channels in the
+  README), next to tests of sizes. Records and audits are the same with Cargo homes of 19 and 108
+  characters. On an Apple M4 key generation, signing and verification of qruov1q127l3aes,
+  qruov1q127l3shake and qruov1q7l10shake take 0.996 to 1.004 times their time with keccak 0.2.2,
+  against 0.996 to 1.002 for a build against itself (30 rounds alternated, 2026-12-19). On an AMD
+  EPYC Milan the SHAKE sets' signing and verification differed by up to 14 % between builds of the
+  same code that day, more than any effect of the update, and the other cells stayed within 3 %.
+- The repository's `Cargo.lock` takes side-channel-toolkit 0.2.6, which quadric-mayo 0.3.1 and
+  quadric-mqom 0.2.1 require (this crate requires 0.2.5 still). The modules of it that this crate
+  uses, `ct`, `ctgrind`, `dit` and `wipe`, are those of 0.2.5 but for `ctgrind`'s marks for
+  `ct-asmcheck`, which only a build with `--cfg side_channel_toolkit_asmcheck` compiles, so this
+  crate's source is the same. With it the x86 builds with `constant-time` for bdver2 and Sandy
+  Bridge compile two copies of the `aes` crate's broadcast of the round keys (`map` in
+  `broadcast_keys`, for VAES on 256 and on 512 bits) without the 73 and 115 `VMOVAPS` that
+  `tools/doit/exceptions.json` counted for them: those four entries are gone from the records,
+  recorded again (the same with Cargo homes of 19 and 109 characters), and no other count changed.
+  The records of `tools/sites` are the same, and CI's job `sites` takes `ct-asmcheck` from
+  side-channel-toolkit 0.2.6, which finds the probes of this crate clean and the planted leaks on
+  every target (2026-12-20).
+
 ## [0.2.0] - 2026-12-19
 
 ### Changed (breaking)

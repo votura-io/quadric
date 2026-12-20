@@ -670,7 +670,7 @@ jobs:
       - name: addr2line (the crate's, which reads the inlined calls of 32-bit Arm and RISC-V) and ct-asmcheck
         run: |
           cargo install addr2line --version 0.27.1 --features bin --locked --root "$RUNNER_TEMP/tools"
-          cargo install side-channel-toolkit --version 0.2.5 --features asmcheck --bin ct-asmcheck --locked --root "$RUNNER_TEMP/tools"
+          cargo install side-channel-toolkit --version 0.2.6 --features asmcheck --bin ct-asmcheck --locked --root "$RUNNER_TEMP/tools"
       - name: cargo update
         if: matrix.toolchain == 'stable'
         run: cargo update

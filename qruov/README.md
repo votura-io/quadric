@@ -237,7 +237,7 @@ assert!(public.verify(b"message", &sig) && pair.public.verify(b"message", &sig))
   `thumbv7em-none-eabihf` and the test of known answers for `riscv64gc-unknown-linux-musl`, with
   and without `constant-time`, built again with line tables, whose conditional branches, `IT`
   blocks, divisions, long multiplications, loads and stores at an index in a register, jumps
-  through a register and calls of the runtime's arithmetic must come from the 1,223 lines by class
+  through a register and calls of the runtime's arithmetic must come from the 1,220 lines by class
   that `tools/sites/sites.json` records, each with its reason, and the probes of the kernels on
   secrets (`src/probes.rs`, compiled only with `--cfg quadric_qruov_probes`), 41 functions in which
   side-channel-toolkit's `ct-asmcheck` must find no branch, address or division on a secret while
