@@ -96,8 +96,8 @@ pub(crate) mod sponge {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            if crate::keccak2::available() {
-                // SAFETY: the processor has the SHA-3 instructions (`available`).
+            if let Some(_proof) = crate::keccak2::proof::Sha3::detect() {
+                // SAFETY: the processor has the SHA-3 instructions: `_proof` is the proof.
                 unsafe { crate::keccak2::permute1(&mut self.state) };
                 return;
             }
@@ -365,7 +365,7 @@ impl Reader {
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) fn walk_width() -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::keccak4::available() {
+    if crate::x86::proof::Avx2::detect().is_some() {
         return 2;
     }
     #[cfg(all(
@@ -373,7 +373,7 @@ pub(crate) fn walk_width() -> usize {
         target_feature = "neon",
         target_endian = "little"
     ))]
-    if crate::keccak2::available() {
+    if crate::keccak2::proof::Sha3::detect().is_some() {
         return 2;
     }
     1
@@ -384,7 +384,7 @@ pub(crate) fn walk_width() -> usize {
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) fn lockstep_width() -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::keccak4::available() {
+    if crate::x86::proof::Avx2::detect().is_some() {
         return 4;
     }
     #[cfg(all(
@@ -392,7 +392,7 @@ pub(crate) fn lockstep_width() -> usize {
         target_feature = "neon",
         target_endian = "little"
     ))]
-    if crate::keccak2::available() {
+    if crate::keccak2::proof::Sha3::detect().is_some() {
         return 2;
     }
     1
@@ -696,7 +696,7 @@ pub(crate) fn xof_of_inputs(lambda: usize, inputs: &[&[u8]], outs: &mut [Vec<u8>
     )]
     let mut done = 0;
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::keccak4::available() {
+    if crate::x86::proof::Avx2::detect().is_some() {
         while inputs.len() - done >= 4 {
             let [o0, o1, o2, o3] = &mut outs[done..done + 4] else {
                 unreachable!("four outputs")
@@ -715,7 +715,7 @@ pub(crate) fn xof_of_inputs(lambda: usize, inputs: &[&[u8]], outs: &mut [Vec<u8>
         target_feature = "neon",
         target_endian = "little"
     ))]
-    if crate::keccak2::available() {
+    if crate::keccak2::proof::Sha3::detect().is_some() {
         while inputs.len() - done >= 2 {
             let [o0, o1] = &mut outs[done..done + 2] else {
                 unreachable!("two outputs")

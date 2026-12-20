@@ -152,7 +152,7 @@ struct Com1Hashes {
 #[cfg(not(quadric_mqom_memory = "low"))]
 fn com1_width() -> usize {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::keccak4::available() {
+    if crate::x86::proof::Avx2::detect().is_some() {
         return 4;
     }
     #[cfg(all(
@@ -160,7 +160,7 @@ fn com1_width() -> usize {
         target_feature = "neon",
         target_endian = "little"
     ))]
-    if crate::keccak2::available() {
+    if crate::keccak2::proof::Sha3::detect().is_some() {
         return 2;
     }
     1
@@ -754,7 +754,8 @@ impl LeafCiphers {
     #[inline(never)]
     pub(crate) fn schedule(&mut self, params: &Params, salt: &[u8], e: usize) {
         let lambda = params.lambda();
-        let keys = Self::keys(params, salt, e);
+        let mut keys = [0u8; (2 + EXPAND_BLOCKS) * 32];
+        Self::keys(params, salt, e, &mut keys);
         let Self {
             left,
             right,
@@ -769,16 +770,39 @@ impl LeafCiphers {
     }
 
     /// The keys of the five ciphers of repetition `e` (`IndexIdentifier(e, b)` tweaked into the
-    /// salt), λ bytes each, as [`LeafCiphers::new`] forms them (written again there, so that the
-    /// default build's code stays as it was).
+    /// salt), λ bytes each, into `keys`, as [`LeafCiphers::new`] forms them (written again there,
+    /// so that the default build's code stays as it was).
     #[cfg(quadric_mqom_memory = "low")]
     #[inline(always)]
-    fn keys(params: &Params, salt: &[u8], e: usize) -> [u8; (2 + EXPAND_BLOCKS) * 32] {
-        let lambda = params.lambda();
+    fn keys(params: &Params, salt: &[u8], e: usize, keys: &mut [u8; (2 + EXPAND_BLOCKS) * 32]) {
+        match params.lambda() {
+            16 => Self::keys_fixed::<16>(params, salt, e, keys),
+            24 => Self::keys_fixed::<24>(params, salt, e, keys),
+            32 => Self::keys_fixed::<32>(params, salt, e, keys),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+
+    /// [`LeafCiphers::keys`] for `L` = λ bytes: each key the salt whole, then its last bytes
+    /// replaced by the tweak, as [`ggm::tweak_salt`] forms it, in copies of fixed sizes (the
+    /// window of the big tree schedules the ciphers of every repetition again for each of its
+    /// groups, and a copy of λ bytes known only at run time was a call of `memmove`).
+    #[cfg(quadric_mqom_memory = "low")]
+    #[inline(always)]
+    fn keys_fixed<const L: usize>(
+        params: &Params,
+        salt: &[u8],
+        e: usize,
+        keys: &mut [u8; (2 + EXPAND_BLOCKS) * 32],
+    ) {
         // the tape's blocks, |x| + |u| bytes rounded up to λ (checked against the constant)
-        assert!(params.x_bytes() + params.u_bytes() <= EXPAND_BLOCKS * lambda);
-        assert!(params.x_bytes() + params.u_bytes() > (EXPAND_BLOCKS - 1) * lambda);
-        let mut keys = [0u8; (2 + EXPAND_BLOCKS) * 32];
+        assert!(params.x_bytes() + params.u_bytes() <= EXPAND_BLOCKS * L);
+        assert!(params.x_bytes() + params.u_bytes() > (EXPAND_BLOCKS - 1) * L);
+        let salt: &[u8; L] = salt.try_into().expect("a salt of λ bytes");
+        let n_sep = match params.variant() {
+            Variant::Ct => 2,
+            Variant::Ot { .. } => 3,
+        };
         let tweaks = [
             (sel::COMMIT_LEFT, e),
             (sel::COMMIT_RIGHT, e),
@@ -786,12 +810,17 @@ impl LeafCiphers {
             (sel::EXPAND, index_identifier(e, 1)),
             (sel::EXPAND, index_identifier(e, 2)),
         ];
-        for (t, (s, v)) in tweaks.into_iter().enumerate() {
-            let mut key = [0u8; 32];
-            keys[t * lambda..(t + 1) * lambda]
-                .copy_from_slice(ggm::tweak_salt(params, salt, s, v, &mut key));
+        for (key, (s, v)) in keys.as_chunks_mut::<L>().0.iter_mut().zip(tweaks) {
+            let tweak = ((s + 4 * v) as u32).to_le_bytes();
+            debug_assert!(
+                (s + 4 * v) < 1 << (8 * n_sep - 1),
+                "the top bit of the tweak is zero"
+            );
+            *key = *salt;
+            for (k, &t) in key[L - n_sep..].iter_mut().zip(&tweak) {
+                *k = t;
+            }
         }
-        keys
     }
 }
 
@@ -1494,16 +1523,24 @@ const WINDOW_BYTES: usize = 16 * 1024;
 /// window of `per` leaves of every repetition (`τ·j + e` for the j of the window), then each
 /// repetition's group handed on, in the order of the repetitions. `per` is the largest power of
 /// two from 8 to [`GROUP`] whose window fits in [`WINDOW_BYTES`]: fewer leaves a group for more
-/// repetitions and longer seeds (8 blocks under one key still fill the AES units).
+/// repetitions and longer seeds (8 blocks under one key still fill the AES units). Each leaf goes
+/// straight to its place in its repetition's group, so that a group is one run of the window and
+/// is handed on without a copy.
 #[cfg(quadric_mqom_memory = "low")]
 struct Window {
     tau: usize,
     lambda: usize,
     per: usize,
+    /// Leaf `j` of the window's group of repetition `e` at `(e·per + j)·λ`.
     leaves: wipe::Scratch,
-    group: wipe::Scratch,
+    /// The first leaf of the window in the big tree's order.
     start: usize,
-    filled: usize,
+    /// That leaf's index in each repetition's leaves (the window's first `j`).
+    run: usize,
+    /// The repetition of the next leaf.
+    e: usize,
+    /// The index of the next leaf in its repetition's group.
+    j: usize,
 }
 
 #[cfg(quadric_mqom_memory = "low")]
@@ -1518,38 +1555,56 @@ impl Window {
             lambda,
             per,
             leaves: wipe::Scratch::zeroed(per * tau * lambda),
-            group: wipe::Scratch::zeroed(per * lambda),
             start: 0,
-            filled: 0,
+            run: 0,
+            e: 0,
+            j: 0,
         }
     }
 
     /// The leaves `first..` (λ bytes each), the next ones of the walk: `flush(e, j, group)` for
     /// every repetition `e` once a window is whole, `group` its leaves `j..j + per`.
     fn push(&mut self, first: usize, seeds: &[u8], flush: &mut impl FnMut(usize, usize, &[u8])) {
-        let (tau, lambda, per) = (self.tau, self.lambda, self.per);
-        let width = per * tau;
-        for (t, seed) in seeds.chunks_exact(lambda).enumerate() {
+        match self.lambda {
+            16 => self.push_fixed::<16>(first, seeds, flush),
+            24 => self.push_fixed::<24>(first, seeds, flush),
+            32 => self.push_fixed::<32>(first, seeds, flush),
+            _ => unreachable!("λ of 16, 24 or 32 bytes"),
+        }
+    }
+
+    /// [`Window::push`] with leaves of `L` = λ bytes, each one copy of a fixed size.
+    fn push_fixed<const L: usize>(
+        &mut self,
+        first: usize,
+        seeds: &[u8],
+        flush: &mut impl FnMut(usize, usize, &[u8]),
+    ) {
+        let (tau, per) = (self.tau, self.per);
+        for (t, seed) in seeds.as_chunks::<L>().0.iter().enumerate() {
             debug_assert_eq!(
                 first + t,
-                self.start + self.filled,
+                self.start + self.j * tau + self.e,
                 "the leaves in their order"
             );
-            let at = self.filled * lambda;
-            self.leaves[at..at + lambda].copy_from_slice(seed);
-            self.filled += 1;
-            if self.filled == width {
-                for e in 0..tau {
-                    for j in 0..per {
-                        let src = (j * tau + e) * lambda;
-                        self.group[j * lambda..(j + 1) * lambda]
-                            .copy_from_slice(&self.leaves[src..src + lambda]);
-                    }
-                    flush(e, self.start / tau, &self.group);
-                }
-                self.start += width;
-                self.filled = 0;
+            self.leaves.as_chunks_mut::<L>().0[self.e * per + self.j] = *seed;
+            self.e += 1;
+            if self.e < tau {
+                continue;
             }
+            self.e = 0;
+            self.j += 1;
+            if self.j < per {
+                continue;
+            }
+            // the groups by index: a chunk iterator would divide by the group's bytes
+            for e in 0..tau {
+                let at = e * per * L;
+                flush(e, self.run, &self.leaves[at..at + per * L]);
+            }
+            self.start += per * tau;
+            self.run += per;
+            self.j = 0;
         }
     }
 }

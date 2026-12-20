@@ -1044,6 +1044,24 @@ struct WalkBuffers {
     enc: wipe::Scratch,
 }
 
+/// The first block of `src` into the first block of `dst`, λ = 16, 24 or 32 bytes, by a move of a
+/// fixed size: the low-memory walk copies a block or two for each node of its path and each piece,
+/// and a copy of a length known only at run time was a call of `memmove`.
+#[cfg(quadric_mqom_memory = "low")]
+#[inline(always)]
+fn copy_block(dst: &mut [u8], src: &[u8], lambda: usize) {
+    #[inline(always)]
+    fn fixed<const L: usize>(dst: &mut [u8], src: &[u8]) {
+        *dst.first_chunk_mut::<L>().expect("a block") = *src.first_chunk::<L>().expect("a block");
+    }
+    match lambda {
+        16 => fixed::<16>(dst, src),
+        24 => fixed::<24>(dst, src),
+        32 => fixed::<32>(dst, src),
+        _ => unreachable!("λ of 16, 24 or 32 bytes"),
+    }
+}
+
 #[cfg(quadric_mqom_memory = "low")]
 impl BigTree {
     /// The leaves of the big tree in their order, a run of consecutive leaves at a time
@@ -1078,7 +1096,7 @@ impl BigTree {
             enc: wipe::Scratch::zeroed(half * lambda),
         };
         match known {
-            OtKnown::Signer { mseed } => shape.walk_known(params, salt, 1, mseed, &mut bufs, visit),
+            OtKnown::Signer { mseed } => shape.walk_known(salt, 1, mseed, &mut bufs, visit),
             OtKnown::Verifier {
                 path,
                 hidden_leaves,
@@ -1102,7 +1120,7 @@ impl BigTree {
                     } else {
                         let node = &path[next_open * lambda..(next_open + 1) * lambda];
                         next_open += 1;
-                        shape.walk_known(params, salt, k, node, &mut bufs, visit);
+                        shape.walk_known(salt, k, node, &mut bufs, visit);
                         continue;
                     }
                     if !is_leaf {
@@ -1119,7 +1137,6 @@ impl BigTree {
     /// is small, else a walk down to the pieces' depth, each piece derived whole there.
     fn walk_known(
         &self,
-        params: &Params,
         salt: &[u8],
         k: usize,
         value: &[u8],
@@ -1127,6 +1144,11 @@ impl BigTree {
         visit: &mut impl FnMut(usize, &[u8]),
     ) {
         let lambda = self.lambda;
+        // `copy_block` moves λ bytes, where `copy_from_slice` checked the whole length: a check
+        // of debug builds, by `cfg` so that release builds compile as without it (a
+        // `debug_assert_eq!`, dead there, still changed LLVM's input and the release code)
+        #[cfg(debug_assertions)]
+        assert_eq!(value.len(), lambda, "a node of λ bytes");
         let height = self.height as usize;
         let dk = (usize::BITS - 1 - k.leading_zeros()) as usize;
         if k >= self.leaves || height - dk <= OT_PIECE_LOG2 {
@@ -1135,7 +1157,7 @@ impl BigTree {
         }
         // the pieces' roots `levels` below k, inner nodes (at most height − 2 deep)
         let levels = height - OT_PIECE_LOG2 - dk;
-        bufs.path[..lambda].copy_from_slice(value);
+        copy_block(&mut bufs.path, value, lambda);
         for r in 0..1usize << levels {
             let start = if r == 0 { 1 } else { levels - changed_bit(r) };
             for t in start..=levels {
@@ -1145,16 +1167,32 @@ impl BigTree {
                 let parent = &done[(t - 1) * lambda..];
                 let left = &mut bufs.lefts[t * lambda..(t + 1) * lambda];
                 if node & 1 == 0 {
-                    let cipher = tweaked_cipher(params, salt, sel::DERIVE, node >> 1);
-                    encrypt_ff(&cipher, parent, left);
-                    out.copy_from_slice(left);
+                    // `SeedDerive` under the parent's key, `encrypt_ff` of a cipher of
+                    // `TweakSalt(salt, 2, node / 2)` ([`tweaked_cipher`]) by the key schedule of
+                    // `encrypt_each` in registers, without a cipher of 512 bytes built and moved
+                    let (key, enc) = (&mut bufs.keys[..lambda], &mut bufs.enc[..lambda]);
+                    match lambda {
+                        16 => tweaked_keys::<16>(salt, node >> 1, key),
+                        24 => tweaked_keys::<24>(salt, node >> 1, key),
+                        32 => tweaked_keys::<32>(salt, node >> 1, key),
+                        _ => unreachable!("λ of 16, 24 or 32 bytes"),
+                    }
+                    // a copy by `memmove`: as a move of a fixed size inlined beside the cipher's
+                    // loads, fat LTO on AArch64 moved the last eight bytes of a λ = 24 parent
+                    // (secret) from a general register into a vector register by `FMOV`, outside
+                    // DIT
+                    enc.copy_from_slice(&parent[..lambda]);
+                    crate::rijndael::encrypt_each(lambda, key, enc);
+                    copy_block(left, enc, lambda);
+                    xor_psi(left, &parent[..lambda], lambda);
+                    copy_block(out, left, lambda);
                 } else {
                     crate::xor::xor_to(out, left, &parent[..lambda]);
                 }
             }
             // the piece's root out of the path buffer, which the piece's derivation borrows
             let mut root = [0u8; 32];
-            root[..lambda].copy_from_slice(&bufs.path[levels * lambda..(levels + 1) * lambda]);
+            copy_block(&mut root, &bufs.path[levels * lambda..], lambda);
             self.derive_piece(salt, (k << levels) + r, &root[..lambda], bufs, visit);
             wipe::wipe(&mut root);
         }
@@ -1173,13 +1211,18 @@ impl BigTree {
         visit: &mut impl FnMut(usize, &[u8]),
     ) {
         let lambda = self.lambda;
+        // `copy_block` moves λ bytes, where `copy_from_slice` checked the whole length: a check
+        // of debug builds, by `cfg` so that release builds compile as without it (a
+        // `debug_assert_eq!`, dead there, still changed LLVM's input and the release code)
+        #[cfg(debug_assertions)]
+        assert_eq!(value.len(), lambda, "a node of λ bytes");
         if k >= self.leaves {
             visit(self.leaf_index(k), value);
             return;
         }
         let height = self.height as usize;
         let dk = (usize::BITS - 1 - k.leading_zeros()) as usize;
-        bufs.piece[lambda..2 * lambda].copy_from_slice(value);
+        copy_block(&mut bufs.piece[lambda..], value, lambda);
         // local node u of local depth t is node (k << t) + u − 2^t, the inner ones first
         let inner = |t: usize| self.leaves.saturating_sub(k << t).min(1 << t);
         for t in 0..height - dk {

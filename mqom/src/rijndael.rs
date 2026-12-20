@@ -245,7 +245,57 @@ enum Imp {
     AesNi(aesni::Keys),
 }
 
-/// Whether the AES instructions serve: never with `--cfg quadric_mqom_backend="portable"`.
+/// Proofs that the processor has the AES instructions, each made only by its check here (the
+/// private field keeps every other module from building one, this file's included): a backend of
+/// the AES instructions holds one, and so does every key schedule of it (`armv8::Keys`,
+/// `aesni::Keys`), so that the calls of their code (`#[target_feature]`) rest on a value that only
+/// the check makes, not on how a backend was chosen. Zero-sized.
+pub(crate) mod proof {
+    /// The AES instructions of AArch64, detected.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Armv8(());
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    impl Armv8 {
+        /// The proof, where the processor has the AES instructions (detected at run time with the
+        /// feature `std`), never with `--cfg quadric_mqom_backend="portable"`.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (!cfg!(quadric_mqom_backend = "portable") && has_aarch64_feature!("aes"))
+                .then_some(Self(()))
+        }
+    }
+
+    /// AES-NI and SSSE3, detected.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct AesNi(());
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    impl AesNi {
+        /// The proof, where the processor has AES-NI and SSSE3 (detected at run time with the
+        /// feature `std`), never with `--cfg quadric_mqom_backend="portable"`.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (!cfg!(quadric_mqom_backend = "portable")
+                && has_x86_feature!("aes")
+                && has_x86_feature!("ssse3"))
+            .then_some(Self(()))
+        }
+    }
+}
+
+/// Whether the AES instructions serve: never with `--cfg quadric_mqom_backend="portable"`. Their
+/// variants hold the proof of their check ([`proof`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Backend {
     Bitsliced,
@@ -254,29 +304,26 @@ pub(crate) enum Backend {
         target_feature = "neon",
         target_endian = "little"
     ))]
-    Armv8,
+    Armv8(proof::Armv8),
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    AesNi,
+    AesNi(proof::AesNi),
 }
 
 impl Backend {
     /// The backend of this processor (the standard library caches the detection).
     #[inline]
     pub(crate) fn detect() -> Self {
-        if cfg!(quadric_mqom_backend = "portable") {
-            return Self::Bitsliced;
-        }
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "neon",
             target_endian = "little"
         ))]
-        if has_aarch64_feature!("aes") {
-            return Self::Armv8;
+        if let Some(p) = proof::Armv8::detect() {
+            return Self::Armv8(p);
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if has_x86_feature!("aes") && has_x86_feature!("ssse3") {
-            return Self::AesNi;
+        if let Some(p) = proof::AesNi::detect() {
+            return Self::AesNi(p);
         }
         Self::Bitsliced
     }
@@ -290,13 +337,6 @@ impl Backend {
         }
         all
     }
-}
-
-/// Whether [`Backend::AesNi`] encrypts runs of blocks on VAES with AVX2 (the choice of
-/// [`aesni::encrypt`] and [`aesni::encrypt_each`]), for [`crate::CipherBackend`].
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-pub(crate) fn vaes() -> bool {
-    aesni::vaes_available()
 }
 
 impl Cipher {
@@ -314,12 +354,9 @@ impl Cipher {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            // SAFETY: `Backend::Armv8` is detected only where the processor has the AES
-            // instructions.
-            Backend::Armv8 => Imp::Armv8(unsafe { armv8::Keys::from_key(key) }),
+            Backend::Armv8(p) => Imp::Armv8(armv8::Keys::from_key(p, key)),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI and SSSE3.
-            Backend::AesNi => Imp::AesNi(unsafe { aesni::Keys::from_key(key) }),
+            Backend::AesNi(p) => Imp::AesNi(aesni::Keys::from_key(p, key)),
         };
         Self {
             lambda: key.len(),
@@ -337,9 +374,9 @@ impl Cipher {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            Backend::Armv8 => Imp::Armv8(armv8::Keys::ZERO),
+            Backend::Armv8(p) => Imp::Armv8(armv8::Keys::zero(p)),
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Backend::AesNi => Imp::AesNi(aesni::Keys::ZERO),
+            Backend::AesNi(p) => Imp::AesNi(aesni::Keys::zero(p)),
         };
         Self { lambda, imp }
     }
@@ -354,18 +391,13 @@ impl Cipher {
     pub(crate) fn schedule_many<const N: usize>(out: [&mut Self; N], lambda: usize, keys: &[u8]) {
         assert_eq!(keys.len(), N * lambda, "N keys of λ bytes");
         match Backend::detect() {
-            Backend::Bitsliced => {
-                for (i, c) in out.into_iter().enumerate() {
-                    c.lambda = lambda;
-                    c.imp = Imp::Bitsliced(CompactKey::new(&keys[i * lambda..(i + 1) * lambda]));
-                }
-            }
+            Backend::Bitsliced => Self::schedule_bitsliced(out, lambda, keys),
             #[cfg(all(
                 target_arch = "aarch64",
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            Backend::Armv8 => {
+            Backend::Armv8(_) => {
                 let slots = out.map(|c| {
                     c.lambda = lambda;
                     match &mut c.imp {
@@ -373,12 +405,12 @@ impl Cipher {
                         _ => unreachable!("a cipher of this backend"),
                     }
                 });
-                // SAFETY: `Backend::Armv8` is detected only where the processor has the AES
-                // instructions.
+                // SAFETY: the processor has the AES instructions: every key schedule of this
+                // backend holds the proof (`proof::Armv8`).
                 unsafe { armv8::Keys::schedule_many(slots, keys, lambda) };
             }
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            Backend::AesNi => {
+            Backend::AesNi(_) => {
                 let slots = out.map(|c| {
                     c.lambda = lambda;
                     match &mut c.imp {
@@ -386,10 +418,23 @@ impl Cipher {
                         _ => unreachable!("a cipher of this backend"),
                     }
                 });
-                // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI and
-                // SSSE3.
+                // SAFETY: the processor has AES-NI and SSSE3: every key schedule of this backend
+                // holds the proof (`proof::AesNi`).
                 unsafe { aesni::Keys::schedule_many(slots, keys, lambda) };
             }
+        }
+    }
+
+    /// [`Cipher::schedule_many`] in the bitsliced code: the keys compressed one after the other.
+    /// Not inlined: in the callers of `schedule_many` (the five ciphers of `LeafCiphers::new`,
+    /// with fat LTO on x86-64), the copies of the compressed keys called `memcpy` through
+    /// registers that the instruction audit (`tools/doit`) could not follow on every path to the
+    /// calls, a path that processors with the AES instructions never take.
+    #[inline(never)]
+    fn schedule_bitsliced<const N: usize>(out: [&mut Self; N], lambda: usize, keys: &[u8]) {
+        for (i, c) in out.into_iter().enumerate() {
+            c.lambda = lambda;
+            c.imp = Imp::Bitsliced(CompactKey::new(&keys[i * lambda..(i + 1) * lambda]));
         }
     }
 
@@ -450,10 +495,11 @@ impl Cipher {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            // SAFETY: the keys exist only where the processor has the AES instructions.
+            // SAFETY: the processor has the AES instructions: the keys hold the proof
+            // (`proof::Armv8`).
             Imp::Armv8(keys) => unsafe { armv8::encrypt(keys, lambda, None, data) },
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            // SAFETY: the keys exist only where the processor has AES-NI and SSSE3.
+            // SAFETY: the processor has AES-NI and SSSE3: the keys hold the proof (`proof::AesNi`).
             Imp::AesNi(keys) => unsafe { aesni::encrypt(keys, lambda, None, data) },
         }
     }
@@ -472,13 +518,14 @@ impl Cipher {
             target_endian = "little"
         ))]
         if let Imp::Armv8(keys) = &self.imp {
-            // SAFETY: the keys exist only where the processor has the AES instructions.
+            // SAFETY: the processor has the AES instructions: the keys hold the proof
+            // (`proof::Armv8`).
             unsafe { armv8::encrypt(keys, lambda, Some(src), dst) };
             return;
         }
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Imp::AesNi(keys) = &self.imp {
-            // SAFETY: the keys exist only where the processor has AES-NI and SSSE3.
+            // SAFETY: the processor has AES-NI and SSSE3: the keys hold the proof (`proof::AesNi`).
             unsafe { aesni::encrypt(keys, lambda, Some(src), dst) };
             return;
         }
@@ -575,11 +622,12 @@ pub(crate) fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
             target_feature = "neon",
             target_endian = "little"
         ))]
-        // SAFETY: `Backend::Armv8` is detected only where the processor has the AES instructions.
-        Backend::Armv8 => unsafe { armv8::encrypt_each(lambda, keys, data) },
+        // SAFETY: the processor has the AES instructions: the backend holds the proof
+        // (`proof::Armv8`).
+        Backend::Armv8(_) => unsafe { armv8::encrypt_each(lambda, keys, data) },
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI and SSSE3.
-        Backend::AesNi => unsafe { aesni::encrypt_each(lambda, keys, data) },
+        // SAFETY: the processor has AES-NI and SSSE3: the backend holds the proof (`proof::AesNi`).
+        Backend::AesNi(_) => unsafe { aesni::encrypt_each(lambda, keys, data) },
     }
 }
 
@@ -1820,52 +1868,60 @@ mod sse2 {
 
     /// The bytes of each 32-bit word of two 64-bit lanes spread to every other byte
     /// (`interleave_in`'s steps).
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn spread(x: __m128i) -> __m128i {
-        let x = v128::and(
-            v128::or(x, _mm_slli_epi64::<16>(x)),
-            _mm_set1_epi64x(0x0000_ffff_0000_ffff),
-        );
-        v128::and(
-            v128::or(x, _mm_slli_epi64::<8>(x)),
-            _mm_set1_epi64x(0x00ff_00ff_00ff_00ff),
-        )
+        // SAFETY: the target enables SSE2 (the module's cfg).
+        unsafe {
+            let x = v128::and(
+                v128::or(x, _mm_slli_epi64::<16>(x)),
+                _mm_set1_epi64x(0x0000_ffff_0000_ffff),
+            );
+            v128::and(
+                v128::or(x, _mm_slli_epi64::<8>(x)),
+                _mm_set1_epi64x(0x00ff_00ff_00ff_00ff),
+            )
+        }
     }
 
     /// [`spread`] undone, the word in the low 32 bits of each lane (`interleave_out`'s steps).
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn squeeze(x: __m128i) -> __m128i {
-        let x = v128::and(
-            v128::or(x, _mm_srli_epi64::<8>(x)),
-            _mm_set1_epi64x(0x0000_ffff_0000_ffff),
-        );
-        v128::or(x, _mm_srli_epi64::<16>(x))
+        // SAFETY: the target enables SSE2 (the module's cfg).
+        unsafe {
+            let x = v128::and(
+                v128::or(x, _mm_srli_epi64::<8>(x)),
+                _mm_set1_epi64x(0x0000_ffff_0000_ffff),
+            );
+            v128::or(x, _mm_srli_epi64::<16>(x))
+        }
     }
 
     /// The words `(q[b], q[b + 4])` of one state from four words of a block, as `interleave_in`:
     /// the bytes of each word spread to every other byte, the words 2 and 3 a byte up.
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn interleave4(w: __m128i) -> __m128i {
-        let zero = _mm_setzero_si128();
-        let (lo, hi) = (
-            spread(v128::unpacklo_epi32(w, zero)),
-            spread(v128::unpackhi_epi32(w, zero)),
-        );
-        v128::or(lo, _mm_slli_epi64::<8>(hi))
+        // SAFETY: the target enables SSE2 (the module's cfg).
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let (lo, hi) = (
+                spread(v128::unpacklo_epi32(w, zero)),
+                spread(v128::unpackhi_epi32(w, zero)),
+            );
+            v128::or(lo, _mm_slli_epi64::<8>(hi))
+        }
     }
 
     /// The four words of a block from `(q[b], q[b + 4])` of one state, as `interleave_out`.
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn deinterleave4(p: __m128i) -> __m128i {
-        let m8 = _mm_set1_epi64x(0x00ff_00ff_00ff_00ff);
-        let (lo, hi) = (
-            squeeze(v128::and(p, m8)),
-            squeeze(v128::and(_mm_srli_epi64::<8>(p), m8)),
-        );
+        // SAFETY: the target enables SSE2 (the module's cfg).
+        let (m8, shifted) = unsafe {
+            (
+                _mm_set1_epi64x(0x00ff_00ff_00ff_00ff),
+                _mm_srli_epi64::<8>(p),
+            )
+        };
+        let (lo, hi) = (squeeze(v128::and(p, m8)), squeeze(v128::and(shifted, m8)));
         // the low 32 bits of each lane, those of `lo` then those of `hi`
         v128::unpacklo_epi64(
             v128::shuffle_epi32::<0b10_00_10_00>(lo),
@@ -1874,16 +1930,14 @@ mod sse2 {
     }
 
     /// A word into the low half of a register, the high half zero (`MOVQ`).
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn load_word(w: &u64) -> __m128i {
         // SAFETY: eight readable bytes (`w`), unaligned load.
         unsafe { _mm_loadl_epi64(core::ptr::from_ref(w).cast()) }
     }
 
     /// Sixteen bytes as four little-endian words.
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn load(bytes: &[u8]) -> __m128i {
         assert!(bytes.len() >= 16);
         // SAFETY: at least sixteen bytes, unaligned load.
@@ -1891,8 +1945,7 @@ mod sse2 {
     }
 
     /// Four words as sixteen little-endian bytes.
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn store(bytes: &mut [u8], w: __m128i) {
         assert!(bytes.len() >= 16);
         // SAFETY: at least sixteen bytes, unaligned store.
@@ -1902,11 +1955,11 @@ mod sse2 {
     /// `(q[b], q[b + 4])` and `(q[b + 2], q[b + 6])` of one state from the Rijndael-256 block `b`
     /// of `data` (λ bytes, the λ = 24 block padded with zeros), zeros if `data` has no such block:
     /// the even words, then the odd ones (`rijndael_interleave_in`).
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn load_wide(data: &[u8], b: usize, lambda: usize) -> (__m128i, __m128i) {
         let Some(block) = data.get(lambda * b..lambda * (b + 1)) else {
-            return (_mm_setzero_si128(), _mm_setzero_si128());
+            // SAFETY: the target enables SSE2 (the module's cfg).
+            return unsafe { (_mm_setzero_si128(), _mm_setzero_si128()) };
         };
         let mut pad = [0u8; 32];
         let src: &[u8] = if lambda == 32 {
@@ -1928,8 +1981,7 @@ mod sse2 {
 
     /// The Rijndael-256 block `b` of `data` (λ bytes) from its even and odd pairs, as
     /// [`load_wide`] reversed, if `data` has the block.
-    #[target_feature(enable = "sse2")]
-    #[inline]
+    #[inline(always)]
     fn store_wide(data: &mut [u8], b: usize, lambda: usize, even: __m128i, odd: __m128i) {
         let Some(block) = data.get_mut(lambda * b..lambda * (b + 1)) else {
             return;
@@ -2070,11 +2122,14 @@ mod armv8 {
     use super::{PI_BLEND, PI_SHUFFLE, RCON};
 
     /// The round keys: eleven for AES-128, fifteen pairs of halves for Rijndael-256, the first
-    /// fourteen pairs permuted by π, since `AESE` adds the key after the permutation.
+    /// fourteen pairs permuted by π, since `AESE` adds the key after the permutation. They hold
+    /// the proof that the processor has the AES instructions, on which the calls of this module's
+    /// code with them rest.
     #[derive(Clone, Copy)]
     pub(super) struct Keys {
         rk: [uint8x16_t; 30],
         wide: bool,
+        _proof: super::proof::Armv8,
     }
 
     /// Blocks encrypted together, so that the AES units need not wait for one block's rounds.
@@ -2140,15 +2195,23 @@ mod armv8 {
         /// The round keys of `key` (λ = 16, 24 or 32 bytes, the λ = 24 key padded with zeros),
         /// expanded on the AES instructions ([`next_words`], [`next_words256`]): eleven for
         /// AES-128, and for Rijndael-256 fifteen pairs of halves, the first fourteen permuted by π.
+        #[inline]
+        pub(super) fn from_key(proof: super::proof::Armv8, key: &[u8]) -> Self {
+            // SAFETY: the processor has the AES instructions (`proof`).
+            unsafe { Self::expand(proof, key) }
+        }
+
+        /// [`Keys::from_key`] on the AES instructions.
         ///
         /// # Safety
         /// The processor has the AES instructions.
         #[target_feature(enable = "aes")]
-        pub(super) unsafe fn from_key(key: &[u8]) -> Self {
+        unsafe fn expand(proof: super::proof::Armv8, key: &[u8]) -> Self {
             let wide = key.len() != 16;
             let mut keys = Self {
                 rk: [vdupq_n_u8(0); 30],
                 wide,
+                _proof: proof,
             };
             let rot = load(&ROT_WORD3);
             if !wide {
@@ -2177,11 +2240,14 @@ mod armv8 {
         }
 
         /// No round keys, the place that [`Keys::schedule_many`] fills.
-        pub(super) const ZERO: Self = Self {
-            // SAFETY: zero bits are a value of the vector type.
-            rk: [unsafe { core::mem::zeroed() }; 30],
-            wide: false,
-        };
+        pub(super) fn zero(proof: super::proof::Armv8) -> Self {
+            Self {
+                // SAFETY: zero bits are a value of the vector type.
+                rk: [unsafe { core::mem::zeroed() }; 30],
+                wide: false,
+                _proof: proof,
+            }
+        }
 
         /// The round keys of [`Keys::from_key`] for the `N` keys of λ bytes of `keys`, written
         /// into `out` in place, the rounds of the `N` schedules interleaved, so that their chains
@@ -2383,17 +2449,14 @@ mod armv8 {
         if lambda != 16 {
             let mut ks = [(vdupq_n_u8(0), vdupq_n_u8(0)); N];
             let mut blocks = [(vdupq_n_u8(0), vdupq_n_u8(0)); N];
-            for ((k, b), (key, src)) in ks
-                .iter_mut()
-                .zip(blocks.iter_mut())
-                .zip(keys.chunks(lambda).zip(data.chunks(lambda)))
-            {
-                *k = load_wide(key);
-                *b = load_wide(src);
+            // the blocks by index, N of them: chunks of λ bytes would divide by λ (`UDIV`)
+            for (i, (k, b)) in ks.iter_mut().zip(blocks.iter_mut()).enumerate() {
+                *k = load_wide(&keys[i * lambda..(i + 1) * lambda]);
+                *b = load_wide(&data[i * lambda..(i + 1) * lambda]);
             }
             rijndael256_each(&mut ks, &mut blocks);
-            for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
-                store_wide(dst, *b);
+            for (i, b) in blocks.iter().enumerate() {
+                store_wide(&mut data[i * lambda..(i + 1) * lambda], *b);
             }
         } else {
             let mut ks = [vdupq_n_u8(0); N];
@@ -2429,12 +2492,26 @@ mod armv8 {
                 each_group::<{ LANES / 2 }>(lambda, k, d);
             }
         }
-        for (k, d) in keys
-            .remainder()
-            .chunks(lambda)
-            .zip(data_chunks.into_remainder().chunks_mut(lambda))
-        {
-            each_group::<1>(lambda, k, d);
+        // the last keys in flight together too (fewer than a group: at most 7 AES-128 or 3
+        // Rijndael-256 keys), as the top levels of the low-memory mode's pieces of the big tree
+        // come (1, 2 and 4 nodes)
+        let (k, d) = (keys.remainder(), data_chunks.into_remainder());
+        // the count of the last keys by constant divisors (shifts and a multiplication), not a
+        // division by λ
+        let count = match lambda {
+            16 => k.len() / 16,
+            24 => k.len() / 24,
+            _ => k.len() / 32,
+        };
+        match count {
+            0 => {}
+            1 => each_group::<1>(lambda, k, d),
+            2 => each_group::<2>(lambda, k, d),
+            3 => each_group::<3>(lambda, k, d),
+            4 => each_group::<4>(lambda, k, d),
+            5 => each_group::<5>(lambda, k, d),
+            6 => each_group::<6>(lambda, k, d),
+            _ => each_group::<7>(lambda, k, d),
         }
     }
 
@@ -2534,19 +2611,16 @@ mod aesni {
     use crate::x86::v128;
 
     /// The round keys: eleven for AES-128, fifteen pairs of halves for Rijndael-256. `AESENC`
-    /// adds the key last, so no key is permuted.
+    /// adds the key last, so no key is permuted. They hold the proof that the processor has
+    /// AES-NI and SSSE3, on which the calls of this module's code with them rest.
     #[derive(Clone, Copy)]
     pub(super) struct Keys {
         rk: [__m128i; 30],
         wide: bool,
+        _proof: super::proof::AesNi,
     }
 
     const LANES: usize = 8;
-
-    /// Whether runs of blocks go to VAES with AVX2 ([`vaes::available`]).
-    pub(super) fn vaes_available() -> bool {
-        vaes::available()
-    }
 
     #[inline(always)]
     fn load(bytes: &[u8]) -> __m128i {
@@ -2664,15 +2738,23 @@ mod aesni {
         /// The round keys of `key` (λ = 16, 24 or 32 bytes, the λ = 24 key padded with zeros),
         /// expanded on AES-NI ([`next_words`], [`next_words256`]): eleven for AES-128, fifteen
         /// pairs of halves for Rijndael-256.
+        #[inline]
+        pub(super) fn from_key(proof: super::proof::AesNi, key: &[u8]) -> Self {
+            // SAFETY: the processor has AES-NI and SSSE3 (`proof`).
+            unsafe { Self::expand(proof, key) }
+        }
+
+        /// [`Keys::from_key`] on AES-NI.
         ///
         /// # Safety
         /// The processor has AES-NI and SSSE3.
         #[target_feature(enable = "aes,ssse3")]
-        pub(super) unsafe fn from_key(key: &[u8]) -> Self {
+        unsafe fn expand(proof: super::proof::AesNi, key: &[u8]) -> Self {
             let wide = key.len() != 16;
             let mut keys = Self {
                 rk: [_mm_setzero_si128(); 30],
                 wide,
+                _proof: proof,
             };
             let rot = v128::opaque(load(&ROT_WORD3));
             if !wide {
@@ -2695,11 +2777,14 @@ mod aesni {
         }
 
         /// No round keys, the place that [`Keys::schedule_many`] fills.
-        pub(super) const ZERO: Self = Self {
-            // SAFETY: zero bits are a value of the vector type.
-            rk: [unsafe { core::mem::zeroed() }; 30],
-            wide: false,
-        };
+        pub(super) fn zero(proof: super::proof::AesNi) -> Self {
+            Self {
+                // SAFETY: zero bits are a value of the vector type.
+                rk: [unsafe { core::mem::zeroed() }; 30],
+                wide: false,
+                _proof: proof,
+            }
+        }
 
         /// The round keys of [`Keys::from_key`] for the `N` keys of λ bytes of `keys`, written
         /// into `out` in place, the rounds of the `N` schedules interleaved, so that their chains
@@ -2848,17 +2933,14 @@ mod aesni {
         if lambda != 16 {
             let mut ks = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
             let mut blocks = [(_mm_setzero_si128(), _mm_setzero_si128()); N];
-            for ((k, b), (key, src)) in ks
-                .iter_mut()
-                .zip(blocks.iter_mut())
-                .zip(keys.chunks(lambda).zip(data.chunks(lambda)))
-            {
-                *k = load_wide(key);
-                *b = load_wide(src);
+            // the blocks by index, N of them: chunks of λ bytes would divide by λ (`DIV`)
+            for (i, (k, b)) in ks.iter_mut().zip(blocks.iter_mut()).enumerate() {
+                *k = load_wide(&keys[i * lambda..(i + 1) * lambda]);
+                *b = load_wide(&data[i * lambda..(i + 1) * lambda]);
             }
             rijndael256_each(&mut ks, &mut blocks);
-            for (b, dst) in blocks.iter().zip(data.chunks_mut(lambda)) {
-                store_wide(dst, *b);
+            for (i, b) in blocks.iter().enumerate() {
+                store_wide(&mut data[i * lambda..(i + 1) * lambda], *b);
             }
         } else {
             let mut ks = [_mm_setzero_si128(); N];
@@ -2879,14 +2961,16 @@ mod aesni {
     }
 
     /// Block `i` of `data` under key `i` of `keys` ([`super::encrypt_each`]): on VAES with AVX2
-    /// where the processor has them ([`vaes::encrypt_each`]), else on AES-NI.
+    /// where the processor has them ([`vaes::encrypt_each`], [`crate::x86::proof::Vaes`]), else on
+    /// AES-NI.
     ///
     /// # Safety
     /// The processor has AES-NI and SSSE3.
     #[target_feature(enable = "aes,ssse3")]
     pub(super) unsafe fn encrypt_each(lambda: usize, keys: &[u8], data: &mut [u8]) {
-        if vaes::available() {
-            // SAFETY: the processor has VAES and AVX2.
+        if let Some(_vaes) = crate::x86::proof::Vaes::detect() {
+            // SAFETY: the processor has VAES and AVX2 (`_vaes` is the proof) and AES-NI (the
+            // caller).
             return unsafe { vaes::encrypt_each(lambda, keys, data) };
         }
         // SAFETY: the processor has AES-NI and SSSE3 (the caller).
@@ -2914,12 +2998,26 @@ mod aesni {
                 each_group::<{ LANES / 2 }>(lambda, k, d);
             }
         }
-        for (k, d) in keys
-            .remainder()
-            .chunks(lambda)
-            .zip(data_chunks.into_remainder().chunks_mut(lambda))
-        {
-            each_group::<1>(lambda, k, d);
+        // the last keys in flight together too (fewer than a group: at most 7 AES-128 or 3
+        // Rijndael-256 keys), as the top levels of the low-memory mode's pieces of the big tree
+        // come (1, 2 and 4 nodes)
+        let (k, d) = (keys.remainder(), data_chunks.into_remainder());
+        // the count of the last keys by constant divisors (shifts and a multiplication), not a
+        // division by λ
+        let count = match lambda {
+            16 => k.len() / 16,
+            24 => k.len() / 24,
+            _ => k.len() / 32,
+        };
+        match count {
+            0 => {}
+            1 => each_group::<1>(lambda, k, d),
+            2 => each_group::<2>(lambda, k, d),
+            3 => each_group::<3>(lambda, k, d),
+            4 => each_group::<4>(lambda, k, d),
+            5 => each_group::<5>(lambda, k, d),
+            6 => each_group::<6>(lambda, k, d),
+            _ => each_group::<7>(lambda, k, d),
         }
     }
 
@@ -2934,8 +3032,11 @@ mod aesni {
             assert_eq!(s.len(), dst.len());
         }
         let rk = &keys.rk;
-        if dst.len() >= 4 * lambda && vaes::available() {
-            // SAFETY: the processor has VAES and AVX2.
+        if dst.len() >= 4 * lambda
+            && let Some(_vaes) = crate::x86::proof::Vaes::detect()
+        {
+            // SAFETY: the processor has VAES and AVX2 (`_vaes` is the proof) and AES-NI (the keys
+            // hold the proof).
             unsafe { vaes::encrypt(rk, keys.wide, lambda, src, dst) };
             return;
         }
@@ -3031,12 +3132,6 @@ mod aesni {
         use super::load;
         use crate::x86::v256;
 
-        /// Whether the processor has VAES and AVX2 (detected at run time with the feature `std`).
-        #[inline]
-        pub(super) fn available() -> bool {
-            has_x86_feature!("vaes") && has_x86_feature!("avx2")
-        }
-
         /// Registers in flight.
         const LANES: usize = 8;
 
@@ -3078,8 +3173,10 @@ mod aesni {
                 return;
             }
             let mut start = 0;
-            if dst.len() >= 64 * LANES && crate::x86::vaes512() {
-                // SAFETY: the processor has VAES and AVX-512 F.
+            if dst.len() >= 64 * LANES
+                && let Some(_vaes512) = crate::x86::proof::Vaes512::detect()
+            {
+                // SAFETY: the processor has VAES and AVX-512 F: `_vaes512` is the proof.
                 start = unsafe { quads_all(rk, src, dst) };
                 if start == dst.len() {
                     return;
@@ -3556,10 +3653,10 @@ mod tests {
                 assert_eq!(out, expected, "λ = {lambda}, {blocks} blocks");
                 // and AES-NI's own loop, which processors with VAES do not run
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-                if Backend::detect() == Backend::AesNi {
+                if let Backend::AesNi(_) = Backend::detect() {
                     let mut out = data.clone();
-                    // SAFETY: `Backend::AesNi` is detected only where the processor has AES-NI
-                    // and SSSE3.
+                    // SAFETY: the processor has AES-NI and SSSE3: the backend holds the proof
+                    // (`proof::AesNi`).
                     unsafe { aesni::encrypt_each_aesni(lambda, &keys, &mut out) };
                     assert_eq!(out, expected, "AES-NI, λ = {lambda}, {blocks} blocks");
                 }

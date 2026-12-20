@@ -18,12 +18,25 @@ use crate::xof::sponge::RC;
 /// The largest rate, SHAKE-128's, in bytes.
 const RATE_MAX: usize = 168;
 
-/// Whether this processor runs the two-way sponge: the SHA-3 instructions, detected at run time
-/// with the feature `std` (in the target otherwise), and not with
-/// `--cfg quadric_mqom_backend="portable"`.
-#[inline]
-pub(crate) fn available() -> bool {
-    !cfg!(quadric_mqom_backend = "portable") && has_aarch64_feature!("sha3")
+/// The proof that the processor has the SHA-3 instructions, made only by its check here (the
+/// private field keeps every other module from building one, this file's included): the sponges
+/// hold one, and the calls of the code compiled for those instructions rest on one, not on how
+/// they were chosen. The crate's only check of them at run time, the tests aside. Zero-sized.
+pub(crate) mod proof {
+    /// The SHA-3 instructions of AArch64, detected.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Sha3(());
+
+    impl Sha3 {
+        /// The proof, where the processor has the SHA-3 instructions (detected at run time with
+        /// the feature `std`, in the target otherwise), never with
+        /// `--cfg quadric_mqom_backend="portable"`: the processor runs the two-way sponge.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (!cfg!(quadric_mqom_backend = "portable") && has_aarch64_feature!("sha3"))
+                .then_some(Self(()))
+        }
+    }
 }
 
 /// The first `outs[i].len()` bytes of SHAKE-128 (`lambda` = 16) or SHAKE-256 of `msgs[i]`, for two
@@ -32,12 +45,14 @@ pub(crate) fn available() -> bool {
 /// # Panics
 /// If the processor lacks the SHA-3 instructions or the lengths differ.
 pub(crate) fn shake_x2(lambda: usize, msgs: [&[u8]; 2], outs: [&mut [u8]; 2]) {
-    assert!(available(), "the SHA-3 instructions");
+    let Some(_proof) = proof::Sha3::detect() else {
+        panic!("the SHA-3 instructions");
+    };
     let rate = if lambda == 16 { 168 } else { 136 };
     let len = msgs[0].len();
     assert_eq!(msgs[1].len(), len, "messages of one length");
     assert_eq!(outs[0].len(), outs[1].len(), "outputs of one length");
-    // SAFETY: the processor has the SHA-3 instructions, checked above.
+    // SAFETY: the processor has the SHA-3 instructions: `_proof` is the proof.
     unsafe { sponge(rate, msgs, outs) }
 }
 
@@ -99,13 +114,15 @@ unsafe fn sponge(rate: usize, msgs: [&[u8]; 2], mut outs: [&mut [u8]; 2]) {
 /// Two SHAKE calls absorbed and then squeezed in lockstep, the same number of bytes into or out
 /// of each at every step, as the module `keccak4`'s `Sponge4`: the low-memory mode's commitments
 /// `com1[e]` and matrices Γ. Bytes that do not fill a block go straight into the state, so that the
-/// state is the sponge's only memory. Public data only (not wiped).
+/// state is the sponge's only memory. It holds the proof of the SHA-3 instructions, on which the
+/// calls of their code rest. Public data only (not wiped).
 #[cfg(quadric_mqom_memory = "low")]
 pub(crate) struct Sponge2 {
     a: [uint64x2_t; 25],
     rate: usize,
     /// The bytes of the current block absorbed (absorbing) or read (squeezing).
     pos: usize,
+    _proof: proof::Sha3,
 }
 
 #[cfg(quadric_mqom_memory = "low")]
@@ -115,12 +132,15 @@ impl Sponge2 {
     /// # Panics
     /// If the processor lacks the SHA-3 instructions.
     pub(crate) fn new(lambda: usize) -> Self {
-        assert!(available(), "the SHA-3 instructions");
+        let Some(proof) = proof::Sha3::detect() else {
+            panic!("the SHA-3 instructions");
+        };
         Self {
             // SAFETY: the target enables NEON (the module's cfg).
             a: [unsafe { vdupq_n_u64(0) }; 25],
             rate: if lambda == 16 { 168 } else { 136 },
             pos: 0,
+            _proof: proof,
         }
     }
 
@@ -132,6 +152,55 @@ impl Sponge2 {
         &mut bytes[16 * (at / 8) + 8 * k + at % 8]
     }
 
+    /// Lane `lane` of call `k` as a word: the state as 50 words, the lanes of the two calls side
+    /// by side (little endian, the module's cfg).
+    fn word(&mut self, k: usize, lane: usize) -> &mut u64 {
+        // SAFETY: the state is 400 initialized bytes of plain data, 16-byte aligned.
+        let words: &mut [u64; 50] = unsafe { &mut *self.a.as_mut_ptr().cast::<[u64; 50]>() };
+        &mut words[2 * lane + k]
+    }
+
+    /// The bytes before the first whole lane, and the whole lanes, of `take` bytes of the rate from
+    /// byte `self.pos` on (within one block).
+    fn split(&self, take: usize) -> (usize, usize) {
+        let head = ((8 - self.pos % 8) % 8).min(take);
+        (head, (take - head) / 8)
+    }
+
+    /// XORs `part` into the rate of call `k` from byte `self.pos` on, within one block: the bytes
+    /// up to the first whole lane one at a time, then a word a lane, then the last bytes.
+    fn xor_part(&mut self, k: usize, part: &[u8]) {
+        let pos = self.pos;
+        let (head, lanes) = self.split(part.len());
+        for (i, &b) in part[..head].iter().enumerate() {
+            *self.byte(k, pos + i) ^= b;
+        }
+        let words = part[head..head + 8 * lanes].as_chunks::<8>().0;
+        for (l, w) in words.iter().enumerate() {
+            *self.word(k, (pos + head) / 8 + l) ^= u64::from_le_bytes(*w);
+        }
+        for (i, &b) in part.iter().enumerate().skip(head + 8 * lanes) {
+            *self.byte(k, pos + i) ^= b;
+        }
+    }
+
+    /// The bytes of the rate of call `k` from byte `self.pos` on into `out`, within one block, as
+    /// [`Sponge2::xor_part`] reads them.
+    fn copy_part(&mut self, k: usize, out: &mut [u8]) {
+        let pos = self.pos;
+        let (head, lanes) = self.split(out.len());
+        for (i, o) in out[..head].iter_mut().enumerate() {
+            *o = *self.byte(k, pos + i);
+        }
+        let words = out[head..head + 8 * lanes].as_chunks_mut::<8>().0;
+        for (l, o) in words.iter_mut().enumerate() {
+            *o = self.word(k, (pos + head) / 8 + l).to_le_bytes();
+        }
+        for (i, o) in out.iter_mut().enumerate().skip(head + 8 * lanes) {
+            *o = *self.byte(k, pos + i);
+        }
+    }
+
     /// Absorbs `parts[i]` into call `i`, two parts of one length.
     pub(crate) fn update(&mut self, parts: [&[u8]; 2]) {
         let len = parts[0].len();
@@ -141,21 +210,19 @@ impl Sponge2 {
         while off < len {
             if self.pos == 0 && len - off >= rate {
                 // a whole block straight from the parts, a word of both calls at a time
-                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                // SAFETY: the processor has the SHA-3 instructions: the sponge holds the proof.
                 unsafe { absorb(&mut self.a, rate, &parts, off) };
                 off += rate;
                 continue;
             }
             let take = (rate - self.pos).min(len - off);
             for (k, part) in parts.iter().enumerate() {
-                for (i, &b) in part[off..off + take].iter().enumerate() {
-                    *self.byte(k, self.pos + i) ^= b;
-                }
+                self.xor_part(k, &part[off..off + take]);
             }
             self.pos += take;
             off += take;
             if self.pos == rate {
-                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                // SAFETY: the processor has the SHA-3 instructions: the sponge holds the proof.
                 unsafe { permute(&mut self.a) };
                 self.pos = 0;
             }
@@ -170,7 +237,7 @@ impl Sponge2 {
             *self.byte(k, pos) ^= 0x1f;
             *self.byte(k, rate - 1) ^= 0x80;
         }
-        // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+        // SAFETY: the processor has the SHA-3 instructions: the sponge holds the proof.
         unsafe { permute(&mut self.a) };
         self.pos = 0;
     }
@@ -183,15 +250,13 @@ impl Sponge2 {
         let mut done = 0;
         while done < len {
             if self.pos == rate {
-                // SAFETY: the processor has the SHA-3 instructions (`Self::new`).
+                // SAFETY: the processor has the SHA-3 instructions: the sponge holds the proof.
                 unsafe { permute(&mut self.a) };
                 self.pos = 0;
             }
             let take = (rate - self.pos).min(len - done);
             for (k, out) in outs.iter_mut().enumerate() {
-                for (i, o) in out[done..done + take].iter_mut().enumerate() {
-                    *o = *self.byte(k, self.pos + i);
-                }
+                self.copy_part(k, &mut out[done..done + take]);
             }
             self.pos += take;
             done += take;
@@ -341,9 +406,9 @@ mod tests {
     /// states of a walk.
     #[test]
     fn permute1_is_keccak_f1600() {
-        if !available() {
+        let Some(_proof) = proof::Sha3::detect() else {
             return;
-        }
+        };
         let mut x = 0x6b65_6363_616bu64;
         for _ in 0..64 {
             let a: [u64; 25] = core::array::from_fn(|_| {
@@ -353,7 +418,7 @@ mod tests {
                 x
             });
             let (mut ours, mut want) = (a, a);
-            // SAFETY: the processor has the SHA-3 instructions (`available`).
+            // SAFETY: the processor has the SHA-3 instructions: `_proof` is the proof.
             unsafe { permute1(&mut ours) };
             crate::xof::sponge::keccak_f1600(&mut want);
             assert_eq!(ours, want);
@@ -364,7 +429,7 @@ mod tests {
     /// boundaries and outputs of 2λ bytes, then outputs around the rates.
     #[test]
     fn two_way_sponge_is_shake() {
-        if !available() {
+        if proof::Sha3::detect().is_none() {
             return;
         }
         let mut state = 0x6b65_6363_616bu64;

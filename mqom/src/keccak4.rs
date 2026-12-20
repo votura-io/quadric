@@ -3,9 +3,9 @@
 //! `com1[e]` of four repetitions together (`Hash_7`, whose inputs have one length), as the
 //! package's `BLC_Hash_com1_batch` does. The low-memory mode also runs two states on 128-bit
 //! registers (SSE2), the same permutation. Where the processor has AVX-512 F and VL
-//! ([`crate::x86::avx512vl`]), the permutation takes θ's parities and χ by `VPTERNLOGQ` (three
-//! inputs an instruction) and the rotations by `VPROLQ`, on the same registers, about half the
-//! instructions of a round, and the state stays in the 32 vector registers. No branch and no
+//! ([`crate::x86::proof::Avx512vl`]), the permutation takes θ's parities and χ by `VPTERNLOGQ`
+//! (three inputs an instruction) and the rotations by `VPROLQ`, on the same registers, about half
+//! the instructions of a round, and the state stays in the 32 vector registers. No branch and no
 //! address depends on the data.
 
 #[cfg(quadric_mqom_memory = "low")]
@@ -29,20 +29,15 @@ pub(crate) use crate::xof::sponge::RC;
 /// The largest rate, SHAKE-128's, in bytes.
 const RATE_MAX: usize = 168;
 
-/// Whether this processor runs the four-way sponge: AVX2, detected at run time with the feature
-/// `std`, and not with `--cfg quadric_mqom_backend="portable"`.
-#[inline]
-pub(crate) fn available() -> bool {
-    !cfg!(quadric_mqom_backend = "portable") && has_x86_feature!("avx2")
-}
-
 /// The first `outs[i].len()` bytes of SHAKE-128 (`lambda` = 16) or SHAKE-256 of `msgs[i]`, for
 /// four messages of one length and four outputs of one length.
 ///
 /// # Panics
 /// If the processor lacks AVX2 or the lengths differ.
 pub(crate) fn shake_x4(lambda: usize, msgs: [&[u8]; 4], outs: [&mut [u8]; 4]) {
-    assert!(available(), "AVX2");
+    let Some(_proof) = crate::x86::proof::Avx2::detect() else {
+        panic!("AVX2");
+    };
     let rate = if lambda == 16 { 168 } else { 136 };
     let len = msgs[0].len();
     assert!(
@@ -53,11 +48,11 @@ pub(crate) fn shake_x4(lambda: usize, msgs: [&[u8]; 4], outs: [&mut [u8]; 4]) {
         outs.iter().all(|o| o.len() == outs[0].len()),
         "outputs of one length"
     );
-    if crate::x86::avx512vl() {
-        // SAFETY: the processor has AVX2, AVX-512 F and VL, checked above.
+    if let Some(_vl) = crate::x86::proof::Avx512vl::detect() {
+        // SAFETY: the processor has AVX2, AVX-512 F and VL: `_vl` is the proof.
         unsafe { sponge::<true>(rate, msgs, outs) }
     } else {
-        // SAFETY: the processor has AVX2, checked above.
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         unsafe { sponge::<false>(rate, msgs, outs) }
     }
 }
@@ -140,12 +135,13 @@ unsafe fn sponge<const VL: bool>(rate: usize, msgs: [&[u8]; 4], mut outs: [&mut 
 
 /// A sponge of `$calls` SHAKE calls absorbed and then squeezed in lockstep on registers of type
 /// `$v`, each holding one lane of every call, compiled for `$feature` (`$permute`, `$absorb`,
-/// `$zero` and `$word` of the same registers).
+/// `$zero` and `$word` of the same registers). The sponge holds the proof of `$what` that
+/// `$detect` makes (`$proof`), on which the calls of that code rest.
 #[cfg(quadric_mqom_memory = "low")]
 macro_rules! lockstep_sponge {
     (
         $(#[$doc:meta])*
-        $name:ident, $calls:literal, $v:ty, $feature:tt, $what:literal, $check:expr,
+        $name:ident, $calls:literal, $v:ty, $feature:tt, $what:literal, $proof:ty, $detect:expr,
         $permute:ident, $absorb:ident, $zero:ident, $setzero:ident, $word:ident
     ) => {
         $(#[$doc])*
@@ -154,18 +150,22 @@ macro_rules! lockstep_sponge {
             rate: usize,
             /// The bytes of the current block absorbed (absorbing) or read (squeezing).
             pos: usize,
+            _proof: $proof,
         }
 
         impl $name {
             #[doc = concat!("Empty calls of SHAKE-128 (`lambda` = 16) or SHAKE-256.\n\n",
                 "# Panics\nIf the processor lacks ", $what, ".")]
             pub(crate) fn new(lambda: usize) -> Self {
-                assert!($check, $what);
+                let Some(proof) = $detect else {
+                    panic!($what);
+                };
                 Self {
-                    // SAFETY: the processor has the instructions, checked above.
+                    // SAFETY: the processor has the instructions: `proof` is the proof.
                     a: unsafe { $zero() },
                     rate: if lambda == 16 { 168 } else { 136 },
                     pos: 0,
+                    _proof: proof,
                 }
             }
 
@@ -182,6 +182,64 @@ macro_rules! lockstep_sponge {
                 &mut bytes[8 * $calls * (at / 8) + 8 * k + at % 8]
             }
 
+            /// Lane `lane` of call `k` as a word: the state as words, the lanes of the calls side
+            /// by side.
+            fn word(&mut self, k: usize, lane: usize) -> &mut u64 {
+                // SAFETY: the state is initialized words of plain data, 25 registers, aligned
+                // for its registers and so for words.
+                let words = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.a.as_mut_ptr().cast::<u64>(),
+                        core::mem::size_of::<[$v; 25]>() / 8,
+                    )
+                };
+                &mut words[$calls * lane + k]
+            }
+
+            /// The bytes before the first whole lane, and the whole lanes, of `take` bytes of
+            /// the rate from byte `self.pos` on (within one block).
+            fn split(&self, take: usize) -> (usize, usize) {
+                let head = ((8 - self.pos % 8) % 8).min(take);
+                (head, (take - head) / 8)
+            }
+
+            /// XORs `part` into the rate of call `k` from byte `self.pos` on, within one block:
+            /// the bytes up to the first whole lane one at a time, then a word a lane through a
+            /// general register ([`crate::barrier::opaque`], so that LLVM keeps the words in
+            /// `MOV` and `XOR`), then the last bytes.
+            fn xor_part(&mut self, k: usize, part: &[u8]) {
+                let pos = self.pos;
+                let (head, lanes) = self.split(part.len());
+                for (i, &b) in part[..head].iter().enumerate() {
+                    *self.byte(k, pos + i) ^= b;
+                }
+                let words = part[head..head + 8 * lanes].as_chunks::<8>().0;
+                for (l, w) in words.iter().enumerate() {
+                    let w = crate::barrier::opaque(u64::from_le_bytes(*w));
+                    *self.word(k, (pos + head) / 8 + l) ^= w;
+                }
+                for (i, &b) in part.iter().enumerate().skip(head + 8 * lanes) {
+                    *self.byte(k, pos + i) ^= b;
+                }
+            }
+
+            /// The bytes of the rate of call `k` from byte `self.pos` on into `out`, within one
+            /// block, as `xor_part` reads them.
+            fn copy_part(&mut self, k: usize, out: &mut [u8]) {
+                let pos = self.pos;
+                let (head, lanes) = self.split(out.len());
+                for (i, o) in out[..head].iter_mut().enumerate() {
+                    *o = *self.byte(k, pos + i);
+                }
+                let words = out[head..head + 8 * lanes].as_chunks_mut::<8>().0;
+                for (l, o) in words.iter_mut().enumerate() {
+                    *o = crate::barrier::opaque(*self.word(k, (pos + head) / 8 + l)).to_le_bytes();
+                }
+                for (i, o) in out.iter_mut().enumerate().skip(head + 8 * lanes) {
+                    *o = *self.byte(k, pos + i);
+                }
+            }
+
             /// Absorbs `parts[i]` into call `i`, parts of one length.
             pub(crate) fn update(&mut self, parts: [&[u8]; $calls]) {
                 let len = parts[0].len();
@@ -191,21 +249,19 @@ macro_rules! lockstep_sponge {
                 while off < len {
                     if self.pos == 0 && len - off >= rate {
                         // a whole block straight from the parts, a word of each call at a time
-                        // SAFETY: the processor has the instructions (`Self::new`).
+                        // SAFETY: the processor has the instructions: the sponge holds the proof.
                         unsafe { $absorb(&mut self.a, rate, &parts, off) };
                         off += rate;
                         continue;
                     }
                     let take = (rate - self.pos).min(len - off);
                     for (k, part) in parts.iter().enumerate() {
-                        for (i, &b) in part[off..off + take].iter().enumerate() {
-                            *self.byte(k, self.pos + i) ^= b;
-                        }
+                        self.xor_part(k, &part[off..off + take]);
                     }
                     self.pos += take;
                     off += take;
                     if self.pos == rate {
-                        // SAFETY: the processor has the instructions (`Self::new`).
+                        // SAFETY: the processor has the instructions: the sponge holds the proof.
                         unsafe { $permute(&mut self.a) };
                         self.pos = 0;
                     }
@@ -220,7 +276,7 @@ macro_rules! lockstep_sponge {
                     *self.byte(k, pos) ^= 0x1f;
                     *self.byte(k, rate - 1) ^= 0x80;
                 }
-                // SAFETY: the processor has the instructions (`Self::new`).
+                // SAFETY: the processor has the instructions: the sponge holds the proof.
                 unsafe { $permute(&mut self.a) };
                 self.pos = 0;
             }
@@ -233,15 +289,13 @@ macro_rules! lockstep_sponge {
                 let mut done = 0;
                 while done < len {
                     if self.pos == rate {
-                        // SAFETY: the processor has the instructions (`Self::new`).
+                        // SAFETY: the processor has the instructions: the sponge holds the proof.
                         unsafe { $permute(&mut self.a) };
                         self.pos = 0;
                     }
                     let take = (rate - self.pos).min(len - done);
                     for (k, out) in outs.iter_mut().enumerate() {
-                        for (i, o) in out[done..done + take].iter_mut().enumerate() {
-                            *o = *self.byte(k, self.pos + i);
-                        }
+                        self.copy_part(k, &mut out[done..done + take]);
                     }
                     self.pos += take;
                     done += take;
@@ -274,16 +328,16 @@ macro_rules! lockstep_sponge {
     };
 }
 
-/// [`permute_vl`] where the processor has AVX-512 F and VL ([`crate::x86::avx512vl`]), else
-/// [`permute`]: the permutation of [`Sponge4`].
+/// [`permute_vl`] where the processor has AVX-512 F and VL ([`crate::x86::proof::Avx512vl`]),
+/// else [`permute`]: the permutation of [`Sponge4`].
 ///
 /// # Safety
 /// The processor has AVX2.
 #[cfg(quadric_mqom_memory = "low")]
 #[inline]
 unsafe fn permute4_any(a: &mut [__m256i; 25]) {
-    if crate::x86::avx512vl() {
-        // SAFETY: the processor has AVX-512 F and VL.
+    if let Some(_vl) = crate::x86::proof::Avx512vl::detect() {
+        // SAFETY: the processor has AVX-512 F and VL: `_vl` is the proof.
         unsafe { permute_vl(a) }
     } else {
         // SAFETY: the processor has AVX2 (the caller).
@@ -299,8 +353,8 @@ unsafe fn permute4_any(a: &mut [__m256i; 25]) {
 #[cfg(quadric_mqom_memory = "low")]
 #[inline]
 unsafe fn permute2_any(a: &mut [__m128i; 25]) {
-    if crate::x86::avx512vl() {
-        // SAFETY: the processor has AVX-512 F and VL.
+    if let Some(_vl) = crate::x86::proof::Avx512vl::detect() {
+        // SAFETY: the processor has AVX-512 F and VL: `_vl` is the proof.
         unsafe { permute2_vl(a) }
     } else {
         // SAFETY: the target enables SSE2 (the cfg of this module).
@@ -319,7 +373,8 @@ lockstep_sponge!(
     __m256i,
     "avx2",
     "AVX2",
-    available(),
+    crate::x86::proof::Avx2,
+    crate::x86::proof::Avx2::detect(),
     permute4_any,
     absorb,
     zero_state,
@@ -340,7 +395,8 @@ lockstep_sponge!(
     __m128i,
     "sse2",
     "AVX2",
-    available(),
+    crate::x86::proof::Avx2,
+    crate::x86::proof::Avx2::detect(),
     permute2_any,
     absorb2,
     zero_state2,
@@ -687,9 +743,9 @@ mod tests {
     /// the processor has AVX-512 F and VL ([`shake_x4`] then runs only the first).
     #[test]
     fn avx512_permutations_match() {
-        if !available() || !crate::x86::avx512vl() {
+        let Some(_vl) = crate::x86::proof::Avx512vl::detect() else {
             return;
-        }
+        };
         let mut state = 0x7065_726d_7574u64;
         let mut next = move || {
             state ^= state << 13;
@@ -702,7 +758,7 @@ mod tests {
                 _mm256_set_epi64x(next(), next(), next(), next())
             });
             let mut b = a;
-            // SAFETY: the processor has AVX2, AVX-512 F and VL, checked above.
+            // SAFETY: the processor has AVX2, AVX-512 F and VL: `_vl` is the proof.
             unsafe {
                 permute(&mut a);
                 permute_vl(&mut b);
@@ -720,7 +776,7 @@ mod tests {
                 let mut a: [__m128i; 25] =
                     core::array::from_fn(|_| unsafe { _mm_set_epi64x(next(), next()) });
                 let mut b = a;
-                // SAFETY: SSE2, and the processor has AVX-512 F and VL, checked above.
+                // SAFETY: SSE2, and the processor has AVX-512 F and VL: `_vl` is the proof.
                 unsafe {
                     permute2(&mut a);
                     permute2_vl(&mut b);
@@ -741,7 +797,7 @@ mod tests {
     /// boundaries and outputs of 2λ bytes, then outputs around the rates.
     #[test]
     fn four_way_sponge_is_shake() {
-        if !available() {
+        if crate::x86::proof::Avx2::detect().is_none() {
             return;
         }
         let mut state = 0x6b65_6363_616bu64;

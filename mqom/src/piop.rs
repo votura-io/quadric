@@ -316,7 +316,7 @@ mod avx2 {
     lane_kernels!(Dot, #[target_feature(enable = "avx2")]);
 }
 
-/// The kernels with GFNI ([`crate::field::avx2::DotGfni`]), after [`crate::x86::gfni`].
+/// The kernels with GFNI ([`crate::field::avx2::DotGfni`]), after [`crate::x86::proof::Gfni`].
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod gfni {
     use super::*;
@@ -338,13 +338,13 @@ fn lane_z<const W: usize>(
     tau: usize,
 ) -> (Lanes, Lanes) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau) };
     }
     portable::lane_z::<W>(ext, t0, x0, lifted, t1, n, m_hat, tau)
@@ -361,13 +361,13 @@ fn lane_batch<const W: usize>(
     tau: usize,
 ) -> Lanes {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_batch::<W>(ext, g, z, eta, m_hat, tau) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_batch::<W>(ext, g, z, eta, m_hat, tau) };
     }
     portable::lane_batch::<W>(ext, g, z, eta, m_hat, tau)
@@ -424,13 +424,13 @@ fn lane_vz<const W: usize>(
     tau: usize,
 ) -> Lanes {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_vz::<W>(ext, t, vx, b, y, r, r2, n, m_hat, tau) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_vz::<W>(ext, t, vx, b, y, r, r2, n, m_hat, tau) };
     }
     portable::lane_vz::<W>(ext, t, vx, b, y, r, r2, n, m_hat, tau)
@@ -566,13 +566,13 @@ fn lane_z_row<const W: usize>(
     v: usize,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v) };
     }
     portable::lane_z_row::<W>(ext, acc, x0, lifted, t1, z0, z1, v)
@@ -593,13 +593,13 @@ fn lane_vz_row<const W: usize>(
     v: usize,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v) };
     }
     portable::lane_vz_row::<W>(ext, acc, vx, b, y, r, r2, out, v)
@@ -616,13 +616,13 @@ fn lane_row<const W: usize>(
     v: usize,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::x86::gfni() {
-        // SAFETY: the processor has AVX2 and GFNI.
+    if let Some(_proof) = crate::x86::proof::Gfni::detect() {
+        // SAFETY: the processor has AVX2 and GFNI: `_proof` is the proof.
         return unsafe { gfni::lane_row::<W>(ext, g, z, m_hat, out, v) };
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if crate::field::avx2::available() {
-        // SAFETY: the processor has AVX2.
+    if let Some(_proof) = crate::x86::proof::Avx2::detect() {
+        // SAFETY: the processor has AVX2: `_proof` is the proof.
         return unsafe { avx2::lane_row::<W>(ext, g, z, m_hat, out, v) };
     }
     portable::lane_row::<W>(ext, g, z, m_hat, out, v)

@@ -588,7 +588,8 @@ impl<const W: usize> LaneDot<W> {
 /// bit `k` of one factor, moved to the top of each byte by a shift of the 64-bit lanes, selecting
 /// `ξ^k` times the other (`VPBLENDVB`), reduced as it goes. No branch, no table, and no address
 /// depends on the lanes. The words of a vector load with loads of their exact size. Its functions
-/// compile for AVX2, so they run in code compiled for AVX2, after [`avx2::available`].
+/// compile for AVX2, so they run in code compiled for AVX2, which a proof of AVX2 reaches
+/// ([`crate::x86::proof::Avx2`]).
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) mod avx2 {
     use core::arch::x86_64::{
@@ -597,13 +598,6 @@ pub(crate) mod avx2 {
         _mm256_setzero_si256, _mm256_slli_epi64, _mm256_storeu_si256, _mm256_xor_si256,
         _mm256_zextsi128_si256,
     };
-
-    /// Whether the processor runs the AVX2 products: AVX2, detected at run time with the feature
-    /// `std`, and not with `--cfg quadric_mqom_backend="portable"`.
-    #[inline]
-    pub(crate) fn available() -> bool {
-        !cfg!(quadric_mqom_backend = "portable") && has_x86_feature!("avx2")
-    }
 
     /// `a·ξ`, byte by byte.
     #[target_feature(enable = "avx2")]
@@ -828,7 +822,7 @@ pub(crate) mod avx2 {
 
     dot!(
         /// [`Dot`] with GFNI: each product of GF(256) one `VGF2P8MULB` ([`mul_gfni`]). Its
-        /// functions run after [`crate::x86::gfni`].
+        /// functions run where code holds the proof of GFNI ([`crate::x86::proof::Gfni`]).
         DotGfni,
         "avx2,gfni",
         mul_gfni,
@@ -1218,10 +1212,11 @@ mod tests {
     }
 
     /// The lane sums of `$dot` (compiled for `$feature`) against the scalar products, over GF(256)
-    /// and GF(2¹⁶), for one to six words and sums of up to 130 terms (where `$available`).
+    /// and GF(2¹⁶), for one to six words and sums of up to 130 terms (where `$detect` gives the
+    /// proof of `$feature`).
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     macro_rules! lane_sums_test {
-        ($test:ident, $dot:ident, $feature:tt, $available:expr) => {
+        ($test:ident, $dot:ident, $feature:tt, $detect:expr) => {
             #[test]
             fn $test() {
                 #[target_feature(enable = $feature)]
@@ -1289,10 +1284,10 @@ mod tests {
                         }
                     }
                 }
-                if !$available {
+                let Some(_proof) = $detect else {
                     return;
-                }
-                // SAFETY: the processor has the instructions, checked above.
+                };
+                // SAFETY: the processor has the instructions: `_proof` is the proof.
                 unsafe {
                     check::<1>(1);
                     check::<2>(2);
@@ -1310,7 +1305,7 @@ mod tests {
         avx2_lane_sums_are_sums_of_products,
         Dot,
         "avx2",
-        avx2::available()
+        crate::x86::proof::Avx2::detect()
     );
 
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1318,7 +1313,7 @@ mod tests {
         gfni_lane_sums_are_sums_of_products,
         DotGfni,
         "avx2,gfni",
-        crate::x86::gfni()
+        crate::x86::proof::Gfni::detect()
     );
 
     #[test]

@@ -3,6 +3,199 @@
 All notable changes to this crate are listed here. The crate follows [semantic
 versioning](https://semver.org). Before 1.0, a minor version may break the API.
 
+## [Unreleased]
+
+### Changed
+
+- The low-memory mode signs and verifies faster, the most for `ot`, whose big tree it walks a piece
+  of 32 leaves at a time through a window that regroups the leaves by repetition. A profile of
+  0.2.0's signing of L1-gf2-shorter-ot on the Apple M4 (`sample`, 4,313 µs a signature in the mode
+  against 3,265 by default, 2026-12-19) put the difference in copies of a length known only at run
+  time (365 µs: the window, the keys of the leaves' ciphers, the pieces and the path of the walk),
+  in the bytes that the sponges in lockstep absorbed outside whole blocks one at a time (187), in
+  the keys that `encrypt_each` took one at a time where they did not fill a group (167) and in the
+  window's loop (146). The window now writes each leaf where its repetition's group takes it and
+  hands the group on where it lies, without the buffer of a group that 0.2.0 copied it into (per·λ
+  bytes, 256 to 768), with copies of a size fixed at compile time and counters in place of
+  divisions. The keys of a repetition's leaves go into the caller's array, the salt whole and then
+  the tweak. The left child on the path to a known leaf is one key and one block through
+  `encrypt_each`, where 0.2.0 built and moved a cipher of 512 bytes, and the path, the root and a
+  piece's root move as blocks of a fixed size. `encrypt_each` with the instructions of ARMv8 and
+  AES-NI takes the keys left over after its groups as one smaller group (up to seven), as VAES did
+  already, and the sponges in lockstep (the SHA-3 instructions of AArch64, two and four lanes on
+  AVX2) XOR and copy the bytes outside whole blocks a word of eight bytes at a time. Those two serve
+  the default build too. Calls of both versions alternated in one program, the inputs paired, this
+  version's medians over 0.2.0's (below 1 faster, rustc 1.100.1, 2026-12-19):
+  - the Apple M4 (15:42 to 15:47Z, load average 3.3 to 8.7), two passes of 240, 96 and 64 calls at
+    levels 1, 3 and 5: in the mode `ot` signing 0.816 to 0.970 and verification 0.843 to 0.996, `ct`
+    0.912 to 1.004 and 0.875 to 1.001, the default build 0.982 to 1.021, and 0.2.0 against itself in
+    the mode 0.981 to 1.017
+  - an AMD EPYC Milan with AVX2 (one core of a machine shared with other users, 17:35 to 17:45Z,
+    load average 63 to 64), two passes of 120, 48 and 32 calls: `ot` 0.878 to 0.947 and 0.871 to
+    0.946, `ct` 0.956 to 0.989 and 0.958 to 0.990, the default build 0.969 to 0.998, and 0.2.0
+    against itself 0.989 to 1.033 in the mode and 0.996 to 1.011 by default. The mode's A/A of up to
+    1.03 for signing at level 1, the same in both passes, is the placement of the code: with every
+    function of both sides aligned to 64 bytes it is 0.997 to 1.006, and this version's mode signs
+    in 0.879 to 0.954 (`ot`) and 0.953 to 0.988 (`ct`) of 0.2.0's time and verifies in 0.874 to
+    0.950 and 0.949 to 0.989 (a control run, 19:40 to 19:50Z)
+  - the same with the portable cfg (the bitsliced cipher and the words of 64 bits), two passes of
+    60, 24 and 16 calls: `ot` 0.978 to 1.006 and 0.977 to 1.007, `ct` 0.979 to 1.010 and 0.980 to
+    1.009, the default build 0.994 to 1.007, and 0.2.0 against itself in the mode 0.998 to 1.009.
+    The helpers of the bitsliced cipher's SSE2 code (`rijndael::sse2`: the loads, stores and
+    permutations of bits that `encrypt_states` calls) are inlined always (`#[inline(always)]`, their
+    intrinsics in `unsafe` blocks under the module's cfg), where 0.2.0 marks them
+    `#[target_feature(enable = "sse2")]` and `#[inline]`: with that module as 0.2.0 has it, a tree
+    of this version compiled `encrypt_states` to 2,504 instructions against 0.2.0's 2,465 (39 more
+    `MOVAPS` of spills, its frame 16 bytes larger), as the release profile's 16 codegen units split
+    the crate otherwise, and Cachegrind counted 1.02 % more instructions for the signing of
+    L3-gf2-shorter-ct and 0.49 % for key generation at level 3. Now `encrypt_states` is 2,465
+    instructions, as 0.2.0's, and Cachegrind counts 0.0002 % more instructions than for 0.2.0 for
+    the signing of L3-gf2-shorter-ct and 0.004 % for L1-gf16-fast-ct, and 1.2 to 2.5 % fewer for key
+    generation (2026-12-19)
+  - the same running 32-bit code (`i686-unknown-linux-gnu`, where the cipher is the bitsliced one),
+    two passes of 60, 24 and 16 calls: `ot` 0.993 to 1.002 and 0.994 to 1.002, `ct` 0.999 to 1.002
+    and 0.998 to 1.002, the default build 0.994 to 1.005, and 0.2.0 against itself in the mode 0.995
+    to 1.001
+  - an AMD EPYC 9B14 (Zen 4) with GFNI and 512-bit VAES (a c3d-standard-8 of Google Cloud, 17:10 to
+    17:20Z, load average 1.0 to 3.9), two passes of 120, 48 and 32 calls: `ot` 0.828 to 0.935 and
+    0.830 to 0.933, `ct` 0.920 to 0.984 and 0.926 to 0.982, the default build 0.986 to 1.006, and
+    0.2.0 against itself 0.991 to 1.016 in the mode and 0.997 to 1.027 by default
+
+  Over the default build's time (the mean of the passes' ratios of the medians), the mode's `ot` now
+  signs in 1.07 to 1.18 times it on the M4 (0.2.0 in the same run: 1.13 to 1.34) and verifies in
+  1.04 to 1.22 (1.12 to 1.28), where `ct` signs in 1.07 to 1.18 (1.09 to 1.25) and verifies in 1.05
+  to 1.18 (1.08 to 1.25), on the EPYC Milan with AVX2 `ot` 1.27 to 1.56 (1.33 to 1.75), `ct` 1.24 to
+  1.62 (1.26 to 1.67), with the portable cfg `ot` 1.12 to 1.27 (1.12 to 1.27), `ct` 1.06 to 1.13
+  (1.06 to 1.15), on i686 `ot` 1.12 to 1.27 (1.12 to 1.27), `ct` 1.06 to 1.12 (1.06 to 1.12), and on
+  the EPYC 9B14 `ot` 1.28 to 1.56 (1.37 to 1.87), `ct` 1.27 to 1.64 (1.29 to 1.77). The heap of
+  signing, pre-signatures and verification of `ot` falls by 256 to 768 bytes where the window holds
+  the peak (all but L1-gf2-shorter-ot and the signing of L1-gf16-short-ot), the other calls take
+  0.2.0's heap byte for byte, and the stack of `ot` is 192 bytes shallower for signing and
+  pre-signatures and 272 for verification, that of `ct` 16 deeper and 16 shallower (the M4,
+  side-channel-toolkit's `stack_depth`). The schedules of Rijndael-256 that L5-gf16-fast-ot makes
+  for each window (93 to 118 µs of its signature on the M4) would take a larger window, and more
+  heap: they stay. The default build took 1.007 to 1.020 of 0.2.0's time at levels 3 and 5 on the
+  M4, and 0.993 to 1.009 with every function of both sides aligned to 64 bytes
+  (`-C llvm-args=-align-all-functions=6`, 0.2.0 against itself 0.990 to 1.006): the placement of the
+  code. The signatures are the same bytes: the known answers pass in both modes.
+- Every check of a feature of the processor at run time now makes a proof, a zero-sized value whose
+  field is private to the module of the check, so that only a positive check makes one, and every
+  call of code compiled for such a feature (`#[target_feature]`) rests on one:
+  `rijndael::proof::Armv8` and `AesNi` (the AES instructions), `keccak2::proof::Sha3` (the SHA-3
+  instructions of AArch64), and on x86-64 `x86::proof::Avx2`, `Gfni`, `Avx512vl`, `Vaes` and
+  `Vaes512`. The variants of `rijndael::Backend` and of the low-memory key generation's `Kernel`
+  hold them, as do the round keys of ARMv8 and AES-NI (`Keys::from_key` takes the proof and is
+  safe), the rows of key generation over GF(2), the sponges in lockstep (`Sponge2`, `Sponge4`) and
+  the equations whose triangles GFNI multiplies row by row, and the code that picks VAES, the
+  permutation of AVX-512 VL, the four-way sponge or the products of the PIOP and of key generation
+  binds one where it picks. 0.2.0 checked by functions that any code of the crate could call
+  (`x86::gfni`, `field::avx2::available` and others), whose answers its variants and flags held:
+  those functions are gone, and only the test that compares the reports of the backends with the
+  standard library's detection checks the features otherwise. The public API is the same. Compiled
+  as the audit's program (fat LTO, both modes, AArch64 macOS and x86-64 Linux, 2026-12-19), the code
+  compiled for the features is the same instructions as without the proofs, and so is every other
+  function but these. A key schedule zeroed before it is filled (`Keys::zero`, which takes the
+  proof, where 0.2.0 had a constant) no longer writes the 15 bytes of padding after `wide`, which
+  changes those stores in `LeafCiphers::new`, in the low-memory mode `CtWalk::new`, and in the
+  signing functions that inline them, and on x86-64 their stack frames and the allocation of their
+  registers (two other forms of the zeroing, `mem::zeroed` whole or a struct update from it, gave
+  the same code or more on x86-64). On x86-64 `Equations::rows` compares the byte of the proof that
+  the equations hold with 1 where it compared a bool with 0, and the low-memory mode's
+  `transposed_products` adjusts the stack once after its five calls of the products with GFNI rather
+  than after each. On AArch64 the equations hold no byte for that choice, which takes one store out
+  of `commit_and_prove` and moves the allocation of its registers.
+- The low-memory mode's key generation reads each equation's stream from its PRG a chunk at a time,
+  wherever rows start and end, where 0.2.0 read groups of whole rows of up to 1 KiB and then `b̂_i`
+  apart: chunks of 1,024 bytes at λ = 16 and 32 and of 960 at λ = 24, whole blocks and whole steps
+  of the cipher's widest code (64 blocks of AES-128, two steps of VAES on 512-bit registers and four
+  on 256-bit ones, and five and four steps of eight blocks of Rijndael-256), so that only the last
+  read of a stream ends within a block or a step. The PRG of an equation (`Prg`) no longer keeps the
+  bytes of a block past a read for the next (two copies of a few bytes a read, calls of `memmove`),
+  and a stream meets one short step of the cipher at most. Flat profiles (`perf`) of the mode's key
+  generation of L1-gf16-fast-ct on an AMD EPYC 9B14 (Zen 4, 2026-12-19) had put the mode's distance
+  to the default build in those tails, on pairs of 256-bit VAES blocks bound by their latency
+  (`vaes::encrypt` 22.5 % of the time, `quads_all` on 512-bit registers 11.8 %), and in those
+  copies: now 7.4 % and 25.7 %. Over GF(16) the planes of a chunk come from the parts of rows that
+  it holds (the four kernels of `KeygenX` take a place in a row and a length), those of `b̂_i`
+  copied in by blocks of 32 bytes, and `xk` and the planes of `b̂` have 32 bytes of zeros past their
+  ends, which the last register of a part that starts within a row reads: those loads no longer need
+  n·kb to be a multiple of 32 bytes, as 0.2.0's did (a panic at run time would have shown it). Over
+  GF(2) a row that a chunk ends within takes the sum of its part on into the next chunk, `b̂_i` is a
+  last row without a mask, the mask of `x_j` comes from the plane of the masks (its byte j·kb), so
+  that the masks are not kept beside it, and the words of 64 bits fold the sum into the element
+  themselves. With GFNI the mode no longer forms the values and the masks of the bits of x (`xs` and
+  `xm`, 5·n bytes), which only the other kernels read. Key generation in the mode takes, over
+  0.2.0's time (calls of both versions alternated in one program, the inputs paired, 2026-12-19):
+  0.832 to 0.935 on an AMD EPYC Milan with AVX2 (two passes of 960, 384 and 256 calls, 0.2.0 against
+  itself 0.996 to 1.005), 0.801 to 0.943 on the EPYC 9B14 with GFNI (two passes of 480, 192 and 128
+  calls, 0.2.0 against itself 0.996 to 1.003), 0.882 to 0.947 there with
+  `--cfg quadric_mqom_backend="avx2"` (one pass, 0.993 to 1.003), 0.912 to 0.976 on the Apple M4
+  (three passes of 240, 96 and 64 calls, 0.2.0 against itself 0.991 to 1.010), 0.923 to 0.983 with
+  the portable cfg and 0.932 to 0.977 on i686 (two passes of 240, 96 and 64 calls, 0.2.0 against
+  itself 0.998 to 1.005 and 0.995 to 1.000). Over the default build's time (the median of the
+  passes' ratios of the medians) it takes on the EPYC Milan with AVX2 0.78 to 0.97 over GF(16) and
+  1.04 to 1.09 over GF(2) (0.2.0 in the same runs 0.89 to 1.07 and 1.12 to 1.31), with GFNI on the
+  EPYC 9B14 1.03 to 1.10 and 0.99 to 1.06 (1.11 to 1.28 and 1.11 to 1.33), there with the avx2 cfg
+  0.77 to 0.96 and 0.99 to 1.11 (0.84 to 1.04 and 1.11 to 1.23), on the M4 0.93 to 0.99 and 0.86 to
+  0.96 (0.99 to 1.08 and 0.95 to 0.99), with the portable cfg 1.03 to 1.06 and 1.02 to 1.04 (1.05 to
+  1.12 and 1.07 to 1.13), and on i686 0.99 to 1.02 and 1.01 to 1.03 (1.02 to 1.07 and 1.06 to 1.10).
+  With 0.2.0's reads an earlier tree of this version had taken 1.07 to 1.32 times the default
+  build's time with GFNI on the EPYC 9B14 and 1.08 to 1.28 over GF(2) with AVX2 on the EPYC Milan
+  (2026-12-19). The default build's key generation took 0.996 to 1.004 of 0.2.0's time on the EPYC
+  Milan (0.2.0 against itself 0.996 to 1.002), where a control run of an earlier tree had found
+  1.004 to 1.040, and 0.996 to 1.005 with every function of both sides aligned to 64 bytes (0.2.0
+  against itself 0.980 to 1.004 and 0.995 to 1.005): the placement of the code. Its heap falls by
+  128 to 288 bytes over GF(2) (1.9 to 2.5 KiB) and by 448 to 768 over GF(16) (13.9 to 17.3 KiB with
+  NEON and AVX2, 14.5 to 18.1 KiB with the words of 64 bits), on the M4 and on x86-64 alike, an
+  equation's `Prg` taking 528 bytes (560 with its carry), and its deepest stack is 128 bytes deeper
+  on x86-64 (6,640 bytes with AVX2, 4,144 with the portable cfg) and 48 shallower on the M4 (5,088),
+  the same for every instance (side-channel-toolkit's `stack_depth`, 2026-12-19). The public keys
+  are the same bytes: the known answers pass in both modes.
+- The audit (`tools/doit`): the calls of `memcpy` from the window, the path to a known leaf and the
+  keys' schedules are gone or fewer, as are the divisions of `rijndael::each_group`, of the window's
+  push and of the counts of `encrypt_each` with AES-NI and ARMv8 (all public lengths). The bitsliced
+  schedules of several ciphers moved out of line (`Cipher::schedule_bitsliced`): inlined into
+  `LeafCiphers::new`, their calls of `memcpy` went through three registers on some paths, where the
+  audit cannot follow the address loaded from the GOT, and counted as calls it could not resolve (11
+  in the x86-64 fat-LTO build). The memory forms of SSE2's `MOVSD`, a move, which the audit pins per
+  build, number 1,198 more over all builds (12,262). Eleven entries of `tools/doit/policy.json` that
+  no build meets any more are gone (22 exceptions, 24 before), among them the unpacks of
+  `blc::walk_leaves` and the `BZHI` and `BEXTR` that 0.2.0's key generation in the low-memory mode
+  met (`mq.rs:accumulate`, `accumulate_avx2` and `barrier::opaque`). The key generation in chunks is
+  written so that the audit finds nothing new: the four planes of `accumulate_avx2` are split off by
+  `split_at` (LLVM had bounded them by a `DIV`), the words of 64 bits fold the element of GF(2)
+  themselves (on i686 for Zen 3 LLVM had packed the two words into a vector register, `VSHUFPS` and
+  `VEXTRACTPS`), and the planes of `b̂` are copied by blocks of 32 bytes (a call of `memcpy` in the
+  fat-LTO build had gone through a register, which the audit cannot resolve). Every pinned count was
+  set by `--bless` and is the same in two directories whose Cargo homes have 19 and 78 characters.
+  The site records of `tools/sites` hold 157 lines of the boards and riscv64 new or with other
+  counts against 0.2.0's (141 new lines, 16 lines without a line number whose counts moved), 150 of
+  them from this version's code and the 7 of keccak 0.2.4 below, each read from its instructions and
+  given its reason, none on a secret (the walk's and the window's structure, the cursor of key
+  generation in its stream, λ, kb, counts, lengths and the ranges of buffers, and masks of x loaded
+  and planes stored at public places).
+- The repository's `Cargo.lock` takes the newest versions of the dependencies, those that a project
+  adding this crate resolves today: keccak 0.2.4 (0.2.2 before), whose permutation the `shake` crate
+  runs for this crate on the boards and riscv64 (x86-64 and AArch64 run the crate's own sponges),
+  block-buffer 0.12.3, hybrid-array 0.4.16, cpufeatures 0.3.2 and rand 0.10.5 among 13 packages.
+  With 0.2.0's code the instruction audits of x86 and AArch64 pass with their records unchanged.
+  keccak 0.2.4 unrolls the rounds of its software permutation, which moves what LLVM inlines on the
+  boards and riscv64: 7 lines of `tools/sites/sites.json` came new or with other counts, each read
+  from its instructions and given its reason, none on a secret (the verifier's evaluations collected
+  in place, whose counts are differences of pointers divided by the 48 bytes of an evaluation, and
+  `Xof::finalize_into`, which reads its output a block of the rate at a time). The records of the
+  final tree hold 2,755 lines by class, 1,318 of them lines of the crate's source, the same with
+  Cargo homes of 19 and 80 characters.
+- The requirement of side-channel-toolkit is 0.2.6 (0.2.5 before). The modules of it that this
+  crate uses, `ctgrind`, `dit` and `wipe`, are those of 0.2.5 but for `ctgrind`'s marks for
+  `ct-asmcheck`, which only a build with `--cfg side_channel_toolkit_asmcheck` compiles, so this
+  crate's code is the same: 0.2.6 changes the checker and the countermeasures against faults, which
+  this crate does not use. One line of `tools/sites/sites.json` names the toolkit's `wipe.rs` by
+  its path in the registry, which is 0.2.6's now, the same file. The records of `tools/sites` and
+  `tools/doit` are otherwise the same, with Cargo homes of 19 and 109 characters, and CI's job
+  `sites` takes `ct-asmcheck` from side-channel-toolkit 0.2.6, which finds the probes of this crate
+  clean and the planted leaks on every target (2026-12-20).
+
 ## [0.2.0] - 2026-12-19
 
 ### Changed (breaking)

@@ -311,7 +311,6 @@
         "blc.rs:from_ckey",
         "blc.rs:new",
         "blc.rs:partial",
-        "blc.rs:push",
         "blc.rs:walk_leaves",
         "ggm.rs:derive_level",
         "lib.rs:finalize_inner",
@@ -324,7 +323,6 @@
         "mq.rs:read",
         "piop.rs:compute_alpha",
         "piop.rs:equations_per_pass",
-        "rijndael.rs:each_group",
         "rijndael.rs:each_wide",
         "rijndael.rs:encrypt",
         "rijndael.rs:encrypt_blocks",
@@ -390,7 +388,6 @@
         "blc.rs:place_half",
         "ggm.rs:sensitive_nodes",
         "lib.rs:challenge_of",
-        "mq.rs:accumulate",
         "mq.rs:double_masks",
         "mq.rs:expand_as",
         "mq.rs:packed",
@@ -401,19 +398,6 @@
         "mqom_doit_driver::run",
         "quadric_mqom::mq::gfni_low::transposed::<1>",
         "quadric_mqom::mq::gfni_low::transposed::<2>"
-      ]
-    },
-    {
-      "reason": "The masks of public lengths in KeygenX::accumulate of the low-memory mode's key generation (the counts of its chunks of 16 or 32 bytes, a length masked to 59 or 60 bits by BZHI before the bound of the loop, in the builds with BMI2), which the line tables give to the closures that slice the planes and load the sums, a line of barrier::opaque among them: the sums and the masks are in vector registers and in other general registers, which no BZHI takes. Admitted in that function alone.",
-      "mnemonics": [
-        "BZHI"
-      ],
-      "sites": [
-        "barrier.rs:opaque",
-        "mq.rs:accumulate_avx2"
-      ],
-      "symbols": [
-        "<quadric_mqom::mq::KeygenX>::accumulate"
       ]
     },
     {
@@ -535,17 +519,6 @@
         "lib.rs:from_bytes"
       ],
       "text": "PublicKey::from_bytes(params, pk)?"
-    },
-    {
-      "reason": "On x86 with AVX, the known parts of the correlated trees collected for a batch of repetitions in the low-memory mode's walks (`CtKnown`: references to the master seed and δ for the signer, to the path and the hidden leaf's index for the verifier): the unpacks assemble their pointers, lengths and index (public), not the bytes they point to.",
-      "mnemonics": [
-        "VUNPCKLPD",
-        "VUNPCKHPD"
-      ],
-      "sites": [
-        "blc.rs:walk_leaves"
-      ],
-      "text": "map(&known_ct)"
     },
     {
       "reason": "On x86 with AVX, the indexes of the batches of repetitions (a StepBy over 0..τ, public).",
@@ -983,7 +956,6 @@
         ],
         "sites": [
           "blc.rs:new",
-          "blc.rs:push",
           "blc.rs:walk_leaves",
           "mq.rs:encrypt_counters",
           "mq.rs:read",
@@ -1018,15 +990,12 @@
           "<quadric_mqom::blc::Com1Sponges>::new",
           "<quadric_mqom::blc::Groups>::add",
           "<quadric_mqom::blc::Key>::from_ckey",
-          "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}::{closure#0}>",
-          "<quadric_mqom::blc::Window>::push::<quadric_mqom::blc::walk_leaves<quadric_mqom::blc::eval::{closure#1}, quadric_mqom::blc::eval::{closure#2}, quadric_mqom::blc::eval::{closure#3}, quadric_mqom::blc::eval::{closure#4}>::{closure#6}::{closure#0}>",
           "<quadric_mqom::ggm::CtWalk>::next_piece",
           "<quadric_mqom::mq::Equations>::expand",
           "<quadric_mqom::mq::Prg>::read",
           "quadric_mqom::blc::commit",
           "quadric_mqom::blc::eval",
           "quadric_mqom::blc::process_leaves",
-          "quadric_mqom::blc::walk_leaves::<quadric_mqom::blc::commit::{closure#0}, quadric_mqom::blc::commit::{closure#1}, quadric_mqom::blc::commit::{closure#2}, quadric_mqom::blc::commit::{closure#3}>::{closure#6}",
           "quadric_mqom::ggm::derive_level",
           "quadric_mqom::keygen_inner",
           "quadric_mqom::mq::public_values",
@@ -1055,8 +1024,7 @@
           "<alloc::vec::Vec<alloc::vec::Vec<u8>>>::extend_trusted::<core::iter::adapters::take::Take<core::array::iter::IntoIter<alloc::vec::Vec<u8>, 2: usize>>>",
           "<alloc::vec::Vec<usize> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<usize, core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}>>>::from_iter",
           "<core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<usize, <alloc::vec::Vec<usize>>::extend_trusted<core::iter::adapters::map::Map<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<usize>>, quadric_mqom::ggm::hidden_leaf_indexes::{closure#0}>>::{closure#0}>::{closure#0}>",
-          "<quadric_mqom::blc::Com1Sponges>::finish",
-          "<quadric_mqom::blc::Groups>::new"
+          "<quadric_mqom::blc::Com1Sponges>::finish"
         ]
       },
       {

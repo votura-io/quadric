@@ -377,10 +377,10 @@ impl Backend {
         return Self::Neon;
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
-            if crate::x86::gfni() {
+            if crate::x86::proof::Gfni::detect().is_some() {
                 return Self::Gfni;
             }
-            if crate::field::avx2::available() {
+            if crate::x86::proof::Avx2::detect().is_some() {
                 return Self::Avx2;
             }
         }
@@ -450,12 +450,12 @@ impl CipherBackend {
                 target_feature = "neon",
                 target_endian = "little"
             ))]
-            rijndael::Backend::Armv8 => Self::Armv8,
+            rijndael::Backend::Armv8(_) => Self::Armv8,
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-            rijndael::Backend::AesNi => {
-                if crate::x86::vaes512() {
+            rijndael::Backend::AesNi(_) => {
+                if crate::x86::proof::Vaes512::detect().is_some() {
                     Self::Vaes512
-                } else if rijndael::vaes() {
+                } else if crate::x86::proof::Vaes::detect().is_some() {
                     Self::Vaes
                 } else {
                     Self::AesNi

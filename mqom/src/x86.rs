@@ -1,11 +1,11 @@
-//! The x86-64 instruction sets beyond AVX2 that the crate uses where the processor has them: each
+//! The x86-64 instruction sets from AVX2 on that the crate uses where the processor has them: each
 //! detected at run time with the feature `std` (the standard library caches the detection), and
 //! without it only if the target enables it at compile time. None of them serves with
 //! `--cfg quadric_mqom_backend="portable"`, which turns every path beyond SSE2 (the x86-64
-//! baseline) off, AES-NI and AVX2 too, or with `--cfg quadric_mqom_backend="avx2"`, which keeps
-//! the AVX2 paths of processors that have more.
+//! baseline) off, AES-NI and AVX2 too. With `--cfg quadric_mqom_backend="avx2"`, which keeps the
+//! AVX2 paths of processors that have more, only AVX2 and VAES on 256-bit registers serve.
 //!
-//! Valgrind runs none of these instructions (version 3.26 stops at the first with `SIGILL`) and
+//! Valgrind runs none of those beyond AVX2 (version 3.26 stops at the first with `SIGILL`) and
 //! hides them from the processor it reports, so that under Valgrind the crate runs its AVX2 paths.
 //!
 //! The module also holds single instructions of Intel's list of data-operand-independent-timing
@@ -21,29 +21,104 @@ const fn allowed() -> bool {
     !cfg!(quadric_mqom_backend = "portable") && !cfg!(quadric_mqom_backend = "avx2")
 }
 
-/// AVX-512 F and VL, with AVX2: the four-way Keccak on 256-bit registers by `VPTERNLOGQ` and
-/// `VPROLQ`, its state in the sixteen registers that AVX-512 adds.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn avx512vl() -> bool {
-    allowed()
-        && has_x86_feature!("avx2")
-        && has_x86_feature!("avx512f")
-        && has_x86_feature!("avx512vl")
-}
+/// Proofs that the processor has an instruction set beyond the target's, each made only by its
+/// check here (the private field keeps every other module from building one): code that holds one
+/// may call functions compiled for that set (`#[target_feature]`), which then rests on a value
+/// that only the check makes, not on how it was chosen. On x86-64 these checks and that of AES-NI
+/// ([`crate::rijndael::proof::AesNi`]) are the crate's only checks of the processor at run time,
+/// the tests aside. Each detected at run time with the feature `std`, and without it only if the
+/// target enables it. Zero-sized.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) mod proof {
+    use super::allowed;
 
-/// GFNI with AVX2: the products of GF(256) of the PIOP by `VGF2P8MULB` on 256-bit registers.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn gfni() -> bool {
-    allowed() && has_x86_feature!("avx2") && has_x86_feature!("gfni")
-}
+    /// AVX2, detected, not with `--cfg quadric_mqom_backend="portable"`: the products of the
+    /// lanes, key generation's sums and the four-way sponge on 256-bit registers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Avx2(());
 
-/// VAES on 512-bit registers (AVX-512 F): AES-128 four blocks a register.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn vaes512() -> bool {
-    allowed() && has_x86_feature!("avx2") && has_x86_feature!("vaes") && has_x86_feature!("avx512f")
+    impl Avx2 {
+        /// The proof, where the processor has AVX2.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (!cfg!(quadric_mqom_backend = "portable") && has_x86_feature!("avx2"))
+                .then_some(Self(()))
+        }
+    }
+
+    /// AVX2 and GFNI, detected, where the paths beyond AVX2 may serve: the products of GF(256)
+    /// by `VGF2P8MULB` on 256-bit registers. It holds the proof of AVX2.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Gfni(Avx2);
+
+    impl Gfni {
+        /// The proof, where the processor has AVX2 and GFNI and the paths beyond AVX2 may serve.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            // AVX2 checked as `Avx2::detect` does (detected, and `allowed` rules out the portable
+            // cfg), and more: the proof of AVX2 is made with it
+            (allowed() && has_x86_feature!("avx2") && has_x86_feature!("gfni"))
+                .then_some(Self(Avx2(())))
+        }
+
+        /// The proof of AVX2 that this one holds.
+        #[cfg_attr(not(quadric_mqom_memory = "low"), allow(dead_code))]
+        #[inline]
+        pub(crate) fn avx2(self) -> Avx2 {
+            self.0
+        }
+    }
+
+    /// AVX-512 F and VL with AVX2, detected, where the paths beyond AVX2 may serve: the Keccak of
+    /// the sponges in lockstep by `VPTERNLOGQ` and `VPROLQ` on 256-bit (and 128-bit) registers,
+    /// the state in the sixteen registers that AVX-512 adds. It holds the proof of AVX2.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Avx512vl(Avx2);
+
+    impl Avx512vl {
+        /// The proof, where the processor has AVX2, AVX-512 F and VL and the paths beyond AVX2 may
+        /// serve.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (allowed()
+                && has_x86_feature!("avx2")
+                && has_x86_feature!("avx512f")
+                && has_x86_feature!("avx512vl"))
+            .then_some(Self(Avx2(())))
+        }
+    }
+
+    /// VAES with AVX2, detected: runs of AES blocks on 256-bit registers. Kept with
+    /// `--cfg quadric_mqom_backend="avx2"`, and checked only where the AES-NI backend serves,
+    /// which the portable cfg rules out ([`crate::rijndael::proof::AesNi`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Vaes(());
+
+    impl Vaes {
+        /// The proof, where the processor has VAES and AVX2.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (has_x86_feature!("vaes") && has_x86_feature!("avx2")).then_some(Self(()))
+        }
+    }
+
+    /// VAES on 512-bit registers (AVX-512 F) with AVX2, detected, where the paths beyond AVX2 may
+    /// serve: AES-128 four blocks a register.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Vaes512(());
+
+    impl Vaes512 {
+        /// The proof, where the processor has AVX2, VAES and AVX-512 F and the paths beyond AVX2
+        /// may serve.
+        #[inline]
+        pub(crate) fn detect() -> Option<Self> {
+            (allowed()
+                && has_x86_feature!("avx2")
+                && has_x86_feature!("vaes")
+                && has_x86_feature!("avx512f"))
+            .then_some(Self(()))
+        }
+    }
 }
 
 /// Vector operations by instructions of Intel's list of data-operand-independent-timing
@@ -469,8 +544,8 @@ mod tests {
                 let x = next() as u64;
                 assert_eq!(opaque(x), x);
             }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: the processor has AVX2, checked above.
+            if let Some(_proof) = super::proof::Avx2::detect() {
+                // SAFETY: the processor has AVX2: `_proof` is the proof.
                 unsafe { avx2(next(), next(), next(), next()) };
             }
         }
